@@ -1070,7 +1070,7 @@ CRON_CASES = [
 
 @pytest.mark.parametrize(("expression", "moment", "expected"), CRON_CASES)
 def test_cron_matches_fields_ranges_steps_and_either_day_rule(expression, moment, expected):
-    from finance.simplefin_schedule import cron_matches
+    from tests.schedule_helpers import cron_matches
 
     assert cron_matches(expression, moment) is expected
 
@@ -1087,7 +1087,7 @@ def test_cron_finds_the_next_run_and_rejects_a_bad_expression():
 
 
 def test_sync_loop_schedules_from_due_time_and_runs_immediately_if_already_due():
-    from finance.simplefin_schedule import schedule_after_sync
+    from tests.schedule_helpers import schedule_after_sync
 
     due = timezone.make_aware(datetime(2026, 10, 1, 10, 1))
     finished = due + timedelta(seconds=2)

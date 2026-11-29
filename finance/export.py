@@ -442,10 +442,6 @@ def money_decimal(minor: int) -> str:
     return str((Decimal(minor) / Decimal(100)).quantize(CENTS))
 
 
-def minor_from_decimal_string(value: str) -> int:
-    return int((Decimal(value) * Decimal(100)).quantize(Decimal("1")))
-
-
 def export_filename(when: date) -> str:
     return f"financial-planner-export-{when.strftime('%Y%m%d')}.zip"
 

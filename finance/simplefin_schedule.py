@@ -94,11 +94,6 @@ def _date_matches(schedule: CronSchedule, when) -> bool:
     return day_ok and weekday_ok
 
 
-def cron_matches(expression: str, when: datetime) -> bool:
-    schedule = parse_five_field_cron(expression)
-    return when.minute in schedule.minutes and when.hour in schedule.hours and _date_matches(schedule, when)
-
-
 def next_cron_datetime(expression: str, after: datetime) -> datetime:
     schedule = parse_five_field_cron(expression)
     # Wall-clock times in after's zone, from the next whole minute.
@@ -135,14 +130,3 @@ def seconds_until(due, now) -> float:
     # Compare in UTC: subtracting two times in the same zone measures wall-clock
     # time, which is an hour off across a daylight-saving change.
     return max(0.0, (due.astimezone(UTC) - now.astimezone(UTC)).total_seconds())
-
-
-def schedule_after_sync(expression: str, last_due, now):
-    """Next run after a sync that was due at last_due, given the current time.
-
-    Uses the scheduled due time, not 'now plus a minute of sleep', so a sync
-    that ends after a minute boundary still runs that next minute. If that
-    time is already due, wait is 0.
-    """
-    due = next_scheduled_sync(expression, last_due)
-    return due, seconds_until(due, now)

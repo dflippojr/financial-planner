@@ -10,7 +10,6 @@ from django.urls import reverse
 
 from finance.cash_flow import cash_flow_report, spending_by_category_report
 from finance.category_services import assign_category, ensure_household_categories
-from finance.export import minor_from_decimal_string
 from finance.models import (
     Account,
     BalanceSnapshot,
@@ -26,6 +25,7 @@ from finance.models import (
 from finance.net_worth import net_worth_report
 from finance.tag_services import set_transaction_note_and_tags
 from finance.year_end import CSV_SECTIONS, csv_fieldnames, iter_csv_bytes, last_full_year, year_end_report
+from tests.money_helpers import minor_from_decimal_string
 
 
 PASSWORD = "Synthetic-passphrase-42!"

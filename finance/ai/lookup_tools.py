@@ -47,11 +47,11 @@ from ..scenario import (
     CHANGE_PAUSE,
     MAX_CHANGES,
     QUERY_KEY,
-    apply_scenario,
     compare_projected_months,
     describe_change,
     encode_change,
     parse_scenario_tokens,
+    scenario_projected_months,
     visible_scenario_changes,
 )
 
@@ -518,7 +518,7 @@ def cash_flow_what_if(person, args):
         else:
             ignored.append(index)
     baseline = project_cash_flow(inputs, today=today, horizon=horizon)
-    scenario = project_cash_flow(apply_scenario(inputs, parsed), today=today, horizon=horizon)
+    scenario = scenario_projected_months(inputs, parsed, today=today, horizon=horizon)
     comparison = compare_projected_months(baseline, scenario)
     query = [("horizon", str(horizon))]
     if scope:
