@@ -10,7 +10,8 @@ from django.urls import reverse
 
 from finance import recurring_services
 from finance.models import Person, RecurringSeries
-from finance.recurring_services import detect_recurring_series, refresh_recurring_series
+from finance.recurring_services import refresh_recurring_series
+from tests.recurring_helpers import detect_recurring_series
 from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person, make_transaction
 
 

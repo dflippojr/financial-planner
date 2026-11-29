@@ -12,6 +12,7 @@ from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 from tests.helpers import stamp_recent_auth
+from tests.money_helpers import minor_from_decimal_string
 
 from finance.category_services import assign_category, ensure_household_categories
 from finance.transfer_pairing import refresh_transfer_pairs
@@ -19,7 +20,6 @@ from finance.export import (
     CSV_FIELDS,
     ENTITY_FILES,
     collect_export_tables,
-    minor_from_decimal_string,
     money_decimal,
     write_export_zip,
 )

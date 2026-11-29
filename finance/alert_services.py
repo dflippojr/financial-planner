@@ -312,6 +312,12 @@ def evaluate_active_budget_alerts(*, today=None):
 
 
 def raise_large_transaction_alerts(transactions):
+    """Retained as a model-instance adapter for alert and query-budget tests.
+
+    Both adapters exercise _raise_large_alerts; production uses
+    _raise_large_alerts_for to filter queryset values before materializing rows.
+    Keeping this adapter avoids imposing model-instance reads on that path.
+    """
     transactions = [txn for txn in transactions if txn.status == Transaction.Status.ACTIVE]
     if not transactions:
         return []

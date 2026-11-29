@@ -125,7 +125,11 @@ def _process_safely(job, moment):
 
 
 def process_due_jobs(*, now=None):
-    """Synchronous drain for management callers; the background runner uses AiJobLane."""
+    """Retained as a synchronous test drain through the finance.ai_jobs shim.
+
+    Tests exercise the real claim, execution and retry paths without starting
+    worker threads; the production background runner uses AiJobLane.
+    """
     moment = now or timezone.now()
     jobs = _due_jobs(moment).select_related("member").order_by("pk")
     processed = 0
