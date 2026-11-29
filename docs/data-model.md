@@ -160,6 +160,10 @@ Coverage is the union of active import batches other than `manual` (a manual ent
 
 `ReconciliationRun` holds only `ran_at` for the latest scheduled run; older rows are deleted. Alerts use kind `reconciliation`, are always on (like backup alerts), name every mismatched account in `source_accounts` so a recipient who loses sight of one stops seeing the alert, and are raised only when a window mismatches that the recipient was not yet alerted about. `AlertSettings.reconciliation_alerted_windows`, read and written under a row lock so overlapping passes cannot both alert, keeps the alerted windows as `account:start:end` (IDs and dates, no amounts), pruned each run to those still mismatched, so a resolved window that breaks again alerts again and an unresolved one does not re-alert after retention purges its alert row. Because that list decides when to alert, each alert's dedupe key is unique to its run (`reconcile:<run time>:<hash of the current set>`), so a set seen before never collides with an older, already read alert. When a recipient has no visible mismatch left, their reconciliation alerts are deleted.
 
+## Transfer counting versus editing (#620)
+
+`exclusion_exists_for` and `excluded_transfer_ids` describe counted money; neutral refunds stay excluded in reports, exports, filters and labels. Every editing decision instead uses `editing_exclusion_exists_for`, the one helper that passes `include_refunds=False`: a neutral refund is not itself a transfer leg. `with_transfer_state` attaches separate `_excluded` and `_edit_excluded` values in one query; editing reads `is_excluded_transfer_for_editing`, while labels read `is_excluded_transfer`. This applies to refund forms/services, the edit-page mark and split controls, bulk preview/apply, rules, category suggestions and chat cleanup. `tests/test_transfer_state_callers.py` pins every producer and consumer, including template reads, with an explicit COUNTING, ELIGIBILITY or dual role.
+
 ## Deleted refund-link provenance (#620)
 
 Owner decision 2026-11-29 makes a refund neutral for viewers whose link is
@@ -174,6 +178,8 @@ rendered in member history or exported as another account's identity. Archives
 remain income: only an active original in an active account with a current
 transfer mark makes a deleted-link refund neutral. Relinking or restoring a
 bulk-undo link clears the provenance. Removing a mark does not restore a link.
+
+Already deleted links use `track_deleted_refund_counting` around mark and lifecycle transitions. It compares the shared neutral predicate before and after, including counterpart legs, and appends the existing refund-link history signal only when the result changes and no nested operation already signalled it. This covers pair mark/unmark/restore, untracked mark/clear (including bulk and rule writes), original archive/import undo/manual deletion/account archive or deletion, and counterpart loss. Live-link drops, sharing/share-mode changes and repair retain their existing scoped refund history. No private original identity is added to displayed marker text; repair remains idempotent. Deleted dependencies join the existing ordered account-lock graph before those writes.
 
 The operator repair classifies older unlinked refunds from their latest global
 refund-link history only. An explicit original ID, or an exact history label

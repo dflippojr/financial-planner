@@ -7,6 +7,7 @@ from hashlib import sha256
 from urllib.parse import urlencode
 
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.urls import reverse
 from django.utils import timezone
 
@@ -37,6 +38,7 @@ from .models import (
     SavingsGoal,
     Transaction,
     TransactionCorrectionHistory,
+    person_for,
 )
 from .months import add_months, month_end, month_start
 from .net_worth import net_worth_report
@@ -85,8 +87,6 @@ def _scoped_ids(queryset):
 
 def visibility_key(principal):
     """Stored reviews are reused only while everything they summarize is still visible."""
-    from .models import person_for
-
     person = person_for(principal)
     accounts = Account.objects.visible_to(principal).order_by("pk").values_list("pk", flat=True)
     households = Membership.objects.filter(person=person, ended_at__isnull=True).order_by(
@@ -580,12 +580,13 @@ def has_changed_refund_links(principal, review):
         transaction_date__gte=review.month, transaction_date__lte=month_end(review.month),
     )
     changes = TransactionCorrectionHistory.objects.filter(
+        transaction_id=OuterRef("original_id"),
         field_name__in=(TransactionCorrectionHistory.Field.UNTRACKED, TransactionCorrectionHistory.Field.EXCLUSION),
         recorded_at__gt=review.generated_at,
     )
     return DeletedRefundLink.objects.filter(
-        refund_id__in=refunds.values("pk"), original_id__in=changes.values("transaction_id"),
-    ).exists()
+        refund_id__in=refunds.values("pk"),
+    ).filter(Exists(changes)).exists()
 
 
 def review_for_viewer(principal, month, *, today=None, force=False):

@@ -7,13 +7,14 @@ themselves with lock_actor_household before calling.
 """
 
 from django.core.exceptions import PermissionDenied
+from django.db.models import Q
 from django.utils import timezone
 
 from .access import DENIED
 from .access import visible_rows
 from .audit_services import record_correction
 from .lifecycle_services import lock_actor_household
-from .models import Account, Membership, Transaction, TransactionCorrectionHistory
+from .models import Account, DeletedRefundLink, Membership, RefundLink, Transaction, TransactionCorrectionHistory, TransferPair
 from .account_locks import lock_accounts
 
 
@@ -39,7 +40,9 @@ def record_text_history(transaction, actor, field_name, previous, new, *, refund
 
 def lock_accounts_and_transactions(person, transactions):
     lock_actor_household(person)
-    lock_accounts({item.account_id for item in transactions}, pks_only=True)
+    accounts = {item.account_id for item in transactions}
+    accounts.update(refund_counterpart_account_ids([item.pk for item in transactions]))
+    lock_accounts(accounts, pks_only=True)
     ids = sorted(item.pk for item in transactions)
     locked = list(
         Transaction.objects.select_for_update(of=("self",))
@@ -56,7 +59,9 @@ def lock_accounts_and_transactions(person, transactions):
 
 
 def lock_owned_transactions(transactions):
-    lock_accounts({item.account_id for item in transactions}, pks_only=True)
+    accounts = {item.account_id for item in transactions}
+    accounts.update(refund_counterpart_account_ids([item.pk for item in transactions]))
+    lock_accounts(accounts, pks_only=True)
     ids = sorted(item.pk for item in transactions)
     locked = list(
         Transaction.objects.select_for_update(of=("self",))
@@ -109,3 +114,19 @@ def record_member_history(txn, actor, person_id, field_name, previous, new):
         new_description=new,
         only_for_id=person_id,
     )
+
+
+def refund_counterpart_account_ids(transaction_ids):
+    """Account lock graph for live links and deleted-link counting dependencies."""
+    ids = set(transaction_ids)
+    if not ids:
+        return set()
+    marked = TransferPair.objects.excluding_income_and_spending()  # pyright: ignore[reportAttributeAccessIssue] - untyped queryset manager, matching other marked-pair queries
+    for left, right in marked.filter(Q(leg_a_id__in=ids) | Q(leg_b_id__in=ids)).values_list("leg_a_id", "leg_b_id"):
+        ids.update((left, right))
+    all_ids = set(ids)
+    for model in (RefundLink, DeletedRefundLink):
+        rows = model.objects.filter(Q(refund_id__in=ids) | Q(original_id__in=ids)).values_list("refund_id", "original_id")
+        for refund_id, original_id in rows:
+            all_ids.update((refund_id, original_id))
+    return set(Transaction.objects.filter(pk__in=all_ids).values_list("account_id", flat=True))

@@ -391,10 +391,11 @@ def archive_account(principal, account_id):
         .order_by("pk")
         .values_list("pk", flat=True)
     )
-    Transaction.objects.filter(pk__in=archived_ids).update(status=Transaction.Status.ARCHIVED, archived_at=now)
-    from finance.refund_links import drop_refund_links_to_originals
+    from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 
-    drop_refund_links_to_originals(archived_ids, person)
+    with track_deleted_refund_counting(archived_ids, person):
+        Transaction.objects.filter(pk__in=archived_ids).update(status=Transaction.Status.ARCHIVED, archived_at=now)
+        drop_refund_links_to_originals(archived_ids, person)
     if account.status == Account.Status.ACTIVE:
         account.status = Account.Status.ARCHIVED
         account.archived_at = now
@@ -637,27 +638,30 @@ def _repair_then_delete_account_rows(person, account):
     from finance.recurring_services import revalidate_series_after_member_removal
 
     locked_txs, pairs, refunds, members, exclusions, series_ids, tx_ids = _lock_rows_for_account_delete(account)
-    unmark_locked_pairs(pairs, {item.pk: item for item in locked_txs}, person)
-    if pairs:
-        TransferPair.objects.filter(pk__in=[pair.pk for pair in pairs]).delete()
-    if refunds:
-        RefundLink.objects.filter(pk__in=[link.pk for link in refunds]).delete()
-    if members:
-        RecurringSeriesMember.objects.filter(pk__in=[member.pk for member in members]).delete()
-    if exclusions:
-        RecurringExclusion.objects.filter(pk__in=[row.pk for row in exclusions]).delete()
-    revalidate_series_after_member_removal(person, series_ids)
-    _delete_rule_history_for_account(account, tx_ids)
-    if tx_ids:
-        from finance.receipt_services import delete_receipts_for_transactions
+    from finance.refund_links import track_deleted_refund_counting
 
-        TransactionTag.objects.filter(transaction_id__in=tx_ids).delete()
-        TransactionCorrectionHistory.objects.filter(transaction_id__in=tx_ids).delete()
-        delete_receipts_for_transactions(tx_ids)
-        Transaction.objects.filter(pk__in=tx_ids).delete()
-    ImportBatch.objects.filter(account_id=account.pk).delete()
-    Alert.objects.filter(Q(account_id=account.pk) | Q(pk__in=account.sourced_alerts.values("pk"))).delete()
-    account.delete()
+    with track_deleted_refund_counting(tx_ids, person):
+        unmark_locked_pairs(pairs, {item.pk: item for item in locked_txs}, person)
+        if pairs:
+            TransferPair.objects.filter(pk__in=[pair.pk for pair in pairs]).delete()
+        if refunds:
+            RefundLink.objects.filter(pk__in=[link.pk for link in refunds]).delete()
+        if members:
+            RecurringSeriesMember.objects.filter(pk__in=[member.pk for member in members]).delete()
+        if exclusions:
+            RecurringExclusion.objects.filter(pk__in=[row.pk for row in exclusions]).delete()
+        revalidate_series_after_member_removal(person, series_ids)
+        _delete_rule_history_for_account(account, tx_ids)
+        if tx_ids:
+            from finance.receipt_services import delete_receipts_for_transactions
+
+            TransactionTag.objects.filter(transaction_id__in=tx_ids).delete()
+            TransactionCorrectionHistory.objects.filter(transaction_id__in=tx_ids).delete()
+            delete_receipts_for_transactions(tx_ids)
+            Transaction.objects.filter(pk__in=tx_ids).delete()
+        ImportBatch.objects.filter(account_id=account.pk).delete()
+        Alert.objects.filter(Q(account_id=account.pk) | Q(pk__in=account.sourced_alerts.values("pk"))).delete()
+        account.delete()
 
 
 def _delete_rule_history_for_account(account, tx_ids):

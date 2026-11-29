@@ -15,7 +15,7 @@ from .access import DENIED
 from .access import require_person
 from .ledger_counting import with_transfer_state
 from .ledger_edits import lock_accounts_and_transactions, record_text_history
-from .refund_links import drop_refund_links_to_originals
+from .refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 from .models import Account, Transaction, TransactionCorrectionHistory
 
 UNTRACKED_LABEL = Transaction.UNTRACKED_TRANSFER_LABEL
@@ -42,7 +42,7 @@ def mark_refusal(txn):
         return LINKED_REFUND_REFUSED
     if txn.untracked_transfer:
         return ALREADY_MARKED
-    if txn.is_excluded_transfer:
+    if txn.is_excluded_transfer_for_editing:
         return ALREADY_EXCLUDED
     return None
 
@@ -59,18 +59,19 @@ def set_mark(person, txn, marked, *, label_suffix=""):
     Marking a purchase stops it counting, so its refund links are dropped the
     by the same deletion helper (#570); transfer refunds become neutral (#620).
     """
-    previous = txn.untracked_transfer
-    txn.untracked_transfer = marked
-    txn.save(update_fields=("untracked_transfer", "updated_at"))
-    if marked:
-        drop_refund_links_to_originals([txn.pk], person)
-    return record_text_history(
-        txn,
-        person,
-        TransactionCorrectionHistory.Field.UNTRACKED,
-        history_label(previous),
-        history_label(marked, label_suffix),
-    )
+    with track_deleted_refund_counting([txn.pk], person):
+        previous = txn.untracked_transfer
+        txn.untracked_transfer = marked
+        txn.save(update_fields=("untracked_transfer", "updated_at"))
+        if marked:
+            drop_refund_links_to_originals([txn.pk], person)
+        return record_text_history(
+            txn,
+            person,
+            TransactionCorrectionHistory.Field.UNTRACKED,
+            history_label(previous),
+            history_label(marked, label_suffix),
+        )
 
 
 def _locked_row(person, transaction_id):
@@ -87,7 +88,7 @@ def _locked_row(person, transaction_id):
     locked = lock_accounts_and_transactions(person, [txn])[0]
     # Eligibility asks whether this row is itself a leg, not whether a former
     # refund link currently makes it neutral. An explicit mark may outlive that.
-    return with_transfer_state(person, locked, include_refunds=False)
+    return with_transfer_state(person, locked)
 
 
 @transaction.atomic

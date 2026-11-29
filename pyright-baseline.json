@@ -254,12 +254,6 @@
  {
   "file": "finance/bulk_edit_services.py",
   "rule": "reportAttributeAccessIssue",
-  "message": "Cannot assign to attribute \"_excluded\" for class \"Transaction\"",
-  "count": 1
- },
- {
-  "file": "finance/bulk_edit_services.py",
-  "rule": "reportAttributeAccessIssue",
   "message": "Cannot assign to attribute \"category_id\" for class \"Transaction\"",
   "count": 1
  },

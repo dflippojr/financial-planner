@@ -24,6 +24,9 @@ from .accounts import Account, ImportBatch
 
 
 class Transaction(ArchivableModel):
+    # A query annotation, with no default: unannotated eligibility must fail.
+    _edit_excluded: bool
+
     class Kind(models.TextChoices):
         CASH_FLOW = "cash_flow", "Cash flow"
         INVESTMENT_ACTIVITY = "investment_activity", "Investment activity (neutral)"
@@ -154,6 +157,13 @@ class Transaction(ArchivableModel):
             raise ImproperlyConfigured(
                 "Transaction transfer state needs a viewer-scoped _excluded annotation."
             )
+        return bool(annotated)
+
+    @property
+    def is_excluded_transfer_for_editing(self):
+        annotated = getattr(self, "_edit_excluded", None)
+        if annotated is None:
+            raise ImproperlyConfigured("Transaction editing needs a viewer-scoped _edit_excluded annotation.")
         return bool(annotated)
 
 

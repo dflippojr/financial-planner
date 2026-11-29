@@ -20,7 +20,7 @@ from .ai.types import ProviderResult
 from .lifecycle_services import lock_actor_household
 from .access import DENIED, require_person
 from .category_services import assign_category, assignable_categories
-from .ledger_counting import exclusion_exists_for
+from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
 from .models import AiJob, Category, CategoryRule, CategorySuggestion, Transaction
 
 FEATURE = "category_suggestions"
@@ -48,8 +48,8 @@ def eligible_uncategorized(person, transaction_ids=None):
         )
         .filter(category_source=Transaction.CategorySource.UNSET)
         .filter(category__isnull=True)
-        .annotate(_excluded=exclusion_exists_for(person))
-        .filter(_excluded=False)
+        .annotate(_excluded=exclusion_exists_for(person), _edit_excluded=editing_exclusion_exists_for(person))
+        .filter(_edit_excluded=False)
     )
     if transaction_ids is not None:
         query = query.filter(pk__in=list(transaction_ids))
@@ -474,8 +474,8 @@ def _may_apply(person, txn):
         return False
     excluded = (
         Transaction.objects.filter(pk=txn.pk)
-        .annotate(_excluded=exclusion_exists_for(person))
-        .values_list("_excluded", flat=True)
+        .annotate(_edit_excluded=editing_exclusion_exists_for(person))
+        .values_list("_edit_excluded", flat=True)
         .first()
     )
     return not excluded

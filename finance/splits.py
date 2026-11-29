@@ -179,7 +179,7 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
     financial_transaction = by_id[financial_transaction.pk]
     refunds = [by_id[item.pk] for item in refunds]
     visible_refunds, hidden_refunds = _partition_linked_refunds(person, refunds, financial_transaction)
-    if with_transfer_state(person, financial_transaction).is_excluded_transfer:
+    if with_transfer_state(person, financial_transaction).is_excluded_transfer_for_editing:
         raise ValidationError(SPLIT_TRANSFER_ERROR)
     if RefundLink.objects.filter(refund=financial_transaction).exists():
         raise ValidationError(SPLIT_REFUND_ERROR)

@@ -14,7 +14,7 @@ from ..models import (
     Transaction,
     TransactionSplit,
 )
-from ..ledger_counting import exclusion_exists_for
+from ..ledger_counting import editing_exclusion_exists_for
 from ..refund_links import REFUND_LINK_RULE, SPLIT_PART_MISMATCH
 from ..refund_links import SPLIT_PART_REQUIRED
 from ..category_services import assignable_categories
@@ -51,7 +51,7 @@ def refund_candidates(principal, refund):
     return (
         visible_rows(Transaction, principal)
         .filter(status=Transaction.Status.ACTIVE, amount_minor__lt=0, kind=refund.kind)
-        .exclude(exclusion_exists_for(principal))
+        .exclude(editing_exclusion_exists_for(principal))
     )
 
 

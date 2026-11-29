@@ -95,15 +95,21 @@ def excluded_transfer_ids(principal):
     )
 
 
-def with_transfer_state(principal, financial_transaction, *, include_refunds=True):
-    """Attach the viewer-scoped transfer state to an already loaded transaction."""
-    financial_transaction._excluded = (
+def editing_exclusion_exists_for(principal):
+    """The one editing rule: neutral refunds are not themselves transfer legs."""
+    return exclusion_exists_for(principal, include_refunds=False)
+
+
+def with_transfer_state(principal, financial_transaction):
+    """Attach distinct counting and editing states without an unscoped fallback."""
+    state = (
         Transaction.objects.filter(pk=financial_transaction.pk)
-        .annotate(_excluded=exclusion_exists_for(principal, include_refunds=include_refunds))
-        .values_list("_excluded", flat=True)
+        .annotate(_excluded=exclusion_exists_for(principal), _edit_excluded=editing_exclusion_exists_for(principal))
+        .values("_excluded", "_edit_excluded")
         .first()
-        or False
     )
+    financial_transaction._excluded = bool(state and state["_excluded"])
+    financial_transaction._edit_excluded = bool(state and state["_edit_excluded"])
     return financial_transaction
 
 

@@ -576,14 +576,16 @@ def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResul
         Transaction.objects.filter(import_batch=batch, status=Transaction.Status.ACTIVE).values_list("pk", flat=True)
     )
     delete_receipts_for_transactions(removed_ids)
-    Transaction.objects.select_for_update().filter(
-        import_batch=batch,
-        status=Transaction.Status.ACTIVE,
-    ).update(status=Transaction.Status.ARCHIVED, archived_at=now)
-    from finance.refund_links import drop_refund_links_to_originals
+    from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
     from finance.transfer_pairing import refresh_transfer_pairs, revalidate_pairs_touching_import_batch
 
-    drop_refund_links_to_originals(removed_ids, person)
+    with track_deleted_refund_counting(removed_ids, person):
+        Transaction.objects.select_for_update().filter(
+            import_batch=batch,
+            status=Transaction.Status.ACTIVE,
+        ).update(status=Transaction.Status.ARCHIVED, archived_at=now)
+
+        drop_refund_links_to_originals(removed_ids, person)
     from finance.models import BalanceSnapshot
 
     BalanceSnapshot.objects.filter(import_batch=batch).delete()

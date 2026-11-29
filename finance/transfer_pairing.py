@@ -48,6 +48,7 @@ from .refund_links import (
     locked_refund_links,
     restore_refund_categories,
     restore_refund_links_for_pair,
+    track_deleted_refund_counting,
 )
 from .account_locks import lock_accounts
 
@@ -318,24 +319,25 @@ def _occupied_transaction_ids(pairs):
 
 
 def _snapshot_and_mark(pair, left, right, status, actor):
-    pair.leg_a_category_id_at_mark = left.category_id
-    pair.leg_b_category_id_at_mark = right.category_id
-    pair.status = status
-    pair.save(
-        update_fields=(
-            "status",
-            "confidence",
-            "kind",
-            "reasons",
-            "leg_a_category_id_at_mark",
-            "leg_b_category_id_at_mark",
-            "updated_at",
+    with track_deleted_refund_counting((left.pk, right.pk), actor):
+        pair.leg_a_category_id_at_mark = left.category_id
+        pair.leg_b_category_id_at_mark = right.category_id
+        pair.status = status
+        pair.save(
+            update_fields=(
+                "status",
+                "confidence",
+                "kind",
+                "reasons",
+                "leg_a_category_id_at_mark",
+                "leg_b_category_id_at_mark",
+                "updated_at",
+            )
         )
-    )
-    label = "card payment" if pair.kind == TransferPair.Kind.CARD_PAYMENT else "transfer"
-    record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
-    record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
-    drop_refund_links_for_pair(locked_refund_links((left.pk, right.pk)), pair, (left, right), actor)
+        label = "card payment" if pair.kind == TransferPair.Kind.CARD_PAYMENT else "transfer"
+        record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
+        record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
+        drop_refund_links_for_pair(locked_refund_links((left.pk, right.pk)), pair, (left, right), actor)
 
 
 def _pair_category_history_recorder(left, right):
@@ -414,16 +416,17 @@ def _restore_snapshot_category(leg, category_id, actor, record_history):
 
 
 def _unmark_exclusion(pair, left, right, actor):
-    record_history = _pair_category_history_recorder(left, right)
-    _restore_snapshot_category(left, pair.leg_a_category_id_at_mark, actor, record_history)
-    _restore_snapshot_category(right, pair.leg_b_category_id_at_mark, actor, record_history)
-    restore_refund_categories(left, actor, record_history)
-    restore_refund_categories(right, actor, record_history)
-    pair.status = TransferPair.Status.UNDONE
-    pair.save(update_fields=("status", "updated_at"))
-    restore_refund_links_for_pair(pair, actor)
-    record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
-    record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
+    with track_deleted_refund_counting((left.pk, right.pk), actor):
+        record_history = _pair_category_history_recorder(left, right)
+        _restore_snapshot_category(left, pair.leg_a_category_id_at_mark, actor, record_history)
+        _restore_snapshot_category(right, pair.leg_b_category_id_at_mark, actor, record_history)
+        restore_refund_categories(left, actor, record_history)
+        restore_refund_categories(right, actor, record_history)
+        pair.status = TransferPair.Status.UNDONE
+        pair.save(update_fields=("status", "updated_at"))
+        restore_refund_links_for_pair(pair, actor)
+        record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
+        record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
 
 
 def _invalidate_suggestion(pair):
