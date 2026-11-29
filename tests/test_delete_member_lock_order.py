@@ -24,7 +24,7 @@ from django.db import connection, connections
 from finance import bulk_edit_services, lifecycle_services, refund_links
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
 from finance.lifecycle_services import delete_member_data, leave_household
-from finance.models import Account, Person, RefundLink, Transaction
+from finance.models import Account, DeletedRefundLink, Person, RefundLink, Transaction
 from finance.refund_links import link_refund
 from tests.lock_races import JOIN_SECONDS, race_two_transactions as _race
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
@@ -296,9 +296,14 @@ def test_a_link_committed_between_the_read_and_the_lock_restarts_the_first_pass(
     _preview, undo = apply_bulk_edit(
         member, matching=Transaction.objects.none(), transaction_ids=[marked.pk], action=ACTION_MARK_UNTRACKED,
     )
+    # A saved undo from before 0096 has no deleted provenance. With provenance
+    # the edge is already known, so deletion correctly holds the household
+    # mutex before this window and an injected undo must wait for it.
+    DeletedRefundLink.objects.filter(refund=marked_refund).delete()
     leave_household(leaver)
     # Nothing links the leaver's account to the household now, so the first read finds only P.
     assert not RefundLink.objects.exists()
+    assert not DeletedRefundLink.objects.exists()
 
     calls = []
     errors = []

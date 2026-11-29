@@ -19,7 +19,7 @@ from django.test import Client
 from django.urls import reverse
 from django.utils.html import escape
 
-from finance import lifecycle_services, refund_links
+from finance import account_locks, refund_links
 from finance.cash_flow import selected_accounts
 from finance.ledger_counting import income_and_spending_totals
 from finance.refund_links import link_refund
@@ -928,14 +928,14 @@ def _cross_linked_accounts_of_former_members():
 
 def _spy_on_account_locks(monkeypatch):
     locked = []
-    lock_in_pk_order = lifecycle_services._lock_accounts_in_pk_order
+    lock_in_pk_order = account_locks.lock_accounts
 
-    def spy(account_ids):
+    def spy(account_ids, **kwargs):
         account_ids = list(account_ids)
         locked.extend(account_ids)
-        return lock_in_pk_order(account_ids)
+        return lock_in_pk_order(account_ids, **kwargs)
 
-    monkeypatch.setattr(lifecycle_services, "_lock_accounts_in_pk_order", spy)
+    monkeypatch.setattr(account_locks, "lock_accounts", spy)
     return locked
 
 

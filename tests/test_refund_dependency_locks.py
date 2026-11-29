@@ -1,17 +1,19 @@
 """Refund observers acquire complete, revalidated account dependencies (#822)."""
 
 from contextlib import contextmanager
+from contextvars import Context
 import threading
 from unittest.mock import patch
 
 import pytest
 from django.db import connection, connections, transaction
+from django.test.utils import CaptureQueriesContext
 
-from finance import account_locks, bulk_edit_services, ledger_edits, refund_links, rule_services, transfer_pairing
+from finance import account_locks, bulk_edit_services, ledger_edits, lifecycle_services, refund_links, rule_services, transfer_pairing
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category
 from finance.lifecycle_services import leave_household, unshare_account
-from finance.models import Account, AuditEvent, Category, RefundLink, Transaction, TransferPair
+from finance.models import Account, AuditEvent, Category, DeletedRefundLink, RefundLink, Transaction, TransactionCorrectionHistory
 from finance.refund_links import link_refund
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
@@ -113,9 +115,14 @@ def test_late_provenance_restarts_ordered_acquisition_without_a_household_mutex(
         if not injected:
             injected = injecting = True
             try:
-                unmark_untracked_transfer(owner, original.pk)
-                link_refund(owner, refund.pk, original.pk)
-                mark_untracked_transfer(owner, original.pk)
+                def competing_action():
+                    unmark_untracked_transfer(owner, original.pk)
+                    link_refund(owner, refund.pk, original.pk)
+                    mark_untracked_transfer(owner, original.pk)
+
+                # A competing request has its own transaction-local dependency
+                # scope even in this single-connection SQLite interleaving.
+                Context().run(competing_action)
             finally:
                 injecting = False
         return result
@@ -129,13 +136,65 @@ def test_late_provenance_restarts_ordered_acquisition_without_a_household_mutex(
                 written.append(txn.pk)
             return record_history(txn, actor, field, previous, new, **kwargs)
 
-        with patch.object(module, name, discover_then_commit), patch.object(refund_links, "record_text_history", require_refund_lock):
-            unmark_untracked_transfer(owner, original.pk)
+        with CaptureQueriesContext(connection) as queries:
+            with patch.object(module, name, discover_then_commit), patch.object(refund_links, "record_text_history", require_refund_lock):
+                unmark_untracked_transfer(owner, original.pk)
     assert injected and written == [refund.pk]
     assert requested[0] == {checking.pk}
     assert requested[-1] >= {card.pk, checking.pk}
+    assert any(query["sql"].startswith("ROLLBACK TO SAVEPOINT") for query in queries)
     assert not RefundLink.objects.filter(refund=refund).exists()
     assert not Transaction.objects.get(pk=original.pk).untracked_transfer
+
+
+def test_deleted_provenance_already_belongs_to_the_member_deletion_first_pass():
+    leaver, member = make_person("leaver"), make_person("member")
+    household = make_household(leaver, member)
+    shared = make_account(member, scope=Account.Scope.HOUSEHOLD, household=household)
+    private = make_account(leaver, name="Synthetic Leaver Account")
+    purchase = make_transaction(member, shared, amount_minor=-5000)
+    refund = make_transaction(leaver, private, amount_minor=2000)
+    link_refund(leaver, refund.pk, purchase.pk)
+    apply_bulk_edit(member, matching=Transaction.objects.none(), transaction_ids=[purchase.pk], action=ACTION_MARK_UNTRACKED)
+    leave_household(leaver)
+    accounts = lifecycle_services._accounts_member_deletion_touches(leaver, None, last_member=False)
+    assert accounts >= {shared.pk, private.pk}
+    assert household.pk in lifecycle_services._households_member_deletion_writes(leaver, None, accounts)
+    # The old growth barrier needs an actually absent edge (legacy undo), not
+    # a provenance edge whose household mutex deletion already holds.
+    DeletedRefundLink.objects.filter(refund=refund).delete()
+    accounts = lifecycle_services._accounts_member_deletion_touches(leaver, None, last_member=False)
+    assert accounts == {private.pk}
+    assert household.pk not in lifecycle_services._households_member_deletion_writes(leaver, None, accounts)
+
+
+def test_later_pairing_seed_restarts_the_whole_action_and_rolls_back_earlier_writes(monkeypatch):
+    owner = make_person("owner")
+    lower = make_account(owner, name="Synthetic Lower Candidate")
+    higher = make_account(owner, name="Synthetic Higher Input")
+    original = make_transaction(owner, higher, amount_minor=-5000)
+    attempts = 0
+
+    @account_locks.refund_dependency_transaction
+    def action():
+        nonlocal attempts
+        attempts += 1
+        account_locks.lock_refund_dependency_accounts({higher.pk})
+        assert Transaction.objects.get(pk=original.pk).description == "Synthetic row"
+        Transaction.objects.filter(pk=original.pk).update(description="Synthetic changed")
+        TransactionCorrectionHistory.objects.create(
+            transaction=original, actor=owner, field_name="description",
+            previous_description="Synthetic row", new_description="Synthetic changed",
+        )
+        account_locks.lock_refund_dependency_accounts({lower.pk})
+
+    with _record_locks(monkeypatch) as requested:
+        action()
+
+    assert attempts == 2
+    assert requested == [{higher.pk}, {lower.pk, higher.pk}]
+    assert TransactionCorrectionHistory.objects.filter(transaction=original).count() == 1
+    assert Transaction.objects.get(pk=original.pk).description == "Synthetic changed"
 
 
 def test_skipped_refund_restoration_keeps_undo_audit_bounded_and_correlated():
