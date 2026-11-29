@@ -496,6 +496,33 @@ def test_backup_cron_requires_one_line_with_five_fields(expression):
     assert result.stderr == "BACKUP_CRON must be one five-field cron schedule\n"
 
 
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003"], ids=["nbsp", "em-space"])
+def test_backup_cron_rejects_unicode_separators(separator):
+    expression = separator.join(["30", "3", "*", "*", "*"])
+    # SimpleFIN evaluates fields in Python; BusyBox only splits on ASCII space/tab.
+    # These cases intentionally stay outside the shared numeric-field grid.
+    parse_five_field_cron(expression)
+
+    result = _validate_backup_cron(expression)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "BACKUP_CRON" in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+
+
+@pytest.mark.parametrize("character", [
+    *(chr(value) for value in range(32) if value != 9),
+    "\x7f", "\u00a0", "\u2003", "\u200b", "\u0663", "\uff13", "\U0001f4b0",
+])
+def test_backup_cron_rejects_every_ascii_control_except_tab_and_non_ascii_characters(character):
+    from ops.backup.validate_cron import validate_cron
+
+    # Direct invocation also covers NUL, which cannot travel in subprocess argv.
+    with pytest.raises(ValueError, match="BACKUP_CRON"):
+        validate_cron("30 3 * * *" + character)
+
+
 @pytest.fixture
 def run_backup_scheduler(tmp_path, monkeypatch):
     # Redirect only container paths; run the real shell entrypoint and Python validator.
@@ -517,6 +544,33 @@ def run_backup_scheduler(tmp_path, monkeypatch):
         return result, crontab.read_text()
 
     return run
+
+
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003"], ids=["nbsp", "em-space"])
+def test_backup_scheduler_refuses_unicode_separators_before_writing_crontab(run_backup_scheduler, separator):
+    expression = separator.join(["30", "3", "*", "*", "*"])
+
+    result, crontab = run_backup_scheduler(expression)
+
+    assert result.returncode != 0
+    assert crontab == "existing crontab\n"
+    assert result.stdout == ""
+    assert "BACKUP_CRON" in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+
+
+@pytest.mark.parametrize("separator", [" ", "\t", " \t "], ids=["space", "tab", "mixed"])
+def test_backup_cron_accepts_ascii_space_and_tab_separators(run_backup_scheduler, separator):
+    expression = separator + separator.join(["30", "3", "*", "*", "*"]) + separator
+
+    result = _validate_backup_cron(expression)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == result.stderr == ""
+    result, crontab = run_backup_scheduler(expression)
+    assert result.returncode == 0, result.stderr
+    assert crontab.startswith(expression + " OPERATOR_AUDIT_ACTOR=scheduler ")
+    assert "crond started" in result.stdout
+    assert result.stderr == ""
 
 
 @pytest.mark.parametrize(("expression", "field", "value"), [
