@@ -281,7 +281,7 @@ class TransactionCorrectionHistory(models.Model):
     new_description = models.TextField(blank=True, default="")
     # An explicit identity, never inferred from a description/amount. Keep the
     # number if the original is deleted, so repair can recognize that archive.
-    refund_original_id = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
+    refund_original_id = models.BigIntegerField(null=True, blank=True, editable=False)
     previous_amount_minor = models.BigIntegerField(null=True, blank=True)
     new_amount_minor = models.BigIntegerField(null=True, blank=True)
     currency = models.CharField(max_length=3, blank=True, default="")

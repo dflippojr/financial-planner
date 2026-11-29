@@ -284,7 +284,10 @@ def render_transaction_edit(
     )
     can_link_refund = (
         financial_transaction.amount_minor > 0 and refund_link is None
-        and not financial_transaction.is_excluded_transfer
+        # A former refund can be neutral without itself being a transfer leg.
+        # Keep the report annotation, but use the service's editing rule here.
+        and not Transaction.objects.filter(pk=financial_transaction.pk)
+        .filter(exclusion_exists_for(request.user, include_refunds=False)).exists()
         # A visible refund may still have a link whose original is now private.
         # Check only this transaction's link existence; never expose that purchase.
         and not RefundLink.objects.filter(refund=financial_transaction).exists()

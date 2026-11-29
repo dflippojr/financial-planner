@@ -320,7 +320,14 @@ def _repair_historical_deleted_links():
         ).filter(pk=original_id).first()
         classification = _deleted_original_kind(original, refund, marked_ids)
         if classification == "transfer":
-            DeletedRefundLink.objects.create(refund_id=refund["pk"], original=original)
+            provenance = DeletedRefundLink.objects.create(refund_id=refund["pk"], original=original)
+            # Reuse live deletion's refund-link history signal so saved reviews
+            # notice the changed totals. Append rather than replace the facts
+            # that classified it; retain any explicit original label as well.
+            record_text_history(
+                provenance.refund, None, TransactionCorrectionHistory.Field.REFUND_LINK,
+                refund["_previous"], "unlinked", refund_original_id=original_id,
+            )
         elif classification == "ambiguous":
             ambiguous += 1
     return ambiguous

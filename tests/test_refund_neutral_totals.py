@@ -175,6 +175,8 @@ def test_the_repair_command_makes_a_stale_refund_neutral(global_delete):
         ("untracked", "unnamed", False, 1),
         ("untracked", "conflict", False, 1),
         ("untracked", "overflow", False, 1),
+        ("untracked", "negative", False, 1),
+        ("untracked", "zero", False, 1),
         ("untracked", "member_only", False, 1),
         ("untracked", "later_link", False, 1),
         ("unmarked", "column", False, 1),
@@ -230,6 +232,8 @@ def test_historical_repair_uses_only_named_unambiguous_originals(kind, identity,
     elif identity == "overflow":
         history.previous_description = "linked (original transaction #9999999999999999999)"
         history.refund_original_id = None
+    elif identity in ("negative", "zero"):
+        history.refund_original_id = -1 if identity == "negative" else 0
     elif identity == "member_only":
         history.only_for = alice
     history.save()

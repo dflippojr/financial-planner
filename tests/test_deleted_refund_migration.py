@@ -76,13 +76,16 @@ def test_0096_populated_upgrade_and_rollback_preserve_money_and_classify_old_his
         assert output.getvalue().endswith("Ambiguous historical refunds left as income: 1.\n")
         assert list(DeletedRefundLink.objects.values_list("refund_id", "original_id")) == [(named.pk, original.pk)]
         assert _totals(owner) == (1500, 0)
+        repaired_history_rows = list(TransactionCorrectionHistory.objects.order_by("pk").values_list(*history_columns))
+        assert repaired_history_rows[:len(history_rows)] == history_rows
+        assert len(repaired_history_rows) == len(history_rows) + 1
         print("0095 -> 0096: 3 USD transaction rows and 2 history rows preserved; named refund neutral, ambiguous count 1")
 
         MigrationExecutor(connection).migrate(BEFORE)
 
         assert "finance_deletedrefundlink" not in connection.introspection.table_names()
         assert list(Transaction.objects.order_by("pk").values_list("pk", "amount_minor", "currency")) == money
-        assert list(old_history.objects.order_by("pk").values_list(*history_columns)) == history_rows
+        assert list(old_history.objects.order_by("pk").values_list(*history_columns)) == repaired_history_rows
         print("0096 -> 0095: provenance schema removed; all transaction amounts, currencies and history rows preserved")
 
         MigrationExecutor(connection).migrate(head)

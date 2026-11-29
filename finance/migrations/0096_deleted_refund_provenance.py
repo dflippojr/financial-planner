@@ -7,6 +7,8 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
     """Additive provenance, with no guessed historical backfill (#620).
 
+    The nullable signed identity has no implicit CHECK that would scan existing
+    history under the ADD COLUMN lock; the repair validates explicit identities.
     Reverse removes the new table and nullable history column, preserving all
     transaction amounts and the other history fields. It does not recreate
     deleted refund links; incorrect committed repairs require a backup restore.
@@ -20,7 +22,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='transactioncorrectionhistory',
             name='refund_original_id',
-            field=models.PositiveBigIntegerField(blank=True, editable=False, null=True),
+            field=models.BigIntegerField(blank=True, editable=False, null=True),
         ),
         migrations.CreateModel(
             name='DeletedRefundLink',

@@ -10,6 +10,7 @@ from django.db import transaction
 from django.urls import reverse
 from django.utils import timezone
 
+from .access import visible_rows
 from .audit_operations import outcome, scheduled_operation
 from .pass_isolation import for_each_member
 
@@ -28,6 +29,7 @@ from .models import (
     Account,
     Alert,
     Budget,
+    DeletedRefundLink,
     Membership,
     MonthlyReview,
     Person,
@@ -564,8 +566,26 @@ def has_changed_refund_links(principal, review):
     its original as an untracked transfer, by any path, or undoing the
     original's import), so the review month's own rows may be untouched
     otherwise. The link history is recorded on the refund, so it is found here.
+    Globally deleted links also depend on later mark history on their original:
+    unmarking it can make the refund income without restoring a link.
     """
-    return _month_history_since(principal, review, TransactionCorrectionHistory.Field.REFUND_LINK).exists()
+    if _month_history_since(principal, review, TransactionCorrectionHistory.Field.REFUND_LINK).exists():
+        return True
+    # A globally deleted link stays deleted when its original is unmarked.
+    # Follow the existing mark-history signals across that dependency, rather
+    # than inventing a second invalidation mechanism or fabricating a relink.
+    # Scope the hint to visible refunds in this month; return no information
+    # about the original or its history (which may itself be private).
+    refunds = visible_rows(Transaction, principal).filter(
+        transaction_date__gte=review.month, transaction_date__lte=month_end(review.month),
+    )
+    changes = TransactionCorrectionHistory.objects.filter(
+        field_name__in=(TransactionCorrectionHistory.Field.UNTRACKED, TransactionCorrectionHistory.Field.EXCLUSION),
+        recorded_at__gt=review.generated_at,
+    )
+    return DeletedRefundLink.objects.filter(
+        refund_id__in=refunds.values("pk"), original_id__in=changes.values("transaction_id"),
+    ).exists()
 
 
 def review_for_viewer(principal, month, *, today=None, force=False):
