@@ -40,6 +40,7 @@ from finance.simplefin_services import (
     sync_connection,
 )
 from finance.simplefin_client import claim_access_url
+from finance.transfer_pairing import confirm_transfer_pair
 from tests.helpers import stamp_recent_auth
 
 PASSWORD = "Synthetic-passphrase-42!"
@@ -314,10 +315,12 @@ def test_sync_pairs_transfers_and_refreshes_recurring(monkeypatch):
     outbound = Transaction.objects.get(source_transaction_id="out-1")
     inbound = Transaction.objects.get(source_transaction_id="in-1")
 
-    assert exclusion_exists_for(outbound)
-    assert TransferPair.objects.filter(leg_a__in=(outbound, inbound)).exists() or TransferPair.objects.filter(
-        leg_b__in=(outbound, inbound)
-    ).exists()
+    pair = TransferPair.objects.get(leg_a__in=(outbound, inbound), leg_b__in=(outbound, inbound))
+    assert pair.status == TransferPair.Status.SUGGESTED
+    legs = Transaction.objects.filter(pk__in=(outbound.pk, inbound.pk))
+    assert not legs.filter(exclusion_exists_for(owner)).exists()
+    confirm_transfer_pair(owner, pair.pk)
+    assert set(legs.filter(exclusion_exists_for(owner)).values_list("pk", flat=True)) == {outbound.pk, inbound.pk}
     refresh_recurring_series(owner)
     assert RecurringSeries.objects.filter(person=owner, is_active=True).exists()
 
