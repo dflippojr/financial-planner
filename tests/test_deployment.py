@@ -491,6 +491,32 @@ def test_backup_cron_accepts_default_smoke_and_rehearsal_schedules(expression):
     assert result.stdout == result.stderr == ""
 
 
+@pytest.mark.parametrize(("expression", "field"), [
+    ("30 3 * * MÖN", "day of week"),
+    ("3Ö 3 * * *", "minute"),
+    ("30 \x073 * * *", "hour"),
+    ("30 3 1\u200b * *", "day of month"),
+    ("30 3 * JÄN *", "month"),
+    ("30 3 * * M\nN", "day of week"),
+])
+def test_backup_cron_names_fields_with_unsupported_characters(run_backup_scheduler, expression, field):
+    result = _validate_backup_cron(expression)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "BACKUP_CRON" in result.stderr
+    assert field in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+
+    result, crontab = run_backup_scheduler(expression)
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "BACKUP_CRON" in result.stderr
+    assert field in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+    assert crontab == "existing crontab\n"
+
+
 @pytest.mark.parametrize("case", BACKUP_CRON_CASES, ids=lambda case: case.name)
 def test_backup_cron_busybox_allowlist(case):
     result = _validate_backup_cron(case.expression)
