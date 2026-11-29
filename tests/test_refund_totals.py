@@ -554,6 +554,41 @@ def _household_totals(person):
     return totals.income_minor, totals.spending_minor
 
 
+def _private_refund_of_bobs_pair():
+    """#620: Alice links her private refund before Bob marks his private savings pair."""
+    alice = make_person("alice")
+    bob = make_person("bob")
+    household = make_household(alice, bob)
+    joint = make_account(bob, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    card = make_account(alice, name="Synthetic Alice Card", account_type=Account.Type.CREDIT_CARD)
+    savings = make_account(bob, name="Synthetic Bob Savings", account_type=Account.Type.SAVINGS)
+    purchase = make_transaction(bob, joint, amount_minor=-5000, description="Synthetic transfer to savings")
+    refund = make_transaction(alice, card, amount_minor=2000, description="Synthetic return credit")
+    link_refund(alice, refund.pk, purchase.pk)
+    make_transaction(bob, savings, amount_minor=5000, description="Synthetic transfer from checking")
+    refresh_transfer_pairs(bob)
+    assert TransferPair.objects.get().status == TransferPair.Status.AUTO_MARKED
+    assert _totals(bob) == (0, 0)
+    assert not RefundLinkDrop.objects.exists()
+    return alice, bob, card, savings, refund
+
+
+@pytest.mark.parametrize("mode", [Account.ShareMode.CO_OWNED, Account.ShareMode.LENT])
+def test_sharing_the_refunds_account_drops_the_link_for_the_new_viewer(mode):
+    alice, bob, card, _savings, refund = _private_refund_of_bobs_pair()
+
+    share_account(alice, card.pk, mode)
+
+    # Bob's excluded purchase must not acquire negative spending from the new refund.
+    assert _totals(bob) == (2000, 0)
+    assert _totals(alice) == (0, 3000)
+    assert _household_totals(bob) == (0, 3000)
+    assert RefundLink.objects.filter(refund=refund).exists()
+    assert list(RefundLinkDrop.objects.values_list("person_id", flat=True)) == [bob.pk]
+    assert _visible_link_history(alice, refund) == [("unlinked", "linked")]
+    assert _visible_link_history(bob, refund) == [("unlinked", "linked"), ("linked", "unlinked")]
+
+
 def _marked_private_leg_pair():
     """The scenario in #579: Bob links the refund, then Alice's private deposit marks the pair."""
     alice, bob, joint, refund = _household_refund_linked_by_bob(
