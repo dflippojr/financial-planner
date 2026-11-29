@@ -8,10 +8,12 @@ so the refund counts as ordinary income and spending never goes negative.
 
 import threading
 from datetime import date
+from io import StringIO
 from unittest.mock import patch
 
 import pytest
 from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.db import connection, connections
 from django.test import Client
 from django.urls import reverse
@@ -587,6 +589,104 @@ def test_sharing_the_refunds_account_drops_the_link_for_the_new_viewer(mode):
     assert list(RefundLinkDrop.objects.values_list("person_id", flat=True)) == [bob.pk]
     assert _visible_link_history(alice, refund) == [("unlinked", "linked")]
     assert _visible_link_history(bob, refund) == [("unlinked", "linked"), ("linked", "unlinked")]
+
+
+def test_changing_the_refunds_share_mode_repairs_its_stale_link():
+    alice, bob, card, _savings, refund = _private_refund_of_bobs_pair()
+    Account.objects.filter(pk=card.pk).update(
+        scope=Account.Scope.HOUSEHOLD, household=refund.refund_link.original.account.household,
+        share_mode=Account.ShareMode.CO_OWNED,
+    )
+    assert _totals(bob) == (0, -2000)
+
+    change_account_share_mode(alice, card.pk, Account.ShareMode.LENT)
+
+    assert _totals(bob) == (2000, 0)
+    before = _link_state(refund)
+    change_account_share_mode(alice, card.pk, Account.ShareMode.CO_OWNED, confirm_give_up_ownership=True)
+    assert _link_state(refund) == before
+
+
+def test_sharing_a_refund_locks_both_pair_accounts_and_other_refunds(monkeypatch):
+    alice, _bob, card, savings, refund = _private_refund_of_bobs_pair()
+    original = refund.refund_link.original
+    other_card = make_account(alice, name="Synthetic Other Card")
+    other_refund = make_transaction(alice, other_card, amount_minor=1000)
+    link_refund(alice, other_refund.pk, original.pk)
+    locked = _spy_on_account_locks(monkeypatch)
+
+    share_account(alice, card.pk, Account.ShareMode.CO_OWNED)
+
+    assert {original.account_id, savings.pk, other_card.pk} <= set(locked)
+    assert RefundLink.objects.filter(refund=other_refund).exists()
+
+
+@pytest.mark.parametrize("shared_role", ["refund", "pair_leg"])
+def test_repair_refund_links_fixes_earlier_shares_and_is_idempotent(shared_role, monkeypatch, tmp_path):
+    from ops.backup.audit_journal import query
+
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path / "journal"))
+    if shared_role == "refund":
+        alice, bob, account, _savings, refund = _private_refund_of_bobs_pair()
+        household = refund.refund_link.original.account.household
+    else:
+        alice, bob, refund, account = _marked_private_leg_pair()
+        household = refund.account.household
+    Account.objects.filter(pk=account.pk).update(
+        scope=Account.Scope.HOUSEHOLD, household=household, share_mode=Account.ShareMode.CO_OWNED
+    )
+    assert _totals(bob) == (0, -2000)
+    out = StringIO()
+
+    call_command("repair_refund_links", stdout=out)
+
+    assert out.getvalue().strip() == "Shared-account refund links repaired."
+    assert _totals(bob) == (2000, 0)
+    if shared_role == "refund":
+        assert _totals(alice) == (0, 3000)
+        drop = RefundLinkDrop.objects.get()
+        assert drop.person_id == bob.pk
+        history = TransactionCorrectionHistory.objects.filter(transaction=refund).latest("pk")
+        assert history.only_for_id == bob.pk
+        assert history.actor_id is None
+        assert _visible_link_history(alice, refund) == [("unlinked", "linked")]
+    else:
+        assert not RefundLink.objects.filter(refund=refund).exists()
+        assert _totals(alice) == (2000, 0)
+    before = _link_state(refund)
+    events = list(AuditEvent.objects.order_by("pk").values_list("pk", flat=True))
+
+    call_command("repair_refund_links", stdout=StringIO())
+
+    assert _link_state(refund) == before
+    assert list(AuditEvent.objects.order_by("pk").values_list("pk", flat=True)) == events
+    rows = list(query(tmp_path / "journal"))
+    assert [row["outcome"] for row in rows] == ["started", "succeeded", "started", "succeeded"]
+    assert all(row["operation"] == "repair_refund_links" and row["actor_kind"] == "operator" for row in rows)
+
+
+def test_repair_preserves_private_refunds_and_rolls_back_on_failure(monkeypatch):
+    _alice, _bob, _card, savings, refund = _private_refund_of_bobs_pair()
+    before = _link_state(refund)
+    call_command("repair_refund_links", stdout=StringIO())
+    assert _link_state(refund) == before
+
+    # The savings share deletes the now-invalid private link; failure must undo that deletion.
+    original = refund.refund_link.original
+    Account.objects.filter(pk=savings.pk).update(
+        scope=Account.Scope.HOUSEHOLD, household=original.account.household, share_mode=Account.ShareMode.CO_OWNED
+    )
+    apply_rule = refund_links.reapply_refund_link_drops_for_account
+
+    def fail_after_rule(*args):
+        apply_rule(*args)
+        assert not RefundLink.objects.filter(refund=refund).exists()
+        raise RuntimeError("Synthetic repair failure")
+
+    monkeypatch.setattr(refund_links, "reapply_refund_link_drops_for_account", fail_after_rule)
+    with pytest.raises(RuntimeError, match="Synthetic repair failure"):
+        call_command("repair_refund_links", stdout=StringIO())
+    assert _link_state(refund) == before
 
 
 def _marked_private_leg_pair():

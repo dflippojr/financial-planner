@@ -670,6 +670,23 @@ rebuild intentionally reads the selected member's complete visible active ledger
 run it outside busy periods. Changing the household matching window also performs
 a full revalidation, since every historical candidate may change.
 
+## Repairing refund links after earlier shares
+
+After deploying the refund-sharing fix (#620), run `python manage.py
+repair_refund_links` once in the deployed app environment, in a maintenance
+window with ledger writes paused. This repairs stale refund links from earlier
+shares, including accounts shared before #619, using current visibility. It
+locks current memberships and all accounts in primary-key order in one atomic
+transaction, so it can block ordinary ledger work. It applies the same refund
+rule as sharing: delete a link only when every refund viewer always sees the
+marked pair; otherwise drop it only for viewers who see both legs. Correction
+history is unattributed and viewer-specific history stays private. It never
+restores a deleted link or clears a drop. Repeating the command changes no
+ledger rows or correction history. No schema migration is needed. The console
+prints only a fixed success message; the protected operator journal records
+start and outcome without account names, amounts or member identities. Set up
+`OPERATOR_AUDIT_DIR` as described in [Audit trail](audit-trail.md).
+
 ## Reconciling balances
 
 Each scheduled SimpleFIN sync is followed by a balance reconciliation in the `background` container. It compares the balance change the bank reported between consecutive balance entries with the transactions stored for those days, and raises an in-app alert to operators (`OPERATOR_USERNAMES`) when a period does not match. Operators see the counts, the last scheduled run and the mismatched periods with their amounts on Settings → Data, for accounts they can see. A manual balance entry, such as a statement's ending balance, is reconciled the same way.

@@ -207,14 +207,18 @@ def drop_refund_links_for_pair(links, pair, legs, actor):
 
 def _marked_pairs_touching_account(account_id):
     marked = TransferPair.objects.excluding_income_and_spending()  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
-    return marked.filter(Q(leg_a__account_id=account_id) | Q(leg_b__account_id=account_id))
+    refunded_originals = RefundLink.objects.filter(refund__account_id=account_id).values("original_id")
+    return marked.filter(
+        Q(leg_a__account_id=account_id) | Q(leg_b__account_id=account_id)
+        | Q(leg_a_id__in=refunded_originals) | Q(leg_b_id__in=refunded_originals)
+    )
 
 
 def account_ids_for_refund_link_rule(account_id):
     """Accounts `reapply_refund_link_drops_for_account` reads or writes for this account.
 
-    The other leg's account, and the account of any refund linked to either leg,
-    which can be neither leg's account and is reached only through the pair.
+    Both legs' accounts, and the accounts of all refunds linked to either leg.
+    The starting account can hold a leg or just a refund of a leg (#620).
     """
     legs = set()
     for leg_ids in _marked_pairs_touching_account(account_id).values_list("leg_a_id", "leg_b_id"):
@@ -226,11 +230,13 @@ def account_ids_for_refund_link_rule(account_id):
 
 
 def reapply_refund_link_drops_for_account(account_id, actor):
-    """Run the drop rule again for marked pairs with a leg in this account (#579).
+    """Run the drop rule for marked pairs reached through a leg or its refund (#579, #620).
 
     Sharing a leg's account, or changing its share mode, can make the pair
     excluded for more members, so a link standing for them no longer has a
-    counted original. Owner decision 2026-11-02: only these two changes run it.
+    counted original. Sharing a refund's account can expose that refund to a
+    member who already sees both legs (#620, owner decision 2026-11-24).
+    Only sharing and share-mode changes run it during normal use.
     Unsharing and leaving do not, so they neither delete a link nor touch a
     `RefundLinkDrop`. The caller has saved the account and holds the locks of
     `account_ids_for_refund_link_rule`; legs are read here so that their accounts
@@ -245,6 +251,26 @@ def reapply_refund_link_drops_for_account(account_id, actor):
     for pair in pairs:
         links = locked_refund_links((pair.leg_a_id, pair.leg_b_id))
         drop_refund_links_for_pair(links, pair, (pair.leg_a, pair.leg_b), actor)
+
+
+@transaction.atomic
+def repair_shared_account_refund_links():
+    """Repair earlier shares using today's visibility, without impersonating a member.
+
+    Operator maintenance locks current memberships, then all accounts, each in
+    pk order, before reading the affected pairs or writing refund history. This
+    includes private counterparts and refunds outside a shared account's
+    household. Run in a maintenance window; the broad locks serialize ledger
+    writers for the duration. Repeating the rule adds no duplicate drops or
+    history, and never restores a deleted link or clears an existing drop.
+    """
+    from .account_locks import lock_accounts
+
+    list(Membership.objects.select_for_update().filter(ended_at__isnull=True).order_by("pk"))
+    accounts = lock_accounts(Account.objects.values_list("pk", flat=True))
+    for account in accounts:
+        if account.scope == Account.Scope.HOUSEHOLD:
+            reapply_refund_link_drops_for_account(account.pk, None)
 
 
 def restore_refund_links_for_pair(pair, actor):
