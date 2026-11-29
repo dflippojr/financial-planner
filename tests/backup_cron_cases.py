@@ -38,6 +38,7 @@ SENTINEL_MASKS = masks_for(({17}, {13}, {29}, {11}, {4}))
 def _cases():
     for index, (field, minimum, maximum) in enumerate(FIELDS):
         full = set(range(minimum, maximum + 1))
+        width = maximum - minimum + 1
         patterns = (
             ("wildcard", "*", WILDCARDS[index]),
             ("minimum", str(minimum), {minimum}),
@@ -46,6 +47,24 @@ def _cases():
             ("single-value-range", f"{minimum}-{minimum}", {minimum}),
             ("wildcard-step", "*/2", set(sorted(WILDCARDS[index])[::2])),
             ("range-step", f"{minimum}-{maximum}/2", set(range(minimum, maximum + 1, 2))),
+            ("two-digit-value", f"{minimum:02d}", {minimum}),
+            ("unit-step", "*/1", WILDCARDS[index]),
+            ("maximum-wildcard-step", f"*/{width}", set(sorted(WILDCARDS[index])[::width])),
+            ("maximum-range-step", f"{minimum}-{maximum}/{width}", {minimum}),
+            ("step-above-field-width", f"*/{width + 1}", None),
+            ("range-step-above-field-width", f"{minimum}-{maximum}/{width + 1}", None),
+            ("list-step-above-field-width", f"{minimum},*/{width + 1}", None),
+            ("signed-int-overflow-step", "*/2147483648", None),
+            ("unsigned-int-wrap-step", "*/4294967297", None),
+            ("range-int-overflow-step", f"{minimum}-{maximum}/2147483648", None),
+            ("range-int-wrap-step", f"{minimum}-{maximum}/4294967297", None),
+            ("long-digit-step", "*/" + "9" * 128, None),
+            ("long-digit-value", "9" * 128, None),
+            ("long-zero-padded-value", "0" * 128 + str(minimum), None),
+            ("three-digit-value", f"{minimum:03d}", None),
+            ("three-digit-range-start", f"{minimum:03d}-{maximum}", None),
+            ("three-digit-range-end", f"{minimum}-{maximum:03d}", None),
+            ("three-digit-step", "*/002", None),
             ("list", f"{minimum},{maximum}", {minimum, maximum}),
             ("list-with-step", f"{minimum}-{maximum}/2,{maximum}", set(range(minimum, maximum + 1, 2)) | {maximum}),
             ("bare-number-step", f"{minimum}/2", None),
