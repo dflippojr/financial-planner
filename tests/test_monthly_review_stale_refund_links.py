@@ -9,8 +9,10 @@ and Regenerate must clear the hint. Synthetic rows only.
 """
 
 from datetime import date
+from io import StringIO
 
 import pytest
+from django.core.management import call_command
 from django.test import Client
 from django.urls import reverse
 
@@ -20,9 +22,12 @@ from finance.category_services import assign_category
 from finance.refund_links import link_refund
 from finance.csv_import.parser import read_csv
 from finance.csv_import.services import commit_csv_import, undo_import_batch
-from finance.models import CategoryRule, ImportBatch, RefundLink, Transaction, TransactionCorrectionHistory
-from finance.monthly_review import review_for_viewer
+from finance.models import Account, CategoryRule, DeletedRefundLink, ImportBatch, RefundLink, Transaction, TransactionCorrectionHistory, TransferPair
+from finance.monthly_review import has_changed_refund_links, review_for_viewer
 from finance.rule_services import apply_rule, save_category_rule
+from finance.transfer_pairing import confirm_transfer_pair, refresh_transfer_pairs, undo_transfer_pair
+from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
+from tests.test_categorization import make_account, make_transaction
 from tests.test_category_rules import mapping
 from tests import test_untracked_transfers as untracked
 from tests.test_untracked_transfers import MONTH, TODAY
@@ -131,3 +136,58 @@ def test_a_refund_link_dropped_for_another_member_alone_shows_no_hint(world):
     )
     assert STALE not in _august_page(owner).content.decode().lower()
     assert STALE in _august_page(member).content.decode().lower()
+
+
+@pytest.mark.parametrize("mark_kind", ["untracked", "pair"])
+def test_unmarking_a_july_original_flags_its_neutral_august_refunds_review(world, mark_kind):
+    owner = world["owner"]
+    purchase, refund = _july_purchase_with_august_refund(world)
+    if mark_kind == "untracked":
+        mark_untracked_transfer(owner, purchase.pk)
+    else:
+        savings = make_account(owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS,
+                               scope=Account.Scope.HOUSEHOLD, household=world["household"])
+        make_transaction(owner, savings, amount_minor=5000, transaction_date=date(2026, 7, 20))
+        refresh_transfer_pairs(owner)
+        confirm_transfer_pair(owner, TransferPair.objects.get(leg_a=purchase).pk)
+    assert DeletedRefundLink.objects.filter(refund=refund).exists()
+    for viewer in (owner, world["member"]):
+        review = review_for_viewer(viewer, MONTH[0], today=TODAY, force=True)
+        assert not has_changed_refund_links(viewer, review)
+    # No refund link is restored: the original's mark history is the dependency.
+    if mark_kind == "untracked":
+        unmark_untracked_transfer(owner, purchase.pk)
+    else:
+        undo_transfer_pair(owner, TransferPair.objects.get(leg_a=purchase).pk)
+
+    _assert_stale_until_regenerated(world, refund)
+
+
+def test_historical_repair_flags_the_august_review_and_preserves_identity_history(world):
+    owner = world["owner"]
+    purchase, refund = _july_purchase_with_august_refund(world)
+    mark_untracked_transfer(owner, purchase.pk)
+    DeletedRefundLink.objects.filter(refund=refund).delete()
+    old = TransactionCorrectionHistory.objects.filter(transaction=refund).order_by("pk")
+    columns = tuple(field.attname for field in TransactionCorrectionHistory._meta.concrete_fields)
+    old_rows = list(old.values_list(*columns))
+    old_ids = list(old.values_list("pk", flat=True))
+    for viewer in (owner, world["member"]):
+        review = review_for_viewer(viewer, MONTH[0], today=TODAY, force=True)
+        assert not has_changed_refund_links(viewer, review)
+    output = StringIO()
+
+    call_command("repair_refund_links", stdout=output)
+
+    assert output.getvalue().splitlines() == [
+        "Shared-account refund links repaired.", "Ambiguous historical refunds left as income: 0.",
+    ]
+    assert list(old.filter(pk__in=old_ids).values_list(*columns)) == old_rows
+    _assert_stale_until_regenerated(world, refund)
+    # Rehearsal's second run must add neither history nor another stale hint.
+    after = list(old.values_list(*columns))
+    second = StringIO()
+    call_command("repair_refund_links", stdout=second)
+    assert second.getvalue() == output.getvalue()
+    assert list(old.values_list(*columns)) == after
+    assert STALE not in _august_page(owner).content.decode().lower()

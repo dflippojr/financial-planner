@@ -4,6 +4,8 @@ from io import StringIO
 
 import pytest
 from django.core.management import call_command
+from django.test import Client
+from django.urls import reverse
 
 from finance.ledger_counting import income_and_spending_totals
 from finance.lifecycle_services import archive_account, delete_account
@@ -16,6 +18,46 @@ from tests.test_categorization import make_account, make_household, make_person,
 from tests.test_refund_totals import _household_totals, _link_state, _private_refund_of_bobs_pair, _totals
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.mark.parametrize("mark_kind", ["untracked", "transfer", "card_payment"])
+def test_a_neutral_deleted_refund_can_be_relinked_from_the_edit_view(mark_kind):
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    original = make_transaction(owner, account, amount_minor=-5000)
+    refund = make_transaction(owner, account, amount_minor=2000)
+    other = make_transaction(owner, account, amount_minor=-7000)
+    link_refund(owner, refund.pk, original.pk)
+    if mark_kind == "untracked":
+        mark_untracked_transfer(owner, original.pk)
+    else:
+        counterpart = make_account(
+            owner, name="Synthetic Counterpart",
+            account_type=Account.Type.CREDIT_CARD if mark_kind == "card_payment" else Account.Type.SAVINGS,
+        )
+        make_transaction(owner, counterpart, amount_minor=5000)
+        refresh_transfer_pairs(owner)
+        confirm_transfer_pair(owner, TransferPair.objects.get().pk)
+    assert DeletedRefundLink.objects.filter(refund=refund).exists()
+    assert not RefundLink.objects.filter(refund=refund).exists()
+    client = Client()
+    client.force_login(owner.user)
+
+    page = client.get(reverse("transaction-edit", args=[refund.pk]), {"original": other.pk})
+
+    assert page.status_code == 200
+    assert page.context["can_link_refund"]
+    assert "Link a refund" in page.content.decode()
+    assert page.context["selected_original"].pk == other.pk
+    # A failed POST must preserve eligibility when it renders the edit page again.
+    refused = client.post(reverse("transaction-link-refund", args=[refund.pk]), {"original": original.pk})
+    assert refused.status_code == 200
+    assert "Link a refund" in refused.content.decode()
+    response = client.post(reverse("transaction-link-refund", args=[refund.pk]), {"original": other.pk})
+    assert response.status_code == 302
+    assert RefundLink.objects.get(refund=refund).original_id == other.pk
+    assert not DeletedRefundLink.objects.filter(refund=refund).exists()
 
 
 @pytest.mark.parametrize("global_delete", [False, True], ids=["member_drop", "deleted_link"])

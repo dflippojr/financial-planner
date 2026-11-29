@@ -16,6 +16,29 @@ BEFORE = [("finance", "0095_transfer_pair_undone_by")]
 
 @pytest.mark.migration
 @pytest.mark.django_db(transaction=True)
+def test_0096_sqlmigrate_adds_nullable_history_identity_without_a_validated_check():
+    from django.db.backends.postgresql.base import DatabaseWrapper
+
+    output = StringIO()
+    call_command("sqlmigrate", "finance", "0096", stdout=output)
+    additions = [line for line in output.getvalue().splitlines() if 'ADD COLUMN "refund_original_id"' in line]
+    assert len(additions) == 1
+    assert "NULL" in additions[0]
+    assert "CHECK" not in additions[0].upper(), additions[0]
+
+    # Inspect PostgreSQL's actual backend field DDL without opening a connection.
+    postgres = DatabaseWrapper({"ENGINE": "django.db.backends.postgresql", "NAME": "synthetic"})
+    state = MigrationExecutor(connection).loader.project_state([("finance", "0096_deleted_refund_provenance")])
+    history = state.apps.get_model("finance", "TransactionCorrectionHistory")
+    for model in (history, TransactionCorrectionHistory):
+        field = model._meta.get_field("refund_original_id")
+        assert field.get_internal_type() == "BigIntegerField"
+        assert field.null
+        assert field.db_parameters(postgres)["check"] is None
+
+
+@pytest.mark.migration
+@pytest.mark.django_db(transaction=True)
 def test_0096_populated_upgrade_and_rollback_preserve_money_and_classify_old_history():
     executor = MigrationExecutor(connection)
     head = executor.loader.graph.leaf_nodes()
