@@ -5,6 +5,7 @@ from decimal import Decimal
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
 from .access import DENIED
 from .access import require_person
 from .access import visible_rows
@@ -18,7 +19,7 @@ from .refund_links import (
     apply_inherited_category,
     refunds_following_originals,
 )
-from .transfer_pairing import refresh_household_transfer_pairs
+from .transfer_pairing import household_pairing_account_ids, refresh_household_transfer_pairs
 
 
 SPLIT_TRANSFER_ERROR = "Unpair the transfer before splitting."
@@ -159,7 +160,7 @@ def _replace_splits(parent, normalized):
     return created
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def split_transaction(principal, txn_id, parts, refund_assignments=None):
     person = require_person(principal)
     financial_transaction = (
@@ -172,6 +173,7 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
         raise PermissionDenied(DENIED)
     refunds = _linked_original_refunds(financial_transaction)
     lock_actor_household(person)
+    lock_refund_dependency_accounts(household_pairing_account_ids(person))
     locked = lock_owned_transactions([financial_transaction, *refunds])
     if not visible_rows(Transaction, person).filter(pk=financial_transaction.pk).exists():
         raise PermissionDenied(DENIED)
@@ -209,7 +211,7 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
     return financial_transaction
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def unsplit_transaction(principal, txn_id, category_id):
     person = require_person(principal)
     financial_transaction = (
@@ -229,6 +231,7 @@ def unsplit_transaction(principal, txn_id, category_id):
             raise PermissionDenied(DENIED)
     refunds = _linked_original_refunds(financial_transaction)
     lock_actor_household(person)
+    lock_refund_dependency_accounts(household_pairing_account_ids(person))
     locked = lock_owned_transactions([financial_transaction, *refunds])
     if not visible_rows(Transaction, person).filter(pk=financial_transaction.pk).exists():
         raise PermissionDenied(DENIED)

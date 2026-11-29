@@ -9,8 +9,8 @@ again exactly as before.
 """
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
 
+from .account_locks import refund_dependency_transaction
 from .access import DENIED
 from .access import require_person
 from .ledger_counting import with_transfer_state
@@ -91,7 +91,7 @@ def _locked_row(person, transaction_id):
     return with_transfer_state(person, locked)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def mark_untracked_transfer(principal, transaction_id):
     person = require_person(principal)
     txn = _locked_row(person, transaction_id)
@@ -103,7 +103,7 @@ def mark_untracked_transfer(principal, transaction_id):
     return txn
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def unmark_untracked_transfer(principal, transaction_id):
     person = require_person(principal)
     txn = _locked_row(person, transaction_id)

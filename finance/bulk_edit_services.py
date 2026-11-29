@@ -3,7 +3,6 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
 from django.utils import timezone
 
 from .access import DENIED
@@ -12,7 +11,6 @@ from .ledger_counting import editing_exclusion_exists_for
 from .ledger_edits import history_label, record_text_history
 from .refund_links import (
     apply_inherited_category,
-    account_ids_in_refunds_touching_transactions,
     dropped_refund_links,
     linked_refunds_for_originals,
     lock_saved_drop_rows,
@@ -33,7 +31,7 @@ from .models import (
 )
 from .tag_services import NOTE_TOO_LONG
 from .untracked_transfers import set_mark
-from .account_locks import lock_accounts
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
 
 BULK_EDIT_CAP = 500
 UNDO_MINUTES = 10
@@ -275,9 +273,7 @@ def _lock_rows(person, transactions, *, with_refunds=False, optional_ids=()):
     all_items = list(transactions) + [item for item in extra if item.pk not in set(required_ids)]
     ids = sorted({item.pk for item in all_items})
     optional = list(Transaction.objects.filter(pk__in=optional_ids).exclude(pk__in=ids).only("pk", "account_id"))
-    account_ids = sorted({item.account_id for item in all_items + optional}
-                         | account_ids_in_refunds_touching_transactions(ids))
-    lock_accounts(account_ids, pks_only=True)
+    lock_refund_dependency_accounts({item.account_id for item in all_items + optional})
     rows = list(
         Transaction.objects.select_for_update(of=("self",))
         .select_related("account", "category", "refund_link")
@@ -406,7 +402,7 @@ def _record_bulk(person, audit_action, txns, operation_id, bulk_action):
                metadata={"row_count": count}, source=AuditEvent.Source.BULK, correlation_id=operation_id)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def apply_bulk_edit(
     principal,
     *,
@@ -494,7 +490,7 @@ def apply_bulk_edit(
     return preview, undo
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def undo_bulk_edit(principal, undo_id):
     person = person_for(principal)
     if person is None:
@@ -538,8 +534,8 @@ def undo_bulk_edit(principal, undo_id):
                     or refund.category_id != purchase.category_id
                 ):
                     raise ValidationError(CHANGED_SINCE)
-    with track_deleted_refund_counting(ids, person):
-        with origin(AuditEvent.Source.BULK, correlation_id=record.pk, per_row=False):
+    with origin(AuditEvent.Source.BULK, correlation_id=record.pk, per_row=False):
+        with track_deleted_refund_counting(ids, person):
             for item in rows:
                 txn = by_id[item["id"]]
                 if action == ACTION_CATEGORY:

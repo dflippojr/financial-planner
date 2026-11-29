@@ -11,13 +11,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q, Subquery
 
 from .access import DENIED
 from .access import require_person
 from .access import visible_rows
-from .account_locks import lock_accounts
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
 from .ledger_counting import editing_exclusion_exists_for, refund_exclusion_exists_for
 from .ledger_edits import (
     account_viewer_ids,
@@ -315,7 +314,7 @@ def reapply_refund_link_drops_for_account(account_id, actor):
         drop_refund_links_for_pair(links, pair, (pair.leg_a, pair.leg_b), actor)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def repair_shared_account_refund_links():
     """Repair earlier shares using today's visibility, without impersonating a member.
 
@@ -327,7 +326,8 @@ def repair_shared_account_refund_links():
     history, and never restores a deleted link or clears an existing drop.
     """
     list(Membership.objects.select_for_update().filter(ended_at__isnull=True).order_by("pk"))
-    accounts = lock_accounts(Account.objects.values_list("pk", flat=True))
+    graph = lock_refund_dependency_accounts(Account.objects.values_list("pk", flat=True))
+    accounts = Account.objects.filter(pk__in=graph.account_ids).order_by("pk")
     for account in accounts:
         if account.scope == Account.Scope.HOUSEHOLD:
             reapply_refund_link_drops_for_account(account.pk, None)
@@ -634,7 +634,7 @@ def account_ids_in_refunds_touching_transactions(transaction_ids):
     return refund_counterpart_account_ids(transaction_ids)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def link_refund(principal, refund_id, original_id, original_part_id=None):
     person = require_person(principal)
     if refund_id == original_id:

@@ -14,7 +14,7 @@ from .category_services import assignable_categories, ensure_household_categorie
 from .households import current_household
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
 from .ledger_edits import history_label, record_text_history
-from .refund_links import account_ids_in_refunds_touching_transactions, drop_refund_links_to_originals, restore_refund_categories, track_deleted_refund_counting
+from .refund_links import drop_refund_links_to_originals, restore_refund_categories, track_deleted_refund_counting
 from .audit_services import changed_names, origin, record, snapshot
 from .auto_notes import (
     NO_NOTE_TO_ADD,
@@ -42,7 +42,7 @@ from .models import (
     TransactionCorrectionHistory,
     TransferPair,
 )
-from .account_locks import lock_accounts
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
 
 
 def _rule_or_404(principal, rule_id):
@@ -657,9 +657,8 @@ def _linked_refunds(transactions):
 
 def _lock_transactions(person, transactions):
     lock_actor_household(person)
-    to_lock = list(transactions) + _linked_refunds(transactions)
-    lock_accounts({item.account_id for item in to_lock}
-                  | account_ids_in_refunds_touching_transactions([item.pk for item in to_lock]), pks_only=True)
+    graph = lock_refund_dependency_accounts({item.account_id for item in transactions})
+    to_lock = list(transactions) + (_linked_refunds(transactions) if graph.has_live_links else [])
     ids = sorted({item.pk for item in to_lock})
     return list(
         Transaction.objects.select_for_update(of=("self",))
@@ -745,7 +744,7 @@ def _apply_to_locked(person, rule, locked, *, require_first_match=True):
 RULE_CHANGED_SINCE_PREVIEW = "This rule changed since its preview. Check the preview and apply again."
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def apply_rule(principal, rule_id, *, previewed_version=None):
     """Apply a rule to its preview matches and confirm it for automatic use.
 
@@ -814,7 +813,7 @@ def apply_rule_note_to_existing(principal, rule_id, *, previewed_version, expect
     return apply_line_to_existing(person, locked, rule.note, rule_source(rule), expected_token)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def apply_enabled_rules_to_transactions(principal, transactions):
     """Apply enabled rules to newly imported rows. Call after transfer refresh."""
     if not transactions:
@@ -940,7 +939,7 @@ def _apply_automatic_rule_groups(person, by_rule):
     return applications
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def reverse_application(principal, application_id):
     person = require_person(principal)
     application = _reversible_applications(person).select_related("rule").filter(pk=application_id).first()

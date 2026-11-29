@@ -3,10 +3,10 @@ from django.db import transaction
 from django.db.models import ProtectedError, Q
 from django.utils import timezone
 
-from .access import DENIED
+from .access import DENIED, visible_rows
 from .access import require_person
-from .account_locks import AccountSetGrew as _AccountSetGrew
-from .account_locks import holding_accounts, lock_account, lock_accounts, update_accounts
+from .account_locks import refund_dependency_transaction, AccountSetGrew as _AccountSetGrew
+from .account_locks import holding_accounts, lock_account, lock_refund_dependency_accounts, update_accounts
 from .audit_services import append_event, cleanup_member_events, prepare_account_deletion
 from .models import (
     AiPlanLink,
@@ -64,7 +64,7 @@ def lock_actor_household(person):
     if reference is None:
         return None, []
     memberships = list(
-        Membership.objects.select_for_update()
+        Membership.objects.select_for_update(of=("self",)).select_related("household")
         .filter(household_id=reference["household_id"], ended_at__isnull=True)
         .order_by("pk")
     )
@@ -171,7 +171,7 @@ def _lock_visible_account_for_refund_link_rule(person, account_id):
     return _lock_visible_account_with_counterparts(person, account_id, extras)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def share_account(principal, account_id, share_mode):
     """Share the actor's private account with their current household."""
     person = require_person(principal)
@@ -198,7 +198,7 @@ def share_account(principal, account_id, share_mode):
     return account
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def change_account_share_mode(principal, account_id, share_mode, *, confirm_give_up_ownership=False):
     """Switch a household account between co-owned and lent. Owner only."""
     person = require_person(principal)
@@ -237,14 +237,14 @@ def _pair_counterpart_account_ids(account_id, seed_leg_ids=None):
 
 
 def _lock_accounts_in_pk_order(account_ids):
-    lock_accounts(account_ids, pks_only=True)
+    lock_refund_dependency_accounts(account_ids)
 
 
 def _lock_visible_account_with_counterparts(person, account_id, extras):
-    _lock_accounts_in_pk_order(pk for pk in extras if pk < account_id)
-    account = _visible_account_for_update(person, account_id)
-    _lock_accounts_in_pk_order(pk for pk in extras if pk > account_id)
-    return account
+    if not visible_rows(Account, person).filter(pk=account_id).exists():
+        raise PermissionDenied(DENIED)
+    lock_refund_dependency_accounts(set(extras) | {account_id})
+    return _visible_account_for_update(person, account_id)
 
 
 def _lock_visible_account_with_pair_counterparts(person, account_id, seed_leg_ids=None):
@@ -341,7 +341,7 @@ def update_debt_terms(principal, account_id, *, apr_percent, minimum_payment_min
     return account
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def unshare_account(principal, account_id):
     """Return a visible household account to its owner's private scope."""
     person = require_person(principal)
@@ -368,7 +368,7 @@ def unshare_account(principal, account_id):
     delete_conversations_without_access((account.pk,))
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def archive_account(principal, account_id):
     """Soft-delete a visible account and every active provenance row beneath it."""
     person = require_person(principal)
@@ -408,7 +408,7 @@ def archive_account(principal, account_id):
     transaction.on_commit(lambda: refresh_transfer_pairs(person, transaction_ids=seed_ids))
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def end_current_membership(person, *, audit_actor=None):
     """End this person's current membership and apply shared-account exit rules.
 
@@ -441,11 +441,10 @@ def end_current_membership(person, *, audit_actor=None):
         Transaction.objects.filter(account_id__in=household_account_ids).values_list("pk", flat=True)
     )
     counterpart_ids = _pair_counterpart_account_ids(None, seed_leg_ids)
-    locked_accounts = lock_accounts(set(household_account_ids) | counterpart_ids)
-    household_accounts = [
-        account for account in locked_accounts
-        if account.scope == Account.Scope.HOUSEHOLD and account.household_id == own_membership.household_id
-    ]
+    graph = lock_refund_dependency_accounts(set(household_account_ids) | counterpart_ids)
+    household_accounts = list(Account.objects.filter(
+        pk__in=graph.account_ids, scope=Account.Scope.HOUSEHOLD, household=own_membership.household,
+    ).order_by("pk"))
     _lock_ledgers(account.pk for account in household_accounts)
     from .models import Budget, CategoryRule, PlannedItem, SavingsGoal
 
@@ -696,7 +695,7 @@ def _delete_rule_history_for_account(account, tx_ids):
         delete_conversations_without_access(rule_ids=unused)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def delete_account(principal, account_id):
     """Permanently delete an account and every row that belongs to it."""
     person = require_person(principal)
@@ -1140,7 +1139,10 @@ def _delete_member_data_once(principal, lent_choices, known_accounts, known_hous
     accounts |= known_accounts
     if not households <= household_ids:
         raise _AccountSetGrew(accounts, household_ids | households)
-    _lock_accounts_in_pk_order(accounts)
+    # The discovery already fixed the household lock set. A newly found refund
+    # account must restart that outer pass too, before taking any account lock.
+    with holding_accounts(accounts):
+        _lock_accounts_in_pk_order(accounts)
     # A link committed between the read and the lock reaches an account not
     # locked yet. Taking it now could be out of pk order, so start again.
     again_accounts, again_households = settled_sets()

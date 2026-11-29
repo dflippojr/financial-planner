@@ -9,15 +9,159 @@ any module, for an account outside the set raises AccountSetGrew before
 locking, so the deletion rolls back, releasing every lock, and starts again
 with a fresh first pass instead of taking a lower pk after a higher one.
 Outside a deletion the guard does nothing.
+
+Refund-history writers additionally use lock_refund_dependency_accounts: close
+the live/deleted/pair graph, lock it, then re-read it. Acquisition growth rolls
+back that savepoint before retrying; a later new seed restarts the enclosing
+ledger action. The contract does not depend on having a household mutex.
 """
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
 from typing import Any
 
-from .models import Account
+from django.db import connection, transaction
+from django.db.models import Q, Value
+
+from .models import Account, DeletedRefundLink, RefundLink, TransferPair
 
 _held_accounts: ContextVar[frozenset | None] = ContextVar("held_accounts", default=None)
+
+
+@dataclass(frozen=True)
+class RefundDependencyGraph:
+    account_ids: frozenset[int]
+    has_live_links: bool = False
+    has_deleted_links: bool = False
+
+
+@dataclass
+class _DependencyBatch:
+    required: frozenset[int]
+    reuse_link_absence: bool
+    locked: RefundDependencyGraph | None = None
+
+
+_dependency_batch: ContextVar[_DependencyBatch | None] = ContextVar("refund_dependency_batch", default=None)
+DEPENDENCY_LOCK_ATTEMPTS = 5
+
+
+class RefundDependencyUnsettled(RuntimeError):
+    """The graph kept growing; no action committed with an incomplete lock set."""
+
+
+class _DependencyGrew(Exception):
+    def __init__(self, account_ids):
+        self.account_ids = set(account_ids)
+
+
+def refund_dependency_account_ids(account_ids):
+    """Close the account graph through live/deleted refunds and stored pair legs.
+
+    One UNION query per graph layer, independent of ledger row count. Include
+    invisible and inactive counterparts: lifecycle changes can still reach
+    their surviving refunds. Flags let batch writers avoid redundant lookups.
+    """
+    found = set(account_ids)
+    live = deleted = False
+    while found:
+        links = []
+        for model, label in ((RefundLink, "live"), (DeletedRefundLink, "deleted")):
+            links.append(model.objects.filter(
+                Q(refund__account_id__in=found) | Q(original__account_id__in=found),
+            ).order_by().values_list("refund__account_id", "original__account_id").annotate(_kind=Value(label)))
+        links.append(TransferPair.objects.filter(
+            Q(leg_a__account_id__in=found) | Q(leg_b__account_id__in=found),
+        ).order_by().values_list("leg_a__account_id", "leg_b__account_id").annotate(_kind=Value("pair")))
+        expanded = set(found)
+        for left, right, kind in links[0].union(*links[1:]):
+            expanded.update((left, right))
+            live |= kind == "live"
+            deleted |= kind == "deleted"
+        if expanded == found:
+            break
+        found = expanded
+    return RefundDependencyGraph(frozenset(found), live, deleted)
+
+
+def lock_refund_dependency_accounts(account_ids):
+    """Acquire and re-read the complete graph before any ledger row locks.
+
+    Growth rolls the acquisition savepoint back, releasing its locks before
+    another globally ordered pass. Member-deletion's outer held-set guard
+    propagates growth to its existing whole-transaction restart boundary.
+    """
+    if not connection.in_atomic_block:
+        raise RuntimeError("Refund dependency locks require the action transaction.")
+    seeds = set(account_ids)
+    batch = _dependency_batch.get()
+    if batch is not None and batch.locked is not None:
+        if seeds <= batch.locked.account_ids:
+            # General actions may create links inside the locked set. Only
+            # the import pipeline promises never to create them; elsewhere
+            # use a conservative flag so no fresh linked-refund read is lost.
+            if batch.reuse_link_absence:
+                return batch.locked
+            return RefundDependencyGraph(batch.locked.account_ids, True, True)
+        raise AccountSetGrew(seeds | batch.locked.account_ids)
+    known = seeds | (set(batch.required) if batch is not None else set())
+    if not known:
+        return RefundDependencyGraph(frozenset())
+    for _attempt in range(DEPENDENCY_LOCK_ATTEMPTS):
+        before = refund_dependency_account_ids(known)
+        try:
+            with transaction.atomic():
+                acquired = frozenset(lock_accounts(before.account_ids, pks_only=True))
+                after = refund_dependency_account_ids(known)
+                if not after.account_ids <= before.account_ids:
+                    raise _DependencyGrew(after.account_ids)
+        except _DependencyGrew as exc:
+            known.update(exc.account_ids)
+            continue
+        locked = RefundDependencyGraph(acquired, after.has_live_links, after.has_deleted_links)
+        if batch is not None:
+            batch.locked = locked
+        return locked
+    raise RefundDependencyUnsettled("Refund dependencies kept changing; the action was rolled back.")
+
+
+def _refund_dependency_action(function, *, reuse_link_absence):
+    """Restart the action, not a late acquisition, when another seed is found."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if _dependency_batch.get() is not None or _held_accounts.get() is not None:
+            # The enclosing action/member deletion owns the restart boundary.
+            with transaction.atomic():
+                return function(*args, **kwargs)
+        required = set()
+        for _attempt in range(DEPENDENCY_LOCK_ATTEMPTS):
+            token = _dependency_batch.set(_DependencyBatch(frozenset(required), reuse_link_absence))
+            try:
+                with transaction.atomic():
+                    return function(*args, **kwargs)
+            except AccountSetGrew as exc:
+                required.update(exc.account_ids)
+            finally:
+                _dependency_batch.reset(token)
+        raise RefundDependencyUnsettled("Refund dependencies kept changing; the action was rolled back.")
+    return wrapped
+
+
+def refund_dependency_transaction(function):
+    """One atomic ledger action, including nested pairing and refund observers."""
+    return _refund_dependency_action(function, reuse_link_absence=False)
+
+
+def refund_dependency_batch(function):
+    """Share verified locks across import pairing/rules in one atomic attempt.
+
+    This pipeline can delete links, but never creates links to a new account.
+    Reuse is scoped to the action, never a connection/request cache. An added
+    seed outside the locked component restarts the entire pipeline transaction.
+    """
+    return _refund_dependency_action(function, reuse_link_absence=True)
 
 
 class AccountSetGrew(Exception):

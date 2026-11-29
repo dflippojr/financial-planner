@@ -58,7 +58,7 @@ MAX_BIGINT = 2**63 - 1
 # provider row cannot bloat every page that lists it.
 MAX_ID_CHARS = 255
 from .input_limits import MAX_DESCRIPTION_CHARS
-from .account_locks import lock_accounts
+from .account_locks import refund_dependency_transaction, lock_accounts, lock_refund_dependency_accounts
 # Minor units of a signed 64-bit column have at most 19 digits, so an amount
 # with a larger exponent is rejected before any arithmetic.
 MAX_AMOUNT_ADJUSTED_EXPONENT = 18
@@ -1119,7 +1119,7 @@ def _fit_summary(head, unconverted, tail, limit) -> str:
     return summary[:limit]
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def _apply_sync(person, connection_id, plan, payload, rates, *, ignore_rate_limit):
     connection, links = _locked_connection(person, connection_id, plan, ignore_rate_limit=ignore_rate_limit)
     now = plan.now
@@ -1131,6 +1131,7 @@ def _apply_sync(person, connection_id, plan, payload, rates, *, ignore_rate_limi
         .filter(pk__in=[link.account_id for link in links], status=Account.Status.ACTIVE, archived_at__isnull=True)
         .values_list("pk", flat=True)
     )
+    lock_refund_dependency_accounts(syncable_ids)
     fetched_from = _first_fetched_day(payload, now)
     try:
         # A savepoint: a failure part-way undoes this run's imports while the

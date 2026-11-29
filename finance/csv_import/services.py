@@ -8,6 +8,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from finance.audit_services import record
+from finance.account_locks import refund_dependency_transaction, refund_dependency_batch
 from finance.calculated_balances import (
     has_calculated_expression,
     refresh_calculated_balances,
@@ -310,7 +311,7 @@ def commit_csv_import(
     return ImportCommitResult(preview.new_count, preview.duplicate_count, preview.invalid_count, batch)
 
 
-@transaction.atomic
+@refund_dependency_batch
 def categorize_imported_batch(principal, batch):
     """Match transfers, then apply enabled rules to a just-committed batch.
 
@@ -532,7 +533,7 @@ def _coverage_holes(batch, others, removed_ids):
     return tuple(holes)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResult:
     """Archive one active batch of the given kind (manual entry or import)."""
     person = require_person(principal)

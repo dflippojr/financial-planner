@@ -585,7 +585,7 @@
   "file": "finance/lifecycle_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"household_id\" for class \"Membership\"",
-  "count": 7
+  "count": 6
  },
  {
   "file": "finance/lifecycle_services.py",

@@ -24,10 +24,12 @@ from ..audit_services import origin, record
 from ..bulk_edit_services import apply_tags
 from ..budget_services import amount_for, parse_month, save_budget, validate_budget_month
 from ..cash_flow import format_minor
-from ..access import DENIED, require_person
+from ..access import DENIED, require_person, visible_rows
 from ..category_services import assign_category, assignable_categories
 from ..households import current_household
 from ..ledger_counting import exclusion_exists_for
+from ..account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
+from ..transfer_pairing import household_pairing_account_ids
 from ..forms.common import MAX_SIGNED_BIGINT
 from ..forms.planning import PlannedItemForm
 from ..lifecycle_services import lock_actor_household
@@ -826,6 +828,42 @@ def dismiss_proposal(principal, proposal_id):
     return proposal
 
 
+@refund_dependency_transaction
+def _apply_pending_proposal(person, proposal_id, selected):
+    # Memberships before the proposal, the order unsharing and leaving use:
+    # their chat purge deletes this proposal while they hold the memberships.
+    lock_actor_household(person)
+    proposal = _locked_pending(person, proposal_id)
+    if proposal.kind in {
+        AiProposal.Kind.SET_CATEGORY, AiProposal.Kind.CREATE_RULE, AiProposal.Kind.ADD_TAGS,
+        AiProposal.Kind.RECURRING, AiProposal.Kind.TRANSFERS, AiProposal.Kind.AI_SUGGESTIONS,
+        AiProposal.Kind.NOTES, AiProposal.Kind.SPLITS,
+    }:
+        accounts = (household_pairing_account_ids(person) if proposal.kind == AiProposal.Kind.SPLITS
+                    else visible_rows(Account, person).values_list("pk", flat=True))
+        lock_refund_dependency_accounts(accounts)
+    before = TransactionCorrectionHistory.objects.aggregate(top=Max("pk"))["top"] or 0
+    try:
+        # The approving member is the actor; the proposal and a fresh operation ID
+        # survive the conversation (and its proposals) being deleted.
+        with origin(AuditEvent.Source.CHAT, correlation_id=uuid.uuid4(), proposal_id=proposal.pk):
+            appliers = _item_appliers()
+            if proposal.kind in appliers:
+                result = _apply_items(person, proposal.payload, selected, appliers[proposal.kind])
+            else:
+                result = _APPLIERS[proposal.kind](person, proposal.payload)
+    except PermissionDenied as exc:
+        raise ProposalError(REFUSED) from exc
+    except ValidationError as exc:
+        raise ProposalError(first_message(exc, REFUSED, stringify=True)) from exc
+    _label_history(person, before)
+    proposal.status = AiProposal.Status.APPLIED
+    proposal.result = result
+    proposal.resolved_at = timezone.now()
+    proposal.save(update_fields=("status", "result", "resolved_at"))
+    return proposal
+
+
 def apply_proposal(principal, proposal_id, *, selected=None):
     """Re-check the proposal as the member, then apply it through the normal services.
 
@@ -837,30 +875,7 @@ def apply_proposal(principal, proposal_id, *, selected=None):
     stale = None
     stale_items = None
     try:
-        with transaction.atomic():
-            # Memberships before the proposal, the order unsharing and leaving use:
-            # their chat purge deletes this proposal while they hold the memberships.
-            lock_actor_household(person)
-            proposal = _locked_pending(person, proposal_id)
-            before = TransactionCorrectionHistory.objects.aggregate(top=Max("pk"))["top"] or 0
-            try:
-                # The approving member is the actor; the proposal and a fresh operation ID
-                # survive the conversation (and its proposals) being deleted.
-                with origin(AuditEvent.Source.CHAT, correlation_id=uuid.uuid4(), proposal_id=proposal.pk):
-                    appliers = _item_appliers()
-                    if proposal.kind in appliers:
-                        result = _apply_items(person, proposal.payload, selected, appliers[proposal.kind])
-                    else:
-                        result = _APPLIERS[proposal.kind](person, proposal.payload)
-            except PermissionDenied as exc:
-                raise ProposalError(REFUSED) from exc
-            except ValidationError as exc:
-                raise ProposalError(first_message(exc, REFUSED, stringify=True)) from exc
-            _label_history(person, before)
-            proposal.status = AiProposal.Status.APPLIED
-            proposal.result = result
-            proposal.resolved_at = timezone.now()
-            proposal.save(update_fields=("status", "result", "resolved_at"))
+        proposal = _apply_pending_proposal(person, proposal_id, selected)
     except _Stale as exc:
         stale = str(exc)
         stale_items = exc.items
