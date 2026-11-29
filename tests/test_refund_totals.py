@@ -69,10 +69,12 @@ def _link_history(refund):
     )
 
 
-def _assert_unlinked_income(owner, refund, *, income=2000, spending=0):
+def _assert_unlinked_income(owner, refund, *, income=2000, spending=0, counting_changes=0):
     assert not RefundLink.objects.filter(refund=refund).exists()
     assert _totals(owner) == (income, spending)
-    assert _link_history(refund) == [("unlinked", "linked"), ("linked", "unlinked")]
+    assert _link_history(refund) == [("unlinked", "linked"), ("linked", "unlinked")] + [
+        ("linked", "unlinked")
+    ] * counting_changes
 
 
 def _checking_with_linked_refund(outflow_description):
@@ -117,7 +119,7 @@ def test_undoing_the_pair_does_not_bring_the_link_back():
     undo_transfer_pair(owner, TransferPair.objects.get().pk)
 
     # Both legs count again, so the +50.00 deposit is income beside the refund.
-    _assert_unlinked_income(owner, refund, income=7000, spending=5000)
+    _assert_unlinked_income(owner, refund, income=7000, spending=5000, counting_changes=1)
 
 
 def test_a_dropped_refund_keeps_its_category():
@@ -522,7 +524,9 @@ def test_a_member_relinks_by_hand_where_the_link_was_deleted_for_everyone():
     assert response.status_code == 302
     assert RefundLink.objects.get(refund=refund).original_id == outflow.pk
     assert _totals(owner) == (5000, 3000)
-    assert _link_history(refund) == [("unlinked", "linked"), ("linked", "unlinked"), ("unlinked", "linked")]
+    assert _link_history(refund) == [
+        ("unlinked", "linked"), ("linked", "unlinked"), ("linked", "unlinked"), ("unlinked", "linked")
+    ]
 
 
 def test_a_members_dropped_link_history_stays_hidden_after_the_link_is_deleted():

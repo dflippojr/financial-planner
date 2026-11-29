@@ -750,7 +750,12 @@ def test_undo_skips_a_link_whose_refund_changed_since(world, change):
     assert list(RefundLink.objects.filter(refund=refund).values_list("original_id", flat=True)) == link_before
     refund.refresh_from_db()
     assert (refund.category_id, refund.category_source, refund.untracked_transfer, refund.status) == state
-    assert _link_history(refund) == history_before
+    # A skipped link stays deleted. Clearing the original mark still writes
+    # the required refund counting-change signal, without undoing the edit.
+    counting_signal = [("linked", "unlinked")] if change in (
+        _recategorize, _mark_refund, _pair_into_a_marked_transfer,
+    ) else []
+    assert _link_history(refund) == history_before + counting_signal
 
 
 def test_single_unmarking_still_leaves_a_dropped_link_dropped(world):

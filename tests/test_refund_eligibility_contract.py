@@ -59,5 +59,16 @@ def test_bulk_mark_preview_and_apply_allow_a_neutral_deleted_refund(neutral_refu
     preview = preview_bulk_edit(owner, **kwargs)
     assert preview.eligible_ids == [refund.pk]
     assert preview.skip_counts == {}
-    apply_bulk_edit(owner, **kwargs)
+    apply_bulk_edit(owner, matching=matching, transaction_ids=preview.selected_ids,
+                    action=ACTION_MARK_UNTRACKED, expected_eligible_ids=preview.eligible_ids)
     assert Transaction.objects.get(pk=refund.pk).untracked_transfer
+
+
+def test_chat_mark_and_split_eligibility_use_the_same_editing_state(neutral_refund):
+    from finance.chat.cleanup_cards import _mark_problem, _split_target_problem
+
+    owner, refund = neutral_refund
+    row = with_transfer_state(owner, refund)
+    assert row.is_excluded_transfer
+    assert _mark_problem(row, "mark") is None
+    assert _split_target_problem(owner, row) is None
