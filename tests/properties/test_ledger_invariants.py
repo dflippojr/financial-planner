@@ -923,10 +923,16 @@ def test_a_refund_stops_reducing_spending_when_its_original_stops_counting(case)
             owner_view = ledger.Totals(income + transfer, spending + transfer, income - spending)
         shared_view = owner_view
         to_transfer = [(i, size) for i, (size, original, _m) in enumerate(refunds) if original == transfer_index]
+        linked_to_transfer = sum(size for i, size in to_transfer if i in linked)
+        if not unpair:
+            # A link dropped for the owner, or deleted for everyone, is neutral
+            # while the original is a marked leg (owner decision 2026-11-29).
+            neutral_income = owner_view.income - linked_to_transfer
+            owner_view = ledger.Totals(neutral_income, owner_view.spending, neutral_income - owner_view.spending)
+            shared_view = owner_view
         still_linked = sum(1 for _s, original, _m in refunds if original < len(kept))
         if private_leg:
             # Without the savings leg the transfer is spending, and a refund linked to it reduces it.
-            linked_to_transfer = sum(size for i, size in to_transfer if i in linked)
             income -= linked_to_transfer
             spending += transfer - linked_to_transfer
             shared_view = ledger.Totals(income, spending, income - spending)

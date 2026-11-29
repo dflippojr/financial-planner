@@ -279,6 +279,9 @@ class TransactionCorrectionHistory(models.Model):
     new_date = models.DateField(null=True, blank=True)
     previous_description = models.TextField(blank=True, default="")
     new_description = models.TextField(blank=True, default="")
+    # An explicit identity, never inferred from a description/amount. Keep the
+    # number if the original is deleted, so repair can recognize that archive.
+    refund_original_id = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
     previous_amount_minor = models.BigIntegerField(null=True, blank=True)
     new_amount_minor = models.BigIntegerField(null=True, blank=True)
     currency = models.CharField(max_length=3, blank=True, default="")
@@ -513,6 +516,24 @@ class RefundLink(models.Model):
 
     def __str__(self):
         return f"Refund {self.refund_id} for {self.original_id}"  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+
+
+class DeletedRefundLink(models.Model):
+    """The original named by a deleted refund link (#620).
+
+    This is provenance, not a restored link. The shared exclusion rule decides
+    whether the original is currently a transfer; archives remain income.
+    Cascade removes this fact if either transaction is permanently deleted.
+    """
+
+    refund = models.OneToOneField(Transaction, on_delete=models.CASCADE, related_name="deleted_refund_link")
+    original = models.ForeignKey(Transaction, on_delete=models.CASCADE, related_name="deleted_refunds")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=~Q(refund=F("original")), name="deleted_refund_distinct_rows"),
+        ]
 
 
 class RefundLinkDrop(models.Model):

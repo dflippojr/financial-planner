@@ -9,5 +9,6 @@ class Command(AuditedCommand):
     help = "Reapply refund link rules for all shared accounts (idempotent; run in a maintenance window)."
 
     def handle(self, *args, **options):
-        repair_shared_account_refund_links()
+        ambiguous = repair_shared_account_refund_links()
         self.stdout.write(self.style.SUCCESS("Shared-account refund links repaired."))
+        self.stdout.write(f"Ambiguous historical refunds left as income: {ambiguous}.")

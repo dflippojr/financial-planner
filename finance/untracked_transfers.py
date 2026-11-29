@@ -57,7 +57,7 @@ def set_mark(person, txn, marked, *, label_suffix=""):
     The history row's audit event follows the caller's origin: one event per
     row from the edit page, one bounded event for a bulk edit or rule run.
     Marking a purchase stops it counting, so its refund links are dropped the
-    way archiving drops them (#570): each refund counts as income again.
+    by the same deletion helper (#570); transfer refunds become neutral (#620).
     """
     previous = txn.untracked_transfer
     txn.untracked_transfer = marked
@@ -85,7 +85,9 @@ def _locked_row(person, transaction_id):
     # Visible means editable here: every member who sees a row may edit it. The
     # lock helper rechecks visibility once the household and rows are locked.
     locked = lock_accounts_and_transactions(person, [txn])[0]
-    return with_transfer_state(person, locked)
+    # Eligibility asks whether this row is itself a leg, not whether a former
+    # refund link currently makes it neutral. An explicit mark may outlive that.
+    return with_transfer_state(person, locked, include_refunds=False)
 
 
 @transaction.atomic

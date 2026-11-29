@@ -3,7 +3,7 @@
 The original stops counting when its import is undone, when it is deleted as a
 manual entry, or when it becomes a confirmed or auto-marked transfer or
 card-payment leg. The link is deleted with correction history on the refund,
-so the refund counts as ordinary income and spending never goes negative.
+so a transfer refund is neutral; an archive refund remains ordinary income.
 """
 
 import threading
@@ -96,7 +96,7 @@ def test_confirming_the_original_as_a_transfer_leg_drops_its_refund_link():
 
     confirm_transfer_pair(owner, pair.pk)
 
-    _assert_unlinked_income(owner, refund)
+    _assert_unlinked_income(owner, refund, income=0)
 
 
 def test_an_auto_marked_original_drops_its_refund_link():
@@ -106,7 +106,7 @@ def test_an_auto_marked_original_drops_its_refund_link():
     refresh_transfer_pairs(owner)
 
     assert TransferPair.objects.get().status == TransferPair.Status.AUTO_MARKED
-    _assert_unlinked_income(owner, refund)
+    _assert_unlinked_income(owner, refund, income=0)
 
 
 def test_undoing_the_pair_does_not_bring_the_link_back():
@@ -252,7 +252,7 @@ def _visible_link_history(person, refund):
 
 
 def _assert_dropped_only_for_alice(alice, bob, joint, refund, events_before):
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
     assert _totals(bob) == (0, 3000)
     for person in (alice, bob):
         household_scope = income_and_spending_totals(person, accounts=[joint])
@@ -330,7 +330,7 @@ def test_unmarking_a_private_leg_pair_brings_the_link_back_for_its_owner(unmark,
     savings = Account.objects.get(name="Synthetic Private Savings")
     deposit = savings.transactions.get()
     refresh_transfer_pairs(alice)
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
     events_before = set(AuditEvent.objects.values_list("pk", flat=True))
 
     unmark(alice, savings, deposit)
@@ -377,12 +377,12 @@ def test_unmarking_one_of_two_marked_pairs_keeps_the_link_dropped_for_the_other(
     )
     confirm_transfer_pair(alice, first.pk)
     confirm_transfer_pair(alice, second.pk)
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
 
     undo_transfer_pair(alice, first.pk)
 
-    # The purchase is still a leg of the second pair for Alice, so the refund stays income.
-    assert _totals(alice) == (7000, 0)
+    # The second pair still excludes the purchase and its refund for Alice.
+    assert _totals(alice) == (5000, 0)
     assert not RefundLink.objects.visible_to(alice).filter(refund=refund).exists()
     assert _visible_link_history(alice, refund) == [("unlinked", "linked"), ("linked", "unlinked")]
 
@@ -417,7 +417,7 @@ def test_a_link_made_after_a_private_leg_pairing_is_dropped_for_the_member_who_s
 
     link_refund(bob, refund.pk, purchase.pk)
 
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
     assert _totals(bob) == (0, 3000)
     assert not RefundLink.objects.visible_to(alice).filter(refund=refund).exists()
     assert _visible_link_history(bob, refund) == [("unlinked", "linked")]
@@ -601,7 +601,7 @@ def test_changing_the_refunds_share_mode_repairs_its_stale_link():
 
     change_account_share_mode(alice, card.pk, Account.ShareMode.LENT)
 
-    assert _totals(bob) == (2000, 0)
+    assert _totals(bob) == (0, 0)
     before = _link_state(refund)
     change_account_share_mode(alice, card.pk, Account.ShareMode.CO_OWNED, confirm_give_up_ownership=True)
     assert _link_state(refund) == before
@@ -640,8 +640,10 @@ def test_repair_refund_links_fixes_earlier_shares_and_is_idempotent(shared_role,
 
     call_command("repair_refund_links", stdout=out)
 
-    assert out.getvalue().strip() == "Shared-account refund links repaired."
-    assert _totals(bob) == (2000, 0)
+    assert out.getvalue().splitlines() == [
+        "Shared-account refund links repaired.", "Ambiguous historical refunds left as income: 0.",
+    ]
+    assert _totals(bob) == (0, 0)
     if shared_role == "refund":
         assert _totals(alice) == (0, 3000)
         drop = RefundLinkDrop.objects.get()
@@ -652,7 +654,7 @@ def test_repair_refund_links_fixes_earlier_shares_and_is_idempotent(shared_role,
         assert _visible_link_history(alice, refund) == [("unlinked", "linked")]
     else:
         assert not RefundLink.objects.filter(refund=refund).exists()
-        assert _totals(alice) == (2000, 0)
+        assert _totals(alice) == (0, 0)
     before = _link_state(refund)
     events = list(AuditEvent.objects.order_by("pk").values_list("pk", flat=True))
 
@@ -696,15 +698,15 @@ def _marked_private_leg_pair():
     )
     refresh_transfer_pairs(alice)
     assert TransferPair.objects.get().status == TransferPair.Status.AUTO_MARKED
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
     assert _totals(bob) == (0, 3000)
     return alice, bob, refund, Account.objects.get(name="Synthetic Private Savings")
 
 
 def _assert_link_deleted_for_everyone(alice, bob, refund):
     for person in (alice, bob):
-        assert _totals(person) == (2000, 0)
-        assert _household_totals(person) == (2000, 0)
+        assert _totals(person) == (0, 0)
+        assert _household_totals(person) == (0, 0)
     assert not RefundLink.objects.filter(refund=refund).exists()
     assert not RefundLinkDrop.objects.exists()
     # Bob sees only the shared row. Alice also keeps the row she alone saw when the pair was marked.
@@ -767,7 +769,7 @@ def test_the_share_tells_the_actor_nothing_about_a_private_refund_they_cannot_se
     share_account(alice, savings.pk, Account.ShareMode.CO_OWNED)
 
     assert not RefundLink.objects.filter(refund=refund).exists()
-    assert _totals(bob) == (2000, 0)
+    assert _totals(bob) == (0, 0)
     assert _totals(alice) == (0, 0)
     assert _visible_link_history(bob, refund) == [("unlinked", "linked"), ("linked", "unlinked")]
     assert _visible_link_history(alice, refund) == []
@@ -789,7 +791,7 @@ def _household_refund_of_a_pair_with_two_private_legs():
     make_transaction(alice, savings, amount_minor=5000, description="Synthetic transfer from checking")
     refresh_transfer_pairs(alice)
     assert RefundLinkDrop.objects.filter(person=alice).count() == 1
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
     return alice, bob, joint, savings, refund
 
 
@@ -809,7 +811,7 @@ def test_sharing_one_leg_keeps_the_link_while_another_viewer_still_cannot_see_th
     share_account(alice, savings.pk, Account.ShareMode.CO_OWNED)
 
     assert _link_state(refund) == before
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
     assert _totals(bob)[1] == bob_spending
 
 
@@ -821,7 +823,7 @@ def test_unsharing_the_refunds_account_leaves_an_existing_drop_in_place():
     unshare_account(alice, joint.pk)
 
     assert _link_state(refund) == before
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
 
 
 def test_unsharing_a_pairs_leg_leaves_an_existing_drop_in_place():
@@ -832,7 +834,7 @@ def test_unsharing_a_pairs_leg_leaves_an_existing_drop_in_place():
     unshare_account(alice, savings.pk)
 
     assert _link_state(refund) == before
-    assert _totals(alice) == (2000, 0)
+    assert _totals(alice) == (0, 0)
 
 
 @pytest.mark.parametrize("leaver", ["alice", "bob"])
@@ -856,7 +858,7 @@ def test_a_link_deleted_by_a_share_does_not_come_back_on_unshare():
 
     assert _link_state(refund) == before
     assert not RefundLink.objects.filter(refund=refund).exists()
-    assert _totals(bob) == (2000, 5000)
+    assert _totals(bob) == (0, 5000)
 
 
 def _refund_in_a_third_account_of_a_private_leg_pair():

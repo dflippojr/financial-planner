@@ -160,7 +160,33 @@ Coverage is the union of active import batches other than `manual` (a manual ent
 
 `ReconciliationRun` holds only `ran_at` for the latest scheduled run; older rows are deleted. Alerts use kind `reconciliation`, are always on (like backup alerts), name every mismatched account in `source_accounts` so a recipient who loses sight of one stops seeing the alert, and are raised only when a window mismatches that the recipient was not yet alerted about. `AlertSettings.reconciliation_alerted_windows`, read and written under a row lock so overlapping passes cannot both alert, keeps the alerted windows as `account:start:end` (IDs and dates, no amounts), pruned each run to those still mismatched, so a resolved window that breaks again alerts again and an unresolved one does not re-alert after retention purges its alert row. Because that list decides when to alert, each alert's dedupe key is unique to its run (`reconcile:<run time>:<hash of the current set>`), so a set seen before never collides with an older, already read alert. When a recipient has no visible mismatch left, their reconciliation alerts are deleted.
 
+## Deleted refund-link provenance (#620)
+
+Owner decision 2026-11-29 makes a refund neutral for viewers whose link is
+removed by a paired transfer/card payment or an untracked-transfer mark.
+`exclusion_exists_for` is the single predicate for reports, both exports and
+transaction flags. Household scope ignores member-only `RefundLinkDrop` rows.
+Migration 0096 adds `DeletedRefundLink` (unique refund, original, created_at)
+and nullable `TransactionCorrectionHistory.refund_original_id`. Every new global
+link deletion preserves its original identity before deleting the link, and
+names that identity on its ordinary unlink history. These references are not
+rendered in member history or exported as another account's identity. Archives
+remain income: only an active original in an active account with a current
+transfer mark makes a deleted-link refund neutral. Relinking or restoring a
+bulk-undo link clears the provenance. Removing a mark does not restore a link.
+
+The operator repair classifies older unlinked refunds from their latest global
+refund-link history only. An explicit original ID, or an exact history label
+`linked (original transaction #N)`, names the original; no amount, description
+similarity or category is used to guess it. Conflicting identities, unnamed
+history and incomplete history remain income and are counted in the console
+summary. A named original that is now archived/import-undone/deleted is an
+archive; one now marked as a pair leg or untracked transfer is neutral. There
+is no automatic historical backfill in the migration. Reversing 0096 drops the
+new provenance storage and ID column, not transaction money or existing
+history rows; it cannot reconstruct deleted links or replace the recovery dump.
+
 ## Monthly review (issue #95)
 
-`MonthlyReview` stores one computed facts snapshot per member and closed calendar month (`month` is the first of that month). `visibility_key` is a SHA-256 of the viewer's currently visible account ids, current household ids, and visible budget and savings-goal ids with their scopes at generation time. If any of that has changed (for example after leaving a household, or when a household goal or budget becomes private) when the review is opened, the row is rebuilt rather than shown stale. `facts` is JSON of amounts, comparisons, and drill-down links produced from the same report functions as Cash flow, Spending, Budgets, Recurring, Goals, and Net worth. Generation after month close raises one `monthly_review` alert per member with dedupe key `review:<YYYY-MM>`. AI phrasing is not stored on this row. A stored review is not rebuilt when a row in its month is marked or unmarked as an untracked transfer (#642); `has_changed_transfer_marks` finds an `untracked` history row recorded after `generated_at` on a visible row of that month, and the page then says the review may not match Cash flow until it is regenerated, as `has_newer_transactions` does for late imports (#509). A change to a row in another month can also move the month's rows: marking a purchase as an untracked transfer (edit page, bulk edit or rule) or undoing its import drops the refund links to it (#570), so its refunds count as income. `has_changed_refund_links` finds a `refund_link` history row recorded after `generated_at` on a visible refund dated in that month, and the page shows the same hint (#675). Both checks read history through its own visibility, so a link dropped for one member alone moves only that member's hint.
+`MonthlyReview` stores one computed facts snapshot per member and closed calendar month (`month` is the first of that month). `visibility_key` is a SHA-256 of the viewer's currently visible account ids, current household ids, and visible budget and savings-goal ids with their scopes at generation time. If any of that has changed (for example after leaving a household, or when a household goal or budget becomes private) when the review is opened, the row is rebuilt rather than shown stale. `facts` is JSON of amounts, comparisons, and drill-down links produced from the same report functions as Cash flow, Spending, Budgets, Recurring, Goals, and Net worth. Generation after month close raises one `monthly_review` alert per member with dedupe key `review:<YYYY-MM>`. AI phrasing is not stored on this row. A stored review is not rebuilt when a row in its month is marked or unmarked as an untracked transfer (#642); `has_changed_transfer_marks` finds an `untracked` history row recorded after `generated_at` on a visible row of that month, and the page then says the review may not match Cash flow until it is regenerated, as `has_newer_transactions` does for late imports (#509). A change to a row in another month can also move the month's rows: marking a purchase as an untracked transfer (edit page, bulk edit or rule) or undoing its import drops the refund links to it (#570), so its refunds become neutral for transfer marks or income for archives. `has_changed_refund_links` finds a `refund_link` history row recorded after `generated_at` on a visible refund dated in that month, and the page shows the same hint (#675). Both checks read history through its own visibility, so a link dropped for one member alone moves only that member's hint.
 

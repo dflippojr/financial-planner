@@ -2,7 +2,8 @@
 
 A July purchase with a linked August refund stops counting when it is marked as
 an untracked transfer (edit page, bulk edit or rule) or its import is undone.
-Its refund link is dropped, so the August refund counts as income again and
+Its refund link is dropped, so the August refund becomes neutral for a transfer
+or ordinary income for an archive, and
 the stored August review no longer matches cash flow. The page must say so,
 and Regenerate must clear the hint. Synthetic rows only.
 """

@@ -559,8 +559,8 @@ def has_changed_refund_links(principal, review):
     """Whether a visible refund dated in the review's month was linked or unlinked
     after the review was generated (#675).
 
-    A linked refund reduces spending in its own month; unlinked, it counts as
-    income. A link is dropped by a change to a row in another month (marking
+    A linked refund reduces spending in its own month; transfer-related drops
+    make it neutral, while archive-related drops make it income. A link is dropped by a change to a row in another month (marking
     its original as an untracked transfer, by any path, or undoing the
     original's import), so the review month's own rows may be untouched
     otherwise. The link history is recorded on the refund, so it is found here.

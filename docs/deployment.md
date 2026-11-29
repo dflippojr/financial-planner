@@ -682,10 +682,25 @@ marked pair; otherwise drop it only for viewers who see both legs. Correction
 history is unattributed and viewer-specific history stays private. Deleting a
 `RefundLink` also deletes its associated `RefundLinkDrop` rows; retained links
 keep their existing drops. Repeating the command changes no ledger rows or
-correction history. No schema migration is needed. The console
-prints only a fixed success message; the protected operator journal records
+correction history. Schema migration 0096 adds deleted-link provenance and
+a nullable original identity on refund-link history; it performs no guessed
+data backfill. The console prints a fixed success message and a count of
+ambiguous historical refunds left as income; the protected operator journal records
 start and outcome without account names, amounts or member identities. Set up
 `OPERATOR_AUDIT_DIR` as described in [Audit trail](audit-trail.md).
+
+Historical classification uses only surviving explicit facts: the latest
+global linked-to-unlinked history and the original ID it names (the nullable
+ID field, or the exact label `linked (original transaction #N)`). If that named
+original is now an active marked pair leg or untracked transfer, the refund is
+neutral. If it is archived, import-undone or deleted, it remains archive income.
+Unnamed or conflicting identities, member-only history and other ambiguous
+cases stay income. The printed ambiguous count is per refund, without amounts
+or account names; ordinary old `linked`/`unlinked` labels name no original.
+Record and investigate that count privately; a successful run does not prove
+those unresolved rows are correct. Reversing 0096 removes the provenance table
+and the new history ID column, preserving money and other history rows; it does
+not undo a committed repair or reconstruct deleted links.
 
 1. **Rehearse before the production maintenance window.** Restore a verified
    backup into an isolated copy with its own fresh database and receipts
@@ -695,7 +710,7 @@ start and outcome without account names, amounts or member identities. Set up
    personal and household totals and refund-link state, then run
    `python manage.py repair_refund_links`. Validate the intended changes to
    totals, links, drops and correction history, including viewer-specific
-   visibility. Record the resulting links, drops and correction history, run
+   visibility. Record the resulting links, deleted-link provenance, drops and correction history, run
    the command a second time, and verify those records and totals are
    unchanged. The operator journal still records the second run. Keep the
    rehearsal results in protected operator notes outside the repository.

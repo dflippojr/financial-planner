@@ -487,7 +487,7 @@ def test_a_stored_review_never_silently_disagrees_with_cash_flow_after_a_late_im
 # A change to a row in another month can move the review month's rows in or out
 # of income and spending: marking a July purchase as an untracked transfer (edit
 # page, bulk edit or rule) or undoing its import drops the link of its August
-# refund, which then counts as income (#570, #642). The same law as for a late
+# refund, which becomes neutral for transfers or income for archives (#620). The same law as for a late
 # import holds for every such change (#675): the page matches cash flow or says it may not.
 STALE_HINT = "may not match cash flow until you regenerate it"
 OTHER_MONTH_CHANGES = ("mark", "bulk", "rule", "undo")

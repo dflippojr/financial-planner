@@ -4,7 +4,8 @@ A transaction is left out of income and spending when it is marked as a
 transfer to or from an untracked account, or when it is one leg of an
 auto-marked or confirmed transfer or card-payment pair whose legs the viewer
 can both see (`exclusion_exists_for`). A linked refund is never income; it
-reduces spending in its own stored category. Unverified investment activity is
+reduces spending in its own stored category. A refund dropped for a transfer
+counts as neither income nor spending (#620, owner decision 2026-11-29). Unverified investment activity is
 omitted. Every report, the edit page, bulk edit and the exports read this one
 rule, so a new consumer imports it from here rather than re-deriving it. See
 "Categories, transfers, and refunds" and "Cash flow over time" in
@@ -21,10 +22,35 @@ from django.db.models.functions import Coalesce
 
 from .access import require_person
 from .access import visible_rows
-from .models import Account, RefundLink, RefundLinkDrop, Transaction, TransactionSplit, TransferPair
+from .models import Account, DeletedRefundLink, RefundLink, RefundLinkDrop, Transaction, TransactionSplit, TransferPair
 
 
-def exclusion_exists_for(principal, *, household_only=False):
+def refund_exclusion_exists_for(principal, *, household_only=False):
+    """Neutral refunds: a member's drop, or a deleted link naming an active transfer.
+
+    Household scope ignores member-only drops. Deleted-link provenance is
+    global, as the deletion was. An archived or deleted original never makes
+    its refund neutral, and an unmarked original counts normally again.
+    """
+    marked = TransferPair.objects.excluding_income_and_spending()  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, matching the existing marked-pair queries
+    originals = (
+        Q(original__untracked_transfer=True)
+        | Q(original_id__in=marked.values("leg_a_id"))
+        | Q(original_id__in=marked.values("leg_b_id"))
+    )
+    deleted = DeletedRefundLink.objects.filter(
+        originals, refund_id=OuterRef("pk"), refund__refund_link__isnull=True,
+        original__status=Transaction.Status.ACTIVE, original__account__status=Account.Status.ACTIVE,
+    )
+    neutral = Q(Exists(deleted))
+    if not household_only:
+        neutral |= Q(Exists(RefundLinkDrop.objects.filter(
+            link__refund_id=OuterRef("pk"), person=require_person(principal),
+        )))
+    return ExpressionWrapper(neutral, output_field=BooleanField())
+
+
+def exclusion_exists_for(principal, *, household_only=False, include_refunds=True):
     """Whether a row is left out of income and spending as a transfer, as `principal` sees it.
 
     The one exclusion rule every report uses. A row is left out when it is
@@ -35,7 +61,9 @@ def exclusion_exists_for(principal, *, household_only=False):
     viewer. With `household_only` both legs must sit in household accounts, so a
     household-scope calculation gives every member the same answer: a pair with
     one private leg counts its household leg as income or spending, even for
-    the private leg's owner.
+    the private leg's owner. Transfer-related dropped/deleted refunds are also
+    neutral; household scope ignores member-only drops. `include_refunds=False`
+    is only for editing eligibility, where a neutral refund is not itself a leg.
     """
     visible = visible_rows(Transaction, principal)
     if household_only:
@@ -48,7 +76,10 @@ def exclusion_exists_for(principal, *, household_only=False):
             leg_b_id__in=visible,
         )
     )
-    return ExpressionWrapper(Q(untracked_transfer=True) | Q(is_pair_leg), output_field=BooleanField())
+    excluded = Q(untracked_transfer=True) | Q(is_pair_leg)
+    if include_refunds:
+        excluded |= Q(refund_exclusion_exists_for(principal, household_only=household_only))
+    return ExpressionWrapper(excluded, output_field=BooleanField())
 
 
 def excluded_transfer_ids(principal):
@@ -64,11 +95,11 @@ def excluded_transfer_ids(principal):
     )
 
 
-def with_transfer_state(principal, financial_transaction):
+def with_transfer_state(principal, financial_transaction, *, include_refunds=True):
     """Attach the viewer-scoped transfer state to an already loaded transaction."""
     financial_transaction._excluded = (
         Transaction.objects.filter(pk=financial_transaction.pk)
-        .annotate(_excluded=exclusion_exists_for(principal))
+        .annotate(_excluded=exclusion_exists_for(principal, include_refunds=include_refunds))
         .values_list("_excluded", flat=True)
         .first()
         or False

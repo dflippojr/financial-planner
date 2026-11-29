@@ -21,7 +21,7 @@ def history_label(category):
     return "Uncategorized" if category is None else category.name
 
 
-def record_text_history(transaction, actor, field_name, previous, new):
+def record_text_history(transaction, actor, field_name, previous, new, *, refund_original_id=None):
     if previous == new:
         return
     history = TransactionCorrectionHistory.objects.create(
@@ -31,6 +31,7 @@ def record_text_history(transaction, actor, field_name, previous, new):
         field_name=field_name,
         previous_description=previous,
         new_description=new,
+        refund_original_id=refund_original_id,
     )
     record_correction(transaction, actor, history)
     return history
