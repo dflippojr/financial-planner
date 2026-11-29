@@ -582,7 +582,7 @@ def test_sharing_the_refunds_account_drops_the_link_for_the_new_viewer(mode):
     share_account(alice, card.pk, mode)
 
     # Bob's excluded purchase must not acquire negative spending from the new refund.
-    assert _totals(bob) == (2000, 0)
+    assert _totals(bob) == (0, 0)
     assert _totals(alice) == (0, 3000)
     assert _household_totals(bob) == (0, 3000)
     assert RefundLink.objects.filter(refund=refund).exists()

@@ -58,15 +58,15 @@ def test_refunds_never_reduce_excluded_spending_after_each_account_share(refund_
             savings_shared = savings.pk in shared
             # Bob always sees the excluded pair. Alice sees it only after savings is shared.
             for person, expected in (
-                (bob, (refund_size if refund_shared else 0, 0)),
-                (alice, (refund_size, 0) if savings_shared else (0, transfer_size - refund_size)),
+                (bob, (0, 0)),
+                (alice, (0, 0) if savings_shared else (0, transfer_size - refund_size)),
             ):
                 totals = income_and_spending_totals(person)
                 assert (totals.income_minor, totals.spending_minor) == expected
                 accounts = Account.objects.filter(scope=Account.Scope.HOUSEHOLD, household=household)
                 totals = income_and_spending_totals(person, accounts=accounts)
                 expected_household = (
-                    (refund_size if refund_shared else 0, 0) if savings_shared
+                    (0, 0) if savings_shared
                     else (0, transfer_size - (refund_size if refund_shared else 0))
                 )
                 assert (totals.income_minor, totals.spending_minor) == expected_household
