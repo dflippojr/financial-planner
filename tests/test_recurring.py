@@ -14,12 +14,12 @@ from finance.recurring_services import (
     add_recurring_members,
     confirm_recurring_series,
     confirmed_totals,
-    detect_recurring_series,
     dismiss_recurring_series,
     merge_recurring_series,
     refresh_recurring_series,
     remove_recurring_member,
 )
+from tests.recurring_helpers import detect_recurring_series
 from tests.page_payload import json_script_payload
 
 

@@ -612,10 +612,6 @@ def detect_recurring_series_with_skips(transactions):
     return _drop_overlaps(detected), sorted(skipped)
 
 
-def detect_recurring_series(transactions):
-    return detect_recurring_series_with_skips(transactions)[0]
-
-
 def _candidate_queryset(person):
     excluded_ids = RecurringExclusion.objects.filter(person=person).values("transaction_id")
     return (

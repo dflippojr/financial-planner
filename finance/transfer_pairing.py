@@ -517,6 +517,10 @@ def _revalidate_marked_pairs(existing, locked_by_id, person):
 def downgrade_unevidenced_auto_marked_pairs():
     """One-off re-evaluation: auto-marked pairs lacking the evidence rule become suggestions.
 
+    Retained for regression tests of the live evidence and refund-restoration
+    rules. Migration 0060 deliberately uses a frozen copy: migrations must not
+    import live models or services.
+
     Returns (examined, downgraded) counts. Confirmed, dismissed and undone pairs are untouched,
     and a second run finds nothing left to downgrade.
     """

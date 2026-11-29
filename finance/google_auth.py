@@ -73,15 +73,6 @@ def has_usable_google_sign_in(user):
     return google_signin_enabled() and has_google_account(user)
 
 
-def sign_in_method_count(user):
-    count = 0
-    if has_usable_password_sign_in(user):
-        count += 1
-    if has_usable_google_sign_in(user):
-        count += 1
-    return count
-
-
 def complete_google_onboarding(uid, create_member, link_account):
     try:
         with transaction.atomic():

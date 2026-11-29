@@ -2,7 +2,8 @@ from datetime import date
 
 import pytest
 
-from finance.months import add_months, add_months_clamped, month_end, month_start
+from finance.months import add_months, month_end, month_start
+from tests.month_helpers import add_months_clamped
 
 
 @pytest.mark.parametrize(

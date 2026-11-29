@@ -12,11 +12,11 @@ from finance.projection import occurrence_dates
 from finance.recurring_review import missed_charge, next_expected_date, raise_recurring_review_alerts
 from finance.recurring_services import (
     confirm_recurring_series,
-    detect_recurring_series,
     next_charge_date,
     refresh_recurring_series,
     resolve_household_bills,
 )
+from tests.recurring_helpers import detect_recurring_series
 from tests.test_recurring_review import (
     add_member,
     make_account,

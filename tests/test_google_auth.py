@@ -21,9 +21,9 @@ from finance.google_auth import (
     complete_google_onboarding,
     disconnect_google_account,
     remove_member_password,
-    sign_in_method_count,
 )
 from finance.models import Invitation, RecoveryCode
+from tests.google_auth_helpers import sign_in_method_count
 from tests.test_auth_flows import PASSWORD, SYNTHETIC_SETUP_CODE, make_member
 
 
