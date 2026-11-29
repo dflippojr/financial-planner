@@ -672,20 +672,69 @@ a full revalidation, since every historical candidate may change.
 
 ## Repairing refund links after earlier shares
 
-After deploying the refund-sharing fix (#620), run `python manage.py
-repair_refund_links` once in the deployed app environment, in a maintenance
-window with ledger writes paused. This repairs stale refund links from earlier
-shares, including accounts shared before #619, using current visibility. It
+The operator command `python manage.py repair_refund_links` repairs stale
+refund links from earlier shares, including accounts shared before #619,
+using current visibility after deploying the refund-sharing fix (#620). It
 locks current memberships and all accounts in primary-key order in one atomic
 transaction, so it can block ordinary ledger work. It applies the same refund
 rule as sharing: delete a link only when every refund viewer always sees the
 marked pair; otherwise drop it only for viewers who see both legs. Correction
-history is unattributed and viewer-specific history stays private. It never
-restores a deleted link or clears a drop. Repeating the command changes no
-ledger rows or correction history. No schema migration is needed. The console
+history is unattributed and viewer-specific history stays private. Deleting a
+`RefundLink` also deletes its associated `RefundLinkDrop` rows; retained links
+keep their existing drops. Repeating the command changes no ledger rows or
+correction history. No schema migration is needed. The console
 prints only a fixed success message; the protected operator journal records
 start and outcome without account names, amounts or member identities. Set up
 `OPERATOR_AUDIT_DIR` as described in [Audit trail](audit-trail.md).
+
+1. **Rehearse before the production maintenance window.** Restore a verified
+   backup into an isolated copy with its own fresh database and receipts
+   volumes. Use the isolation described in the [deploy rehearsal](#deploy-rehearsal):
+   separate project, configuration and storage, with sync, AI and external
+   notifications disabled. In that restored copy, record the pre-repair
+   personal and household totals and refund-link state, then run
+   `python manage.py repair_refund_links`. Validate the intended changes to
+   totals, links, drops and correction history, including viewer-specific
+   visibility. Record the resulting links, drops and correction history, run
+   the command a second time, and verify those records and totals are
+   unchanged. The operator journal still records the second run. Keep the
+   rehearsal results in protected operator notes outside the repository.
+2. **Pause production writers, then take and verify the recovery dump.** Stop
+   the app and background workers and any other import, sync or operator
+   writers, leaving the database available for maintenance. After all writers
+   are paused, take a fresh manual backup using [Backups](#backups), then
+   verify that exact dump with `verify-restore.sh` as described in the
+   [restore check](#weekly-restore-check). A readable `pg_restore --list`
+   alone is insufficient. Before running the repair, record the dump's exact
+   filename, capture time, signed manifest/digest and successful restore-check
+   result in protected operator notes outside the checkout. Proceed only with
+   this verified pre-repair dump available. Keep writers stopped through the
+   repair, validation of its result and any recovery.
+3. **Repair and validate before resuming writers.** Run
+   `python manage.py repair_refund_links` in the deployed app environment
+   using a dedicated maintenance process while the app and background workers
+   remain stopped. Use read-only maintenance queries to compare the personal
+   and household totals, links, drops and correction history with the
+   pre-repair baseline and the expected changes established in rehearsal.
+   The fixed success message alone does not validate the result. Record the
+   validation outcome; resume writers only after accepting the result or
+   completing and validating recovery.
+
+**Interruption before commit:** the transaction rolls back when its database
+connection closes. Confirm that rollback with writers still stopped, then
+simply rerun the command and validate its result. Lost console output or a
+disconnected terminal does not prove that the transaction failed to commit;
+check the database state before choosing recovery.
+
+**Incorrect committed repair:** keep writers stopped and restore the recorded,
+verified pre-repair dump using [Restore into a fresh database volume](#restore-into-a-fresh-database-volume).
+Keep the old volumes for investigation. In that procedure, defer restarting
+the app and background workers until the restored result has been validated
+with read-only maintenance queries. A rerun, application revert or migration
+rollback cannot reconstruct deleted `RefundLink` rows or their deleted
+`RefundLinkDrop` rows. Recovery requires the pre-repair restore even though
+this command adds no migration. Resume writers only after validating and
+accepting the restored state.
 
 ## Reconciling balances
 
