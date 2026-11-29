@@ -306,19 +306,21 @@ def _repair_historical_deleted_links():
         _previous=Subquery(latest.values("previous_description")[:1]),
         _new=Subquery(latest.values("new_description")[:1]),
         _original_id=Subquery(latest.values("refund_original_id")[:1]),
-    ).order_by("pk")
+    ).order_by("pk").values("pk", "_previous", "_new", "_original_id")
     marked = TransferPair.objects.excluding_income_and_spending()  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, matching the other marked-pair queries
     marked_ids = set(marked.values_list("leg_a_id", flat=True)) | set(marked.values_list("leg_b_id", flat=True))
     ambiguous = 0
     for refund in candidates:
-        original_id = _named_deleted_original(refund._previous, refund._new, refund._original_id)
+        original_id = _named_deleted_original(refund["_previous"], refund["_new"], refund["_original_id"])
         if original_id is None:
             ambiguous += 1
             continue
-        original = Transaction.objects.select_related("account").filter(pk=original_id).first()
+        original = Transaction.objects.select_related("account").only(
+            "pk", "status", "untracked_transfer", "account__status",
+        ).filter(pk=original_id).first()
         classification = _deleted_original_kind(original, refund, marked_ids)
         if classification == "transfer":
-            DeletedRefundLink.objects.create(refund=refund, original=original)
+            DeletedRefundLink.objects.create(refund_id=refund["pk"], original=original)
         elif classification == "ambiguous":
             ambiguous += 1
     return ambiguous
@@ -347,11 +349,7 @@ def _deleted_original_kind(original, refund, marked_ids):
         return "archive"  # A named original that no longer exists was deleted.
     if original.status != Transaction.Status.ACTIVE or original.account.status != Account.Status.ACTIVE:
         return "archive"
-    identity_valid = (
-        original.pk != refund.pk and original.amount_minor < 0
-        and original.currency == refund.currency and original.kind == refund.kind
-    )
-    if not identity_valid:
+    if original.pk == refund["pk"]:
         return "ambiguous"
     if original.untracked_transfer or original.pk in marked_ids:
         return "transfer"

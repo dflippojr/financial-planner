@@ -124,6 +124,7 @@ def test_the_repair_command_makes_a_stale_refund_neutral(global_delete):
         ("pair", "column", True, 0),
         ("pair", "label", True, 0),
         ("untracked", "column", True, 0),
+        ("edited_transfer", "column", True, 0),
         ("untracked", "label", True, 0),
         ("archive", "column", False, 0),
         ("archive_marked", "column", False, 0),
@@ -150,8 +151,12 @@ def test_historical_repair_uses_only_named_unambiguous_originals(kind, identity,
         savings = make_account(alice, name="Synthetic Savings", account_type=Account.Type.SAVINGS, **shared)
         make_transaction(alice, savings, amount_minor=5000, description="SYN TRANSFER FROM CHECKING")
         refresh_transfer_pairs(alice)
-    elif kind == "untracked":
+    elif kind in ("untracked", "edited_transfer"):
         mark_untracked_transfer(alice, original.pk)
+        if kind == "edited_transfer":
+            # The explicit identity and current transfer mark settle the case;
+            # a later amount correction does not erase that fact.
+            type(original).objects.filter(pk=original.pk).update(amount_minor=5000)
     elif kind in ("archive", "archive_marked"):
         if kind == "archive_marked":
             mark_untracked_transfer(alice, original.pk)
