@@ -1,5 +1,8 @@
+import json
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -103,8 +106,8 @@ def test_tailscale_proxy_header_marks_request_secure(client):
 @pytest.mark.parametrize(
     ("allowed_hosts", "expected"),
     [
-        ("basement-pc.example-tailnet.ts.net", "basement-pc.example-tailnet.ts.net"),
-        ("basement-pc.example-tailnet.ts.net,localhost", "basement-pc.example-tailnet.ts.net"),
+        ("tailnet.example", "tailnet.example"),
+        ("tailnet.example,localhost", "tailnet.example"),
         (" .example.ts.net ", "example.ts.net"),
         ("*,real.example", "real.example"),
         ("", "localhost"),
@@ -120,12 +123,12 @@ def test_health_probe_succeeds_when_allowed_hosts_env_has_leading_space(client, 
     # A wrapped env file can leave a space after DJANGO_ALLOWED_HOSTS=. The
     # probe already strips it; Django's ALLOWED_HOSTS must too, or validate_host
     # answers 400 and the container is unhealthy while the app is reachable.
-    monkeypatch.setenv("DJANGO_ALLOWED_HOSTS", " basement-pc.example-tailnet.ts.net")
+    monkeypatch.setenv("DJANGO_ALLOWED_HOSTS", " tailnet.example")
     raw = os.environ["DJANGO_ALLOWED_HOSTS"]
     hosts = allowed_hosts_from_env(raw)
     probed = probe_host(raw)
 
-    assert hosts == [probed] == ["basement-pc.example-tailnet.ts.net"]
+    assert hosts == [probed] == ["tailnet.example"]
     with override_settings(ALLOWED_HOSTS=hosts):
         response = client.get(reverse("health"), HTTP_HOST=probed, HTTP_X_FORWARDED_PROTO="https")
 
@@ -137,13 +140,70 @@ def test_health_probe_succeeds_when_only_the_tailnet_name_is_allowed(client):
     # The documented configuration allows only the MagicDNS name, so the old
     # probe's "Host: 127.0.0.1" was rejected with 400 and the container stayed
     # unhealthy even though the app and database were fine.
-    allowed = "basement-pc.example-tailnet.ts.net"
+    allowed = "tailnet.example"
     with override_settings(ALLOWED_HOSTS=[allowed]):
         rejected = client.get(reverse("health"), HTTP_HOST="127.0.0.1", HTTP_X_FORWARDED_PROTO="https")
         probed = client.get(reverse("health"), HTTP_HOST=probe_host(allowed), HTTP_X_FORWARDED_PROTO="https")
 
     assert rejected.status_code == 400
     assert probed.status_code == 200
+
+
+def test_public_and_tailnet_hosts_load_from_environment_with_secure_defaults():
+    tailnet_host = "tailnet.example"
+    public_host = "public.example"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "DJANGO_SETTINGS_MODULE": "financial_planner.settings",
+            "DJANGO_ALLOWED_HOSTS": f"{tailnet_host},{public_host}",
+            "DJANGO_CSRF_TRUSTED_ORIGINS": f"https://{tailnet_host},https://{public_host}",
+        }
+    )
+    environment.pop("DJANGO_SECURE_COOKIES", None)
+    environment.pop("DJANGO_SECURE_HSTS_SECONDS", None)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import json
+from django.conf import settings
+print(json.dumps({
+    "allowed_hosts": settings.ALLOWED_HOSTS,
+    "csrf_trusted_origins": settings.CSRF_TRUSTED_ORIGINS,
+    "session_cookie_secure": settings.SESSION_COOKIE_SECURE,
+    "csrf_cookie_secure": settings.CSRF_COOKIE_SECURE,
+    "hsts_seconds": settings.SECURE_HSTS_SECONDS,
+}))
+""",
+        ],
+        cwd=Path(__file__).resolve().parent.parent,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    configured = json.loads(result.stdout)
+
+    assert configured["allowed_hosts"] == [tailnet_host, public_host]
+    assert configured["csrf_trusted_origins"] == [f"https://{tailnet_host}", f"https://{public_host}"]
+    assert configured["session_cookie_secure"] is True
+    assert configured["csrf_cookie_secure"] is True
+    assert configured["hsts_seconds"] == 31536000
+
+
+@pytest.mark.django_db
+def test_request_with_host_outside_public_and_tailnet_allowlist_is_rejected(client):
+    with override_settings(ALLOWED_HOSTS=["public.example", "tailnet.example"]):
+        response = client.get(
+            reverse("health"),
+            HTTP_HOST="outside.example",
+            HTTP_X_FORWARDED_PROTO="https",
+        )
+
+    assert response.status_code == 400
 
 
 def test_container_scripts_and_dockerfiles_use_lf_line_endings():
