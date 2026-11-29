@@ -1,0 +1,92 @@
+"""Independent backup/BusyBox contract cases, shared by pytest and Docker smoke.
+
+No application or test-framework imports: the production backup image can run
+the same grid with its stdlib Python and actual BusyBox binary.
+"""
+
+from typing import NamedTuple
+
+
+FIELDS = (
+    ("minute", 0, 59), ("hour", 0, 23), ("day of month", 1, 31),
+    ("month", 1, 12), ("day of week", 0, 6),
+)
+
+
+class CronCase(NamedTuple):
+    name: str
+    expression: str
+    accepted: bool
+    field: str | None
+    masks: tuple[str, ...] | None
+
+
+def masks_for(values):
+    # BusyBox stores day-of-month in a 32-bit array (index 0 is unused when
+    # matching dates) and months at indices 0-11. Wildcard DOM includes bit 0.
+    return tuple(
+        "".join("1" if value in selected else "0" for value in domain)
+        for selected, domain in zip(values, (range(60), range(24), range(32), range(1, 13), range(7)), strict=True)
+    )
+
+
+WILDCARDS = (set(range(60)), set(range(24)), set(range(32)), set(range(1, 13)), set(range(7)))
+SENTINEL = "17 13 29 11 4"
+SENTINEL_MASKS = masks_for(({17}, {13}, {29}, {11}, {4}))
+
+
+def _cases():
+    for index, (field, minimum, maximum) in enumerate(FIELDS):
+        full = set(range(minimum, maximum + 1))
+        patterns = (
+            ("wildcard", "*", WILDCARDS[index]),
+            ("minimum", str(minimum), {minimum}),
+            ("maximum", str(maximum), {maximum}),
+            ("range", f"{minimum}-{maximum}", full),
+            ("single-value-range", f"{minimum}-{minimum}", {minimum}),
+            ("wildcard-step", "*/2", set(sorted(WILDCARDS[index])[::2])),
+            ("range-step", f"{minimum}-{maximum}/2", set(range(minimum, maximum + 1, 2))),
+            ("list", f"{minimum},{maximum}", {minimum, maximum}),
+            ("list-with-step", f"{minimum}-{maximum}/2,{maximum}", set(range(minimum, maximum + 1, 2)) | {maximum}),
+            ("bare-number-step", f"{minimum}/2", None),
+            ("list-with-bare-step", f"{maximum},{minimum}/2", None),
+            ("below-minimum", str(minimum - 1), None),
+            ("above-maximum", str(maximum + 1), None),
+            ("range-end-outside", f"{minimum}-{maximum + 1}", None),
+            ("range-start-outside", f"{maximum + 1}-{maximum + 1}", None),
+            ("stepped-range-outside", f"{minimum}-{maximum + 1}/2", None),
+            ("list-outside", f"{minimum},{maximum + 1}", None),
+            ("backwards", f"{maximum}-{minimum}", None),
+            ("zero-step", "*/0", None),
+            ("negative-step", "*/-1", None),
+            ("name", "MON", None),
+            ("empty-list-item", f"{minimum},,{maximum}", None),
+            ("trailing-comma", f"{minimum},", None),
+            ("missing-step", "*/", None),
+            ("two-slashes", "*/2/3", None),
+            ("decimal", "1.5", None),
+        )
+        for label, text, selected in patterns:
+            fields = ["*"] * 5
+            fields[index] = text
+            values = list(WILDCARDS)
+            if selected is not None:
+                values[index] = selected
+            yield CronCase(f"{field}-{label}", " ".join(fields), selected is not None, field,
+                           masks_for(values) if selected is not None else None)
+    yield CronCase("default-and-smoke", "30 3 * * *", True, None,
+                   masks_for(({30}, {3}, *WILDCARDS[2:])))
+    yield CronCase("rehearsal", "0 4 1 1 *", True, None, masks_for(({0}, {4}, {1}, {1}, WILDCARDS[4])))
+    yield CronCase("minute-range-tens", "0-59/10 * * * *", True, None,
+                   masks_for((set(range(0, 60, 10)), *WILDCARDS[1:])))
+    yield CronCase("minute-wildcard-tens", "*/10 * * * *", True, None,
+                   masks_for((set(range(0, 60, 10)), *WILDCARDS[1:])))
+    yield CronCase("reported-weekday-seven", "30 3 * * 7", False, "day of week", None)
+    yield CronCase("reported-minute-step", "5/10 * * * *", False, "minute", None)
+    for label, separator in (("space", " "), ("tab", "\t"), ("mixed", " \t "), ("nbsp", "\u00a0"), ("em-space", "\u2003")):
+        accepted = label in ("space", "tab", "mixed")
+        yield CronCase(f"separator-{label}", separator.join(("30", "3", "*", "*", "*")), accepted, None,
+                       masks_for(({30}, {3}, *WILDCARDS[2:])) if accepted else None)
+
+
+CASES = tuple(_cases())

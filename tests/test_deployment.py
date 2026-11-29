@@ -17,6 +17,7 @@ from financial_planner.healthcheck import probe_host
 from finance.simplefin_schedule import parse_five_field_cron
 from financial_planner.settings import allowed_hosts_from_env, git_revision_from_env
 from tests.helpers import COMPOSE_PATH, compose_service
+from tests.backup_cron_cases import CASES as BACKUP_CRON_CASES
 
 
 @pytest.mark.django_db
@@ -490,6 +491,31 @@ def test_backup_cron_accepts_default_smoke_and_rehearsal_schedules(expression):
     assert result.stdout == result.stderr == ""
 
 
+@pytest.mark.parametrize("case", BACKUP_CRON_CASES, ids=lambda case: case.name)
+def test_backup_cron_busybox_allowlist(case):
+    result = _validate_backup_cron(case.expression)
+
+    assert (result.returncode == 0) == case.accepted, result.stderr
+    assert result.stdout == ""
+    if not case.accepted:
+        assert "BACKUP_CRON" in result.stderr
+        assert len(result.stderr.splitlines()) == 1
+        if case.field:
+            assert case.field in result.stderr
+
+
+@pytest.mark.parametrize("expression", [
+    "30 3 * * 7", "30 3 * * 0,7", "30 3 * * 0-7", "30 3 * * 0-7/2", "5/10 * * * *",
+    "* 3/2 * * *", "* * 1/2 * *", "* * * 1/2 *", "* * * * 1/2",
+])
+def test_backup_cron_intentionally_rejects_simplefin_extensions(expression):
+    parse_five_field_cron(expression)
+    result = _validate_backup_cron(expression)
+
+    assert result.returncode != 0
+    assert "BACKUP_CRON" in result.stderr
+
+
 @pytest.mark.parametrize(("index", "field", "minimum", "maximum"), [
     (index, *spec) for index, spec in enumerate(CRON_FIELDS)
 ])
@@ -602,6 +628,23 @@ def run_backup_scheduler(tmp_path, monkeypatch):
         return result, crontab.read_text()
 
     return run
+
+
+@pytest.mark.parametrize("case", BACKUP_CRON_CASES, ids=lambda case: case.name)
+def test_backup_scheduler_busybox_allowlist_before_writing_crontab(run_backup_scheduler, case):
+    result, crontab = run_backup_scheduler(case.expression)
+
+    assert (result.returncode == 0) == case.accepted, result.stderr
+    if case.accepted:
+        assert crontab.startswith(case.expression + " OPERATOR_AUDIT_ACTOR=scheduler ")
+        assert "crond started" in result.stdout
+    else:
+        assert crontab == "existing crontab\n"
+        assert result.stdout == ""
+        assert "BACKUP_CRON" in result.stderr
+        assert len(result.stderr.splitlines()) == 1
+        if case.field:
+            assert case.field in result.stderr
 
 
 @pytest.mark.parametrize("separator", ["\u00a0", "\u2003"], ids=["nbsp", "em-space"])
