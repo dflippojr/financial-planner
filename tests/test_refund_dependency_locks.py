@@ -1,10 +1,11 @@
 """Refund observers acquire complete, revalidated account dependencies (#822)."""
 
 from contextlib import contextmanager
+import threading
 from unittest.mock import patch
 
 import pytest
-from django.db import transaction
+from django.db import connection, connections, transaction
 
 from finance import account_locks, bulk_edit_services, ledger_edits, refund_links, rule_services, transfer_pairing
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
@@ -14,6 +15,7 @@ from finance.models import Account, AuditEvent, Category, RefundLink, Transactio
 from finance.refund_links import link_refund
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
+from tests.lock_races import JOIN_SECONDS, race_two_transactions
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -164,3 +166,68 @@ def test_skipped_refund_restoration_keeps_undo_audit_bounded_and_correlated():
     assert {str(event.correlation_id) for event in events} == {str(undo.pk)}
     assert {event.account_id for event in events} == {account.pk for account in accounts}
     assert not RefundLink.objects.filter(refund__in=refunds).exists()
+
+
+@pytest.mark.parametrize("downgrade", [False, True])
+def test_postgres_refresh_and_lower_refund_mark_serialize_without_a_household(downgrade):
+    if connection.vendor != "postgresql":
+        pytest.skip("the FK/account-lock interleaving requires PostgreSQL")
+    owner, original, refund, counterpart = _observer_case()
+    if downgrade:
+        transfer_pairing.refresh_transfer_pairs(owner, transaction_ids=[original.pk, counterpart.pk])
+        Transaction.objects.filter(pk__in=[original.pk, counterpart.pk]).update(description="Synthetic unevidenced row")
+    errors = race_two_transactions(
+        lambda: transfer_pairing.refresh_transfer_pairs(owner, transaction_ids=[original.pk, counterpart.pk]),
+        lambda: mark_untracked_transfer(owner, refund.pk),
+        transfer_pairing, "_unmark_exclusion" if downgrade else "_snapshot_and_mark",
+    )
+    assert errors == {"first": None, "competing": None}
+    assert Transaction.objects.get(pk=refund.pk).untracked_transfer
+
+
+def test_postgres_committed_late_dependency_restarts_before_writing_refund_history(monkeypatch):
+    if connection.vendor != "postgresql":
+        pytest.skip("separate-connection committed dependency growth requires PostgreSQL")
+    owner = make_person("owner")
+    card, checking = make_account(owner), make_account(owner, name="Synthetic Higher Original")
+    refund = make_transaction(owner, card, amount_minor=2000)
+    original = make_transaction(owner, checking, amount_minor=-5000)
+    mark_untracked_transfer(owner, original.pk)
+    module = account_locks if hasattr(account_locks, "refund_dependency_account_ids") else ledger_edits
+    name = "refund_dependency_account_ids" if module is account_locks else "refund_counterpart_account_ids"
+    discover = getattr(module, name)
+    main = threading.current_thread()
+    injected = False
+    errors = []
+
+    def commit_provenance():
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET lock_timeout = '15s'")
+                cursor.execute("SET statement_timeout = '20s'")
+            unmark_untracked_transfer(owner, original.pk)
+            link_refund(owner, refund.pk, original.pk)
+            mark_untracked_transfer(owner, original.pk)
+        except Exception as exc:  # noqa: BLE001 - surfaced in the test thread
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    def discover_then_commit(*args, **kwargs):
+        nonlocal injected
+        result = discover(*args, **kwargs)
+        if threading.current_thread() is main and not injected:
+            injected = True
+            worker = threading.Thread(target=commit_provenance, daemon=True)
+            worker.start()
+            worker.join(timeout=JOIN_SECONDS)
+            assert not worker.is_alive(), "late dependency writer did not finish before acquisition"
+            assert errors == []
+        return result
+
+    with _record_locks(monkeypatch, enabled=lambda: threading.current_thread() is main) as requested:
+        with patch.object(module, name, discover_then_commit):
+            unmark_untracked_transfer(owner, original.pk)
+    assert requested[0] == {checking.pk}
+    assert requested[-1] >= {card.pk, checking.pk}
+    assert not Transaction.objects.get(pk=original.pk).untracked_transfer
