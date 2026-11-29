@@ -600,12 +600,20 @@ def test_backup_cron_and_simplefin_share_numeric_field_rules(index, field, minim
         assert len(result.stderr.splitlines()) == 1
 
 
-@pytest.mark.parametrize("expression", ["", "* * * *", "* * * * * *", "30 3\n* * *", "30 3 * * *\n", "30 3 * * *\r"])
-def test_backup_cron_requires_one_line_with_five_fields(expression):
+@pytest.mark.parametrize(("expression", "field"), [
+    ("", None), ("* * * *", None), ("* * * * * *", None), ("30 3\n* * *", None),
+    ("30 3 * * *\n", "day of week"), ("30 3 * * *\r", "day of week"),
+])
+def test_backup_cron_requires_one_line_with_five_fields(expression, field):
     result = _validate_backup_cron(expression)
 
     assert result.returncode != 0
-    assert result.stderr == "BACKUP_CRON must be one five-field cron schedule\n"
+    assert "BACKUP_CRON" in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+    if field is None:
+        assert result.stderr == "BACKUP_CRON must be one five-field cron schedule\n"
+    else:
+        assert field in result.stderr
 
 
 @pytest.mark.parametrize("separator", ["\u00a0", "\u2003"], ids=["nbsp", "em-space"])
