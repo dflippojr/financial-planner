@@ -303,6 +303,15 @@ group "Build the production images"
 compose build $built_services
 endgroup
 
+group "Backup cron grammar matches the image's real BusyBox parser"
+# One stdlib contract test, no pytest or added packages in the backup image.
+# --no-deps prevents this parser-only check from starting the database.
+compose run --rm --no-deps -T --user 0:0 \
+  -v "$repo_dir/tests/backup_cron_cases.py:/contract/backup_cron_cases.py:ro" \
+  -v "$repo_dir/tests/backup_cron_contract.py:/contract/backup_cron_contract.py:ro" \
+  --entrypoint python3 backup -B /contract/backup_cron_contract.py
+endgroup
+
 group "Start all four services and wait for app to report healthy"
 # background disables its healthcheck, which makes `up --wait` fail on it
 # ("has no healthcheck configured"), so only db and app are waited on. The

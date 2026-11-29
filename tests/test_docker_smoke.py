@@ -557,3 +557,19 @@ def test_the_smoke_script_holds_no_credential_literal():
     for name in SMOKE_CREDENTIALS:
         for value in re.findall(rf"^{name}=(.*)$", script, re.M):
             assert value.startswith("$"), f"{name}={value}"
+
+
+def test_backup_cron_contract_runs_the_built_backup_image_before_services_start():
+    script = SMOKE_SCRIPT.read_text(encoding="utf-8")
+    command = 'compose run --rm --no-deps -T --user 0:0 '
+    start = script.index(command)
+    end = script.index("\nendgroup", start)
+    contract = script[start:end]
+
+    assert script.index("compose build $built_services") < start < script.index("compose up -d --wait")
+    assert '"$repo_dir/tests/backup_cron_cases.py:/contract/backup_cron_cases.py:ro"' in contract
+    assert '"$repo_dir/tests/backup_cron_contract.py:/contract/backup_cron_contract.py:ro"' in contract
+    assert "--entrypoint python3 backup -B /contract/backup_cron_contract.py" in contract
+    # A bare command under set -e propagates failure to the existing smoke job.
+    assert "||" not in contract
+    assert "set -euo pipefail" in script

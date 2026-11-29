@@ -1,7 +1,8 @@
 """Validate BACKUP_CRON before installing it, using only Python's standard library.
 
-Keep the numeric field rules in agreement with finance.simplefin_schedule;
-tests/test_deployment.py checks both parsers against the same contract grid.
+Accept only the numeric forms BusyBox crond interprets without the SimpleFIN
+parser's extensions. Shared rules and intentional differences are tested
+separately; Docker smoke checks the allowed grid against crond's own parser.
 """
 
 import re
@@ -13,23 +14,25 @@ _FIELDS = (
     ("hour", 0, 23),
     ("day of month", 1, 31),
     ("month", 1, 12),
-    ("day of week", 0, 7),
+    ("day of week", 0, 6),
 )
-_PART = re.compile(r"(?:\*|(\d+)(?:-(\d+))?)(?:/(\d+))?")
+# A step may follow only '*' or an explicit range, never a bare number.
+_PART = re.compile(r"(?:(\*)(?:/([0-9]+))?|([0-9]+)-([0-9]+)(?:/([0-9]+))?|([0-9]+))")
 
 
 def _validate_part(part, minimum, maximum):
     match = _PART.fullmatch(part)
     if match is None:
-        raise ValueError("use numbers only, *, ranges, steps and comma lists")
-    start_text, end_text, step_text = match.groups()
+        raise ValueError("use numbers, *, ranges, comma lists, and steps only on * or an explicit range")
+    wildcard, wildcard_step, start_text, end_text, range_step, number = match.groups()
+    step_text = wildcard_step if wildcard else range_step
     if step_text is not None and int(step_text) < 1:
         raise ValueError("step must be at least 1")
-    if start_text is None:
+    if wildcard:
         start, end = minimum, maximum
     else:
-        start = int(start_text)
-        end = int(end_text) if end_text is not None else (maximum if step_text is not None else start)
+        start = int(number if number is not None else start_text)
+        end = int(end_text) if end_text is not None else start
     if not (minimum <= start <= maximum and minimum <= end <= maximum):
         raise ValueError(f"value outside {minimum}-{maximum}")
     if start > end:

@@ -471,7 +471,7 @@ CRON_FIELDS = (
     ("hour", 0, 23),
     ("day of month", 1, 31),
     ("month", 1, 12),
-    ("day of week", 0, 7),
+    ("day of week", 0, 6),
 )
 
 
@@ -521,12 +521,14 @@ def test_backup_cron_intentionally_rejects_simplefin_extensions(expression):
 ])
 @pytest.mark.parametrize("case", [
     "wildcard", "minimum", "maximum", "range", "wildcard step", "range step",
-    "number step", "list", "below minimum", "above maximum", "range end outside",
+    "list with step", "list", "below minimum", "above maximum", "range end outside",
     "backwards range", "zero step", "negative step", "name", "empty list item",
     "trailing comma", "missing step", "two slashes", "decimal", "extra dash",
 ])
 def test_backup_cron_and_simplefin_share_numeric_field_rules(index, field, minimum, maximum, case):
     # A contract grid across every field catches parser drift, beyond the reported examples.
+    # Weekday 7 and bare-number steps have their own intentional-difference tests.
+    outside = 8 if field == "day of week" else maximum + 1
     cases = {
         "wildcard": ("*", True),
         "minimum": (str(minimum), True),
@@ -534,11 +536,11 @@ def test_backup_cron_and_simplefin_share_numeric_field_rules(index, field, minim
         "range": (f"{minimum}-{maximum}", True),
         "wildcard step": ("*/2", True),
         "range step": (f"{minimum}-{maximum}/2", True),
-        "number step": (f"{minimum}/2", True),
+        "list with step": (f"{minimum}-{maximum}/2,{maximum}", True),
         "list": (f"{minimum},{maximum}", True),
         "below minimum": (str(minimum - 1), False),
-        "above maximum": (str(maximum + 1), False),
-        "range end outside": (f"{minimum}-{maximum + 1}", False),
+        "above maximum": (str(outside), False),
+        "range end outside": (f"{minimum}-{outside}", False),
         "backwards range": (f"{maximum}-{minimum}", False),
         "zero step": ("*/0", False),
         "negative step": ("*/-1", False),
