@@ -37,8 +37,14 @@ def _validate_part(part, minimum, maximum):
 
 
 def validate_cron(expression):
-    fields = expression.split()
-    if len(fields) != 5 or expression.splitlines() != [expression]:
+    if expression.splitlines() != [expression]:
+        raise ValueError("BACKUP_CRON must be one five-field cron schedule")
+    # BusyBox splits only on space/tab. Reject other characters before Python's
+    # whitespace and digit handling can accept text crond would interpret differently.
+    if any(character != "\t" and not " " <= character <= "~" for character in expression):
+        raise ValueError("BACKUP_CRON must use printable ASCII characters and ASCII space/tab separators only")
+    fields = re.split(r"[ \t]+", expression.strip(" \t"))
+    if len(fields) != 5:
         raise ValueError("BACKUP_CRON must be one five-field cron schedule")
     for text, (name, minimum, maximum) in zip(fields, _FIELDS, strict=True):
         try:
