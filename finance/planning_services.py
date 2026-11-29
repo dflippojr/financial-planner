@@ -32,7 +32,7 @@ from .projection import (
     SOURCE_SERIES,
     project_cash_flow,
 )
-from .scenario import apply_scenario, compare_projected_months
+from .scenario import compare_projected_months, scenario_projected_months
 from .savings_goal_services import goal_progress
 
 
@@ -385,8 +385,9 @@ def cash_flow_with_projection(
     )
     inputs = visible_projection_inputs(principal, account=account, scope=scope)
     report.projected_periods = project_cash_flow(inputs, today=today, horizon=horizon)
-    scenario_inputs = apply_scenario(inputs, scenario_changes)
-    report.scenario_projected_periods = project_cash_flow(scenario_inputs, today=today, horizon=horizon)
+    report.scenario_projected_periods = scenario_projected_months(
+        inputs, scenario_changes, today=today, horizon=horizon
+    )
     if account is None:
         # Sinking-fund set-asides are outflows of spendable cash (#670). Like
         # planned items, they are left out of a single-account view.
