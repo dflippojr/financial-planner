@@ -747,8 +747,8 @@ Keep the old volumes for investigation. In that procedure, defer restarting
 the app and background workers until the restored result has been validated
 with read-only maintenance queries. A rerun, application revert or migration
 rollback cannot reconstruct deleted `RefundLink` rows or their deleted
-`RefundLinkDrop` rows. Recovery requires the pre-repair restore even though
-this command adds no migration. Resume writers only after validating and
+`RefundLinkDrop` rows. Recovery requires the pre-repair restore; reversing
+the additive provenance schema is not a data restore. Resume writers only after validating and
 accepting the restored state.
 
 ## Reconciling balances
