@@ -191,3 +191,22 @@ def test_historical_repair_flags_the_august_review_and_preserves_identity_histor
     assert second.getvalue() == output.getvalue()
     assert list(old.values_list(*columns)) == after
     assert STALE not in _august_page(owner).content.decode().lower()
+
+
+def test_unmarking_a_private_original_flags_only_the_refunds_month_without_exposing_it(world):
+    owner, member = world["owner"], world["member"]
+    secret = "SYNTHETIC PRIVATE JULY PURCHASE"
+    purchase = make_transaction(owner, world["private"], amount_minor=-5000,
+                                description=secret, transaction_date=date(2026, 7, 20))
+    _purchase, refund = _july_purchase_with_august_refund(world, purchase=purchase)
+    mark_untracked_transfer(owner, purchase.pk)
+    for viewer in (owner, member):
+        review_for_viewer(viewer, MONTH[0], today=TODAY, force=True)
+    unrelated_month = review_for_viewer(member, date(2026, 9, 1), today=TODAY)
+
+    unmark_untracked_transfer(owner, purchase.pk)
+
+    _assert_stale_until_regenerated(world, refund)
+    assert not has_changed_refund_links(member, unrelated_month)
+    assert secret not in _august_page(member).content.decode()
+    assert world["private"].name not in _august_page(member).content.decode()
