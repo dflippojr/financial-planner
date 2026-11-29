@@ -1,5 +1,8 @@
 import os
 import re
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +13,7 @@ from django.test import override_settings
 from django.urls import reverse
 
 from financial_planner.healthcheck import probe_host
+from finance.simplefin_schedule import parse_five_field_cron
 from financial_planner.settings import allowed_hosts_from_env, git_revision_from_env
 from tests.helpers import COMPOSE_PATH, compose_service
 
@@ -399,3 +403,157 @@ def test_backup_schedule_defaults_agree_and_avoid_daylight_saving_hours():
     }
 
     assert defaults == {"30 3 * * *"}
+
+
+BACKUP_ROOT = Path(__file__).resolve().parent.parent / "ops/backup"
+BACKUP_CRON_VALIDATOR = BACKUP_ROOT / "validate_cron.py"
+CRON_FIELDS = (
+    ("minute", 0, 59),
+    ("hour", 0, 23),
+    ("day of month", 1, 31),
+    ("month", 1, 12),
+    ("day of week", 0, 7),
+)
+
+
+def _validate_backup_cron(expression):
+    # Isolated Python without site-packages proves the container needs no Django.
+    return subprocess.run(
+        [sys.executable, "-I", "-S", str(BACKUP_CRON_VALIDATOR), expression],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+
+
+@pytest.mark.parametrize("expression", ["30 3 * * *", "0 4 1 1 *"])
+def test_backup_cron_accepts_default_smoke_and_rehearsal_schedules(expression):
+    result = _validate_backup_cron(expression)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == result.stderr == ""
+
+
+@pytest.mark.parametrize(("index", "field", "minimum", "maximum"), [
+    (index, *spec) for index, spec in enumerate(CRON_FIELDS)
+])
+@pytest.mark.parametrize("case", [
+    "wildcard", "minimum", "maximum", "range", "wildcard step", "range step",
+    "number step", "list", "below minimum", "above maximum", "range end outside",
+    "backwards range", "zero step", "negative step", "name", "empty list item",
+    "trailing comma", "missing step", "two slashes", "decimal", "extra dash",
+])
+def test_backup_cron_and_simplefin_share_numeric_field_rules(index, field, minimum, maximum, case):
+    # A contract grid across every field catches parser drift, beyond the reported examples.
+    cases = {
+        "wildcard": ("*", True),
+        "minimum": (str(minimum), True),
+        "maximum": (str(maximum), True),
+        "range": (f"{minimum}-{maximum}", True),
+        "wildcard step": ("*/2", True),
+        "range step": (f"{minimum}-{maximum}/2", True),
+        "number step": (f"{minimum}/2", True),
+        "list": (f"{minimum},{maximum}", True),
+        "below minimum": (str(minimum - 1), False),
+        "above maximum": (str(maximum + 1), False),
+        "range end outside": (f"{minimum}-{maximum + 1}", False),
+        "backwards range": (f"{maximum}-{minimum}", False),
+        "zero step": ("*/0", False),
+        "negative step": ("*/-1", False),
+        "name": ("MON", False),
+        "empty list item": (f"{minimum},,{maximum}", False),
+        "trailing comma": (f"{minimum},", False),
+        "missing step": ("*/", False),
+        "two slashes": ("*/2/3", False),
+        "decimal": ("1.5", False),
+        "extra dash": (f"{minimum}-{maximum}-2", False),
+    }
+    value, accepted = cases[case]
+    fields = ["*"] * 5
+    fields[index] = value
+    expression = " ".join(fields)
+
+    if accepted:
+        parse_five_field_cron(expression)
+    else:
+        with pytest.raises(ValueError):
+            parse_five_field_cron(expression)
+    result = _validate_backup_cron(expression)
+
+    assert (result.returncode == 0) == accepted, result.stderr
+    assert result.stdout == ""
+    if not accepted:
+        assert "BACKUP_CRON" in result.stderr
+        assert field in result.stderr
+        assert repr(value) in result.stderr
+        assert "SIMPLEFIN_SYNC_CRON" not in result.stderr
+        assert len(result.stderr.splitlines()) == 1
+
+
+@pytest.mark.parametrize("expression", ["", "* * * *", "* * * * * *", "30 3\n* * *", "30 3 * * *\n", "30 3 * * *\r"])
+def test_backup_cron_requires_one_line_with_five_fields(expression):
+    result = _validate_backup_cron(expression)
+
+    assert result.returncode != 0
+    assert result.stderr == "BACKUP_CRON must be one five-field cron schedule\n"
+
+
+@pytest.fixture
+def run_backup_scheduler(tmp_path, monkeypatch):
+    # Redirect only container paths; run the real shell entrypoint and Python validator.
+    crontab = tmp_path / "root-crontab"
+    crontab.write_text("existing crontab\n")
+    source = (BACKUP_ROOT / "run-backups.sh").read_text()
+    source = source.replace("/etc/crontabs/root", shlex.quote(str(crontab)))
+    source = source.replace("/opt/financial-planner/validate_cron.py", shlex.quote(str(BACKUP_CRON_VALIDATOR)))
+    script = tmp_path / "run-backups.sh"
+    script.write_text(source)
+    crond = tmp_path / "crond"
+    crond.write_text("#!/bin/sh\nprintf 'crond started\\n'\n")
+    crond.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    def run(expression):
+        monkeypatch.setenv("BACKUP_CRON", expression)
+        result = subprocess.run(["sh", str(script)], capture_output=True, text=True, check=False, timeout=10)
+        return result, crontab.read_text()
+
+    return run
+
+
+@pytest.mark.parametrize(("expression", "field", "value"), [
+    ("30 3 * * MON", "day of week", "MON"),
+    ("x 3 * * *", "minute", "x"),
+    ("60 3 * * *", "minute", "60"),
+    ("30 24 * * *", "hour", "24"),
+])
+def test_backup_scheduler_refuses_bad_field_before_writing_crontab(run_backup_scheduler, expression, field, value):
+    result, crontab = run_backup_scheduler(expression)
+
+    assert result.returncode != 0
+    assert crontab == "existing crontab\n"
+    assert result.stdout == ""
+    assert "BACKUP_CRON" in result.stderr
+    assert field in result.stderr
+    assert repr(value) in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+
+
+@pytest.mark.parametrize("expression", ["30 3 * * *", "0 4 1 1 *"])
+def test_backup_scheduler_installs_valid_schedule_and_starts_crond(run_backup_scheduler, expression):
+    result, crontab = run_backup_scheduler(expression)
+
+    assert result.returncode == 0, result.stderr
+    assert crontab.startswith(expression + " OPERATOR_AUDIT_ACTOR=scheduler ")
+    assert len(crontab.splitlines()) == 1
+    assert "Backup scheduler started" in result.stdout
+    assert "crond started" in result.stdout
+    assert result.stderr == ""
+
+
+def test_backup_scheduler_validates_before_installing_and_image_ships_validator():
+    script = (BACKUP_ROOT / "run-backups.sh").read_text()
+    call = 'python3 /opt/financial-planner/validate_cron.py "$schedule"'
+
+    assert call in script
+    assert script.index(call) < script.index("> /etc/crontabs/root")
+    copy_line = next(line for line in (BACKUP_ROOT / "Dockerfile").read_text().splitlines() if line.startswith("COPY"))
+    assert "validate_cron.py" in copy_line.split()
