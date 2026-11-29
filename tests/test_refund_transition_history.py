@@ -84,7 +84,7 @@ def test_every_neutral_refund_transition_writes_visible_refund_history_and_stale
     elif transition == "permanent_delete":
         delete_account(owner, original_account.pk)
     elif transition == "share":
-        share_account(owner, counterpart.pk, household.pk, Account.ShareMode.CO_OWNED)
+        share_account(owner, counterpart.pk, Account.ShareMode.CO_OWNED)
     elif transition == "share_mode":
         change_account_share_mode(owner, counterpart.pk, Account.ShareMode.LENT)
     else:
