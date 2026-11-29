@@ -6,6 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CALLERS = {
     "finance/bulk_edit_services.py:_lock_rows": "Bulk apply/undo, including invisible saved refunds",
+    "finance/chat/proposals.py:_apply_pending_proposal": "All selected ledger rows before multi-row proposal writes",
     "finance/ledger_edits.py:lock_accounts_and_transactions": "Refund link, manual correction, pair confirmation and explicit marks",
     "finance/ledger_edits.py:lock_owned_transactions": "Category/split edits after the caller's membership lock",
     "finance/lifecycle_services.py:_lock_accounts_in_pk_order": "Member deletion first pass, guarded against new households/accounts",
@@ -14,14 +15,17 @@ CALLERS = {
     "finance/refund_links.py:repair_shared_account_refund_links": "Operator maintenance over all accounts",
     "finance/rule_services.py:_lock_transactions": "Manual/automatic rule application and reversal",
     "finance/simplefin_services.py:_apply_sync": "Sync inputs locked before inserts or capped cut-over changes; new pairing seeds restart the action",
+    "finance/splits.py:split_transaction": "Potential household-wide pairing inputs before editing a split",
+    "finance/splits.py:unsplit_transaction": "Potential household-wide pairing inputs before removing a split",
     "finance/transfer_pairing.py:_lock_affected_transactions": "Incremental pairing and downgrade",
     "finance/transfer_pairing.py:_lock_visible_transactions": "Whole-view pair rebuild",
     "finance/transfer_pairing.py:revalidate_pairs_for_leg_ids": "Pair revalidation after lifecycle changes",
+    "finance/transfer_pairing.py:set_transfer_window_days": "All household members' candidate accounts before changing the match window",
 }
 BATCH_CALLERS = {"finance/csv_import/services.py:categorize_imported_batch"}
 TRANSACTION_CALLERS = {
     "finance/bulk_edit_services.py:apply_bulk_edit", "finance/bulk_edit_services.py:undo_bulk_edit",
-    "finance/chat/proposals.py:apply_proposal", "finance/csv_import/services.py:archive_batch",
+    "finance/chat/proposals.py:_apply_pending_proposal", "finance/csv_import/services.py:archive_batch",
     "finance/lifecycle_services.py:share_account", "finance/lifecycle_services.py:change_account_share_mode",
     "finance/lifecycle_services.py:unshare_account", "finance/lifecycle_services.py:archive_account",
     "finance/lifecycle_services.py:end_current_membership", "finance/lifecycle_services.py:delete_account",

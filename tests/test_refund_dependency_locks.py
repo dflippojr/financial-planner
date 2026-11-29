@@ -290,3 +290,36 @@ def test_postgres_committed_late_dependency_restarts_before_writing_refund_histo
     assert requested[0] == {checking.pk}
     assert requested[-1] >= {card.pk, checking.pk}
     assert not Transaction.objects.get(pk=original.pk).untracked_transfer
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_chat_dependency_retry_boundary_preserves_applied_and_stale_cards(stale):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from finance.chat.proposals import ProposalError, apply_proposal
+    from finance.models import AiConversation, AiConversationMessage, AiProposal
+
+    owner = make_person("chat-owner")
+    account = make_account(owner)
+    row = make_transaction(owner, account, amount_minor=-1200)
+    household = make_household(owner, make_person("chat-other"))
+    category = Category.objects.create(name="Synthetic target", household=household)
+    conversation = AiConversation.objects.create(member=owner, expires_at=timezone.now() + timedelta(days=1))
+    message = AiConversationMessage.objects.create(conversation=conversation, role="assistant", content="Synthetic proposal")
+    proposal = AiProposal.objects.create(
+        conversation=conversation, message=message, kind=AiProposal.Kind.SET_CATEGORY,
+        payload={"items": [{"id": row.pk, "category_id": None, "source": "stale" if stale else row.category_source}],
+                 "category_id": category.pk},
+    )
+    if stale:
+        with pytest.raises(ProposalError):
+            apply_proposal(owner, proposal.pk)
+    else:
+        apply_proposal(owner, proposal.pk)
+    proposal.refresh_from_db()
+    row.refresh_from_db()
+    assert proposal.status == (AiProposal.Status.STALE if stale else AiProposal.Status.APPLIED)
+    assert proposal.resolved_at is not None
+    assert row.category_id == (None if stale else category.pk)
