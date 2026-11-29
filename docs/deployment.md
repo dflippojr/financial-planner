@@ -1,6 +1,6 @@
 # Basement PC deployment
 
-This runbook deploys to the Linux basement PC with Docker Engine and the Compose plugin. The application is available only through the existing Tailscale tailnet: Docker publishes the application on Linux loopback, and `tailscale serve` terminates HTTPS and proxies to that loopback port. PostgreSQL is not published to the host or network.
+This runbook deploys to the Linux basement PC with Docker Engine and the Compose plugin. Docker publishes the application on Linux loopback. `tailscale serve` terminates HTTPS for the tailnet hostname; when the public tunnel is configured, its connector also reaches the app through the loopback-published port. PostgreSQL is not published to the host or network.
 
 ## Storage and network boundaries
 
@@ -14,9 +14,9 @@ This runbook deploys to the Linux basement PC with Docker Engine and the Compose
 | Operator audit journal | `BACKUP_DIR/audit/application` and `BACKUP_DIR/audit/maintenance` (bind-mounted at `/operator-audit`) | Metadata-only JSONL shards kept 90 days. Compose creates the directories if missing; restrict them to the operator. See [the audit trail](audit-trail.md#deploying-and-reading-the-journal). |
 | Source CSV exports | A private folder outside the checkout | The application discards an uploaded source after a successful import; the operator should remove the original export when no longer needed. |
 | Staged CSV uploads | A tmpfs (memory-backed) mount at `/run/csv-staging` inside the app container | Never written to disk. Each upload expires within an hour, is deleted on cancel, and is discarded whenever the container stops or restarts. |
-| Web listener | `127.0.0.1:APP_PORT` on the basement PC | No direct LAN listener. Tailscale Serve exposes HTTPS only inside the tailnet. |
+| Web listener | `127.0.0.1:APP_PORT` on the basement PC | No direct LAN listener. Tailscale Serve exposes HTTPS inside the tailnet; the configured public tunnel exposes the public hostname. |
 
-Django still requires a valid signed-in session after a request reaches the app. Tailscale controls which devices can reach the service; it does not replace application authentication or private/household authorization. Do not use Tailscale Funnel, a router port-forward, or a `0.0.0.0` host port.
+Django still requires a valid signed-in session after a request reaches the app. Tailscale limits the tailnet route, and the public tunnel provides the public route; neither replaces application authentication or private/household authorization. Do not use Tailscale Funnel, a router port-forward, or a `0.0.0.0` host port.
 
 ## First deployment
 
@@ -35,7 +35,12 @@ Run the Bash commands from the deployed checkout, for example `/path/to/financia
    chmod 600 "$Config"
    ```
 
-2. Edit `/path/to/financial-planner-config/production.env`. Replace both example secrets, use the basement PC's MagicDNS name for `DJANGO_ALLOWED_HOSTS`, use the matching `https://` URL for `DJANGO_CSRF_TRUSTED_ORIGINS`, and set `BACKUP_DIR=/path/to/financial-planner-backups`. Generate the Django secret and database password independently. Generate each with host Python:
+2. Edit `/path/to/financial-planner-config/production.env`. Replace both example secrets and both host placeholders. Keep the tailnet MagicDNS name first and the public hostname second in `DJANGO_ALLOWED_HOSTS`; list their matching HTTPS origins in the same order in `DJANGO_CSRF_TRUSTED_ORIGINS`. The first allowed host remains the passkey relying-party ID. Set `BACKUP_DIR=/path/to/financial-planner-backups`. Generate the Django secret and database password independently. Generate each with host Python:
+
+   ```dotenv
+   DJANGO_ALLOWED_HOSTS=<tailnet-host>,<public-host>
+   DJANGO_CSRF_TRUSTED_ORIGINS=https://<tailnet-host>,https://<public-host>
+   ```
 
    ```bash
    python3 -c "import secrets; print(secrets.token_urlsafe(48))"
@@ -74,7 +79,7 @@ Run the Bash commands from the deployed checkout, for example `/path/to/financia
    tailscale serve status
    ```
 
-   If `APP_PORT` is not 8000, use its value in the target URL. Tailscale Serve accepts only loopback HTTP proxy targets and supplies `X-Forwarded-Proto` and `X-Forwarded-For`. Django trusts that proxy header, redirects other HTTP requests to HTTPS, and uses secure session and CSRF cookies. Inside the container, Serve's connections to the loopback-published port arrive from the compose network's gateway, so compose sets `TRUSTED_PROXY_IPS=default-gateway` for the app service and the app reads that address from its route table at start-up. Sign-in and session logs, and the sign-in throttle, then use the right-most `X-Forwarded-For` address (the hop Serve added), or `CF-Connecting-IP` when a request carries it (see Production mode and break-glass below). A connection from any other address, such as another container connecting directly to `app:8000`, has its `X-Forwarded-For` ignored. Anything else on the host that reaches the published port also arrives from the gateway, and so does a container that goes through `host.docker.internal` to that port (the `app` and `background` services map it to the host gateway), so the per-username sign-in limit in [authentication](authentication.md) still bounds password guessing from there. Override `TRUSTED_PROXY_IPS` in the env file only for a different proxy layout; set it to an empty value to ignore `X-Forwarded-For` entirely. Open the HTTPS MagicDNS URL shown by `tailscale serve status`. The command uses Serve, not Funnel, so it does not intentionally expose the app to the public internet. See the [Tailscale Serve command reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
+   If `APP_PORT` is not 8000, use its value in the target URL. Tailscale Serve accepts only loopback HTTP proxy targets and supplies `X-Forwarded-Proto` and `X-Forwarded-For`. Django trusts that proxy header, redirects other HTTP requests to HTTPS, and uses secure session and CSRF cookies. Inside the container, Serve's connections to the loopback-published port arrive from the compose network's gateway, so compose sets `TRUSTED_PROXY_IPS=default-gateway` for the app service and the app reads that address from its route table at start-up. Sign-in and session logs, and the sign-in throttle, then use the right-most `X-Forwarded-For` address (the hop Serve added), or `CF-Connecting-IP` when a request carries it (see Production mode and break-glass below). A connection from any other address, such as another container connecting directly to `app:8000`, has its `X-Forwarded-For` ignored. Anything else on the host that reaches the published port also arrives from the gateway, and so does a container that goes through `host.docker.internal` to that port (the `app` and `background` services map it to the host gateway), so the per-username sign-in limit in [authentication](authentication.md) still bounds password guessing from there. Override `TRUSTED_PROXY_IPS` in the env file only for a different proxy layout; set it to an empty value to ignore `X-Forwarded-For` entirely. Open the HTTPS MagicDNS URL shown by `tailscale serve status`. Serve remains tailnet-only; the separate public tunnel uses its configured public hostname. See the [Tailscale Serve command reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
 
    **When the PC already runs other services**, check before choosing ports:
 
@@ -85,7 +90,7 @@ Run the Bash commands from the deployed checkout, for example `/path/to/financia
      tailscale serve --bg --https=10443 http://127.0.0.1:8210
      ```
 
-   - With a non-default HTTPS port, `DJANGO_CSRF_TRUSTED_ORIGINS` must include it, for example `https://basement-pc.example-tailnet.ts.net:10443`, or every sign-in and form post fails the CSRF check. `DJANGO_ALLOWED_HOSTS` stays the bare MagicDNS name, without a port. Passkeys use that hostname as the WebAuthn relying party ID and the CSRF origins (including `:10443`) as the allowed origin list, so members must open the same HTTPS MagicDNS URL to register or use a passkey.
+   - With a non-default HTTPS port, `DJANGO_CSRF_TRUSTED_ORIGINS` must include it, for example `https://<tailnet-host>:10443`, or every sign-in and form post fails the CSRF check. `DJANGO_ALLOWED_HOSTS` stays the bare MagicDNS name, without a port. Passkeys use that hostname as the WebAuthn relying party ID and the CSRF origins (including `:10443`) as the allowed origin list, so members must open the same HTTPS MagicDNS URL to register or use a passkey.
    - To remove only this app's route later, run `tailscale serve --https=10443 off`.
 
 5. Create the first account. Set `SETUP_CODE` in the env file to a long random value. The same generator as in step 2 works. A running container does not reread the env file, so recreate the app if the stack is already up:
@@ -120,7 +125,7 @@ When a member cannot sign in, run the break-glass command on the basement PC. It
 docker compose --env-file "$Config" exec app python manage.py break_glass_sign_in --username USERNAME
 ```
 
-It prints a one-time path such as `/break-glass/<token>/`. Open it on the tailnet address (`https://basement-pc.example-tailnet.ts.net/break-glass/<token>/`) within 15 minutes and press **Sign in**. Add `--unlink-google` when the member's Google account is lost or compromised, so they can connect another one on **Sign-in & security** after signing in. Running the command signs the member out on every device, and using the link does so again before it starts the new session. The link works once, a new link cancels the earlier one, and it is refused through the public tunnel: a request that carries `CF-Connecting-IP` gets 404. The tunnel should also block `/break-glass/` (#794). The printed path is a secret until used; do not paste it into an issue or a chat.
+It prints a one-time path such as `/break-glass/<token>/`. Open it on the tailnet address (`https://<tailnet-host>/break-glass/<token>/`) within 15 minutes and press **Sign in**. Add `--unlink-google` when the member's Google account is lost or compromised, so they can connect another one on **Sign-in & security** after signing in. Running the command signs the member out on every device, and using the link does so again before it starts the new session. The link works once, a new link cancels the earlier one, and it is refused through the public tunnel: a request that carries `CF-Connecting-IP` gets 404. The tunnel should also block `/break-glass/` (#794). The printed path is a secret until used; do not paste it into an issue or a chat.
 
 `TRUSTED_PROXY_IPS` must include the address the cloudflared connector connects from (#794 sets it up). From a listed address the app takes the visitor's address from `CF-Connecting-IP`, and without that header from the right-most `X-Forwarded-For` hop; from any other address it ignores both. When cloudflared runs on the host and reaches the loopback-published port, it arrives from the same compose gateway as Tailscale Serve, which the default `default-gateway` already lists.
 
@@ -130,8 +135,8 @@ Google sign-in stays off until both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), create or select a project. Open **APIs & Services** → **OAuth consent screen**. Choose **External** and **Testing**. Add the household members who will sign in as **Test users**. Do not publish the app for the first release; testing mode is enough for a household. Request only the `openid`, `email`, and `profile` scopes.
 2. Open **APIs & Services** → **Credentials** → **Create credentials** → **OAuth client ID**. Application type is **Web application**.
-3. Authorized JavaScript origins: the HTTPS MagicDNS origin, including a non-default Serve port when you use one, for example `https://basement-pc.example-tailnet.ts.net` or `https://basement-pc.example-tailnet.ts.net:10443`.
-4. Authorized redirect URIs: the same origin plus `/accounts/google/login/callback/`, for example `https://basement-pc.example-tailnet.ts.net/accounts/google/login/callback/` or `https://basement-pc.example-tailnet.ts.net:10443/accounts/google/login/callback/`. The path is exact; a missing Serve port or a trailing-path mismatch fails the Google handshake.
+3. Authorized JavaScript origins: add both `https://<public-host>` and `https://<tailnet-host>`. Include a non-default port in the origin when that hostname uses one.
+4. Authorized redirect URIs: add both `https://<public-host>/accounts/google/login/callback/` and `https://<tailnet-host>/accounts/google/login/callback/`. Include each hostname's non-default port when used. The path is exact; a missing port or a trailing-path mismatch fails the Google handshake.
 5. Copy the client id and secret into `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. They are secrets; keep them in the protected env file, not in Git. Recreate the app container so it reads the new values.
 
 ## Health and operations
