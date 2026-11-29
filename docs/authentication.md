@@ -30,6 +30,8 @@ A Google identity that is not already linked is refused at sign-in and does not 
 
 The OAuth handshake uses `state` and PKCE. The app does not store Google access or refresh tokens. Absolute session expiry is set at sign-in for both methods. Failed Google sign-in attempts for the same client address use the login throttle (see Sessions and sign-in protection). Standalone home-screen mode (issue #103) uses the same redirect; confirm password and Google sign-in on a real iPhone after install. There is no service worker.
 
+**Owner step before enabling public access:** in the Google Cloud Console OAuth client, add `https://<public-host>/accounts/google/login/callback/` under **Authorized redirect URIs**. Keep the tailnet callback URI there as well, and add both matching HTTPS origins under **Authorized JavaScript origins**. Include a non-default port in the matching origin and callback URI. The redirect path and trailing slash must match exactly.
+
 ## Production mode: Google-only sign-in
 
 `GOOGLE_ONLY_SIGN_IN=true` turns on production mode (#792, owner decision 2026-11-24 on #750). It is off by default, so development, tests and a deployment that has not set it behave as described in the rest of this page. The accepted values are `true` and `false` in any letter case; left unset or empty it is off. The app refuses to start with any other value, so a typo cannot leave passwords on unnoticed, and refuses to start with it on unless `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both set.
@@ -54,7 +56,7 @@ python manage.py break_glass_sign_in --username USERNAME
 python manage.py break_glass_sign_in --username USERNAME --unlink-google
 ```
 
-The command prints a one-time path, `/break-glass/<token>/`. Add it to the app's tailnet address, for example `https://basement-pc.example-tailnet.ts.net/break-glass/<token>/`, open it, and press **Sign in**. That signs the member in with a normal session, counts as a fresh confirmation, and lands on **Sign-in & security**.
+The command prints a one-time path, `/break-glass/<token>/`. Add it to the app's tailnet address, `https://<tailnet-host>/break-glass/<token>/`, open it, and press **Sign in**. That signs the member in with a normal session, counts as a fresh confirmation, and lands on **Sign-in & security**.
 
 - With `--unlink-google` the command also removes the member's Google link (recorded as a Google disconnect in the audit trail), so the member can **Connect Google** with another Google account after signing in. Connect it within ten minutes of signing in: after that the app asks for a fresh confirmation, which a member with no Google link and no passkey cannot give, and a new link is needed. Without it the link is left alone, which is right when Google was only unavailable.
 - Issuing a link signs the member out everywhere: every existing session ends and any unfinished sign-in is dropped, in the same transaction that creates the link and removes the Google link. Using the link does the same again before it starts the new session, so that session is the member's only one. Other members are not affected.
@@ -87,11 +89,18 @@ Sensitive actions (invite, leave household, change sign-in methods, add or remov
 
 ## HTTPS settings
 
-The deployment must terminate HTTPS with `tailscale serve` and forward `X-Forwarded-Proto: https`. Direct HTTP requests redirect to HTTPS. Configure these environment variables:
+The deployment must terminate HTTPS at its proxy and forward `X-Forwarded-Proto: https`. Use `tailscale serve` for the tailnet hostname and the configured public tunnel for the public hostname. Direct HTTP requests redirect to HTTPS. Configure these environment variables:
 
 - `DJANGO_SECRET_KEY`: required; use a long random value and keep it out of Git and logs.
-- `DJANGO_ALLOWED_HOSTS`: comma-separated Tailscale hostnames accepted by Django.
-- `DJANGO_CSRF_TRUSTED_ORIGINS`: comma-separated HTTPS origins, including the scheme, used to access the app.
+- `DJANGO_ALLOWED_HOSTS`: comma-separated tailnet and public hostnames accepted by Django. Keep the tailnet hostname first; the first concrete host also supplies the passkey relying-party ID.
+- `DJANGO_CSRF_TRUSTED_ORIGINS`: comma-separated HTTPS origins for both hostnames, including the scheme.
+
+For the public hostname beside the tailnet name, replace both placeholders and keep the same order:
+
+```dotenv
+DJANGO_ALLOWED_HOSTS=<tailnet-host>,<public-host>
+DJANGO_CSRF_TRUSTED_ORIGINS=https://<tailnet-host>,https://<public-host>
+```
 
 Secure session and CSRF cookies, HTTPS redirects, and one-year HSTS are enabled by default. `DJANGO_SECURE_COOKIES`, `DJANGO_SECURE_SSL_REDIRECT`, and `DJANGO_SECURE_HSTS_SECONDS` exist for isolated local development and tests; do not weaken them on the deployed app.
 
