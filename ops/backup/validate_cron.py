@@ -17,17 +17,20 @@ _FIELDS = (
     ("day of week", 0, 6),
 )
 # A step may follow only '*' or an explicit range, never a bare number.
-_PART = re.compile(r"(?:(\*)(?:/([0-9]+))?|([0-9]+)-([0-9]+)(?:/([0-9]+))?|([0-9]+))")
+# One numeric rule for values, both range ends and steps, before int conversion.
+_NUMBER = r"[0-9]{1,2}"
+_PART = re.compile(rf"(?:(\*)(?:/({_NUMBER}))?|({_NUMBER})-({_NUMBER})(?:/({_NUMBER}))?|({_NUMBER}))")
 
 
 def _validate_part(part, minimum, maximum):
     match = _PART.fullmatch(part)
     if match is None:
-        raise ValueError("use numbers, *, ranges, comma lists, and steps only on * or an explicit range")
+        raise ValueError("use one- or two-digit ASCII numbers, *, ranges, comma lists, and steps only on * or an explicit range")
     wildcard, wildcard_step, start_text, end_text, range_step, number = match.groups()
     step_text = wildcard_step if wildcard else range_step
-    if step_text is not None and int(step_text) < 1:
-        raise ValueError("step must be at least 1")
+    width = maximum - minimum + 1
+    if step_text is not None and not 1 <= int(step_text) <= width:
+        raise ValueError(f"step must be between 1 and {width}")
     if wildcard:
         start, end = minimum, maximum
     else:
