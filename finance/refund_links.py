@@ -13,6 +13,7 @@ from django.db.models import Exists, F, OuterRef, Q
 from .access import DENIED
 from .access import require_person
 from .access import visible_rows
+from .account_locks import lock_accounts
 from .ledger_counting import exclusion_exists_for
 from .ledger_edits import (
     account_viewer_ids,
@@ -264,8 +265,6 @@ def repair_shared_account_refund_links():
     writers for the duration. Repeating the rule adds no duplicate drops or
     history, and never restores a deleted link or clears an existing drop.
     """
-    from .account_locks import lock_accounts
-
     list(Membership.objects.select_for_update().filter(ended_at__isnull=True).order_by("pk"))
     accounts = lock_accounts(Account.objects.values_list("pk", flat=True))
     for account in accounts:
