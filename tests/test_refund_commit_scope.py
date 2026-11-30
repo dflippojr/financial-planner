@@ -149,3 +149,33 @@ def test_postgres_waiting_refresh_reloads_the_committed_window():
     )
     assert not TransferPair.objects.excluding_income_and_spending().exists()
     assert not TransferPair.objects.filter(status=TransferPair.Status.SUGGESTED).exists()
+
+
+def test_dependency_discovery_uses_indexed_edges_not_whole_link_table_scans():
+    """Adding unrelated ledger edges must not turn every acquisition into a full scan."""
+    from django.test.utils import CaptureQueriesContext
+    from finance.models import RefundLink
+
+    owner = make_person("graph-plan-owner")
+    source = make_account(owner)
+    card = make_account(owner, name="Synthetic linked card")
+    original = make_transaction(owner, source, amount_minor=-2000)
+    refund = make_transaction(owner, card, amount_minor=1000)
+    RefundLink.objects.create(refund=refund, original=original)
+    with CaptureQueriesContext(connection) as queries:
+        graph = account_locks.refund_dependency_account_ids({source.pk})
+    assert graph.account_ids == {source.pk, card.pk}
+    assert graph.has_live_links
+    assert len(queries) == 2
+    if connection.vendor == "sqlite":
+        plans = []
+        with connection.cursor() as cursor:
+            for query in queries:
+                cursor.execute("EXPLAIN QUERY PLAN " + query["sql"])
+                plans.extend(row[3] for row in cursor.fetchall())
+        full_edge_scans = [plan for plan in plans if any(
+            f"SCAN {table}" in plan for table in (
+                "finance_refundlink", "finance_deletedrefundlink", "finance_transferpair", "finance_transaction",
+            )
+        )]
+        assert full_edge_scans == [], plans
