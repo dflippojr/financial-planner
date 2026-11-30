@@ -573,3 +573,17 @@ def test_backup_cron_contract_runs_the_built_backup_image_before_services_start(
     # A bare command under set -e propagates failure to the existing smoke job.
     assert "||" not in contract
     assert "set -euo pipefail" in script
+
+
+def test_backup_standard_masks_come_from_the_production_parser():
+    from tests.backup_cron_cases import CASES
+    from tests.backup_cron_standard import standard_masks
+
+    for case in CASES:
+        if case.accepted:
+            # Compare only calendar days 1-31; BusyBox's bit 0 is unused.
+            expected = (*case.masks[:2], case.masks[2][1:], *case.masks[3:])
+            assert standard_masks(case.expression) == expected, case.name
+
+    # Keep the verifier's exact counterexample visible in the reference path.
+    assert standard_masks("30 3 */31 * *")[2] == "1" + "0" * 30

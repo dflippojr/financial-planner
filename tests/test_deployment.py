@@ -533,6 +533,7 @@ def test_backup_cron_busybox_allowlist(case):
 @pytest.mark.parametrize("expression", [
     "30 3 * * 7", "30 3 * * 0,7", "30 3 * * 0-7", "30 3 * * 0-7/2", "5/10 * * * *",
     "* 3/2 * * *", "* * 1/2 * *", "* * * 1/2 *", "* * * * 1/2",
+    "30 3 */31 * *", "* * */1 * *", "* * 1-31/2 * *", "* * * * */2", "* * * * 0-6/1",
 ])
 def test_backup_cron_intentionally_rejects_simplefin_extensions(expression):
     parse_five_field_cron(expression)

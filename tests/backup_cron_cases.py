@@ -86,6 +86,8 @@ def _cases():
             ("decimal", "1.5", None),
         )
         for label, text, selected in patterns:
+            if index in (2, 4) and "/" in text:
+                selected = None
             fields = ["*"] * 5
             fields[index] = text
             values = list(WILDCARDS)
@@ -102,6 +104,17 @@ def _cases():
                    masks_for((set(range(0, 60, 10)), *WILDCARDS[1:])))
     yield CronCase("reported-weekday-seven", "30 3 * * 7", False, "day of week", None)
     yield CronCase("reported-minute-step", "5/10 * * * *", False, "minute", None)
+    yield CronCase("reported-dom-step-31", "30 3 */31 * *", False, "day of month", None)
+    for index in (2, 4):
+        field, minimum, maximum = FIELDS[index]
+        for label, text in (
+            ("range-unit-step", f"{minimum}-{maximum}/1"),
+            ("list-wildcard-step", f"{minimum},*/2"),
+            ("list-unit-step", f"{minimum},{minimum}-{maximum}/1"),
+        ):
+            fields = ["*"] * 5
+            fields[index] = text
+            yield CronCase(f"{field}-{label}", " ".join(fields), False, field, None)
     for label, separator in (("space", " "), ("tab", "\t"), ("mixed", " \t "), ("nbsp", "\u00a0"), ("em-space", "\u2003")):
         accepted = label in ("space", "tab", "mixed")
         yield CronCase(f"separator-{label}", separator.join(("30", "3", "*", "*", "*")), accepted, None,
