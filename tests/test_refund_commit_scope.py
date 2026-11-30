@@ -13,7 +13,8 @@ from tests.test_categorization import make_account, make_household, make_person,
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
-WINDOW_RACE_PAUSE = (lifecycle_services, "lock_actor_household")
+# Patch where both actions look up their directly imported function.
+WINDOW_RACE_PAUSE = (transfer_pairing, "lock_actor_household")
 
 
 def _window_race_actions(person, transaction_ids):
@@ -134,7 +135,6 @@ def test_pair_discovery_and_cache_read_the_window_after_membership_lock(discover
     assert household.transfer_match_window_days == 1
     assert not TransferPair.objects.excluding_income_and_spending().exists()
     assert not TransferPair.objects.filter(status=TransferPair.Status.SUGGESTED).exists()
-
 
 
 @pytest.mark.parametrize("action_index", [0, 1], ids=["window-change", "waiting-refresh"])
