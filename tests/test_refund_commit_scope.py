@@ -13,6 +13,15 @@ from tests.test_categorization import make_account, make_household, make_person,
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
+WINDOW_RACE_PAUSE = (lifecycle_services, "lock_actor_household")
+
+
+def _window_race_actions(person, transaction_ids):
+    return (
+        lambda: transfer_pairing.set_transfer_window_days(person, 1),
+        lambda: transfer_pairing.refresh_transfer_pairs(person, transaction_ids=transaction_ids),
+    )
+
 
 def _archive_world():
     person = make_person("commit-owner")
@@ -127,6 +136,35 @@ def test_pair_discovery_and_cache_read_the_window_after_membership_lock(discover
     assert not TransferPair.objects.filter(status=TransferPair.Status.SUGGESTED).exists()
 
 
+
+@pytest.mark.parametrize("action_index", [0, 1], ids=["window-change", "waiting-refresh"])
+def test_window_race_pause_point_is_reached_with_membership_locks_before_window_change(action_index):
+    person = make_person("pause-point-owner")
+    household = make_household(person)
+    household.transfer_match_window_days = 5
+    household.save(update_fields=("transfer_match_window_days",))
+    membership_id = Membership.objects.get(person=person, ended_at__isnull=True).pk
+    row = make_transaction(person, make_account(person))
+    actions = _window_race_actions(person, [row.pk])
+    module, name = WINDOW_RACE_PAUSE
+    lock = getattr(module, name)
+    observed = []
+
+    def observe_pause(*args, **kwargs):
+        own, memberships = lock(*args, **kwargs)
+        observed.append((own.pk, tuple(row.pk for row in memberships),
+                         own.household.transfer_match_window_days, connection.in_atomic_block))
+        return own, memberships
+
+    with patch.object(module, name, observe_pause):
+        actions[action_index]()
+    # The same patch/action bindings used by the PG race must reach the
+    # post-lock pause while the first action still has the old window.
+    assert observed[:1] == [(membership_id, (membership_id,), 5, True)]
+    household.refresh_from_db()
+    assert household.transfer_match_window_days == (1 if action_index == 0 else 5)
+
+
 def test_postgres_waiting_refresh_reloads_the_committed_window():
     if connection.vendor != "postgresql":
         pytest.skip("a statement snapshot across a membership lock wait requires PostgreSQL")
@@ -142,11 +180,8 @@ def test_postgres_waiting_refresh_reloads_the_committed_window():
                             description="SYN TRANSFER TO SAVINGS")
     right = make_transaction(person, savings, transaction_date=date(2026, 1, 5), amount_minor=5000,
                              description="SYN TRANSFER FROM CHECKING")
-    run_account_lock_race(
-        lambda: transfer_pairing.set_transfer_window_days(person, 1),
-        lambda: transfer_pairing.refresh_transfer_pairs(person, transaction_ids=[left.pk, right.pk]),
-        pause_after=(lifecycle_services, "lock_actor_household"),
-    )
+    first_action, competing_action = _window_race_actions(person, [left.pk, right.pk])
+    run_account_lock_race(first_action, competing_action, pause_after=WINDOW_RACE_PAUSE)
     assert not TransferPair.objects.excluding_income_and_spending().exists()
     assert not TransferPair.objects.filter(status=TransferPair.Status.SUGGESTED).exists()
 
