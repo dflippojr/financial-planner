@@ -303,6 +303,24 @@ group "Build the production images"
 compose build $built_services
 endgroup
 
+group "Backup cron grammar matches the image's real BusyBox parser"
+# Generate the standard masks with the actual production parser in the app's
+# image (Django is installed there), then compare in the backup image. Neither
+# one-off starts dependencies or requires additional installed test packages.
+compose run --rm --no-deps -T \
+  -v "$repo_dir/tests/backup_cron_cases.py:/contract/backup_cron_cases.py:ro" \
+  -v "$repo_dir/tests/backup_cron_standard.py:/contract/backup_cron_standard.py:ro" \
+  --entrypoint python background -B /contract/backup_cron_standard.py > "$work_dir/backup-cron-standard.json"
+chmod a+r "$work_dir/backup-cron-standard.json"
+compose run --rm --no-deps -T --user 0:0 \
+  -v "$repo_dir/tests/backup_cron_cases.py:/contract/backup_cron_cases.py:ro" \
+  -v "$repo_dir/tests/backup_cron_contract.py:/contract/backup_cron_contract.py:ro" \
+  -v "$repo_dir/tests/backup_cron_day_model.py:/contract/backup_cron_day_model.py:ro" \
+  -v "$work_dir/backup-cron-standard.json:/contract/standard.json:ro" \
+  -e STANDARD_CRON_MASKS_PATH=/contract/standard.json \
+  --entrypoint python3 backup -B /contract/backup_cron_contract.py
+endgroup
+
 group "Start all four services and wait for app to report healthy"
 # background disables its healthcheck, which makes `up --wait` fail on it
 # ("has no healthcheck configured"), so only db and app are waited on. The
