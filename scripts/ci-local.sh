@@ -2,8 +2,8 @@
 # Run locally what the CI gate runs on every pull request, before pushing.
 #
 #   1. The statement-file guard (guards.yml).
-#   2. The hashed locks match their inputs, ruff and pyright (lint.yml,
-#      scripts/lock.sh, scripts/lint.sh).
+#   2. The hashed locks match their inputs, ruff, pyright and shellcheck
+#      (lint.yml, scripts/lock.sh, scripts/lint.sh).
 #   3. The migration-number collision check (guards.yml), the migration
 #      completeness check, the check that the split PostgreSQL jobs run
 #      the old single job's tests (postgres.yml) and the check that the
@@ -15,9 +15,14 @@
 #
 # Not covered here: pip-audit, the SonarCloud scan, the Playwright UI journeys
 # (npm run test:ui), the disposable UI smoke and the Docker smoke build. CI
-# runs those. Requires Docker, requirements-test.lock, Chromium
+# runs those. Requires Docker, requirements-test.lock, shellcheck
+# (python -m pip install shellcheck-py==0.10.0.1), Chromium
 # (python -m playwright install chromium) and built CSS (scripts/build_css.sh).
 # On Windows some tests skip, so coverage here runs about a point below CI's.
+# Coverage here is measured on PostgreSQL only. CI applies the floor to the
+# coverage shards in sonar.yml, which run on in-memory SQLite, so the two
+# totals can differ slightly; a run here near the floor may still fail in CI
+# (#780 accepts this rather than adding a second, SQLite run here).
 #
 # Usage: bash scripts/ci-local.sh
 set -euo pipefail

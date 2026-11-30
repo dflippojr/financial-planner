@@ -300,6 +300,7 @@ cleanup() {
 trap cleanup EXIT
 
 group "Build the production images"
+# shellcheck disable=SC2086 # built_services is a fixed list of service names, split on purpose
 compose build $built_services
 endgroup
 
@@ -349,6 +350,7 @@ for service in $services; do
 done
 
 echo "== No Python traceback in any container's logs"
+# shellcheck disable=SC2086 # services is a fixed list of service names, split on purpose
 logs=$(compose logs --no-color $services)
 if grep -n 'Traceback (most recent call last)' <<< "$logs"; then
   fail "a container logged a Python traceback"

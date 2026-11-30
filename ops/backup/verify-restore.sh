@@ -5,6 +5,7 @@
 # values, so it is discarded. Success prints only a table count.
 set -eu
 
+# shellcheck source=ops/backup/audit.sh
 . "$(dirname "$0")/audit.sh"
 audit_operation=restore_check
 audit_line "$audit_operation" started
@@ -33,7 +34,7 @@ fi
 scratch_db=financial_planner_restore_check
 core_tables="django_migrations finance_account finance_person finance_transaction"
 
-export PGPASSWORD=$POSTGRES_PASSWORD
+export PGPASSWORD="$POSTGRES_PASSWORD"
 
 run_psql() {
   database=$1
