@@ -530,6 +530,24 @@ def test_backup_cron_busybox_allowlist(case):
             assert case.field in result.stderr
 
 
+def test_every_accepted_backup_grid_case_has_a_literal_day_wildcard():
+    from ops.backup.validate_cron import validate_cron
+
+    for case in BACKUP_CRON_CASES:
+        try:
+            validate_cron(case.expression)
+        except ValueError:
+            assert not case.accepted, case.name
+        else:
+            fields = re.split(r"[ \t]+", case.expression.strip(" \t"))
+            assert fields[2] == "*" or fields[4] == "*", case.expression
+    # The declared allowlist has the same invariant independently of validation.
+    for case in BACKUP_CRON_CASES:
+        if case.accepted:
+            fields = re.split(r"[ \t]+", case.expression.strip(" \t"))
+            assert fields[2] == "*" or fields[4] == "*", case.name
+
+
 @pytest.mark.parametrize("expression", [
     "30 3 * * 7", "30 3 * * 0,7", "30 3 * * 0-7", "30 3 * * 0-7/2", "5/10 * * * *",
     "* 3/2 * * *", "* * 1/2 * *", "* * * 1/2 *", "* * * * 1/2",

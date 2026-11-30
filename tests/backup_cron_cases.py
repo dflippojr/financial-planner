@@ -105,6 +105,20 @@ def _cases():
     yield CronCase("reported-weekday-seven", "30 3 * * 7", False, "day of week", None)
     yield CronCase("reported-minute-step", "5/10 * * * *", False, "minute", None)
     yield CronCase("reported-dom-step-31", "30 3 */31 * *", False, "day of month", None)
+    for label, expression in (
+        ("restricted-dom-full-week-range", "30 3 1 * 0-6"),
+        ("restricted-dom-full-week-list", "30 3 1 * 0,1,2,3,4,5,6"),
+        ("dom-list-full-week-list", "30 3 1,15 * 0,1,2,3,4,5,6"),
+        ("restricted-dom-restricted-dow", "30 3 1 * 1"),
+        ("full-dom-restricted-dow", "30 3 1-31 * 1"),
+        ("full-dom-full-dow", "30 3 1-31 * 0-6"),
+        ("combined-stepped-example", "*/15 0-23/2 1,15 */3 1-5"),
+        ("dom-wildcard-list-restricted-dow", "30 3 *,1 * 1"),
+        ("restricted-dom-dow-wildcard-list", "30 3 1 * *,1"),
+    ):
+        yield CronCase(label, expression, False, "day of month", None)
+    yield CronCase("verifier-literal-weekday-wildcard", "30 3 1 * *", True, None,
+                   masks_for(({30}, {3}, {1}, WILDCARDS[3], WILDCARDS[4])))
     for index in (2, 4):
         field, minimum, maximum = FIELDS[index]
         for label, text in (
