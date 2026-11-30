@@ -23,7 +23,7 @@ from functools import wraps
 from typing import Any
 
 from django.db import connection, transaction
-from django.db.models import Q, Value
+from django.db.models import Value
 
 from .models import Account, DeletedRefundLink, RefundLink, TransferPair
 
@@ -68,13 +68,18 @@ def refund_dependency_account_ids(account_ids):
     live = deleted = False
     while found:
         links = []
-        for model, label in ((RefundLink, "live"), (DeletedRefundLink, "deleted")):
-            links.append(model.objects.filter(
-                Q(refund__account_id__in=found) | Q(original__account_id__in=found),
-            ).order_by().values_list("refund__account_id", "original__account_id").annotate(_kind=Value(label)))
-        links.append(TransferPair.objects.filter(
-            Q(leg_a__account_id__in=found) | Q(leg_b__account_id__in=found),
-        ).order_by().values_list("leg_a__account_id", "leg_b__account_id").annotate(_kind=Value("pair")))
+        for model, label, left, right in (
+            (RefundLink, "live", "refund", "original"),
+            (DeletedRefundLink, "deleted", "refund", "original"),
+            (TransferPair, "pair", "leg_a", "leg_b"),
+        ):
+            for endpoint in (left, right):
+                # Separate endpoint branches let the planner start from the
+                # indexed account/leg FKs. OR across two joined transactions
+                # can scan whole edge/ledger tables on every acquisition.
+                links.append(model.objects.filter(**{f"{endpoint}__account_id__in": found})
+                             .order_by().values_list(f"{left}__account_id", f"{right}__account_id")
+                             .annotate(_kind=Value(label)))
         expanded = set(found)
         for left, right, kind in links[0].union(*links[1:]):
             expanded.update((left, right))
@@ -137,14 +142,25 @@ def _refund_dependency_action(function, *, reuse_link_absence):
                 return function(*args, **kwargs)
         required = set()
         for _attempt in range(DEPENDENCY_LOCK_ATTEMPTS):
-            token = _dependency_batch.set(_DependencyBatch(frozenset(required), reuse_link_absence))
+            body_returned = False
             try:
                 with transaction.atomic():
-                    return function(*args, **kwargs)
+                    token = _dependency_batch.set(_DependencyBatch(frozenset(required), reuse_link_absence))
+                    try:
+                        result = function(*args, **kwargs)
+                    finally:
+                        # Atomic exit commits and runs on_commit callbacks. They
+                        # must start a fresh action and reacquire released locks.
+                        _dependency_batch.reset(token)
+                    body_returned = True
             except AccountSetGrew as exc:
+                if body_returned:
+                    # An exception from atomic exit/callbacks is not evidence
+                    # that the financial action rolled back. Never replay it.
+                    raise
                 required.update(exc.account_ids)
-            finally:
-                _dependency_batch.reset(token)
+            else:
+                return result
         raise RefundDependencyUnsettled("Refund dependencies kept changing; the action was rolled back.")
     return wrapped
 

@@ -1,6 +1,6 @@
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import ProtectedError, Q
+from django.db.models import ProtectedError, Q, Subquery
 from django.utils import timezone
 
 from .access import DENIED, visible_rows
@@ -56,19 +56,23 @@ def lock_actor_household(person):
     current membership, re-checked under the lock, or None when they have no
     current membership (then nothing is locked).
     """
-    reference = (
-        Membership.objects.filter(person=person, ended_at__isnull=True)
-        .values("pk", "household_id")
-        .first()
-    )
-    if reference is None:
-        return None, []
+    # Use a scalar subquery for discovery so a fresh post-lock household read
+    # costs the same two statements as the former reference + joined lock.
+    reference = Membership.objects.filter(person=person, ended_at__isnull=True).values("household_id")[:1]
     memberships = list(
-        Membership.objects.select_for_update(of=("self",)).select_related("household")
-        .filter(household_id=reference["household_id"], ended_at__isnull=True)
+        Membership.objects.select_for_update(of=("self",))
+        .filter(household_id=Subquery(reference), ended_at__isnull=True)
         .order_by("pk")
     )
-    own = next((m for m in memberships if m.pk == reference["pk"]), None)
+    own = next((m for m in memberships if m.person_id == person.pk), None)  # pyright: ignore[reportAttributeAccessIssue] - Django supplies the nullable person FK id at runtime
+    if memberships:
+        # At Read Committed, a joined unlocked Household can retain the
+        # locking statement's pre-wait snapshot. This lazy FK read is a NEW
+        # statement after all membership locks returned; share its fresh
+        # object with every consumer, including candidate/cache windows.
+        household = memberships[0].household
+        for membership in memberships:
+            membership.household = household
     return own, memberships
 
 
