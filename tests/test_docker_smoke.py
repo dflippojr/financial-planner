@@ -569,7 +569,12 @@ def test_backup_cron_contract_runs_the_built_backup_image_before_services_start(
     assert script.index("compose build $built_services") < start < script.index("compose up -d --wait")
     assert '"$repo_dir/tests/backup_cron_cases.py:/contract/backup_cron_cases.py:ro"' in contract
     assert '"$repo_dir/tests/backup_cron_contract.py:/contract/backup_cron_contract.py:ro"' in contract
+    assert '"$work_dir/backup-cron-standard.json:/contract/standard.json:ro"' in contract
+    assert "-e STANDARD_CRON_MASKS_PATH=/contract/standard.json" in contract
     assert "--entrypoint python3 backup -B /contract/backup_cron_contract.py" in contract
+    reference = script.index("--entrypoint python background -B /contract/backup_cron_standard.py")
+    assert script.index("compose build $built_services") < reference < start
+    assert '"$repo_dir/tests/backup_cron_standard.py:/contract/backup_cron_standard.py:ro"' in script
     # A bare command under set -e propagates failure to the existing smoke job.
     assert "||" not in contract
     assert "set -euo pipefail" in script
@@ -587,3 +592,32 @@ def test_backup_standard_masks_come_from_the_production_parser():
 
     # Keep the verifier's exact counterexample visible in the reference path.
     assert standard_masks("30 3 */31 * *")[2] == "1" + "0" * 30
+
+
+def test_backup_contract_fails_when_a_standard_reference_mask_differs(tmp_path, monkeypatch):
+    import unittest
+
+    from tests.backup_cron_cases import CASES
+    from tests.backup_cron_standard import standard_masks
+
+    # Run the real assertion path without starting a daemon. Deliberately
+    # corrupt reference data to prove the contract cannot fall back to the
+    # grid's hand-written BusyBox masks and silently ignore the standard parser.
+    monkeypatch.syspath_prepend(str(SMOKE_SCRIPT.parents[1] / "ops/backup"))
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    from tests import backup_cron_contract as contract
+
+    reference = {case.name: list(standard_masks(case.expression)) for case in CASES if case.accepted}
+    reference["default-and-smoke"][0] = "0" * 60
+    reference_path = tmp_path / "standard.json"
+    reference_path.write_text(json.dumps(reference), encoding="utf-8")
+    monkeypatch.setenv("STANDARD_CRON_MASKS_PATH", str(reference_path))
+    monkeypatch.setattr(contract.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(contract, "busybox_parses_cases", lambda: [case.masks or () for case in CASES])
+    result = unittest.TestResult()
+
+    contract.BackupCronContract("test_validator_and_busybox_share_the_allowed_grid").run(result)
+
+    assert result.errors == []
+    assert len(result.failures) == 1
+    assert "BusyBox disagrees with parse_five_field_cron" in result.failures[0][1]

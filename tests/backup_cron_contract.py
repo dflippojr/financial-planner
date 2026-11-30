@@ -1,12 +1,14 @@
 """One real-dependency contract, run inside the built backup image by Docker smoke.
 
 BusyBox crond's debug output exposes its five parsed field bitmaps. Feed every
-case to that parser, separated by a known sentinel schedule, and compare the
-accepted cases with independent expected bitmaps. Rejected forms may be valid
-BusyBox extensions; the validator must refuse them instead of normalizing.
+case to that parser, separated by a known sentinel schedule, and compare EVERY
+accepted case with masks from the production parse_five_field_cron function.
+The app image generates that reference JSON; no Django is needed here.
+Rejected forms must be refused instead of normalized.
 No clock changes, backup commands, database or third-party test tools needed.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -77,6 +79,8 @@ def busybox_parses_cases():
 class BackupCronContract(unittest.TestCase):
     def test_validator_and_busybox_share_the_allowed_grid(self):
         self.assertEqual(os.geteuid(), 0, "run this contract as root in the backup image")
+        standard = json.loads(Path(os.environ["STANDARD_CRON_MASKS_PATH"]).read_text(encoding="utf-8"))
+        self.assertEqual(set(standard), {case.name for case in CASES if case.accepted})
         blocks = busybox_parses_cases()
         for case, actual in zip(CASES, blocks, strict=True):
             with self.subTest(case=case.name, expression=case.expression):
@@ -90,7 +94,11 @@ class BackupCronContract(unittest.TestCase):
                 else:
                     self.assertTrue(case.accepted, "validator accepted an unsupported form")
                 if case.accepted:
-                    self.assertEqual(actual, case.masks, "BusyBox selected different field values")
+                    # BusyBox's DOM array includes unused bit 0; calendar days
+                    # are 1-31. No real day, month or weekday bit is normalized.
+                    comparable = (*actual[:2], actual[2][1:], *actual[3:])
+                    self.assertEqual(comparable, tuple(standard[case.name]),
+                                     "BusyBox disagrees with parse_five_field_cron")
 
 
 if __name__ == "__main__":

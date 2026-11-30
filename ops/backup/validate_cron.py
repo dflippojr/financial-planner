@@ -1,8 +1,8 @@
 """Validate BACKUP_CRON before installing it, using only Python's standard library.
 
-Accept only the numeric forms BusyBox crond interprets without the SimpleFIN
-parser's extensions. Shared rules and intentional differences are tested
-separately; Docker smoke checks the allowed grid against crond's own parser.
+Accept forms where BusyBox and standard cron agree. Shared rules and intentional
+differences are tested separately; Docker smoke compares the allowed grid's
+BusyBox bitmaps directly with the production SimpleFIN parser's masks.
 """
 
 import re
@@ -52,6 +52,8 @@ def validate_cron(expression):
         try:
             if any(not " " <= character <= "~" for character in text):
                 raise ValueError("use printable ASCII characters and ASCII space/tab separators only")
+            if name in ("day of month", "day of week") and "/" in text:
+                raise ValueError("steps are not supported in day-of-month or day-of-week fields")
             for part in text.split(","):
                 _validate_part(part, minimum, maximum)
         except ValueError as error:

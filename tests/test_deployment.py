@@ -554,7 +554,7 @@ def test_backup_cron_intentionally_rejects_simplefin_extensions(expression):
 ])
 def test_backup_cron_and_simplefin_share_numeric_field_rules(index, field, minimum, maximum, case):
     # A contract grid across every field catches parser drift, beyond the reported examples.
-    # Weekday 7 and bare-number steps have their own intentional-difference tests.
+    # Weekday 7, bare-number steps and calendar-day steps are intentional differences.
     outside = 8 if field == "day of week" else maximum + 1
     cases = {
         "wildcard": ("*", True),
@@ -591,9 +591,10 @@ def test_backup_cron_and_simplefin_share_numeric_field_rules(index, field, minim
             parse_five_field_cron(expression)
     result = _validate_backup_cron(expression)
 
-    assert (result.returncode == 0) == accepted, result.stderr
+    backup_accepted = accepted and not (field in ("day of month", "day of week") and "/" in value)
+    assert (result.returncode == 0) == backup_accepted, result.stderr
     assert result.stdout == ""
-    if not accepted:
+    if not backup_accepted:
         assert "BACKUP_CRON" in result.stderr
         assert field in result.stderr
         assert repr(value) in result.stderr
