@@ -4,8 +4,8 @@ name: PostgreSQL 18
 # sonar.yml runs the same tests on in-memory SQLite, which silently ignores
 # behavior PostgreSQL enforces (for example SELECT ... FOR UPDATE with
 # DISTINCT). Kept separate so a Postgres failure neither masks nor delays the
-# SonarCloud gate. Uses no secrets; scripts/test_postgres.sh is the local
-# equivalent.
+# SonarCloud gate. Uses no secrets, so it runs on pull requests from forks
+# too (#780); scripts/test_postgres.sh is the local equivalent.
 on:
   workflow_call:
   workflow_dispatch:
@@ -28,7 +28,6 @@ jobs:
   postgres:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       # A failure in one job must not cancel the other, so both report.
       fail-fast: false

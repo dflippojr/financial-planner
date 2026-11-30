@@ -1,9 +1,11 @@
 name: Lint
 
 # Static analysis on the production interpreter: ruff with the rules in
-# pyproject.toml, then pyright in basic mode, failing only on errors that are
-# not in pyright-baseline.json (#530). No formatter check: the code is not
-# ruff-formatted. scripts/lint.sh is the local equivalent. Uses no secrets.
+# pyproject.toml, then pyright in basic mode on finance/, financial_planner/
+# and ops/backup/, failing only on errors that are not in
+# pyright-baseline.json (#530), then shellcheck on every tracked shell script
+# (#780). No formatter check: the code is not ruff-formatted. scripts/lint.sh
+# is the local equivalent and runs the same three checks. Uses no secrets.
 on:
   workflow_call:
   workflow_dispatch:
@@ -43,3 +45,21 @@ jobs:
 
       - name: pyright (new errors only)
         run: python scripts/pyright_baseline.py
+
+      # Pinned and hash-checked like the locks. shellcheck-py ships the
+      # upstream shellcheck 0.10.0 binary in a wheel, so local runs can get the
+      # same version from pip.
+      - name: Install shellcheck 0.10.0
+        run: |
+          printf '%s\n' 'shellcheck-py==0.10.0.1 --hash=sha256:c1c266f7f54cd286057c592ead3095f93d123acdcabf048879a7d8900c3aac7b' > "$RUNNER_TEMP/shellcheck.txt"
+          python -m pip install --require-hashes --only-binary :all: --no-deps -r "$RUNNER_TEMP/shellcheck.txt"
+          shellcheck --version
+
+      # The same command list as scripts/lint.sh: ops/backup/ as sh, the rest
+      # by shebang. Running the script would repeat ruff and pyright.
+      - name: shellcheck
+        run: |
+          mapfile -t sh_scripts < <(git ls-files 'ops/backup/*.sh')
+          mapfile -t other_scripts < <(git ls-files '*.sh' ':!:ops/backup/*.sh')
+          shellcheck -x -s sh "${sh_scripts[@]}"
+          shellcheck -x "${other_scripts[@]}"
