@@ -107,7 +107,7 @@
   </form>
 </section>
 {% endif %}
-{% if not refund_link and not transaction.is_excluded_transfer %}
+{% if not refund_link and not transaction.is_excluded_transfer_for_editing %}
 <form method="post" action="{% url 'transaction-split' transaction.pk %}" class="mb-8 max-w-lg" id="split-form" data-parent-amount="{{ transaction.amount_minor }}">
   <h2 class="mb-3 text-xl font-semibold">Split</h2>
   {% csrf_token %}

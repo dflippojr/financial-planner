@@ -8,6 +8,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from finance.audit_services import record
+from finance.account_locks import refund_dependency_transaction, refund_dependency_batch
 from finance.calculated_balances import (
     has_calculated_expression,
     refresh_calculated_balances,
@@ -310,7 +311,7 @@ def commit_csv_import(
     return ImportCommitResult(preview.new_count, preview.duplicate_count, preview.invalid_count, batch)
 
 
-@transaction.atomic
+@refund_dependency_batch
 def categorize_imported_batch(principal, batch):
     """Match transfers, then apply enabled rules to a just-committed batch.
 
@@ -532,7 +533,7 @@ def _coverage_holes(batch, others, removed_ids):
     return tuple(holes)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResult:
     """Archive one active batch of the given kind (manual entry or import)."""
     person = require_person(principal)
@@ -576,14 +577,16 @@ def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResul
         Transaction.objects.filter(import_batch=batch, status=Transaction.Status.ACTIVE).values_list("pk", flat=True)
     )
     delete_receipts_for_transactions(removed_ids)
-    Transaction.objects.select_for_update().filter(
-        import_batch=batch,
-        status=Transaction.Status.ACTIVE,
-    ).update(status=Transaction.Status.ARCHIVED, archived_at=now)
-    from finance.refund_links import drop_refund_links_to_originals
+    from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
     from finance.transfer_pairing import refresh_transfer_pairs, revalidate_pairs_touching_import_batch
 
-    drop_refund_links_to_originals(removed_ids, person)
+    with track_deleted_refund_counting(removed_ids, person):
+        Transaction.objects.select_for_update().filter(
+            import_batch=batch,
+            status=Transaction.Status.ACTIVE,
+        ).update(status=Transaction.Status.ARCHIVED, archived_at=now)
+
+        drop_refund_links_to_originals(removed_ids, person)
     from finance.models import BalanceSnapshot
 
     BalanceSnapshot.objects.filter(import_batch=batch).delete()

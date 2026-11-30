@@ -439,9 +439,9 @@ def test_linked_refunds_cannot_be_marked_and_a_marked_purchase_drops_its_refund_
 
     before = _totals(owner)
     mark_untracked_transfer(owner, purchase.pk)
-    # The purchase no longer counts, so its refund counts as income again (#570).
+    # Both the transfer-marked purchase and its refund are neutral (#620).
     assert not RefundLink.objects.filter(refund=refund).exists()
-    assert _totals(owner) == (before[0] + 1_500, before[1] - 6_000 + 1_500)
+    assert _totals(owner) == (before[0], before[1] - 6_000 + 1_500)
 
 
 def _untracked_rule(person, contains, *, owner_kind="personal", account=None):
@@ -750,7 +750,12 @@ def test_undo_skips_a_link_whose_refund_changed_since(world, change):
     assert list(RefundLink.objects.filter(refund=refund).values_list("original_id", flat=True)) == link_before
     refund.refresh_from_db()
     assert (refund.category_id, refund.category_source, refund.untracked_transfer, refund.status) == state
-    assert _link_history(refund) == history_before
+    # A skipped link stays deleted. Clearing the original mark still writes
+    # the required refund counting-change signal, without undoing the edit.
+    counting_signal = [("linked", "unlinked")] if change in (
+        _recategorize, _mark_refund, _pair_into_a_marked_transfer,
+    ) else []
+    assert _link_history(refund) == history_before + counting_signal
 
 
 def test_single_unmarking_still_leaves_a_dropped_link_dropped(world):
@@ -813,9 +818,9 @@ def test_undo_restores_a_link_and_its_drop_beside_a_pair_marked_for_another_memb
 
     undo = _bulk_mark(world["member"], [purchase])
     assert not RefundLink.objects.filter(refund=refund).exists()
-    # The owner already left the purchase out and counted the refund as income; the member now does too.
+    # The owner already left the purchase and refund out; the member now does too.
     assert _member_totals(world) == {
-        "owner": before["owner"], "member": _shift(before["member"], income=1_500, spending=-4_500),
+        "owner": before["owner"], "member": _shift(before["member"], spending=-4_500),
     }
     undo_bulk_edit(world["member"], undo.pk)
 
@@ -851,7 +856,7 @@ def test_undo_restores_the_link_without_the_drop_of_a_pair_undone_since(world):
 
     undo = _bulk_mark(member, [purchase])
     after_mark = _member_totals(world)
-    assert after_mark == {"owner": before["owner"], "member": _shift(before["member"], income=1_500, spending=-4_500)}
+    assert after_mark == {"owner": before["owner"], "member": _shift(before["member"], spending=-4_500)}
     undo_transfer_pair(owner, pair.pk)
     undo_bulk_edit(member, undo.pk)
 
@@ -859,7 +864,7 @@ def test_undo_restores_the_link_without_the_drop_of_a_pair_undone_since(world):
     assert _drops(refund) == []
     # With the pair gone the owner counts both legs and the refund offsets the purchase, as the member does.
     assert _member_totals(world) == {
-        "owner": _shift(before["owner"], income=6_000 - 1_500, spending=6_000 - 1_500), "member": before["member"],
+        "owner": _shift(before["owner"], income=6_000, spending=6_000 - 1_500), "member": before["member"],
     }
 
 
@@ -870,7 +875,7 @@ def test_undo_skips_a_link_whose_purchase_joined_a_marked_pair_since(world):
 
     undo = _bulk_mark(member, [purchase])
     assert _member_totals(world) == {
-        name: _shift(totals, income=1_500, spending=-4_500) for name, totals in before.items()
+        name: _shift(totals, spending=-4_500) for name, totals in before.items()
     }
     world["txn"](world["private"], 6_000, "SYNTHETIC ONLINE TRANSFER FROM CHECKING")
     refresh_transfer_pairs(owner)
@@ -884,8 +889,8 @@ def test_undo_skips_a_link_whose_purchase_joined_a_marked_pair_since(world):
     assert _link_history(refund) == history
     # The owner leaves the new pair out; the member, who cannot see its other leg, counts the purchase again.
     assert _member_totals(world) == {
-        "owner": _shift(before["owner"], income=1_500, spending=-4_500),
-        "member": _shift(before["member"], income=1_500, spending=1_500),
+        "owner": _shift(before["owner"], spending=-4_500),
+        "member": _shift(before["member"], spending=1_500),
     }
 
 

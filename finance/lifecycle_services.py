@@ -1,12 +1,12 @@
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import ProtectedError, Q
+from django.db.models import ProtectedError, Q, Subquery
 from django.utils import timezone
 
-from .access import DENIED
+from .access import DENIED, visible_rows
 from .access import require_person
-from .account_locks import AccountSetGrew as _AccountSetGrew
-from .account_locks import holding_accounts, lock_account, lock_accounts, update_accounts
+from .account_locks import refund_dependency_transaction, AccountSetGrew as _AccountSetGrew
+from .account_locks import holding_accounts, lock_account, lock_refund_dependency_accounts, update_accounts
 from .audit_services import append_event, cleanup_member_events, prepare_account_deletion
 from .models import (
     AiPlanLink,
@@ -56,19 +56,23 @@ def lock_actor_household(person):
     current membership, re-checked under the lock, or None when they have no
     current membership (then nothing is locked).
     """
-    reference = (
-        Membership.objects.filter(person=person, ended_at__isnull=True)
-        .values("pk", "household_id")
-        .first()
-    )
-    if reference is None:
-        return None, []
+    # Use a scalar subquery for discovery so a fresh post-lock household read
+    # costs the same two statements as the former reference + joined lock.
+    reference = Membership.objects.filter(person=person, ended_at__isnull=True).values("household_id")[:1]
     memberships = list(
-        Membership.objects.select_for_update()
-        .filter(household_id=reference["household_id"], ended_at__isnull=True)
+        Membership.objects.select_for_update(of=("self",))
+        .filter(household_id=Subquery(reference), ended_at__isnull=True)
         .order_by("pk")
     )
-    own = next((m for m in memberships if m.pk == reference["pk"]), None)
+    own = next((m for m in memberships if m.person_id == person.pk), None)  # pyright: ignore[reportAttributeAccessIssue] - Django supplies the nullable person FK id at runtime
+    if memberships:
+        # At Read Committed, a joined unlocked Household can retain the
+        # locking statement's pre-wait snapshot. This lazy FK read is a NEW
+        # statement after all membership locks returned; share its fresh
+        # object with every consumer, including candidate/cache windows.
+        household = memberships[0].household
+        for membership in memberships:
+            membership.household = household
     return own, memberships
 
 
@@ -171,7 +175,7 @@ def _lock_visible_account_for_refund_link_rule(person, account_id):
     return _lock_visible_account_with_counterparts(person, account_id, extras)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def share_account(principal, account_id, share_mode):
     """Share the actor's private account with their current household."""
     person = require_person(principal)
@@ -198,7 +202,7 @@ def share_account(principal, account_id, share_mode):
     return account
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def change_account_share_mode(principal, account_id, share_mode, *, confirm_give_up_ownership=False):
     """Switch a household account between co-owned and lent. Owner only."""
     person = require_person(principal)
@@ -237,14 +241,14 @@ def _pair_counterpart_account_ids(account_id, seed_leg_ids=None):
 
 
 def _lock_accounts_in_pk_order(account_ids):
-    lock_accounts(account_ids, pks_only=True)
+    lock_refund_dependency_accounts(account_ids)
 
 
 def _lock_visible_account_with_counterparts(person, account_id, extras):
-    _lock_accounts_in_pk_order(pk for pk in extras if pk < account_id)
-    account = _visible_account_for_update(person, account_id)
-    _lock_accounts_in_pk_order(pk for pk in extras if pk > account_id)
-    return account
+    if not visible_rows(Account, person).filter(pk=account_id).exists():
+        raise PermissionDenied(DENIED)
+    lock_refund_dependency_accounts(set(extras) | {account_id})
+    return _visible_account_for_update(person, account_id)
 
 
 def _lock_visible_account_with_pair_counterparts(person, account_id, seed_leg_ids=None):
@@ -341,7 +345,7 @@ def update_debt_terms(principal, account_id, *, apr_percent, minimum_payment_min
     return account
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def unshare_account(principal, account_id):
     """Return a visible household account to its owner's private scope."""
     person = require_person(principal)
@@ -368,7 +372,7 @@ def unshare_account(principal, account_id):
     delete_conversations_without_access((account.pk,))
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def archive_account(principal, account_id):
     """Soft-delete a visible account and every active provenance row beneath it."""
     person = require_person(principal)
@@ -391,10 +395,11 @@ def archive_account(principal, account_id):
         .order_by("pk")
         .values_list("pk", flat=True)
     )
-    Transaction.objects.filter(pk__in=archived_ids).update(status=Transaction.Status.ARCHIVED, archived_at=now)
-    from finance.refund_links import drop_refund_links_to_originals
+    from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 
-    drop_refund_links_to_originals(archived_ids, person)
+    with track_deleted_refund_counting(archived_ids, person):
+        Transaction.objects.filter(pk__in=archived_ids).update(status=Transaction.Status.ARCHIVED, archived_at=now)
+        drop_refund_links_to_originals(archived_ids, person)
     if account.status == Account.Status.ACTIVE:
         account.status = Account.Status.ARCHIVED
         account.archived_at = now
@@ -407,7 +412,7 @@ def archive_account(principal, account_id):
     transaction.on_commit(lambda: refresh_transfer_pairs(person, transaction_ids=seed_ids))
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def end_current_membership(person, *, audit_actor=None):
     """End this person's current membership and apply shared-account exit rules.
 
@@ -440,11 +445,10 @@ def end_current_membership(person, *, audit_actor=None):
         Transaction.objects.filter(account_id__in=household_account_ids).values_list("pk", flat=True)
     )
     counterpart_ids = _pair_counterpart_account_ids(None, seed_leg_ids)
-    locked_accounts = lock_accounts(set(household_account_ids) | counterpart_ids)
-    household_accounts = [
-        account for account in locked_accounts
-        if account.scope == Account.Scope.HOUSEHOLD and account.household_id == own_membership.household_id
-    ]
+    graph = lock_refund_dependency_accounts(set(household_account_ids) | counterpart_ids)
+    household_accounts = list(Account.objects.filter(
+        pk__in=graph.account_ids, scope=Account.Scope.HOUSEHOLD, household=own_membership.household,
+    ).order_by("pk"))
     _lock_ledgers(account.pk for account in household_accounts)
     from .models import Budget, CategoryRule, PlannedItem, SavingsGoal
 
@@ -637,27 +641,30 @@ def _repair_then_delete_account_rows(person, account):
     from finance.recurring_services import revalidate_series_after_member_removal
 
     locked_txs, pairs, refunds, members, exclusions, series_ids, tx_ids = _lock_rows_for_account_delete(account)
-    unmark_locked_pairs(pairs, {item.pk: item for item in locked_txs}, person)
-    if pairs:
-        TransferPair.objects.filter(pk__in=[pair.pk for pair in pairs]).delete()
-    if refunds:
-        RefundLink.objects.filter(pk__in=[link.pk for link in refunds]).delete()
-    if members:
-        RecurringSeriesMember.objects.filter(pk__in=[member.pk for member in members]).delete()
-    if exclusions:
-        RecurringExclusion.objects.filter(pk__in=[row.pk for row in exclusions]).delete()
-    revalidate_series_after_member_removal(person, series_ids)
-    _delete_rule_history_for_account(account, tx_ids)
-    if tx_ids:
-        from finance.receipt_services import delete_receipts_for_transactions
+    from finance.refund_links import track_deleted_refund_counting
 
-        TransactionTag.objects.filter(transaction_id__in=tx_ids).delete()
-        TransactionCorrectionHistory.objects.filter(transaction_id__in=tx_ids).delete()
-        delete_receipts_for_transactions(tx_ids)
-        Transaction.objects.filter(pk__in=tx_ids).delete()
-    ImportBatch.objects.filter(account_id=account.pk).delete()
-    Alert.objects.filter(Q(account_id=account.pk) | Q(pk__in=account.sourced_alerts.values("pk"))).delete()
-    account.delete()
+    with track_deleted_refund_counting(tx_ids, person):
+        unmark_locked_pairs(pairs, {item.pk: item for item in locked_txs}, person)
+        if pairs:
+            TransferPair.objects.filter(pk__in=[pair.pk for pair in pairs]).delete()
+        if refunds:
+            RefundLink.objects.filter(pk__in=[link.pk for link in refunds]).delete()
+        if members:
+            RecurringSeriesMember.objects.filter(pk__in=[member.pk for member in members]).delete()
+        if exclusions:
+            RecurringExclusion.objects.filter(pk__in=[row.pk for row in exclusions]).delete()
+        revalidate_series_after_member_removal(person, series_ids)
+        _delete_rule_history_for_account(account, tx_ids)
+        if tx_ids:
+            from finance.receipt_services import delete_receipts_for_transactions
+
+            TransactionTag.objects.filter(transaction_id__in=tx_ids).delete()
+            TransactionCorrectionHistory.objects.filter(transaction_id__in=tx_ids).delete()
+            delete_receipts_for_transactions(tx_ids)
+            Transaction.objects.filter(pk__in=tx_ids).delete()
+        ImportBatch.objects.filter(account_id=account.pk).delete()
+        Alert.objects.filter(Q(account_id=account.pk) | Q(pk__in=account.sourced_alerts.values("pk"))).delete()
+        account.delete()
 
 
 def _delete_rule_history_for_account(account, tx_ids):
@@ -692,7 +699,7 @@ def _delete_rule_history_for_account(account, tx_ids):
         delete_conversations_without_access(rule_ids=unused)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def delete_account(principal, account_id):
     """Permanently delete an account and every row that belongs to it."""
     person = require_person(principal)
@@ -1136,7 +1143,10 @@ def _delete_member_data_once(principal, lent_choices, known_accounts, known_hous
     accounts |= known_accounts
     if not households <= household_ids:
         raise _AccountSetGrew(accounts, household_ids | households)
-    _lock_accounts_in_pk_order(accounts)
+    # The discovery already fixed the household lock set. A newly found refund
+    # account must restart that outer pass too, before taking any account lock.
+    with holding_accounts(accounts):
+        _lock_accounts_in_pk_order(accounts)
     # A link committed between the read and the lock reaches an account not
     # locked yet. Taking it now could be out of pk order, so start again.
     again_accounts, again_households = settled_sets()

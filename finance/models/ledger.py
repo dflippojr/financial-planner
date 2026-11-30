@@ -24,6 +24,9 @@ from .accounts import Account, ImportBatch
 
 
 class Transaction(ArchivableModel):
+    # A query annotation, with no default: unannotated eligibility must fail.
+    _edit_excluded: bool
+
     class Kind(models.TextChoices):
         CASH_FLOW = "cash_flow", "Cash flow"
         INVESTMENT_ACTIVITY = "investment_activity", "Investment activity (neutral)"
@@ -156,6 +159,13 @@ class Transaction(ArchivableModel):
             )
         return bool(annotated)
 
+    @property
+    def is_excluded_transfer_for_editing(self):
+        annotated = getattr(self, "_edit_excluded", None)
+        if annotated is None:
+            raise ImproperlyConfigured("Transaction editing needs a viewer-scoped _edit_excluded annotation.")
+        return bool(annotated)
+
 
 class Receipt(models.Model):
     class ContentType(models.TextChoices):
@@ -279,6 +289,9 @@ class TransactionCorrectionHistory(models.Model):
     new_date = models.DateField(null=True, blank=True)
     previous_description = models.TextField(blank=True, default="")
     new_description = models.TextField(blank=True, default="")
+    # An explicit identity, never inferred from a description/amount. Keep the
+    # number if the original is deleted, so repair can recognize that archive.
+    refund_original_id = models.BigIntegerField(null=True, blank=True, editable=False)
     previous_amount_minor = models.BigIntegerField(null=True, blank=True)
     new_amount_minor = models.BigIntegerField(null=True, blank=True)
     currency = models.CharField(max_length=3, blank=True, default="")
@@ -513,6 +526,24 @@ class RefundLink(models.Model):
 
     def __str__(self):
         return f"Refund {self.refund_id} for {self.original_id}"  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+
+
+class DeletedRefundLink(models.Model):
+    """The original named by a deleted refund link (#620).
+
+    This is provenance, not a restored link. The shared exclusion rule decides
+    whether the original is currently a transfer; archives remain income.
+    Cascade removes this fact if either transaction is permanently deleted.
+    """
+
+    refund = models.OneToOneField(Transaction, on_delete=models.CASCADE, related_name="deleted_refund_link")
+    original = models.ForeignKey(Transaction, on_delete=models.CASCADE, related_name="deleted_refunds")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=~Q(refund=F("original")), name="deleted_refund_distinct_rows"),
+        ]
 
 
 class RefundLinkDrop(models.Model):

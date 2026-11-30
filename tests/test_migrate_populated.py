@@ -167,6 +167,11 @@ def test_populated_database_migrates_to_head(start):
             else:
                 assert after[table] == count, table
         assert _money(money_queries) == money
+        # 0096 adds provenance storage without guessing identities for old history.
+        assert not new_apps.get_model("finance", "DeletedRefundLink").objects.exists()
+        assert not new_apps.get_model("finance", "TransactionCorrectionHistory").objects.filter(
+            refund_original_id__isnull=False
+        ).exists()
         assert {key: _total(target) for key, target in MOVED_MONEY.items()} == moved
 
         became = _became_not_null(old_apps, new_apps)

@@ -62,7 +62,7 @@ from .transaction_filters import (
     visible_transaction_queryset,
 )
 from .category_services import assign_category
-from .ledger_counting import exclusion_exists_for, income_and_spending_totals, with_transfer_state
+from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for, income_and_spending_totals, with_transfer_state
 from .refund_links import link_refund, REFUND_LINK_STANDS
 from .splits import assign_split_part_category, split_transaction, unsplit_transaction
 from .transfer_pairing import (
@@ -218,7 +218,7 @@ def visible_active_transaction(principal, transaction_id):
     return get_object_or_404(
         visible_rows(Transaction, principal)
         .filter(status=Transaction.Status.ACTIVE)
-        .annotate(_excluded=exclusion_exists_for(principal))
+        .annotate(_excluded=exclusion_exists_for(principal), _edit_excluded=editing_exclusion_exists_for(principal))
         .select_related("account", "import_batch"),
         pk=transaction_id,
     )
@@ -269,7 +269,7 @@ def transaction_edit(request, transaction_id):
 def render_transaction_edit(
     request, financial_transaction, *, form=None, refund_form=None, split_form=None, note_form=None, receipt_form=None
 ):
-    if getattr(financial_transaction, "_excluded", None) is None:
+    if getattr(financial_transaction, "_edit_excluded", None) is None:
         # A locked reload after a failed POST drops the queryset annotation.
         with_transfer_state(request.user, financial_transaction)
     if form is None:
@@ -284,7 +284,9 @@ def render_transaction_edit(
     )
     can_link_refund = (
         financial_transaction.amount_minor > 0 and refund_link is None
-        and not financial_transaction.is_excluded_transfer
+        # A former refund can be neutral without itself being a transfer leg.
+        # Keep the report annotation, but use the service's editing rule here.
+        and not financial_transaction.is_excluded_transfer_for_editing
         # A visible refund may still have a link whose original is now private.
         # Check only this transaction's link existence; never expose that purchase.
         and not RefundLink.objects.filter(refund=financial_transaction).exists()

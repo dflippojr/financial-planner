@@ -6,14 +6,18 @@ viewers who see both legs until the pair is unmarked. Marking the original as an
 untracked transfer deletes it too; undoing a bulk mark restores it (#797).
 """
 
+import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
-from django.db.models import Exists, F, OuterRef, Q
+from django.db.models import Exists, F, OuterRef, Q, Subquery
 
 from .access import DENIED
 from .access import require_person
 from .access import visible_rows
-from .ledger_counting import exclusion_exists_for
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
+from .ledger_counting import editing_exclusion_exists_for, refund_exclusion_exists_for
 from .ledger_edits import (
     account_viewer_ids,
     every_viewer_always_sees_legs,
@@ -22,10 +26,12 @@ from .ledger_edits import (
     lock_accounts_and_transactions,
     record_member_history,
     record_text_history,
+    refund_counterpart_account_ids,
 )
 from .models import (
     Account,
     Category,
+    DeletedRefundLink,
     Membership,
     Person,
     RefundLink,
@@ -145,10 +151,65 @@ def locked_refund_links(original_ids):
     )
 
 
+_tracked_refunds = ContextVar("tracked_deleted_refunds", default=frozenset())
+
+
+@contextmanager
+def track_deleted_refund_counting(original_ids, actor):
+    """Signal every change to an already deleted link's neutral counting state.
+
+    Live links/drops already write refund history. Deleted links need the same
+    signal when their original's mark or lifecycle changes, including when a
+    counterpart leg disappears. Call inside the writer's transaction and locks.
+    """
+    ids = set(original_ids)
+    for left, right in _marked_pairs_touching(ids).values_list("leg_a_id", "leg_b_id"):
+        ids.update((left, right))
+    signal = TransactionCorrectionHistory.objects.filter(
+        transaction_id=OuterRef("pk"), field_name=TransactionCorrectionHistory.Field.REFUND_LINK,
+        only_for__isnull=True,
+    ).order_by("-pk").values("pk")[:1]
+    before = {
+        row["pk"]: row
+        for row in Transaction.objects.filter(
+            deleted_refund_link__original_id__in=ids, refund_link__isnull=True,
+            status=Transaction.Status.ACTIVE, account__status=Account.Status.ACTIVE,
+        ).exclude(pk__in=_tracked_refunds.get())
+        .annotate(_neutral=refund_exclusion_exists_for(None, household_only=True), _signal=Subquery(signal))
+        .values("pk", "account_id", "deleted_refund_link__original_id", "_neutral", "_signal")
+    }
+    token = _tracked_refunds.set(_tracked_refunds.get() | before.keys())
+    try:
+        yield
+        after = Transaction.objects.filter(
+            pk__in=before, status=Transaction.Status.ACTIVE, account__status=Account.Status.ACTIVE,
+        ).annotate(_neutral=refund_exclusion_exists_for(None, household_only=True), _signal=Subquery(signal))
+        for refund_id, neutral, last_signal in after.values_list("pk", "_neutral", "_signal"):
+            previous = before[refund_id]
+            # Nested lifecycle/pair operations may already have signalled this
+            # change. Reuse that row instead of appending a duplicate signal.
+            if neutral != previous["_neutral"] and last_signal == previous["_signal"]:
+                # The identity is metadata only, never a private name/ID in display
+                # text. Preserve the older classification rows and use the existing
+                # live-deletion signal; do not fabricate a restored link.
+                record_text_history(
+                    Transaction(pk=refund_id, account_id=previous["account_id"]), actor,
+                    TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked",
+                    refund_original_id=previous["deleted_refund_link__original_id"],
+                )
+    finally:
+        _tracked_refunds.reset(token)
+
+
 def _delete_refund_links(links, actor):
+    for link in links:
+        DeletedRefundLink.objects.update_or_create(refund=link.refund, defaults={"original_id": link.original_id})
     RefundLink.objects.filter(pk__in=[link.pk for link in links]).delete()
     for link in links:
-        record_text_history(link.refund, actor, TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked")
+        record_text_history(
+            link.refund, actor, TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked",
+            refund_original_id=link.original_id,
+        )
 
 
 def drop_refund_links_to_originals(original_ids, actor):
@@ -207,14 +268,18 @@ def drop_refund_links_for_pair(links, pair, legs, actor):
 
 def _marked_pairs_touching_account(account_id):
     marked = TransferPair.objects.excluding_income_and_spending()  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
-    return marked.filter(Q(leg_a__account_id=account_id) | Q(leg_b__account_id=account_id))
+    refunded_originals = RefundLink.objects.filter(refund__account_id=account_id).values("original_id")
+    return marked.filter(
+        Q(leg_a__account_id=account_id) | Q(leg_b__account_id=account_id)
+        | Q(leg_a_id__in=refunded_originals) | Q(leg_b_id__in=refunded_originals)
+    )
 
 
 def account_ids_for_refund_link_rule(account_id):
     """Accounts `reapply_refund_link_drops_for_account` reads or writes for this account.
 
-    The other leg's account, and the account of any refund linked to either leg,
-    which can be neither leg's account and is reached only through the pair.
+    Both legs' accounts, and the accounts of all refunds linked to either leg.
+    The starting account can hold a leg or just a refund of a leg (#620).
     """
     legs = set()
     for leg_ids in _marked_pairs_touching_account(account_id).values_list("leg_a_id", "leg_b_id"):
@@ -226,11 +291,13 @@ def account_ids_for_refund_link_rule(account_id):
 
 
 def reapply_refund_link_drops_for_account(account_id, actor):
-    """Run the drop rule again for marked pairs with a leg in this account (#579).
+    """Run the drop rule for marked pairs reached through a leg or its refund (#579, #620).
 
     Sharing a leg's account, or changing its share mode, can make the pair
     excluded for more members, so a link standing for them no longer has a
-    counted original. Owner decision 2026-11-02: only these two changes run it.
+    counted original. Sharing a refund's account can expose that refund to a
+    member who already sees both legs (#620, owner decision 2026-11-24).
+    Only sharing and share-mode changes run it during normal use.
     Unsharing and leaving do not, so they neither delete a link nor touch a
     `RefundLinkDrop`. The caller has saved the account and holds the locks of
     `account_ids_for_refund_link_rule`; legs are read here so that their accounts
@@ -245,6 +312,108 @@ def reapply_refund_link_drops_for_account(account_id, actor):
     for pair in pairs:
         links = locked_refund_links((pair.leg_a_id, pair.leg_b_id))
         drop_refund_links_for_pair(links, pair, (pair.leg_a, pair.leg_b), actor)
+
+
+@refund_dependency_transaction
+def repair_shared_account_refund_links():
+    """Repair earlier shares using today's visibility, without impersonating a member.
+
+    Operator maintenance locks current memberships, then all accounts, each in
+    pk order, before reading the affected pairs or writing refund history. This
+    includes private counterparts and refunds outside a shared account's
+    household. Run in a maintenance window; the broad locks serialize ledger
+    writers for the duration. Repeating the rule adds no duplicate drops or
+    history, and never restores a deleted link or clears an existing drop.
+    """
+    list(Membership.objects.select_for_update().filter(ended_at__isnull=True).order_by("pk"))
+    graph = lock_refund_dependency_accounts(Account.objects.values_list("pk", flat=True))
+    accounts = Account.objects.filter(pk__in=graph.account_ids).order_by("pk")
+    for account in accounts:
+        if account.scope == Account.Scope.HOUSEHOLD:
+            reapply_refund_link_drops_for_account(account.pk, None)
+    untracked_originals = Transaction.objects.filter(
+        untracked_transfer=True, status=Transaction.Status.ACTIVE,
+        account__status=Account.Status.ACTIVE, refunds__isnull=False,
+    ).values_list("pk", flat=True).distinct()
+    drop_refund_links_to_originals(untracked_originals, None)
+    return _repair_historical_deleted_links()
+
+
+def _repair_historical_deleted_links():
+    """Classify old deletions only by their last global history and named original.
+
+    Old history without an explicit original identity is ambiguous. A missing
+    named original is a deletion, not a transfer. Neither amount/category
+    similarity nor a member-only drop can stand in for a global deletion.
+    Caller holds all account locks inside the maintenance transaction.
+    """
+    changes = TransactionCorrectionHistory.objects.filter(
+        transaction_id=OuterRef("pk"), field_name=TransactionCorrectionHistory.Field.REFUND_LINK,
+    )
+    latest = changes.filter(only_for__isnull=True).order_by("-recorded_at", "-pk")
+    candidates = Transaction.objects.filter(
+        Exists(changes.filter(previous_description__startswith="linked", new_description="unlinked")),
+        refund_link__isnull=True, deleted_refund_link__isnull=True,
+        status=Transaction.Status.ACTIVE, amount_minor__gt=0,
+    ).annotate(
+        _previous=Subquery(latest.values("previous_description")[:1]),
+        _new=Subquery(latest.values("new_description")[:1]),
+        _original_id=Subquery(latest.values("refund_original_id")[:1]),
+    ).order_by("pk").values("pk", "_previous", "_new", "_original_id")
+    marked = TransferPair.objects.excluding_income_and_spending()  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, matching the other marked-pair queries
+    marked_ids = set(marked.values_list("leg_a_id", flat=True)) | set(marked.values_list("leg_b_id", flat=True))
+    ambiguous = 0
+    for refund in candidates:
+        original_id = _named_deleted_original(refund["_previous"], refund["_new"], refund["_original_id"])
+        if original_id is None:
+            ambiguous += 1
+            continue
+        original = Transaction.objects.select_related("account").only(
+            "pk", "status", "untracked_transfer", "account__status",
+        ).filter(pk=original_id).first()
+        classification = _deleted_original_kind(original, refund, marked_ids)
+        if classification == "transfer":
+            provenance = DeletedRefundLink.objects.create(refund_id=refund["pk"], original=original)
+            # Reuse live deletion's refund-link history signal so saved reviews
+            # notice the changed totals. Append rather than replace the facts
+            # that classified it; retain any explicit original label as well.
+            record_text_history(
+                provenance.refund, None, TransactionCorrectionHistory.Field.REFUND_LINK,
+                refund["_previous"], "unlinked", refund_original_id=original_id,
+            )
+        elif classification == "ambiguous":
+            ambiguous += 1
+    return ambiguous
+
+
+def _named_deleted_original(previous, new, original_id):
+    """Accept explicit identities only; ordinary old 'linked' labels name none.
+
+    A history label may explicitly name a transaction with the exact spelling
+    'linked (original transaction #N)'. Free text, account names, amounts and
+    conflicting identities are never matched. New writes use the ID column.
+    """
+    if new != "unlinked":
+        return None
+    if previous == "linked":
+        return original_id if original_id is not None and 0 < original_id <= 9223372036854775807 else None
+    match = re.fullmatch(r"linked \(original transaction #([1-9][0-9]{0,18})\)", previous or "")
+    if match is None:
+        return None
+    named = int(match[1])
+    return named if named <= 9223372036854775807 and original_id in (None, named) else None
+
+
+def _deleted_original_kind(original, refund, marked_ids):
+    if original is None:
+        return "archive"  # A named original that no longer exists was deleted.
+    if original.status != Transaction.Status.ACTIVE or original.account.status != Account.Status.ACTIVE:
+        return "archive"
+    if original.pk == refund["pk"]:
+        return "ambiguous"
+    if original.untracked_transfer or original.pk in marked_ids:
+        return "transfer"
+    return "ambiguous"
 
 
 def restore_refund_links_for_pair(pair, actor):
@@ -388,7 +557,7 @@ def restore_dropped_refund_links(original, saved_links, refunds_by_id, locked_dr
     pairs touching either row then. A link comes back only when nothing has
     moved since: the refund is still active, unlinked and unedited, a split part
     still exists, and no marked pair touches either row that did not touch it at
-    the mark. Any other link is skipped, so the refund keeps counting as income,
+    the mark. Any other link is skipped; its refund follows the shared counting rule,
     and the undo goes on: a refusal would tell the actor that a row they may not
     see has changed. A restored link gets its stored drops back verbatim
     (`_restore_drops`). The caller holds the row locks of `original` and of
@@ -416,6 +585,7 @@ def restore_dropped_refund_links(original, saved_links, refunds_by_id, locked_dr
         ):
             continue
         link = RefundLink.objects.create(refund=refund, original=original, original_part_id=part_id)
+        DeletedRefundLink.objects.filter(refund=refund).delete()
         record_text_history(refund, actor, TransactionCorrectionHistory.Field.REFUND_LINK, "unlinked", "linked")
         _restore_drops(link, item.get("drops", []), locked_drop_rows, actor)
         restored += 1
@@ -461,14 +631,10 @@ def refund_rows_touching(transaction_ids):
 
 def account_ids_in_refunds_touching_transactions(transaction_ids):
     """Account pks for every side of refund links that include any of these transactions."""
-    rows = refund_rows_touching(transaction_ids)
-    if not rows:
-        return set()
-    all_ids = {tx_id for _pk, refund_id, original_id in rows for tx_id in (refund_id, original_id)}
-    return set(Transaction.objects.filter(pk__in=all_ids).values_list("account_id", flat=True))
+    return refund_counterpart_account_ids(transaction_ids)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def link_refund(principal, refund_id, original_id, original_part_id=None):
     person = require_person(principal)
     if refund_id == original_id:
@@ -505,7 +671,7 @@ def link_refund(principal, refund_id, original_id, original_part_id=None):
         # Excluded legs were never counted, so a refund cannot offset one.
         # The check sees only pairs whose legs are both visible to this person.
         or Transaction.objects.filter(pk__in=(refund.pk, original.pk))
-        .filter(exclusion_exists_for(person))
+        .filter(editing_exclusion_exists_for(person))
         .exists()
     ):
         raise ValidationError(REFUND_LINK_RULE)
@@ -527,6 +693,7 @@ def link_refund(principal, refund_id, original_id, original_part_id=None):
     refund.category_source = Transaction.CategorySource.INHERITED
     refund.save(update_fields=("category", "category_source", "updated_at"))
     link = RefundLink.objects.create(refund=refund, original=original, original_part=original_part)
+    DeletedRefundLink.objects.filter(refund=refund).delete()
     record_text_history(
         refund,
         person,
