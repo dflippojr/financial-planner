@@ -569,6 +569,7 @@ def test_backup_cron_contract_runs_the_built_backup_image_before_services_start(
     assert script.index("compose build $built_services") < start < script.index("compose up -d --wait")
     assert '"$repo_dir/tests/backup_cron_cases.py:/contract/backup_cron_cases.py:ro"' in contract
     assert '"$repo_dir/tests/backup_cron_contract.py:/contract/backup_cron_contract.py:ro"' in contract
+    assert '"$repo_dir/tests/backup_cron_day_model.py:/contract/backup_cron_day_model.py:ro"' in contract
     assert '"$work_dir/backup-cron-standard.json:/contract/standard.json:ro"' in contract
     assert "-e STANDARD_CRON_MASKS_PATH=/contract/standard.json" in contract
     assert "--entrypoint python3 backup -B /contract/backup_cron_contract.py" in contract
@@ -594,11 +595,12 @@ def test_backup_standard_masks_come_from_the_production_parser():
     assert standard_masks("30 3 */31 * *")[2] == "1" + "0" * 30
 
 
-def test_backup_contract_fails_when_a_standard_reference_mask_differs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("corruption", ["none", "masks", "dates"])
+def test_backup_contract_fails_when_a_standard_reference_mask_differs(tmp_path, monkeypatch, corruption):
     import unittest
 
     from tests.backup_cron_cases import CASES
-    from tests.backup_cron_standard import standard_masks
+    from tests.backup_cron_standard import REFERENCE_YEAR, standard_dates, standard_masks
 
     # Run the real assertion path without starting a daemon. Deliberately
     # corrupt reference data to prove the contract cannot fall back to the
@@ -607,8 +609,17 @@ def test_backup_contract_fails_when_a_standard_reference_mask_differs(tmp_path, 
     monkeypatch.syspath_prepend(str(Path(__file__).parent))
     from tests import backup_cron_contract as contract
 
-    reference = {case.name: list(standard_masks(case.expression)) for case in CASES if case.accepted}
-    reference["default-and-smoke"][0] = "0" * 60
+    reference = {
+        "year": REFERENCE_YEAR,
+        "cases": {
+            case.name: {"masks": list(standard_masks(case.expression)), "dates": standard_dates(case.expression)}
+            for case in CASES if case.accepted
+        },
+    }
+    if corruption == "masks":
+        reference["cases"]["default-and-smoke"]["masks"][0] = "0" * 60
+    elif corruption == "dates":
+        reference["cases"]["default-and-smoke"]["dates"] = []
     reference_path = tmp_path / "standard.json"
     reference_path.write_text(json.dumps(reference), encoding="utf-8")
     monkeypatch.setenv("STANDARD_CRON_MASKS_PATH", str(reference_path))
@@ -619,5 +630,34 @@ def test_backup_contract_fails_when_a_standard_reference_mask_differs(tmp_path, 
     contract.BackupCronContract("test_validator_and_busybox_share_the_allowed_grid").run(result)
 
     assert result.errors == []
-    assert len(result.failures) == 1
-    assert "BusyBox disagrees with parse_five_field_cron" in result.failures[0][1]
+    assert len(result.failures) == (0 if corruption == "none" else 1)
+    if corruption != "none":
+        assert "parse_five_field_cron" in result.failures[0][1]
+
+
+def test_accepted_backup_cases_match_standard_dates_for_a_full_leap_year():
+    from tests.backup_cron_cases import CASES
+    from tests.backup_cron_day_model import busybox_dates
+    from tests.backup_cron_standard import REFERENCE_YEAR, standard_dates
+
+    for case in CASES:
+        if case.accepted:
+            assert busybox_dates(case.masks, REFERENCE_YEAR) == standard_dates(case.expression), case.name
+
+
+def test_combined_day_model_reproduces_the_verifiers_full_week_counterexamples():
+    from finance.simplefin_schedule import parse_five_field_cron
+    from tests.backup_cron_cases import masks_for
+    from tests.backup_cron_day_model import busybox_dates
+    from tests.backup_cron_standard import REFERENCE_YEAR, standard_dates
+
+    for expression, expected_count in (
+        ("30 3 1 * 0-6", 12),
+        ("30 3 1,15 * 0,1,2,3,4,5,6", 24),
+    ):
+        schedule = parse_five_field_cron(expression)
+        raw = masks_for(schedule[:5])
+        modeled = busybox_dates(raw, REFERENCE_YEAR)
+        assert len(modeled) == expected_count
+        assert len(standard_dates(expression)) == 366
+        assert modeled != standard_dates(expression)

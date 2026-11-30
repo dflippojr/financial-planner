@@ -315,6 +315,7 @@ chmod a+r "$work_dir/backup-cron-standard.json"
 compose run --rm --no-deps -T --user 0:0 \
   -v "$repo_dir/tests/backup_cron_cases.py:/contract/backup_cron_cases.py:ro" \
   -v "$repo_dir/tests/backup_cron_contract.py:/contract/backup_cron_contract.py:ro" \
+  -v "$repo_dir/tests/backup_cron_day_model.py:/contract/backup_cron_day_model.py:ro" \
   -v "$work_dir/backup-cron-standard.json:/contract/standard.json:ro" \
   -e STANDARD_CRON_MASKS_PATH=/contract/standard.json \
   --entrypoint python3 backup -B /contract/backup_cron_contract.py

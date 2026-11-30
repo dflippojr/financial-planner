@@ -58,6 +58,8 @@ def validate_cron(expression):
                 _validate_part(part, minimum, maximum)
         except ValueError as error:
             raise ValueError(f"BACKUP_CRON has an invalid {name} field {text!r}: {error}") from None
+    if fields[2] != "*" and fields[4] != "*":
+        raise ValueError("BACKUP_CRON day of month and day of week fields require at least one literal '*'")
 
 
 def main(argv):
