@@ -675,6 +675,87 @@ rebuild intentionally reads the selected member's complete visible active ledger
 run it outside busy periods. Changing the household matching window also performs
 a full revalidation, since every historical candidate may change.
 
+## Repairing refund links after earlier shares
+
+The operator command `python manage.py repair_refund_links` repairs stale
+refund links from earlier shares, including accounts shared before #619,
+using current visibility after deploying the refund-sharing fix (#620). It
+locks current memberships and all accounts in primary-key order in one atomic
+transaction, so it can block ordinary ledger work. It applies the same refund
+rule as sharing: delete a link only when every refund viewer always sees the
+marked pair; otherwise drop it only for viewers who see both legs. Correction
+history is unattributed and viewer-specific history stays private. Deleting a
+`RefundLink` also deletes its associated `RefundLinkDrop` rows; retained links
+keep their existing drops. Repeating the command changes no ledger rows or
+correction history. Schema migration 0096 adds deleted-link provenance and
+a nullable original identity on refund-link history; it performs no guessed
+data backfill. The console prints a fixed success message and a count of
+ambiguous historical refunds left as income; the protected operator journal records
+start and outcome without account names, amounts or member identities. Set up
+`OPERATOR_AUDIT_DIR` as described in [Audit trail](audit-trail.md).
+
+Historical classification uses only surviving explicit facts: the latest
+global linked-to-unlinked history and the original ID it names (the nullable
+ID field, or the exact label `linked (original transaction #N)`). If that named
+original is now an active marked pair leg or untracked transfer, the refund is
+neutral. If it is archived, import-undone or deleted, it remains archive income.
+Unnamed or conflicting identities, member-only history and other ambiguous
+cases stay income. The printed ambiguous count is per refund, without amounts
+or account names; ordinary old `linked`/`unlinked` labels name no original.
+Record and investigate that count privately; a successful run does not prove
+those unresolved rows are correct. Reversing 0096 removes the provenance table
+and the new history ID column, preserving money and other history rows; it does
+not undo a committed repair or reconstruct deleted links.
+
+1. **Rehearse before the production maintenance window.** Restore a verified
+   backup into an isolated copy with its own fresh database and receipts
+   volumes. Use the isolation described in the [deploy rehearsal](#deploy-rehearsal):
+   separate project, configuration and storage, with sync, AI and external
+   notifications disabled. In that restored copy, record the pre-repair
+   personal and household totals and refund-link state, then run
+   `python manage.py repair_refund_links`. Validate the intended changes to
+   totals, links, drops and correction history, including viewer-specific
+   visibility. Record the resulting links, deleted-link provenance, drops and correction history, run
+   the command a second time, and verify those records and totals are
+   unchanged. The operator journal still records the second run. Keep the
+   rehearsal results in protected operator notes outside the repository.
+2. **Pause production writers, then take and verify the recovery dump.** Stop
+   the app and background workers and any other import, sync or operator
+   writers, leaving the database available for maintenance. After all writers
+   are paused, take a fresh manual backup using [Backups](#backups), then
+   verify that exact dump with `verify-restore.sh` as described in the
+   [restore check](#weekly-restore-check). A readable `pg_restore --list`
+   alone is insufficient. Before running the repair, record the dump's exact
+   filename, capture time, signed manifest/digest and successful restore-check
+   result in protected operator notes outside the checkout. Proceed only with
+   this verified pre-repair dump available. Keep writers stopped through the
+   repair, validation of its result and any recovery.
+3. **Repair and validate before resuming writers.** Run
+   `python manage.py repair_refund_links` in the deployed app environment
+   using a dedicated maintenance process while the app and background workers
+   remain stopped. Use read-only maintenance queries to compare the personal
+   and household totals, links, drops and correction history with the
+   pre-repair baseline and the expected changes established in rehearsal.
+   The fixed success message alone does not validate the result. Record the
+   validation outcome; resume writers only after accepting the result or
+   completing and validating recovery.
+
+**Interruption before commit:** the transaction rolls back when its database
+connection closes. Confirm that rollback with writers still stopped, then
+simply rerun the command and validate its result. Lost console output or a
+disconnected terminal does not prove that the transaction failed to commit;
+check the database state before choosing recovery.
+
+**Incorrect committed repair:** keep writers stopped and restore the recorded,
+verified pre-repair dump using [Restore into a fresh database volume](#restore-into-a-fresh-database-volume).
+Keep the old volumes for investigation. In that procedure, defer restarting
+the app and background workers until the restored result has been validated
+with read-only maintenance queries. A rerun, application revert or migration
+rollback cannot reconstruct deleted `RefundLink` rows or their deleted
+`RefundLinkDrop` rows. Recovery requires the pre-repair restore; reversing
+the additive provenance schema is not a data restore. Resume writers only after validating and
+accepting the restored state.
+
 ## Reconciling balances
 
 Each scheduled SimpleFIN sync is followed by a balance reconciliation in the `background` container. It compares the balance change the bank reported between consecutive balance entries with the transactions stored for those days, and raises an in-app alert to operators (`OPERATOR_USERNAMES`) when a period does not match. Operators see the counts, the last scheduled run and the mismatched periods with their amounts on Settings → Data, for accounts they can see. A manual balance entry, such as a statement's ending balance, is reconciled the same way.

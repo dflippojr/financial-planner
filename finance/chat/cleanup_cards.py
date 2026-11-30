@@ -496,7 +496,7 @@ def _signed_parts(parts, txn_amount):
 def _split_target_problem(person, txn):
     if txn.category_source == Transaction.CategorySource.SPLIT:
         return ALREADY_SPLIT
-    if with_transfer_state(person, txn).is_excluded_transfer:
+    if with_transfer_state(person, txn).is_excluded_transfer_for_editing:
         return SPLIT_TRANSFER_ERROR
     if transaction_is_linked_refund(txn):
         return SPLIT_REFUND_ERROR

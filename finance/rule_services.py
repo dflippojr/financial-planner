@@ -12,9 +12,9 @@ from .access import DENIED, require_person
 from .alert_services import schedule_after_category_change
 from .category_services import assignable_categories, ensure_household_categories
 from .households import current_household
-from .ledger_counting import exclusion_exists_for
+from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
 from .ledger_edits import history_label, record_text_history
-from .refund_links import drop_refund_links_to_originals, restore_refund_categories
+from .refund_links import drop_refund_links_to_originals, restore_refund_categories, track_deleted_refund_counting
 from .audit_services import changed_names, origin, record, snapshot
 from .auto_notes import (
     NO_NOTE_TO_ADD,
@@ -42,7 +42,7 @@ from .models import (
     TransactionCorrectionHistory,
     TransferPair,
 )
-from .account_locks import lock_accounts
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
 
 
 def _rule_or_404(principal, rule_id):
@@ -353,13 +353,13 @@ def _candidate_base(person, *, keep_marked=False):
     keep_marked also keeps rows left out only by an untracked-transfer mark: an
     untracked-transfer rule's note reaches the rows it already marked (#684).
     """
-    left_out = Q(_excluded=False) | Q(untracked_transfer=True) if keep_marked else Q(_excluded=False)
+    left_out = Q(_edit_excluded=False) | Q(untracked_transfer=True) if keep_marked else Q(_edit_excluded=False)
     return (
         Transaction.objects.visible_to(person)
         .filter(status=Transaction.Status.ACTIVE, kind=Transaction.Kind.CASH_FLOW)
         .exclude(category_source=Transaction.CategorySource.INHERITED)
         .filter(Q(refund_link__isnull=True))
-        .annotate(_excluded=exclusion_exists_for(person))
+        .annotate(_excluded=exclusion_exists_for(person), _edit_excluded=editing_exclusion_exists_for(person))
         .filter(left_out)
     )
 
@@ -417,7 +417,7 @@ def _offer_text(txn):
         txn.status != Transaction.Status.ACTIVE
         or txn.category_source != Transaction.CategorySource.MANUAL
         or txn.category_id is None
-        or txn.is_excluded_transfer
+        or txn.is_excluded_transfer_for_editing
     ):
         return None
     contains = (txn.description or "").strip()[:200].strip()
@@ -657,8 +657,8 @@ def _linked_refunds(transactions):
 
 def _lock_transactions(person, transactions):
     lock_actor_household(person)
-    to_lock = list(transactions) + _linked_refunds(transactions)
-    lock_accounts({item.account_id for item in to_lock}, pks_only=True)
+    graph = lock_refund_dependency_accounts({item.account_id for item in transactions})
+    to_lock = list(transactions) + (_linked_refunds(transactions) if graph.has_live_links else [])
     ids = sorted({item.pk for item in to_lock})
     return list(
         Transaction.objects.select_for_update(of=("self",))
@@ -744,7 +744,7 @@ def _apply_to_locked(person, rule, locked, *, require_first_match=True):
 RULE_CHANGED_SINCE_PREVIEW = "This rule changed since its preview. Check the preview and apply again."
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def apply_rule(principal, rule_id, *, previewed_version=None):
     """Apply a rule to its preview matches and confirm it for automatic use.
 
@@ -813,7 +813,7 @@ def apply_rule_note_to_existing(principal, rule_id, *, previewed_version, expect
     return apply_line_to_existing(person, locked, rule.note, rule_source(rule), expected_token)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def apply_enabled_rules_to_transactions(principal, transactions):
     """Apply enabled rules to newly imported rows. Call after transfer refresh."""
     if not transactions:
@@ -921,9 +921,10 @@ def _apply_automatic_rule_groups(person, by_rule):
         )
     if marked:
         marked_ids = [txn.pk for txn in marked]
-        Transaction.objects.filter(pk__in=marked_ids).update(untracked_transfer=True, updated_at=now)
-        # A marked purchase stops counting, so its refund links go, as on the edit page.
-        drop_refund_links_to_originals(marked_ids, person)
+        with track_deleted_refund_counting(marked_ids, person):
+            Transaction.objects.filter(pk__in=marked_ids).update(untracked_transfer=True, updated_at=now)
+            # A marked purchase stops counting, so its refund links go, as on the edit page.
+            drop_refund_links_to_originals(marked_ids, person)
     TransactionCorrectionHistory.objects.bulk_create(history)
     RuleApplicationEntry.objects.bulk_create(entries)
     # Most imports have no linked refunds. Query once, and preserve the existing
@@ -938,7 +939,7 @@ def _apply_automatic_rule_groups(person, by_rule):
     return applications
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def reverse_application(principal, application_id):
     person = require_person(principal)
     application = _reversible_applications(person).select_related("rule").filter(pk=application_id).first()
