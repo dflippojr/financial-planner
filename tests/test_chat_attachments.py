@@ -145,8 +145,11 @@ def test_utf16_csv_is_stored_as_readable_attachment_text(encoding):
     b"Category\x00,Amount", "a\x00,b\n".encode("utf-16"), b"\xff\xfeA",
     "a,b\n".encode("utf-16-le"), "a,b\n".encode("utf-16-be"),
     "科目,金額".encode("utf-16-le"), "科目,金額".encode("utf-16-be"),
+    "-".encode("utf-16-le"), "-".encode("utf-16-be"),
+    "...".encode("utf-16-le"), "...".encode("utf-16-be"),
 ], ids=["binary", "decoded-nul", "malformed-utf16", "unmarked-le", "unmarked-be",
-        "unmarked-non-latin-le", "unmarked-non-latin-be"])
+        "unmarked-non-latin-le", "unmarked-non-latin-be", "unmarked-dash-le", "unmarked-dash-be",
+        "unmarked-dots-le", "unmarked-dots-be"])
 def test_refused_nul_csv_stores_no_attachment_or_conversation(data):
     user, _person, _household = api_member(ANTHROPIC)
     client = Client()

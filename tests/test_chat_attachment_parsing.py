@@ -92,6 +92,17 @@ def test_unmarked_utf16_non_latin_csv_says_how_to_resave(monkeypatch, encoding, 
               "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
 
 
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("text", ["-", "..."])
+def test_unmarked_utf16_punctuation_only_field_says_how_to_resave(monkeypatch, encoding, text):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unmarked UTF-16 reached the CSV parser")
+
+    monkeypatch.setattr(parsing.csv, "reader", unexpected)
+    _rejected("budget.csv", text.encode(encoding),
+              "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
+
+
 @pytest.mark.parametrize(("bom", "encoding"), [(b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")])
 def test_utf16_csv_uses_the_existing_limits(monkeypatch, bom, encoding):
     def refused(text, message):
@@ -133,8 +144,10 @@ def test_csv_decoded_text_crosses_the_storable_text_boundary(monkeypatch, encodi
     (b"\xff\xfe\x00\xd8", parsing.UNREADABLE),
     (b"\xfe\xff\xdc\x00", parsing.UNREADABLE),
     ("a,b\n".encode("utf-32"), parsing.UNSUPPORTED),
+    (b"\x00\x00", parsing.UNSUPPORTED),
+    (b"\x01\x00\x00\x01", parsing.UNSUPPORTED),
 ], ids=["binary-nul", "decoded-nul", "binary-control", "truncated-le", "truncated-be",
-        "high-surrogate", "low-surrogate", "utf32"])
+        "high-surrogate", "low-surrogate", "utf32", "unmarked-nul", "unmarked-controls"])
 def test_binary_or_malformed_csv_never_reaches_the_csv_reader(monkeypatch, data, message):
     def unexpected(*args, **kwargs):
         pytest.fail("Rejected content reached the CSV parser")
