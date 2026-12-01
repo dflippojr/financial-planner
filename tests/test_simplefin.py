@@ -741,6 +741,33 @@ def test_a_provider_error_holds_back_only_the_accounts_it_may_affect(monkeypatch
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("with_empty_errlist", [True, False], ids=["errlist-empty", "errlist-absent"])
+def test_deprecated_errors_strings_are_shown_but_never_hold_back_coverage(monkeypatch, with_empty_errlist):
+    # Owner decision on #826 (display only): only errlist decides coverage.
+    # The same string in errlist holds back every account ("bare-string" above).
+    owner = make_person("owner")
+    make_household(owner)
+    payload = _two_institution_payload()
+    payload["errors"] = ["Incomplete data."]
+    if not with_empty_errlist:
+        del payload["errlist"]
+    first, second, connection = _link_two_institutions(owner, monkeypatch, payload)
+
+    with patch("django.utils.timezone.now", return_value=datetime(2026, 3, 20, 16, tzinfo=UTC)):
+        result = sync_connection(owner, connection.pk, ignore_rate_limit=True)
+
+    assert result["errors"] == ["Incomplete data."]
+    assert "Incomplete data." in result["result"]
+    connection.refresh_from_db()
+    assert "Incomplete data." in connection.last_sync_result
+    for account in (first, second):
+        assert ImportBatch.objects.filter(
+            account=account, source=ImportBatch.Source.SIMPLEFIN, status=ImportBatch.Status.ACTIVE
+        ).exists()
+        assert Transaction.objects.filter(account=account).exists()
+
+
+@pytest.mark.django_db
 def test_posted_link_rows_follow_the_account_id_when_simplefin_reorders_accounts(monkeypatch):
     owner = make_person("owner")
     make_household(owner)
