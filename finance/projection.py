@@ -1,6 +1,6 @@
 """Month-by-month cash-flow projection from planned items and recurring series."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 from .cash_flow import GROUPING_MONTH, format_minor, period_label
@@ -21,8 +21,17 @@ def first_projection_month(today):
 
 
 def _shift(start, months, anchor_day):
+    # No representable occurrence remains when the cadence reaches year 10000.
+    if months > (date.max.year - start.year) * 12 + date.max.month - start.month:
+        return None
     target = add_months(start, months)
     return target.replace(day=min(anchor_day or start.day, month_end(target).day))
+
+
+def _shift_days(start, days):
+    if days > (date.max - start).days:
+        return None
+    return start + timedelta(days=days)
 
 
 def _first_on_or_after(start, cadence, window_start, anchor_day=None):
@@ -32,14 +41,14 @@ def _first_on_or_after(start, cadence, window_start, anchor_day=None):
     if days is not None:
         delta = (window_start - start).days
         steps = (delta + days - 1) // days
-        return start + timedelta(days=steps * days)
+        return _shift_days(start, steps * days)
     months = MONTH_STEPS.get(cadence)
     if months is None:
         raise ValueError(f"Unknown cadence {cadence}.")
     total_months = (window_start.year - start.year) * 12 + (window_start.month - start.month)
     n = max(total_months // months, 0)
     candidate = _shift(start, n * months, anchor_day)
-    while candidate < window_start:
+    while candidate is not None and candidate < window_start:
         n += 1
         candidate = _shift(start, n * months, anchor_day)
     return candidate
@@ -48,7 +57,7 @@ def _first_on_or_after(start, cadence, window_start, anchor_day=None):
 def _advance_from_start(start, current, cadence, anchor_day=None):
     days = WEEK_STEP_DAYS.get(cadence)
     if days is not None:
-        return current + timedelta(days=days)
+        return _shift_days(current, days)
     months = MONTH_STEPS.get(cadence)
     if months is None:
         raise ValueError(f"Unknown cadence {cadence}.")
@@ -57,7 +66,7 @@ def _advance_from_start(start, current, cadence, anchor_day=None):
 
 
 def occurrence_dates(start, end, cadence, window_start, window_end, anchor_day=None):
-    """Dates from `start` inside the window; a calendar cadence keeps `anchor_day`, else `start`'s day."""
+    """Representable dates inside the window; calendar cadences keep `anchor_day`, else `start`'s day."""
     dates = []
     if cadence == CADENCE_ONE_TIME:
         if window_start <= start <= window_end and (end is None or start <= end):
@@ -66,7 +75,7 @@ def occurrence_dates(start, end, cadence, window_start, window_end, anchor_day=N
     if start > window_end or (end is not None and end < window_start):
         return dates
     current = _first_on_or_after(start, cadence, window_start, anchor_day)
-    while current <= window_end:
+    while current is not None and current <= window_end:
         if end is not None and current > end:
             break
         if current >= window_start:
