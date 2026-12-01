@@ -194,7 +194,6 @@ def _read_upload(uploaded_file) -> bytes:
 # ---------------------------------------------------------------------------
 
 _CSV_DELIMITERS = ",;\t|"
-_CSV_TEXT_EVIDENCE = _CSV_DELIMITERS + '" \r\n'
 
 
 def _csv_text_char(char: str) -> bool:
@@ -209,11 +208,9 @@ def _looks_like_unmarked_utf16(data: bytes) -> bool:
             text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
-        # CSV structure also identifies non-Latin text without a final newline.
-        # This only selects a rejection message; unmarked text is never parsed.
-        if any(char.isascii() and (char.isalnum() or char in _CSV_TEXT_EVIDENCE) for char in text) and all(
-            _csv_text_char(char) for char in text
-        ):
+        # Any strict decoding containing only text earns the resave hint (#827,
+        # liaison decision). This only selects a refusal; unmarked text is never parsed.
+        if all(_csv_text_char(char) for char in text):
             return True
     return False
 
