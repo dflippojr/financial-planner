@@ -193,6 +193,9 @@ def _read_upload(uploaded_file) -> bytes:
 # CSV
 # ---------------------------------------------------------------------------
 
+_CSV_DELIMITERS = ",;\t|"
+_CSV_TEXT_EVIDENCE = _CSV_DELIMITERS + '" \r\n'
+
 
 def _csv_text_char(char: str) -> bool:
     # Keep Unicode format characters (for example emoji joiners); reject binary
@@ -206,9 +209,9 @@ def _looks_like_unmarked_utf16(data: bytes) -> bool:
             text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
-        # ASCII letters, numbers or whitespace distinguish likely text
-        # from arbitrary binary that happens to decode to printable code points.
-        if any(char.isascii() and (char.isalnum() or char in "\t\r\n") for char in text) and all(
+        # CSV structure also identifies non-Latin text without a final newline.
+        # This only selects a rejection message; unmarked text is never parsed.
+        if any(char.isascii() and (char.isalnum() or char in _CSV_TEXT_EVIDENCE) for char in text) and all(
             _csv_text_char(char) for char in text
         ):
             return True
@@ -256,7 +259,7 @@ def _read_csv(data: bytes):
         raise AttachmentRejected(UNSUPPORTED)
     text = storable_text(text)
     try:
-        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|")
+        dialect = csv.Sniffer().sniff(text[:8192], delimiters=_CSV_DELIMITERS)
     except csv.Error:
         dialect = csv.excel
     rows = _Rows("CSV")

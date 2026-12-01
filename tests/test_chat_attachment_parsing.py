@@ -155,8 +155,18 @@ def test_csv_cells_are_truncated_and_trailing_blanks_dropped():
     assert len(row[1]) == parsing.MAX_CELL_CHARS and row[1].endswith("…")
 
 
-def test_csv_name_with_binary_bytes_is_unsupported():
-    _rejected("budget.csv", b"Category\x00,Amount", parsing.UNSUPPORTED)
+@pytest.mark.parametrize(("data", "message"), [
+    # This also decodes as UTF-16 BE text containing a comma: the encoding hint
+    # is still a refusal, and must never authorize parsing the ambiguous bytes.
+    (b"Category\x00,Amount", parsing.UTF16_WITHOUT_BOM),
+    (b"Category\x00,Amount\x01", parsing.UNSUPPORTED),
+])
+def test_csv_name_with_binary_bytes_is_unsupported(monkeypatch, data, message):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Binary content reached the CSV parser")
+
+    monkeypatch.setattr(parsing.csv, "reader", unexpected)
+    _rejected("budget.csv", data, message)
 
 
 def test_csv_cells_longer_than_the_csv_module_default_are_truncated_not_refused():
