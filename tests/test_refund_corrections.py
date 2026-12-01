@@ -11,7 +11,7 @@ from django.urls import reverse
 
 from finance.account_locks import lock_account
 from finance.lifecycle_services import lock_actor_household
-from finance.ledger_counting import income_and_spending_totals
+from finance.ledger_counting import income_and_spending_by_window
 from finance.models import Account, RefundLink, Transaction, TransactionCorrectionHistory
 from finance.refund_links import link_refund
 from finance.transaction_services import correct_transaction
@@ -22,6 +22,12 @@ pytestmark = pytest.mark.django_db
 AMOUNT_ERROR = "Unlink the refund before changing an amount to an incompatible sign or zero."
 INVALID_AMOUNTS = [("original", "100.00"), ("original", "0"), ("refund", "-25.00"), ("refund", "0")]
 JANUARY = {"date_from": date(2026, 1, 1), "date_to": date(2026, 1, 31)}
+
+
+def _monthly_totals(person):
+    # Exercise the same ledger sums without also calculating unused category
+    # and split-category reports for every case in the correction matrix.
+    return income_and_spending_by_window(person, [(JANUARY["date_from"], JANUARY["date_to"])])[0]
 
 
 def _linked_transactions(side, private_counterpart):
@@ -84,8 +90,7 @@ def test_incompatible_refund_amount_correction_is_rejected(side, amount, private
     original.refresh_from_db()
     refund.refresh_from_db()
     assert original.amount_minor < 0 < refund.amount_minor
-    totals = income_and_spending_totals(bob, **JANUARY)
-    assert (totals.income_minor, totals.spending_minor) == (0, 7500)
+    assert _monthly_totals(bob) == (0, 7500)
 
 
 @pytest.mark.parametrize("side,amount,expected", [
@@ -114,8 +119,7 @@ def test_compatible_refund_correction_keeps_link_and_records_history(side, amoun
         )
     assert set(history.values_list("field_name", flat=True)) == fields
     assert set(history.values_list("actor_id", flat=True)) == {alice.pk}
-    totals = income_and_spending_totals(bob, **JANUARY)
-    assert (totals.income_minor, totals.spending_minor) == (0, expected)
+    assert _monthly_totals(bob) == (0, expected)
 
 
 @pytest.mark.parametrize("amount,expected", [("100.00", (10000, 0)), ("0", (0, 0)), ("-25.00", (0, 2500))])
@@ -128,5 +132,4 @@ def test_unlinked_amount_corrections_can_change_sign_or_become_zero(amount, expe
 
     txn.refresh_from_db()
     assert txn.amount_minor == int(Decimal(amount) * 100)
-    totals = income_and_spending_totals(alice, **JANUARY)
-    assert (totals.income_minor, totals.spending_minor) == expected
+    assert _monthly_totals(alice) == expected
