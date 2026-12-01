@@ -60,6 +60,26 @@ def test_csv_sniffs_semicolons_and_decodes_windows_text():
     assert _rows(parsed) == [[1, ["Kategorie", "Betrag"]], [2, ["Café", "12,50"]]]
 
 
+@pytest.mark.parametrize(("bom", "encoding"), [(b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")])
+def test_utf16_csv_with_a_bom_reads_the_same_rows_as_utf8(bom, encoding):
+    text = 'Date;Description;Amount\r\n2026-03-04;"Synthetic café 😀\nsecond line";-4.20\r\n'
+    data = bom + text.encode(encoding)
+    parsed = parse_upload(upload("budget.CSV", data))
+    utf8 = parse_upload(upload("budget.csv", text.encode()))
+    assert parsed.kind == parsing.CSV
+    assert parsed.content == utf8.content
+    assert parsed.summary == utf8.summary
+    assert parsed.data == data
+    assert parsed.size_bytes == len(data)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_utf16_csv_without_a_bom_says_how_to_resave(encoding):
+    text = "Date,Description,Amount\r\n2026-03-04,Synthetic cafe,-4.20\r\n"
+    _rejected("budget.csv", text.encode(encoding),
+              "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
+
+
 def test_csv_cells_are_truncated_and_trailing_blanks_dropped():
     data = ("A," + "x" * 5000 + ",,\n").encode()
     row = _rows(parse_upload(upload("long.csv", data)))[0][1]
