@@ -10,7 +10,7 @@ funds. A fund whose account later changed scope stops counting toward that
 account and takes no new money until it is moved or its scope changes.
 """
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 from django.db.models import Sum
 
@@ -135,15 +135,16 @@ def next_occurrence(item, on_or_after, *, skip=()):
     """The planned item's first occurrence on or after a date, leaving out `skip`, or None.
 
     The search runs a year past the later of the date and the item's start, so an
-    item that starts years from now is still found.
+    item that starts years from now is still found, bounded by the calendar maximum.
     """
     window_start = max(on_or_after, item.start_date)
+    search_days = min(_NEXT_OCCURRENCE_DAYS, (date.max - window_start).days)
     hits = occurrence_dates(
         item.start_date,
         item.end_date,
         item.cadence,
         on_or_after,
-        window_start + timedelta(days=_NEXT_OCCURRENCE_DAYS),
+        window_start + timedelta(days=search_days),
     )
     return next((hit for hit in hits if hit not in skip), None)
 

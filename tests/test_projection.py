@@ -170,6 +170,25 @@ def test_monthly_occurrences_keep_original_day_after_short_months():
     assert [item.spending_minor for item in rows] == [100, 100, 0]
 
 
+@pytest.mark.parametrize("cadence", ["weekly", "biweekly", "monthly", "quarterly", "annual"])
+def test_occurrences_stop_after_the_last_representable_date(cadence):
+    assert occurrence_dates(date.max, None, cadence, date.max, date.max) == [date.max]
+
+
+@pytest.mark.parametrize("cadence", ["weekly", "biweekly", "monthly", "quarterly", "annual"])
+def test_occurrence_window_after_the_last_representable_occurrence_is_empty(cadence):
+    assert occurrence_dates(date(9999, 12, 28), None, cadence, date.max, date.max) == []
+
+
+def test_calendar_limit_keeps_real_occurrences_without_inventing_one_on_the_last_day():
+    assert occurrence_dates(date(9999, 10, 30), None, "monthly", date(9999, 10, 1), date.max) == [
+        date(9999, 10, 30), date(9999, 11, 30), date(9999, 12, 30),
+    ]
+    assert occurrence_dates(date(9999, 12, 20), None, "weekly", date(9999, 12, 1), date.max) == [
+        date(9999, 12, 20), date(9999, 12, 27),
+    ]
+
+
 def test_old_weekly_item_still_projects_inside_the_window():
     start = date(1940, 1, 1)
     assert occurrence_dates(start, None, "weekly", date(2026, 11, 1), date(2026, 11, 30)) == [
