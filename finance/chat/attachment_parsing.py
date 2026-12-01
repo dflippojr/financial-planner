@@ -70,6 +70,7 @@ MAX_WORKBOOK_PARSE_ELEMENTS = 8_000_000
 
 TOO_LARGE = "That file is larger than 10 MB. Attach a smaller file."
 UNSUPPORTED = "Attach a CSV, XLSX or PDF file. Other file types can't be read."
+UTF16_WITHOUT_BOM = "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again."
 LEGACY_XLS = "That looks like an older .xls workbook. Save it as .xlsx or .csv and attach it again."
 PASSWORD_PROTECTED = "That file is password-protected. Remove the password, save it again and attach it."  # noqa: S105 - not a secret
 UNREADABLE = "That file could not be read. Check that it opens, save it again as CSV, XLSX or PDF and attach it."
@@ -164,8 +165,13 @@ def sniff(data: bytes, name: str) -> str:
         return PDF
     if data.startswith(_ZIP_MAGIC):
         return XLSX
-    if name.lower().endswith(".csv") and b"\x00" not in data:
-        return CSV
+    if name.lower().endswith(".csv"):
+        if data.startswith(_WIDE_BOMS) or b"\x00" not in data:
+            return CSV
+        # Unmarked UTF-16 is never accepted by guessing the byte order. Recognize
+        # text only to give a useful resave hint; other NUL-bearing bytes stay unsupported.
+        if _looks_like_unmarked_utf16(data):
+            raise AttachmentRejected(UTF16_WITHOUT_BOM)
     raise AttachmentRejected(UNSUPPORTED)
 
 
@@ -188,7 +194,37 @@ def _read_upload(uploaded_file) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+def _csv_text_char(char: str) -> bool:
+    # Keep Unicode format characters (for example emoji joiners); reject binary
+    # controls, including NUL, while allowing CSV's tabs and line endings.
+    return char in "\t\r\n" or (ord(char) >= 32 and not 0x7F <= ord(char) < 0xA0)
+
+
+def _looks_like_unmarked_utf16(data: bytes) -> bool:
+    for encoding in ("utf-16-le", "utf-16-be"):
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        # ASCII letters, numbers or whitespace distinguish likely text
+        # from arbitrary binary that happens to decode to printable code points.
+        if any(char.isascii() and (char.isalnum() or char in "\t\r\n") for char in text) and all(
+            _csv_text_char(char) for char in text
+        ):
+            return True
+    return False
+
+
 def _decode_text(data: bytes) -> str:
+    if data.startswith(_WIDE_BOMS):
+        try:
+            text = data.decode("utf-16")
+        except UnicodeDecodeError:
+            # No legacy-encoding fallback for truncated code units or unpaired surrogates.
+            raise AttachmentRejected(UNREADABLE) from None
+        if not all(_csv_text_char(char) for char in text):
+            raise AttachmentRejected(UNSUPPORTED)
+        return text
     for encoding in ("utf-8-sig", "cp1252"):
         try:
             return data.decode(encoding)
@@ -214,6 +250,11 @@ def _parse_csv(data: bytes):
 
 def _read_csv(data: bytes):
     text = _decode_text(data)
+    # Reject NUL before the CSV parser, rather than silently stripping binary
+    # content. All accepted text also crosses the shared PostgreSQL text boundary.
+    if "\x00" in text:
+        raise AttachmentRejected(UNSUPPORTED)
+    text = storable_text(text)
     try:
         dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|")
     except csv.Error:

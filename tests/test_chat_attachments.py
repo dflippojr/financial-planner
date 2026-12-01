@@ -116,6 +116,50 @@ def _events(action, target_id=None):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-be"])
+def test_utf16_csv_is_stored_as_readable_attachment_text(encoding):
+    user, person, _household = api_member(ANTHROPIC)
+    client = Client()
+    client.force_login(user)
+    text = "Description,Amount\nSynthetic café 😀,-4.20\n"
+    data = text.encode(encoding)
+    if encoding == "utf-16-be":
+        data = b"\xfe\xff" + data
+    response = client.post(reverse("chat-send"), {
+        "prompt": "Read this.", "attachment_provider": _key(person),
+        "attachment": upload("budget.csv", data),
+    })
+    assert response.status_code == 302
+    attachment = AiChatAttachment.objects.get()
+    attachment.refresh_from_db()
+    assert attachment.kind == "csv"
+    assert bytes(attachment.data) == data
+    assert attachment.content == {"sheets": [{"name": "CSV", "rows": [
+        [1, ["Description", "Amount"]], [2, ["Synthetic café 😀", "-4.20"]],
+    ]}]}
+    assert all("\x00" not in cell for _number, cells in attachment.content["sheets"][0]["rows"] for cell in cells)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("data", [
+    b"Category\x00,Amount", "a\x00,b\n".encode("utf-16"), b"\xff\xfeA",
+    "a,b\n".encode("utf-16-le"), "a,b\n".encode("utf-16-be"),
+], ids=["binary", "decoded-nul", "malformed-utf16", "unmarked-le", "unmarked-be"])
+def test_refused_nul_csv_stores_no_attachment_or_conversation(data):
+    user, _person, _household = api_member(ANTHROPIC)
+    client = Client()
+    client.force_login(user)
+    response = client.post(reverse("chat-send"), {
+        "prompt": "Read this.", "attachment": upload("budget.csv", data),
+    }, **JSON)
+    assert response.status_code == 409
+    assert not AiChatAttachment.objects.exists()
+    assert not AiConversationMessage.objects.exists()
+    assert not AiConversation.objects.exists()
+    assert not _events(AuditEvent.Action.CHAT_ATTACHMENT_ADDED)
+
+
+@pytest.mark.django_db
 def test_chat_page_upload_stores_the_file_with_its_question_and_audits_it(harness):
     client, person, _household = _harness_member(harness)
     response = client.post(reverse("chat-send"), {
