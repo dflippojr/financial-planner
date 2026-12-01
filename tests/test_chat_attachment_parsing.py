@@ -80,6 +80,18 @@ def test_utf16_csv_without_a_bom_says_how_to_resave(encoding):
               "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
 
 
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("text", ["科目,金額", "科目;金額", "科目|金額", '"科目"', "科目\t金額", "科目 金額"],
+                         ids=["comma", "semicolon", "pipe", "quoted-field", "tab", "space"])
+def test_unmarked_utf16_non_latin_csv_says_how_to_resave(monkeypatch, encoding, text):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unmarked UTF-16 reached the CSV parser")
+
+    monkeypatch.setattr(parsing.csv, "reader", unexpected)
+    _rejected("budget.csv", text.encode(encoding),
+              "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
+
+
 @pytest.mark.parametrize(("bom", "encoding"), [(b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")])
 def test_utf16_csv_uses_the_existing_limits(monkeypatch, bom, encoding):
     def refused(text, message):
