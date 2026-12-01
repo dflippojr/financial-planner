@@ -232,6 +232,36 @@ def test_correction_route_preserves_household_budget_recipients_and_preferences(
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("existing_pair", [True, False])
+def test_correction_route_rechecks_budget_after_transfer_exclusions_are_refreshed(existing_pair):
+    owner = make_person("owner")
+    make_household(owner)
+    today = timezone.localdate()
+    checking = make_account(owner)
+    savings = make_account(owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS)
+    outgoing = make_transaction(
+        owner, checking, transaction_date=today, amount_minor=-5000, description="Transfer to Savings",
+    )
+    make_transaction(
+        owner, savings, transaction_date=today, amount_minor=5000 if existing_pair else 11_000,
+        description="Transfer from Checking",
+    )
+    refresh_transfer_pairs(owner)
+    assert TransferPair.objects.filter(status=TransferPair.Status.AUTO_MARKED).exists() == existing_pair
+    budget = add_budget(owner, month=today.replace(day=1))
+
+    response = signed_in(owner).post(reverse("transaction-edit", args=[outgoing.pk]), {
+        "transaction_date": today.isoformat(), "description": outgoing.description, "amount": "-110.00",
+    })
+
+    assert response.status_code == 302
+    assert TransferPair.objects.filter(status=TransferPair.Status.AUTO_MARKED).exists() == (not existing_pair)
+    assert set(alerts_for(owner).values_list("dedupe_key", flat=True)) == (
+        {f"budget:{budget.pk}:{today:%Y-%m}:{threshold}" for threshold in (90, 100)} if existing_pair else set()
+    )
+
+
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("rollback", [False, True])
 def test_correction_route_defers_budget_recheck_until_commit_outside_locks(rollback, monkeypatch):
     from django.db import connection

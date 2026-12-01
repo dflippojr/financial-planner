@@ -15,6 +15,7 @@ from django.views.decorators.http import require_GET, require_http_methods
 from .access import first_message
 from .access import service_or_404
 from .access import visible_rows
+from .alert_services import schedule_after_category_change
 from .post_only import post_only
 from .transaction_services import correct_transaction
 from .forms import (
@@ -251,6 +252,10 @@ def transaction_edit(request, transaction_id):
                     status=Transaction.Status.ACTIVE,
                 )
                 previous_key = transfer_matching_key(financial_transaction)
+                budget_changed = (
+                    financial_transaction.transaction_date != form.cleaned_data["transaction_date"]
+                    or financial_transaction.amount_minor != int(form.cleaned_data["amount"] * 100)
+                )
                 try:
                     correct_transaction(person, financial_transaction, form.cleaned_data)
                 except ValidationError as exc:
@@ -259,6 +264,10 @@ def transaction_edit(request, transaction_id):
             service_or_404(lambda: refresh_transfer_pairs(
                 request.user, transaction_ids=[financial_transaction.pk], previous_keys=[previous_key]
             ))
+            if budget_changed:
+                # Evaluate after both writes release their locks, using the
+                # refreshed transfer exclusions rather than the old pairs.
+                schedule_after_category_change()
             return redirect("transaction-list")
     else:
         form = TransactionCorrectionForm.for_transaction(financial_transaction)
