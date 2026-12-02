@@ -789,7 +789,11 @@ def _run(
         result = replace(result, failure_code=MODEL_PARKED)
     if end_user and result.failure_code == LOGIN_REQUIRED:
         mark_login_required(person, chosen)
-    usage = record_usage(
+    # Usage, and so the shared-local cap, is charged per started session (#833 Decisions):
+    # a parked refusal that started no session is charged nothing, like the paused pre-check,
+    # while a session the guard parked later keeps its charge whatever its outcome.
+    refused_unstarted = result.failure_code == MODEL_PARKED and not known_session["id"]
+    usage = None if refused_unstarted else record_usage(
         person,
         provider=connection.kind,
         backend=chosen,
@@ -917,7 +921,7 @@ def _shared_local_cap_reached(person):
             backend=LOCAL_BACKEND,
             created_at__gte=start,
             resumed=False,
-        ).exclude(outcome=MODEL_PARKED).count()  # a parked refusal adds no GPU work (#833)
+        ).count()
         >= cap
     )
 
