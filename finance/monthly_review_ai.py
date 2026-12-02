@@ -128,6 +128,15 @@ def visible_phrasing(person, review):
     return paragraph, phrasing_label(review.ai_backend)
 
 
+def review_phrasing_parked(person, review):
+    """The parked-model message while this review's summary waits on the GPU guard, or "" (#833)."""
+    if review is None or not monthly_review_ai_on(person):
+        return ""
+    from .ai.jobs import parked_notice
+
+    return parked_notice(person, FEATURE, retry="the summary will try again", review_id=review.pk)
+
+
 def run_monthly_review_job(person, job, **provider_kwargs):
     return _run_review_phrasing_job(
         person,

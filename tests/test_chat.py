@@ -312,7 +312,7 @@ def test_offer_local_chat_setting_saves_and_gates_the_local_choice(harness):
 
 
 @pytest.mark.django_db
-def test_warm_refusals_are_shown_as_cannot_load(harness, settings):
+def test_warm_refusals_are_shown_as_parked_or_cannot_load(harness, settings):
     state, url = harness
     user, person, _household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -324,10 +324,12 @@ def test_warm_refusals_are_shown_as_cannot_load(harness, settings):
     client.force_login(user)
     refused = client.post(reverse("chat-warm"))
     assert refused.status_code == 409
-    assert b"can't load right now" in refused.content
+    # A GPU guard hold is the parked state (#833), not a generic refusal.
+    assert b"parked by the GPU guard" in refused.content
     state.warm_error = "low_memory"
     refused = client.post(reverse("chat-warm"))
     assert refused.status_code == 409
+    assert b"can't load right now" in refused.content
     status = client.get(reverse("chat-status"))
     assert status.json()["state"] == "unloaded"
     assert status.json()["asleep"] is True

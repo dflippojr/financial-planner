@@ -85,6 +85,15 @@ def suggestions_pending(person):
     ).exists()
 
 
+def suggestions_parked(person):
+    """The parked-model message while a suggestion job waits on the GPU guard, or "" (#833)."""
+    if person is None or not member_has_ai(person):
+        return ""
+    from .ai.jobs import parked_notice
+
+    return parked_notice(person, FEATURE, retry="suggestions will try again")
+
+
 def pending_suggestions_for(person, transactions):
     if person is None:
         return {}

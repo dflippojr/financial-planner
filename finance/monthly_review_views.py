@@ -14,7 +14,7 @@ from .monthly_review import (
     parse_review_month,
     review_for_viewer,
 )
-from .monthly_review_ai import visible_phrasing
+from .monthly_review_ai import review_phrasing_parked, visible_phrasing
 from .months import add_months
 from .post_only import post_only
 from .unusual_spending_ai import visible_unusual_phrasing
@@ -45,6 +45,7 @@ def monthly_review(request):
             "facts": review.facts,
             "ai_paragraph": ai_paragraph,
             "ai_label": ai_label,
+            "ai_parked": "" if ai_paragraph else review_phrasing_parked(person, review),
             "unusual_paragraph": unusual_paragraph,
             "unusual_label": unusual_label,
             "month": month,
