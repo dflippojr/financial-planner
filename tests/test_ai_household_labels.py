@@ -9,6 +9,7 @@ from django.contrib.auth import get_user_model
 from finance.ai_jobs import process_due_jobs
 from finance.ai_services import connect_harness, set_defaults
 from finance.ai_tools import (
+    WITHHELD_CATEGORIES_NAME,
     WITHHELD_CATEGORY_NAME,
     list_budgets,
     run_tool,
@@ -64,7 +65,7 @@ def test_tools_withhold_household_category_tag_and_budget_names_until_consent_is
     for name, text in _texts(alpha).items():
         assert CUSTOM not in text, name
         assert TAG not in text, name
-    assert WITHHELD_CATEGORY_NAME in json.loads(_texts(alpha)["spending"])["rows"][0]["name"]
+    assert WITHHELD_CATEGORIES_NAME in json.loads(_texts(alpha)["spending"])["rows"][0]["name"]
     assert json.loads(_texts(alpha)["budgets"])["rows"][0]["name"] == WITHHELD_CATEGORY_NAME
     # The member's own private row still counts; only the label is withheld.
     assert json.loads(_texts(alpha)["spending"])["total_spending_minor"] == 4200
@@ -75,6 +76,30 @@ def test_tools_withhold_household_category_tag_and_budget_names_until_consent_is
     assert CUSTOM in texts["spending"]
     assert CUSTOM in texts["budgets"]
     assert WITHHELD_CATEGORY_NAME not in texts["spending"] + texts["budgets"]
+
+
+def test_spending_rows_sum_withheld_categories_into_one_row_before_consent():
+    alpha, _beta, _household, custom, private = _household_without_consent()
+    second = add_category(alpha, "Synthetic Beta Tutoring")
+    add_txn(private, alpha, DAY, -1700, "Synthetic private tutoring", category=second)
+
+    result = spending_by_category(alpha, RANGE)
+    payload = json.loads(result.text)
+    names = [row["name"] for row in payload["rows"]]
+    assert len(set(names)) == len(names)
+    (merged,) = [row for row in payload["rows"] if row["name"] == WITHHELD_CATEGORIES_NAME]
+    assert merged["spending_minor"] == 5900
+    assert sum(row["spending_minor"] for row in payload["rows"]) == payload["total_spending_minor"]
+    assert merged["url"] == payload["page_url"]
+    assert f"{WITHHELD_CATEGORIES_NAME} spending" in [figure["label"] for figure in result.figures]
+    assert CUSTOM not in result.text and "Tutoring" not in result.text
+
+    # Neither the withheld name, the placeholder label nor an id selects the summed row.
+    for args in ({**RANGE, "category": "Synthetic Beta Tutoring"}, {**RANGE, "category": str(custom.pk)},
+                 {**RANGE, "category": WITHHELD_CATEGORY_NAME}):
+        filtered = json.loads(spending_by_category(alpha, args).text)
+        assert [row["name"] for row in filtered["rows"]] == [], args
+        assert filtered["total_spending_minor"] == 5900
 
 
 def test_search_answers_a_withheld_category_like_a_missing_one():

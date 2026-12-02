@@ -9,7 +9,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from finance.ai_services import connect_harness
-from finance.ai_tools import WITHHELD_CATEGORY_NAME, cash_flow_totals, run_tool
+from finance.ai_tools import WITHHELD_CATEGORIES_NAME, cash_flow_totals, run_tool
 from finance.budget_services import month_budget_cards, save_budget
 from finance.cash_flow import spending_by_category_report
 from finance.category_services import add_category, ensure_household_categories
@@ -250,6 +250,24 @@ def test_an_inaccessible_account_gives_a_tool_error_without_leaking_it():
     assert 987654 not in _values(mine)
 
 
+def test_each_chart_label_is_distinct_before_consent():
+    alpha, _beta, _household, _custom, private = _household_without_consent()
+    second = add_category(alpha, "Synthetic Beta Tutoring")
+    add_txn(private, alpha, date(2026, 3, 4), -1700, "Synthetic private tutoring", category=second)
+    result = make_chart(alpha, {"kind": "category_breakdown", "report": "spending",
+                                "date_from": "2026-03-01", "date_to": "2026-03-31"})
+    (chart,) = result.charts
+    assert len(set(chart["labels"])) == len(chart["labels"])
+    assert sum(_values(chart)) == 5900
+    assert "Synthetic Beta Tutoring" not in json.dumps(chart) and CUSTOM not in json.dumps(chart)
+
+    compared = _chart(make_chart(alpha, {"kind": "compare_periods", "report": "spending",
+                                         "date_from": "2026-03-01", "date_to": "2026-03-31",
+                                         "compare_from": "2026-03-01", "compare_to": "2026-03-31"}))
+    assert len(set(compared["labels"])) == len(compared["labels"])
+    assert WITHHELD_CATEGORIES_NAME in json.dumps(compared)
+
+
 def test_a_withheld_category_gives_the_missing_category_error_and_breakdowns_withhold_its_name():
     alpha, beta, _household, custom, _private = _household_without_consent()
     march = {"date_from": "2026-03-01", "date_to": "2026-03-31"}
@@ -264,7 +282,7 @@ def test_a_withheld_category_gives_the_missing_category_error_and_breakdowns_wit
 
     breakdown = _chart(make_chart(alpha, {"kind": "category_breakdown", "report": "spending", **march}))
     assert CUSTOM not in json.dumps(breakdown)
-    assert breakdown["labels"] == [WITHHELD_CATEGORY_NAME]
+    assert breakdown["labels"] == [WITHHELD_CATEGORIES_NAME]
     # The Budgets page counts shared spending too, so a private-only budget chart could not match it.
     budgets = make_chart(alpha, {"kind": "budget_vs_actual", "report": "budgets", **march})
     assert not budgets.ok and not budgets.charts and CUSTOM not in budgets.text
