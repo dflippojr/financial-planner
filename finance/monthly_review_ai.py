@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.urls import Resolver404, resolve
 
-from .ai.jobs import enqueue_review_phrasing
+from .ai.jobs import enqueue_review_phrasing, parked_notice
 from .ai.services import member_has_ai, run_structured
 from .ai.types import UNKNOWN_BACKEND_LABEL, ProviderResult, backend_display_name
 from .alert_services import settings_for
@@ -132,8 +132,6 @@ def review_phrasing_parked(person, review):
     """The parked-model message while this review's summary waits on the GPU guard, or "" (#833)."""
     if review is None or not monthly_review_ai_on(person):
         return ""
-    from .ai.jobs import parked_notice
-
     return parked_notice(person, FEATURE, retry="the summary will try again", review_id=review.pk)
 
 

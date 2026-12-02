@@ -13,7 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .input_limits import MAX_DESCRIPTION_CHARS, MAX_PROMPT_CHARS, MAX_PROMPT_LINE_CHARS
-from .ai.jobs import enqueue_jobs
+from .ai.jobs import enqueue_jobs, parked_notice
 from .ai.services import member_has_ai, resolve_ai, run_structured
 from .ai.tools import ai_nameable_categories, visible_accounts
 from .ai.types import ProviderResult
@@ -89,8 +89,6 @@ def suggestions_parked(person):
     """The parked-model message while a suggestion job waits on the GPU guard, or "" (#833)."""
     if person is None or not member_has_ai(person):
         return ""
-    from .ai.jobs import parked_notice
-
     return parked_notice(person, FEATURE, retry="suggestions will try again")
 
 
