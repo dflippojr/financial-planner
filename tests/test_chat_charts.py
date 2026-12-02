@@ -250,6 +250,18 @@ def test_an_inaccessible_account_gives_a_tool_error_without_leaking_it():
     assert 987654 not in _values(mine)
 
 
+def test_each_chart_label_is_distinct_before_consent():
+    alpha, _beta, _household, _custom, private = _household_without_consent()
+    second = add_category(alpha, "Synthetic Beta Tutoring")
+    add_txn(private, alpha, date(2026, 3, 4), -1700, "Synthetic private tutoring", category=second)
+    result = make_chart(alpha, {"kind": "category_breakdown", "report": "spending",
+                                "date_from": "2026-03-01", "date_to": "2026-03-31"})
+    (chart,) = result.charts
+    assert len(set(chart["labels"])) == len(chart["labels"])
+    assert sum(_values(chart)) == 5900
+    assert "Synthetic Beta Tutoring" not in json.dumps(chart) and CUSTOM not in json.dumps(chart)
+
+
 def test_a_withheld_category_gives_the_missing_category_error_and_breakdowns_withhold_its_name():
     alpha, beta, _household, custom, _private = _household_without_consent()
     march = {"date_from": "2026-03-01", "date_to": "2026-03-31"}
