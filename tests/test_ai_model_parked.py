@@ -30,6 +30,7 @@ from finance.ai.services import connect_harness, run_structured, set_defaults, s
 from finance.audit_services import events_for
 from finance.category_suggestion_services import queue_category_suggestions_for
 from finance.models import AiConversationMessage, AiJob, AiUsageEvent
+from finance.policy_services import current_policy
 from finance.monthly_review import store_monthly_review
 from tests.chat_helpers import ask
 from tests.test_category_suggestions import make_account, make_member, make_transaction
@@ -152,8 +153,8 @@ def test_structured_run_returns_parked_with_retry_after(harness):
     assert not result.ok
     assert result.failure_code == MODEL_PARKED
     assert result.retry_after_seconds == 60
-    usage = AiUsageEvent.objects.get(member=person)
-    assert usage.outcome == MODEL_PARKED
+    # No session started, so nothing is charged as usage (#833 decision); the audit still says why.
+    assert not AiUsageEvent.objects.filter(member=person).exists()
     failed = events_for(person).filter(action="operation_outcome", metadata__operation="ai_inference",
                                        outcome="failed").get()
     assert failed.metadata["failure"] == MODEL_PARKED
@@ -368,20 +369,6 @@ def test_retry_after_with_leading_zeroes_keeps_its_value():
 
 
 @pytest.mark.django_db
-def test_parked_refusals_do_not_count_against_the_shared_local_cap(settings):
-    from finance.ai.services import _shared_local_cap_reached
-
-    _user, person, _household = make_member("member")
-    settings.AI_SHARED_LOCAL_DAILY_CAP = 1
-    AiUsageEvent.objects.create(member=person, provider="agent_harness", backend="local", feature="chat",
-                                outcome=MODEL_PARKED)
-    assert not _shared_local_cap_reached(person)
-    AiUsageEvent.objects.create(member=person, provider="agent_harness", backend="local", feature="chat",
-                                outcome="ok")
-    assert _shared_local_cap_reached(person)
-
-
-@pytest.mark.django_db
 def test_chat_says_parked_when_the_guard_takes_the_gpu_after_the_session_started(harness, settings):
     state, url = harness
     user, person, _household = make_member("owner")
@@ -416,3 +403,72 @@ def test_job_keeps_its_session_and_waits_parked_when_the_guard_takes_the_gpu_lat
     process_due_jobs(now=job.next_attempt_at)
     assert_waiting_parked(job, attempts=1)
     assert len(state.session_creates) == 1
+
+
+# Shared-local daily cap: charged per started session, not per outcome (#833 Decisions, 2026-12-02)
+
+
+def _refused_before_start(state, guest):
+    state.parked = True
+    result = run_structured(guest, "refused", feature="structured")
+    assert result.failure_code == MODEL_PARKED and not result.session_id
+    state.parked = False
+
+
+def _parked_at_create(state, guest):
+    state.parked_503 = True
+    result = run_structured(guest, "503", feature="structured")
+    assert result.failure_code == MODEL_PARKED and not result.session_id
+    state.parked_503 = False
+
+
+def _started_then_parked(state, guest):
+    state.park_after_create = True
+    result = run_structured(guest, "parked later", feature="structured")
+    assert result.failure_code == MODEL_PARKED and result.session_open and result.session_id
+    state.parked = False
+    return result
+
+
+def _started_parked_resumed(state, guest):
+    started = _started_then_parked(state, guest)
+    resumed = run_structured(guest, "parked later", feature="structured", session_id=started.session_id)
+    assert resumed.ok
+
+
+def _started_and_succeeded(state, guest):
+    assert run_structured(guest, "fine", feature="structured").ok
+
+
+SCENARIOS = {
+    "refused before start": (_refused_before_start, True),
+    "parked at create, no session id": (_parked_at_create, True),
+    "started then parked": (_started_then_parked, False),
+    "started, parked, resumed to success": (_started_parked_resumed, False),
+    "started and succeeded": (_started_and_succeeded, False),
+}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("cap", [2, 1], ids=["under the cap", "at the cap"])
+@pytest.mark.parametrize("scenario", list(SCENARIOS))
+def test_shared_local_cap_counts_each_started_session_once(harness, settings, scenario, cap):
+    from finance.ai.services import set_offer_local_to_household, set_shared_local_use
+    from tests.test_shared_local import make_member as shared_member
+
+    state, url = harness
+    _host_user, host, household = shared_member("host")
+    _guest_user, guest, _ = shared_member("guest", household=household, policy=current_policy())
+    connect_harness(host, base_url=url, token=TOKEN)
+    set_offer_local_to_household(host, True)
+    set_shared_local_use(guest, chat=True, background=True)
+    settings.AGENT_HARNESS_SESSION_TIMEOUT_SECONDS = 0
+    settings.AI_SHARED_LOCAL_DAILY_CAP = cap
+    state.model_state = "ready"
+    run, free = SCENARIOS[scenario]
+    run(state, guest)
+    following = run_structured(guest, "next", feature="structured")
+    if cap == 2 or free:
+        assert following.ok, following.failure_code
+    else:
+        assert following.failure_code == LIMIT_REACHED

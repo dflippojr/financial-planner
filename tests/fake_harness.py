@@ -51,6 +51,8 @@ class FakeHarnessState:
         self.parked_retry_after = "180"
         # The guard takes the GPU just after the next session is created: it stays queued.
         self.park_after_create = False
+        # Sessions created while parked: once the hold ends, the next poll finishes them.
+        self.parked_sessions = set()
         # End-user logins: (end_user, backend) -> {"linked": bool, "attempt": dict | None}
         self.end_user_logins = {}
         self.login_codes = []
@@ -248,6 +250,9 @@ def start_fake_harness(state=None):
                     harness.session_get_errors -= 1
                     self._json(502, {"detail": "bad gateway"})
                     return
+                if session_id in harness.parked_sessions and not harness.parked:
+                    harness.parked_sessions.discard(session_id)
+                    session.update(status="done", answer="synthetic-ok", prompt_tokens=3, completion_tokens=4)
                 left = harness.session_polls_left.get(session_id, 0)
                 if left > 0:
                     harness.session_polls_left[session_id] = left - 1
@@ -410,6 +415,7 @@ def start_fake_harness(state=None):
                     }
                     harness.session_failure = None
                 elif harness.parked:
+                    harness.parked_sessions.add(session_id)
                     session = {
                         "id": session_id,
                         "status": "queued",
