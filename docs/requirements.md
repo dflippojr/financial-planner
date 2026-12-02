@@ -749,6 +749,12 @@ Failed connection or model-readiness work before claim spends the configured `AI
 
 Saved-session polls reuse the session without spending another inference attempt, including exception recovery. Both normal open-session results and exceptions enforce `AI_JOB_RESUME_MAX_AGE_SECONDS` (default 24 hours from job creation), clear the saved session on expiry, and record a safe failure code and finish time. Terminal jobs release their active phrasing queue slot. Conditional writes preserve another worker's newer state.
 
+## Local model parked by the GPU guard (2026-12-02, #833)
+
+A model the Agent Harness GPU guard holds back (a game, a media transcode or image generation has the GPU) is its own failure state, `model_parked`, separate from `provider_error` and `unavailable`. The App API shows it as a local model status of `paused` and a 409 `gpu_held` on warm; its sessions stay queued rather than failing (agent-harness `harness/runner.py` `Runner._gpu_gate`, `harness_modules/local_model/routes.py` `api_models_warm`). The inference endpoint's 503 `overloaded_error` with `Retry-After` (`harness_modules/endpoint/service.py` `_acquire_slot`, `_ensure_model`) also maps to it; any other 503 stays `provider_error`. Before starting a new local session the planner reads the model status, so a parked model is reported at once instead of after the session timeout. A `Retry-After` the harness sends is kept (whole seconds, capped at six hours).
+
+Chat, category suggestions and the monthly review say "The local model is parked by the GPU guard; try again in about N minutes" (or "in a few minutes" without a `Retry-After`), never the harness's own message. A parked background job waits in the waiting-model state without spending an attempt or recording a failed attempt, retries after `Retry-After` or `AI_JOB_RESUME_DELAY_SECONDS`, does not start a session even inside the quiet window, and ends as `model_parked` only past `AI_JOB_RESUME_MAX_AGE_SECONDS`.
+
 ## Statement balances and the spreadsheet check (2026-10-19, #536)
 
 The owner enters each month's statement ending balance as a `manual` balance entry for every account without SimpleFIN, so those accounts come under balance reconciliation (#535). SimpleFIN is not configured yet, so this covers every account for now.
