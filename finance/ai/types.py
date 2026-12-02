@@ -11,6 +11,9 @@ LIMIT_REACHED = "limit_reached"
 PROVIDER_ERROR = "provider_error"
 APP_TOOLS_ONLY_UNSUPPORTED = "app_tools_only_unsupported"
 LOGIN_REQUIRED = "end_user_login_required"
+# The GPU guard has parked the local model (a game, a media transcode or image
+# generation holds the GPU). Retryable: the model comes back when the hold ends (#833).
+MODEL_PARKED = "model_parked"
 
 FAILURE_CODES = (
     UNAVAILABLE,
@@ -19,6 +22,7 @@ FAILURE_CODES = (
     PROVIDER_ERROR,
     APP_TOOLS_ONLY_UNSUPPORTED,
     LOGIN_REQUIRED,
+    MODEL_PARKED,
 )
 
 HARNESS_FAILURE_MAP = {
@@ -33,6 +37,9 @@ HARNESS_FAILURE_MAP = {
     "provider_error": PROVIDER_ERROR,
     "app_tools_only_unsupported": APP_TOOLS_ONLY_UNSUPPORTED,
     "end_user_login_required": LOGIN_REQUIRED,
+    # Agent Harness answers an App's warm request with 409 gpu_held while the guard holds the GPU.
+    "gpu_held": MODEL_PARKED,
+    "model_parked": MODEL_PARKED,
 }
 
 HOSTED_BACKENDS = frozenset({"claude", "codex", "cursor"})
@@ -52,6 +59,25 @@ def map_harness_failure(code) -> str:
     if not code:
         return PROVIDER_ERROR
     return HARNESS_FAILURE_MAP.get(str(code), PROVIDER_ERROR)
+
+
+PARKED_PREFIX = "The local model is parked by the GPU guard"
+
+
+def parked_minutes(seconds) -> int | None:
+    """Whole minutes, rounded up, for a retry delay in seconds; None when it is unknown."""
+    if seconds is None:
+        return None
+    return max(1, -(-int(seconds) // 60))
+
+
+def parked_text(seconds=None, *, retry="try again") -> str:
+    """The parked-model message. Never carries the harness's own wording."""
+    minutes = parked_minutes(seconds)
+    if minutes is None:
+        return f"{PARKED_PREFIX}; {retry} in a few minutes."
+    unit = "minute" if minutes == 1 else "minutes"
+    return f"{PARKED_PREFIX}; {retry} in about {minutes} {unit}."
 
 
 # Shared by harness, monthly review, chat and suggestion-badge labels.
@@ -88,6 +114,8 @@ class ProviderResult:
     # timeout), so a retry should resume it instead of starting a new one.
     session_open: bool = False
     notices: tuple[str, ...] = ()
+    # Seconds the harness asked the caller to wait (its Retry-After), when it sent one.
+    retry_after_seconds: int | None = None
 
 
 @dataclass(frozen=True)

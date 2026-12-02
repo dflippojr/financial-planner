@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.db import DatabaseError, transaction
@@ -17,6 +19,7 @@ from .harness import (
     discover,
     failure_from_http,
     list_backends,
+    local_model_parked,
     model_status,
     run_session,
     send_session_message,
@@ -32,6 +35,7 @@ from .types import (
     LOCAL_BACKEND,
     LIMIT_REACHED,
     LOGIN_REQUIRED,
+    MODEL_PARKED,
     PLAN_BACKENDS,
     PLAN_REPLACES_API,
     PROVIDER_ERROR,
@@ -41,6 +45,7 @@ from .types import (
     UNAVAILABLE,
     ProviderResult,
     Usage,
+    parked_text,
 )
 from .plan import mark_login_required, plan_end_user, plan_link, plan_links
 from .urls import parse_harness_url
@@ -74,8 +79,9 @@ HARNESS_FAILED = "Agent Harness couldn't finish connecting. Try again in a momen
 
 
 class AiError(Exception):
-    def __init__(self, message, failure_code=PROVIDER_ERROR):
+    def __init__(self, message, failure_code=PROVIDER_ERROR, retry_after_seconds=None):
         self.failure_code = failure_code
+        self.retry_after_seconds = retry_after_seconds
         super().__init__(message)
 
 
@@ -542,9 +548,12 @@ def warm_for_chat(principal):
     try:
         return warm_local_model(connection.base_url, _token(connection))
     except HarnessHttpError as exc:
+        code = failure_from_http(exc)
+        if code == MODEL_PARKED:
+            raise AiError(parked_text(exc.retry_after), MODEL_PARKED, exc.retry_after) from None
         if exc.status == 409:
             raise AiError(LOCAL_WARM_REFUSED, UNAVAILABLE) from None
-        raise AiError("The local model could not be warmed.", failure_from_http(exc)) from None
+        raise AiError("The local model could not be warmed.", code) from None
 
 
 def run_structured(
@@ -709,6 +718,9 @@ def _run(
         if on_session is not None:
             on_session(new_id)
 
+    if not polling_resume and chosen == LOCAL_BACKEND and _local_parked(connection.base_url, token):
+        # A new local session would only sit queued until the hold ends, so say so now (#833).
+        return ProviderResult(ok=False, failure_code=MODEL_PARKED, session_id=session_id or None)
     if not polling_resume:
         _inference_event(person, connection, chosen, feature, phase="started")
     try:
@@ -757,16 +769,31 @@ def _run(
         # A transport or server error while polling says nothing about the session
         # itself, so keep it open for the retry to resume instead of starting a duplicate.
         transient = exc.status == 0 or exc.status == 429 or exc.status >= 500
+        code = failure_from_http(exc)
         result = ProviderResult(
             ok=False,
-            failure_code=failure_from_http(exc),
+            failure_code=code,
             usage=Usage(),
             session_id=known_session["id"] or None,
             session_open=bool(known_session["id"]) and transient,
+            retry_after_seconds=exc.retry_after if code == MODEL_PARKED else None,
         )
+    if (
+        result.failure_code == UNAVAILABLE
+        and result.session_open
+        and chosen == LOCAL_BACKEND
+        and _local_parked(connection.base_url, token)
+    ):
+        # The guard took the GPU after the session started, so it sat queued until the
+        # timeout. Keep the session open to resume, but say why it is waiting (#833).
+        result = replace(result, failure_code=MODEL_PARKED)
     if end_user and result.failure_code == LOGIN_REQUIRED:
         mark_login_required(person, chosen)
-    usage = record_usage(
+    # Usage, and so the shared-local cap, is charged per started session (#833 Decisions):
+    # a parked refusal that started no session is charged nothing, like the paused pre-check,
+    # while a session the guard parked later keeps its charge whatever its outcome.
+    refused_unstarted = result.failure_code == MODEL_PARKED and not known_session["id"]
+    usage = None if refused_unstarted else record_usage(
         person,
         provider=connection.kind,
         backend=chosen,
@@ -777,6 +804,17 @@ def _run(
     if not polling_resume:
         _inference_event(person, connection, chosen, feature, result=result, usage=usage)
     return result
+
+
+def _local_parked(base_url, token):
+    """Whether the harness reports the local model held back by the GPU guard.
+
+    A failed status read says nothing either way, so the session goes ahead as before.
+    """
+    try:
+        return local_model_parked(model_status(base_url, token))
+    except HarnessHttpError:
+        return False
 
 
 def _tool_runner(person, tools, allow_tool, on_tool):

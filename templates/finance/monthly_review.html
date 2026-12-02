@@ -49,6 +49,8 @@
     <p class="mt-2 max-w-3xl">{{ ai_paragraph }}</p>
   </div>
 </section>
+{% elif ai_parked %}
+<div role="status" class="alert mb-4" data-ai-parked>AI summary pending. {{ ai_parked }}</div>
 {% endif %}
 
 <div class="grid items-start gap-4 *:min-w-0 xl:grid-cols-2">

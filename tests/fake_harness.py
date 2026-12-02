@@ -42,6 +42,17 @@ class FakeHarnessState:
         self.pending_tool_calls = None
         self.tool_outputs = []
         self.session_create_delay = 0
+        # GPU guard parked mode, as the App API shows it (#833): models/status reports
+        # "paused", warm answers 409 gpu_held, and a new session stays queued while the hold lasts.
+        self.parked = False
+        # The /v1 inference endpoint's parked answer: a 503 overloaded_error on session create
+        # with this Retry-After value (None sends no header).
+        self.parked_503 = False
+        self.parked_retry_after = "180"
+        # The guard takes the GPU just after the next session is created: it stays queued.
+        self.park_after_create = False
+        # Sessions created while parked: once the hold ends, the next poll finishes them.
+        self.parked_sessions = set()
         # End-user logins: (end_user, backend) -> {"linked": bool, "attempt": dict | None}
         self.end_user_logins = {}
         self.login_codes = []
@@ -136,11 +147,13 @@ def start_fake_harness(state=None):
                 return False
             return True
 
-        def _json(self, status, payload):
+        def _json(self, status, payload, headers=None):
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -182,7 +195,7 @@ def start_fake_harness(state=None):
                     [
                         {
                             "name": "tower",
-                            "state": harness.model_state,
+                            "state": "paused" if harness.parked else harness.model_state,
                             "waking_seconds": harness.waking_seconds,
                         }
                     ],
@@ -237,6 +250,9 @@ def start_fake_harness(state=None):
                     harness.session_get_errors -= 1
                     self._json(502, {"detail": "bad gateway"})
                     return
+                if session_id in harness.parked_sessions and not harness.parked:
+                    harness.parked_sessions.discard(session_id)
+                    session.update(status="done", answer="synthetic-ok", prompt_tokens=3, completion_tokens=4)
                 left = harness.session_polls_left.get(session_id, 0)
                 if left > 0:
                     harness.session_polls_left[session_id] = left - 1
@@ -300,6 +316,15 @@ def start_fake_harness(state=None):
             if parsed.path == "/api/v1/models/warm":
                 if not self._auth():
                     return
+                if harness.parked:
+                    self._json(
+                        409,
+                        {
+                            "detail": "the GPU guard has the GPU for other work; the local model can't load now",
+                            "error": {"code": "gpu_held", "message": "synthetic", "retryable": False},
+                        },
+                    )
+                    return
                 if harness.warm_error:
                     self._json(
                         409,
@@ -320,6 +345,20 @@ def start_fake_harness(state=None):
                 harness.session_prompts.append(str(body.get("prompt") or ""))
                 if harness.session_create_delay:
                     time.sleep(harness.session_create_delay)
+                if harness.parked_503:
+                    retry = harness.parked_retry_after
+                    self._json(
+                        503,
+                        {
+                            "error": {
+                                "message": "the GPU is in use by a game or a Plex transcode; synthetic",
+                                "type": "overloaded_error",
+                                "code": 503,
+                            }
+                        },
+                        headers={"Retry-After": retry} if retry is not None else None,
+                    )
+                    return
                 if harness.create_http_error:
                     error = harness.create_http_error
                     harness.create_http_error = None
@@ -363,6 +402,9 @@ def start_fake_harness(state=None):
                     return
                 session_id = f"ses-{harness._next_id}"
                 harness._next_id += 1
+                if harness.park_after_create:
+                    harness.park_after_create = False
+                    harness.parked = True
                 if harness.session_failure:
                     session = {
                         "id": session_id,
@@ -372,6 +414,14 @@ def start_fake_harness(state=None):
                         "completion_tokens": 0,
                     }
                     harness.session_failure = None
+                elif harness.parked:
+                    harness.parked_sessions.add(session_id)
+                    session = {
+                        "id": session_id,
+                        "status": "queued",
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                    }
                 elif harness.stuck_waiting_app:
                     session = {
                         "id": session_id,

@@ -89,6 +89,7 @@ def transaction_list(request):
     from .category_suggestion_services import (
         pending_suggestions_for,
         proposed_rule_from_accepts,
+        suggestions_parked,
         suggestions_pending,
     )
 
@@ -157,6 +158,7 @@ def transaction_list(request):
             "show_ai_suggestions": show_ai,
             "uncategorized_filter": uncategorized_filter,
             "suggestions_pending": show_ai and suggestions_pending(person),
+            "suggestions_parked": suggestions_parked(person) if show_ai else "",
             "shown_suggestions": list(suggestions.values()),
             "suggestions": suggestions,
             "proposed_rule": proposed_rule_from_accepts(person) if show_ai else None,

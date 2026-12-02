@@ -20,11 +20,28 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
+# A Retry-After longer than this is treated as this long, so a bad header can't park a job for days.
+MAX_RETRY_AFTER_SECONDS = 6 * 60 * 60
+
+
 class HarnessHttpError(Exception):
-    def __init__(self, status, payload=None):
+    def __init__(self, status, payload=None, retry_after=None):
         self.status = status
         self.payload = payload if isinstance(payload, dict) else {}
+        # Whole seconds from the response's Retry-After header, or None.
+        self.retry_after = retry_after
         super().__init__("The AI provider could not be reached.")
+
+
+def parse_retry_after(value):
+    """Delay-seconds from a Retry-After header, clamped; None for a date, junk or nothing."""
+    text = str(value or "").strip()
+    if not text.isascii() or not text.isdigit():
+        return None
+    text = text.lstrip("0") or "0"
+    if len(text) > 9:  # longer than the cap anyway; int() of a huge digit string raises
+        return MAX_RETRY_AFTER_SECONDS
+    return min(int(text), MAX_RETRY_AFTER_SECONDS)
 
 
 def json_request(url, *, token, method="GET", body=None, timeout=30, headers=None):
@@ -44,7 +61,8 @@ def json_request(url, *, token, method="GET", body=None, timeout=30, headers=Non
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         payload = _read_error_payload(exc)
-        raise HarnessHttpError(exc.code, payload) from None
+        retry_after = parse_retry_after(exc.headers.get("Retry-After") if exc.headers is not None else None)
+        raise HarnessHttpError(exc.code, payload, retry_after) from None
     except (http.client.HTTPException, OSError, ValueError, OverflowError):
         # OSError covers URLError and timeouts. ValueError covers bad JSON and a URL
         # or header http.client refuses; its message can quote the Authorization

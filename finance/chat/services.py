@@ -29,8 +29,10 @@ from ..ai.types import (
     LIMIT_REACHED,
     LOCAL_BACKEND,
     LOGIN_REQUIRED,
+    MODEL_PARKED,
     ToolResult,
     UNAVAILABLE,
+    parked_text,
 )
 from .attachments import (
     acknowledge_provider,
@@ -557,7 +559,11 @@ def answer_turn(turn, *, sleep=None, monotonic=None):
             update_fields=("backend", "harness_session_id", "harness_connection", "updated_at")
         )
     if not result.ok:
-        return failed_reply(failure_text(result.failure_code), backend=backend, notices=result.notices)
+        return failed_reply(
+            failure_text(result.failure_code, retry_after=result.retry_after_seconds),
+            backend=backend,
+            notices=result.notices,
+        )
     figures = []
     charts = []
     for item in collected:
@@ -667,7 +673,9 @@ def _out_of_scope(prompt):
     return any(item in text for item in needles)
 
 
-def failure_text(code):
+def failure_text(code, *, retry_after=None):
+    if code == MODEL_PARKED:
+        return parked_text(retry_after)
     if code == LOGIN_REQUIRED:
         return LINK_PROMPT
     if code == AUTHORIZATION_REQUIRED:
