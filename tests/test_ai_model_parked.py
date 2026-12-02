@@ -357,3 +357,62 @@ def test_monthly_review_phrasing_waits_while_parked_and_the_page_says_so(harness
     body = client.get(reverse("monthly-review") + "?month=2026-09").content.decode()
     assert "parked by the GPU guard" not in body
     assert "12.34 USD" in body
+
+
+# Review round 1
+
+
+def test_retry_after_with_leading_zeroes_keeps_its_value():
+    assert parse_retry_after("0000000180") == 180
+    assert parse_retry_after("000") == 0
+
+
+@pytest.mark.django_db
+def test_parked_refusals_do_not_count_against_the_shared_local_cap(settings):
+    from finance.ai.services import _shared_local_cap_reached
+
+    _user, person, _household = make_member("member")
+    settings.AI_SHARED_LOCAL_DAILY_CAP = 1
+    AiUsageEvent.objects.create(member=person, provider="agent_harness", backend="local", feature="chat",
+                                outcome=MODEL_PARKED)
+    assert not _shared_local_cap_reached(person)
+    AiUsageEvent.objects.create(member=person, provider="agent_harness", backend="local", feature="chat",
+                                outcome="ok")
+    assert _shared_local_cap_reached(person)
+
+
+@pytest.mark.django_db
+def test_chat_says_parked_when_the_guard_takes_the_gpu_after_the_session_started(harness, settings):
+    state, url = harness
+    user, person, _household = make_member("owner")
+    connect_local(person, url)
+    settings.AGENT_HARNESS_SESSION_TIMEOUT_SECONDS = 0
+    state.model_state = "ready"
+    state.park_after_create = True
+    conversation = ask(person, "How much did I spend?", sleep=lambda _s: None)
+    assert len(state.session_creates) == 1
+    error = conversation.messages.filter(role=AiConversationMessage.Role.ERROR).last()
+    assert error.content == parked_text(None)
+    assert "is unavailable" not in chat_page(user, conversation).lower()
+
+
+@pytest.mark.django_db
+def test_job_keeps_its_session_and_waits_parked_when_the_guard_takes_the_gpu_later(harness, monkeypatch, settings):
+    state, url = harness
+    _user, person, _household = make_member("owner")
+    connect_local(person, url)
+    monkeypatch.setattr("finance.ai.jobs.in_quiet_window", lambda moment=None: False)
+    settings.AGENT_HARNESS_SESSION_TIMEOUT_SECONDS = 0
+    account = make_account(person)
+    txn = make_transaction(person, account, description="Synthetic grocer", fingerprint="5" * 64)
+    state.model_state = "ready"
+    state.park_after_create = True
+    queue_category_suggestions_for(person, [txn])
+    job = AiJob.objects.get(member=person, feature="category_suggestions")
+    process_due_jobs()
+    assert_waiting_parked(job, attempts=1)
+    assert job.harness_session_id == "ses-1"
+    # The resume polls the saved session again, still parked: no new session, no new attempt.
+    process_due_jobs(now=job.next_attempt_at)
+    assert_waiting_parked(job, attempts=1)
+    assert len(state.session_creates) == 1

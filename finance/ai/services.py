@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.db import DatabaseError, transaction
@@ -776,6 +778,15 @@ def _run(
             session_open=bool(known_session["id"]) and transient,
             retry_after_seconds=exc.retry_after if code == MODEL_PARKED else None,
         )
+    if (
+        result.failure_code == UNAVAILABLE
+        and result.session_open
+        and chosen == LOCAL_BACKEND
+        and _local_parked(connection.base_url, token)
+    ):
+        # The guard took the GPU after the session started, so it sat queued until the
+        # timeout. Keep the session open to resume, but say why it is waiting (#833).
+        result = replace(result, failure_code=MODEL_PARKED)
     if end_user and result.failure_code == LOGIN_REQUIRED:
         mark_login_required(person, chosen)
     usage = record_usage(
@@ -906,7 +917,7 @@ def _shared_local_cap_reached(person):
             backend=LOCAL_BACKEND,
             created_at__gte=start,
             resumed=False,
-        ).count()
+        ).exclude(outcome=MODEL_PARKED).count()  # a parked refusal adds no GPU work (#833)
         >= cap
     )
 

@@ -49,6 +49,8 @@ class FakeHarnessState:
         # with this Retry-After value (None sends no header).
         self.parked_503 = False
         self.parked_retry_after = "180"
+        # The guard takes the GPU just after the next session is created: it stays queued.
+        self.park_after_create = False
         # End-user logins: (end_user, backend) -> {"linked": bool, "attempt": dict | None}
         self.end_user_logins = {}
         self.login_codes = []
@@ -395,6 +397,9 @@ def start_fake_harness(state=None):
                     return
                 session_id = f"ses-{harness._next_id}"
                 harness._next_id += 1
+                if harness.park_after_create:
+                    harness.park_after_create = False
+                    harness.parked = True
                 if harness.session_failure:
                     session = {
                         "id": session_id,

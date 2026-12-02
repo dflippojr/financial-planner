@@ -38,6 +38,7 @@ def parse_retry_after(value):
     text = str(value or "").strip()
     if not text.isascii() or not text.isdigit():
         return None
+    text = text.lstrip("0") or "0"
     if len(text) > 9:  # longer than the cap anyway; int() of a huge digit string raises
         return MAX_RETRY_AFTER_SECONDS
     return min(int(text), MAX_RETRY_AFTER_SECONDS)
