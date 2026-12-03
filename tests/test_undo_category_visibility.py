@@ -18,7 +18,8 @@ from finance.access import DENIED
 from finance.bulk_edit_services import ACTION_CATEGORY, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category, rename_category
 from finance.lifecycle_services import leave_household
-from finance.models import BulkEditUndo, Transaction, TransactionCorrectionHistory, TransferPair
+from finance.models import Account, BulkEditUndo, RefundLink, Transaction, TransactionCorrectionHistory, TransferPair
+from finance.refund_links import link_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule
 from finance.transfer_pairing import confirm_transfer_pair, undo_transfer_pair
 from tests.test_bulk_edit import (
@@ -401,3 +402,116 @@ def test_transfer_unmark_to_uncategorized_never_names_a_category_the_actor_canno
     out_leg.refresh_from_db()
     assert out_leg.category_id is None
     assert not any(NEW_NAME in str(row) for row in _history(out_leg))
+
+
+# Linked refunds follow their original only into categories the actor can see
+
+
+def _refund_for(owner, account, original):
+    refund = make_transaction(owner, account, amount_minor=300, description="SYNTHETIC RETURN")
+    link_refund(owner, refund.pk, original.pk)
+    refund.refresh_from_db()
+    original.refresh_from_db()
+    assert refund.category_id == original.category_id
+    return refund
+
+
+def test_bulk_undo_refund_history_never_names_a_category_the_actor_cannot_see():
+    owner, other = make_person("owner"), make_person("other")
+    household = make_household(owner, other)
+    account = make_account(owner)
+    purchase = make_transaction(owner, account)
+    refund = _refund_for(owner, account, purchase)
+    _preview, undo = apply_bulk_edit(
+        owner,
+        matching=matching_qs(owner),
+        transaction_ids=[purchase.pk],
+        action=ACTION_CATEGORY,
+        category_id=dining(household).pk,
+    )
+    refund.refresh_from_db()
+    assert refund.category_id == dining(household).pk
+    leave_household(owner)
+    rename_category(other, dining(household).pk, NEW_NAME)
+
+    undo_bulk_edit(owner, undo.pk)
+
+    refund.refresh_from_db()
+    assert refund.category_id is None
+    assert not any(NEW_NAME in str(row) for row in _history(refund))
+
+
+def test_rule_reversal_refund_history_never_names_a_category_the_actor_cannot_see():
+    owner, other = make_person("owner"), make_person("other")
+    household = make_household(owner, other)
+    account = make_account(owner)
+    purchase = make_transaction(owner, account, description="SYNTHETIC KROGER")
+    refund = _refund_for(owner, account, purchase)
+    rule = save_category_rule(
+        owner,
+        owner_kind="personal",
+        description_contains="kroger",
+        account_id=account.pk,
+        min_amount_minor=None,
+        max_amount_minor=None,
+        category_id=dining(household).pk,
+        priority=0,
+    )
+    application, _skipped = apply_rule(owner, rule.pk)
+    refund.refresh_from_db()
+    assert refund.category_id == dining(household).pk
+    leave_household(owner)
+    rename_category(other, dining(household).pk, NEW_NAME)
+
+    reverse_application(owner, application.pk)
+
+    refund.refresh_from_db()
+    assert refund.category_id is None
+    assert not any(NEW_NAME in str(row) for row in _history(refund))
+
+
+def test_transfer_unmark_never_moves_a_refund_into_a_category_the_actor_cannot_see():
+    owner, other = make_person("owner"), make_person("other")
+    household = make_household(owner, other)
+    checking = make_account(owner)
+    savings = make_account(owner, name="Synthetic Savings", account_type="savings")
+    out_leg = make_transaction(owner, checking, description="SYNTHETIC MOVE OUT")
+    in_leg = make_transaction(owner, savings, amount_minor=1000, description="SYNTHETIC MOVE IN")
+    groceries_id = groceries(household).pk
+    assign_category(owner, out_leg.pk, groceries_id)
+    # A refund on an account lent to the household keeps its link while the pair is
+    # marked, and the account turns private, still the owner's, when they leave.
+    lent = make_account(owner, name="Synthetic Lent", scope=Account.Scope.HOUSEHOLD, household=household)
+    Account.objects.filter(pk=lent.pk).update(share_mode=Account.ShareMode.LENT)
+    refund = _refund_for(owner, lent, out_leg)
+    first, second = (out_leg, in_leg) if out_leg.pk < in_leg.pk else (in_leg, out_leg)
+    pair = TransferPair.objects.create(
+        leg_a=first,
+        leg_b=second,
+        status=TransferPair.Status.SUGGESTED,
+        kind=TransferPair.Kind.TRANSFER,
+        confidence=TransferPair.Confidence.HIGH,
+        reasons=["synthetic"],
+    )
+    confirm_transfer_pair(owner, pair.pk)
+    assign_category(owner, out_leg.pk, dining(household).pk)
+    assert RefundLink.objects.filter(refund=refund).exists()
+    leave_household(owner)
+    lent.refresh_from_db()
+    assert lent.scope == Account.Scope.PRIVATE
+    assert RefundLink.objects.filter(refund=refund).exists()
+    rename_category(other, groceries_id, NEW_NAME)
+    refund.refresh_from_db()
+    assert refund.category_id == groceries_id
+    before = _history(refund)
+
+    undo_transfer_pair(owner, pair.pk)
+
+    refund.refresh_from_db()
+    out_leg.refresh_from_db()
+    assert out_leg.category_id == dining(household).pk
+    assert refund.category_id == groceries_id
+    assert [row for row in _history(refund) if row[0] == TransactionCorrectionHistory.Field.CATEGORY] == [
+        row for row in before if row[0] == TransactionCorrectionHistory.Field.CATEGORY
+    ]
+    assert not any(NEW_NAME in str(row) for row in _history(refund))
