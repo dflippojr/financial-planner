@@ -13,15 +13,26 @@ from .access import DENIED
 from .access import visible_rows
 from .audit_services import record_correction
 from .lifecycle_services import lock_actor_household
-from .models import Account, Membership, Transaction, TransactionCorrectionHistory
-from .account_locks import lock_accounts
+from .models import Account, Category, Membership, Transaction, TransactionCorrectionHistory
+from .account_locks import lock_refund_dependency_accounts, refund_dependency_account_ids
 
 
 def history_label(category):
     return "Uncategorized" if category is None else category.name
 
 
-def record_text_history(transaction, actor, field_name, previous, new):
+def category_visible_to(person, category):
+    """Whether this person can see the category: None (uncategorized) always counts as visible."""
+    return category is None or visible_rows(Category, person).filter(pk=category.pk).exists()
+
+
+def visible_history_label(person, category):
+    """The history label this person may read: a category they cannot see (one from a
+    household they left) reads as uncategorized, as it does everywhere else they look."""
+    return history_label(category if category_visible_to(person, category) else None)
+
+
+def record_text_history(transaction, actor, field_name, previous, new, *, refund_original_id=None):
     if previous == new:
         return
     history = TransactionCorrectionHistory.objects.create(
@@ -31,6 +42,7 @@ def record_text_history(transaction, actor, field_name, previous, new):
         field_name=field_name,
         previous_description=previous,
         new_description=new,
+        refund_original_id=refund_original_id,
     )
     record_correction(transaction, actor, history)
     return history
@@ -38,7 +50,8 @@ def record_text_history(transaction, actor, field_name, previous, new):
 
 def lock_accounts_and_transactions(person, transactions):
     lock_actor_household(person)
-    lock_accounts({item.account_id for item in transactions}, pks_only=True)
+    accounts = {item.account_id for item in transactions}
+    lock_refund_dependency_accounts(accounts)
     ids = sorted(item.pk for item in transactions)
     locked = list(
         Transaction.objects.select_for_update(of=("self",))
@@ -55,7 +68,8 @@ def lock_accounts_and_transactions(person, transactions):
 
 
 def lock_owned_transactions(transactions):
-    lock_accounts({item.account_id for item in transactions}, pks_only=True)
+    accounts = {item.account_id for item in transactions}
+    lock_refund_dependency_accounts(accounts)
     ids = sorted(item.pk for item in transactions)
     locked = list(
         Transaction.objects.select_for_update(of=("self",))
@@ -108,3 +122,9 @@ def record_member_history(txn, actor, person_id, field_name, previous, new):
         new_description=new,
         only_for_id=person_id,
     )
+
+
+def refund_counterpart_account_ids(transaction_ids):
+    """Account lock graph for live links and deleted-link counting dependencies."""
+    accounts = Transaction.objects.filter(pk__in=transaction_ids).values_list("account_id", flat=True)
+    return set(refund_dependency_account_ids(accounts).account_ids)

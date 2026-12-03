@@ -15,7 +15,7 @@ from django.db import close_old_connections, connection, connections, transactio
 from django.db.models import Min, Q
 from django.utils import timezone
 
-from .harness import failure_from_http, local_model_ready, model_status
+from .harness import failure_from_http, local_model_parked, local_model_ready, model_status
 from .http import HarnessHttpError
 from .plan import plan_end_user
 from .services import AiError, _token, offered_local_connection, resolve_ai, run_structured
@@ -23,10 +23,12 @@ from .types import (
     AUTHORIZATION_REQUIRED,
     LOCAL_BACKEND,
     LOGIN_REQUIRED,
+    MODEL_PARKED,
     PROVIDER_ERROR,
     SHARED_CONNECTION_ID_REF,
     SHARED_LOCAL_REF,
     UNAVAILABLE,
+    parked_text,
 )
 from ..models import AiJob, Person
 from ..policy_services import may_use_ai
@@ -268,9 +270,16 @@ def _process_one(job, moment):
     # A job with a session id resumes that session (it may already be done), so it
     # skips the local-model readiness gate whether it is queued or stale-running.
     resuming = bool(session_id)
-    if not resuming and backend == LOCAL_BACKEND and not _local_may_run(member_connection):
-        _write_if_unchanged(job, status=AiJob.Status.WAITING_MODEL, next_attempt_at=moment)
-        return False
+    if not resuming and backend == LOCAL_BACKEND:
+        readiness = _local_readiness(member_connection)
+        if readiness == _PARKED:
+            # Not an attempt and not a failure: the GPU guard gives the model back later (#833).
+            return _wait_for_parked(job, moment, None, claimed=False)
+        if readiness != _READY and not in_quiet_window():
+            # An asleep model is no longer parked: drop a parked code an earlier poll left.
+            cleared = {"failure_code": ""} if job.failure_code == MODEL_PARKED else {}
+            _write_if_unchanged(job, status=AiJob.Status.WAITING_MODEL, next_attempt_at=moment, **cleared)
+            return False
     claimed = _claim_for_run(job, moment, cutoff, connection_row=member_connection, backend=backend)
     if claimed is None:
         return False
@@ -346,6 +355,13 @@ def _run_claimed_job(job, moment, member_connection, backend, session_id):
     if result.failure_code in (AUTHORIZATION_REQUIRED, LOGIN_REQUIRED):
         _fail(job, result.failure_code)
         return True
+    if result.failure_code == MODEL_PARKED:
+        if not result.session_open:
+            job.harness_session_id = ""
+            if not session_id:
+                # No session was started, so this claim spent no inference attempt.
+                job.attempts = max(0, job.attempts - 1)
+        return _wait_for_parked(job, moment, result.retry_after_seconds)
     if result.session_open:
         return _wait_for_open_session(job, moment, result.failure_code or UNAVAILABLE)
     job.harness_session_id = ""
@@ -482,13 +498,46 @@ def _requeue_stale_running(job, moment, cutoff):
         return _retry_or_fail(locked, moment, locked.failure_code or UNAVAILABLE)
 
 
-def _local_may_run(member_connection):
-    # Failed readiness requests use the retry budget; only a valid sleeping
-    # model waits for the quiet window without spending an attempt.
+_READY, _PARKED, _ASLEEP = "ready", "parked", "asleep"
+
+
+def _local_readiness(member_connection):
+    # Failed readiness requests use the retry budget; a valid sleeping model waits
+    # for the quiet window, and a parked one for the GPU guard, without spending one.
     statuses = model_status(member_connection.base_url, _token(member_connection))
     if local_model_ready(statuses):
+        return _READY
+    if local_model_parked(statuses):
+        return _PARKED
+    return _ASLEEP
+
+
+def _wait_for_parked(job, moment, retry_after, *, claimed=True):
+    """Wait out a GPU guard hold: queued again after its Retry-After (or the resume delay),
+    without spending an attempt, up to the same maximum job age as an open session."""
+    max_age = int(getattr(settings, "AI_JOB_RESUME_MAX_AGE_SECONDS", 24 * 60 * 60))
+    if job.created_at <= max(moment, timezone.now()) - timedelta(seconds=max_age):
+        _fail(job, MODEL_PARKED, claimed=claimed)
         return True
-    return in_quiet_window()
+    delay = retry_after if retry_after is not None else int(getattr(settings, "AI_JOB_RESUME_DELAY_SECONDS", 300))
+    next_attempt_at = max(moment, timezone.now()) + timedelta(seconds=max(1, int(delay)))
+    write = _write_claimed if claimed else _write_if_unchanged
+    write(job, status=AiJob.Status.WAITING_MODEL, failure_code=MODEL_PARKED, attempts=job.attempts,
+          next_attempt_at=next_attempt_at, harness_session_id=job.harness_session_id)
+    return False
+
+
+def parked_notice(person, feature, *, retry, review_id=None):
+    """The parked-model message for a member's job that waits on the GPU guard, or ""."""
+    jobs = AiJob.objects.filter(
+        member=person, feature=feature, status=AiJob.Status.WAITING_MODEL, failure_code=MODEL_PARKED,
+    ).order_by("next_attempt_at", "pk")
+    for job in jobs:
+        if review_id is not None and (job.input_refs or {}).get("monthly_review_id") != review_id:
+            continue
+        seconds = max(0, (job.next_attempt_at - timezone.now()).total_seconds()) if job.next_attempt_at else None
+        return parked_text(seconds, retry=retry)
+    return ""
 
 
 def _isolate_job_failure(job, moment, exc, *, claimed=False):
@@ -512,6 +561,9 @@ def _isolate_job_failure(job, moment, exc, *, claimed=False):
         code = PROVIDER_ERROR
     if code == AUTHORIZATION_REQUIRED:
         _fail(job, code, claimed=claimed)
+    elif code == MODEL_PARKED:
+        retry_after = exc.retry_after if isinstance(exc, HarnessHttpError) else getattr(exc, "retry_after_seconds", None)
+        _wait_for_parked(job, moment, retry_after, claimed=claimed)
     elif job.harness_session_id:
         _wait_for_open_session(job, moment, code, claimed=claimed)
     else:

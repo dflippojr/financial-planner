@@ -30,6 +30,7 @@ from ..ai.tools import (
     ai_nameable_categories,
     household_consent_complete,
     household_scope_refused,
+    merge_withheld_category_rows,
     withheld_category_ids,
 )
 from ..ai.types import ToolResult, ToolSpec
@@ -489,15 +490,9 @@ def _merchant_over_time(person, spec):
 
 
 def _category_rows(person, report):
-    """(key, name, amount, color_index) per category with spending, withheld names replaced (#521)."""
-    withheld = withheld_category_ids(person)
-    rows = []
-    for row in report.rows:
-        name = row.name
-        if str(row.key).isdigit() and int(row.key) in withheld:
-            name = WITHHELD_CATEGORY_NAME
-        rows.append((row.key, name, row.spending_minor, row.color_index))
-    return rows
+    """(key, name, amount, color_index) per category with spending; withheld categories are one row (#521, #828)."""
+    return [(row.key, row.name, row.spending_minor, row.color_index)
+            for row in merge_withheld_category_rows(person, report.rows)]
 
 
 def _top_with_other(rows, width):

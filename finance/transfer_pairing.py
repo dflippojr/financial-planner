@@ -24,12 +24,14 @@ from .households import current_household
 from .input_limits import MAX_TRANSFER_CANDIDATES
 from .ledger_edits import (
     account_viewer_ids,
+    category_visible_to,
     every_viewer_always_sees_legs,
     history_label,
     legs_seeing_viewers,
     lock_accounts_and_transactions,
     record_member_history,
     record_text_history,
+    visible_history_label,
 )
 from .lifecycle_services import lock_actor_household
 from .models import (
@@ -48,8 +50,9 @@ from .refund_links import (
     locked_refund_links,
     restore_refund_categories,
     restore_refund_links_for_pair,
+    track_deleted_refund_counting,
 )
-from .account_locks import lock_accounts
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
 
 
 # The Transfers page offers Restore for pairs undone this recently, this many at most (#635).
@@ -70,12 +73,16 @@ def _cached_pair_run(function):
     return wrapped
 
 
-def _prime_pair_cache(rows):
+def _prime_pair_cache(rows, locked_memberships, actor):
     cache = _PAIR_CACHE.get()
     if cache is None:
         return
     owner_ids = {row.account.owner_id for row in rows}
-    memberships = Membership.objects.filter(person_id__in=owner_ids, ended_at__isnull=True).select_related("household")
+    known = {membership.person_id for membership in locked_memberships} | {actor.pk}
+    missing = owner_ids - known
+    memberships = list(locked_memberships)
+    if missing:
+        memberships += list(Membership.objects.filter(person_id__in=missing, ended_at__isnull=True).select_related("household"))
     cache["memberships"] = {owner_id: None for owner_id in owner_ids}
     for membership in memberships:
         cache["memberships"][membership.person_id] = membership.household_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
@@ -92,7 +99,24 @@ DIRECTION_OK = "money moves in the expected direction"
 DIRECTION_WRONG = "card pair runs the wrong way (bank credit with card debit), so it needs confirmation"
 
 
-@transaction.atomic
+def household_pairing_account_ids(person):
+    """Potential inputs of the household-wide refresh that follows a split/window edit.
+
+    Lock IDs only, not another member's ledger data. Matching still reads each
+    member's own authorized view. Preseed all views so a stable large household
+    does not need one restart per member.
+    """
+    household = current_household(person)
+    if household is None:
+        return visible_rows(Account, person).values_list("pk", flat=True)
+    members = Membership.objects.filter(household=household, ended_at__isnull=True).values("person_id")
+    return Account.objects.filter(
+        Q(scope=Account.Scope.HOUSEHOLD, household=household)
+        | Q(scope=Account.Scope.PRIVATE, owner_id__in=members)
+    ).values_list("pk", flat=True)
+
+
+@refund_dependency_transaction
 def set_transfer_window_days(principal, days):
     person = require_person(principal)
     household = current_household(person)
@@ -101,6 +125,7 @@ def set_transfer_window_days(principal, days):
     lock_actor_household(person)
     if days < 0 or days > 366:
         raise ValidationError("Choose a match window between 0 and 366 days.")
+    lock_refund_dependency_accounts(household_pairing_account_ids(person))
     household.transfer_match_window_days = days
     household.save(update_fields=("transfer_match_window_days", "updated_at"))
     # The window revalidates every member's pairs, including pairs between a
@@ -318,24 +343,25 @@ def _occupied_transaction_ids(pairs):
 
 
 def _snapshot_and_mark(pair, left, right, status, actor):
-    pair.leg_a_category_id_at_mark = left.category_id
-    pair.leg_b_category_id_at_mark = right.category_id
-    pair.status = status
-    pair.save(
-        update_fields=(
-            "status",
-            "confidence",
-            "kind",
-            "reasons",
-            "leg_a_category_id_at_mark",
-            "leg_b_category_id_at_mark",
-            "updated_at",
+    with track_deleted_refund_counting((left.pk, right.pk), actor):
+        pair.leg_a_category_id_at_mark = left.category_id
+        pair.leg_b_category_id_at_mark = right.category_id
+        pair.status = status
+        pair.save(
+            update_fields=(
+                "status",
+                "confidence",
+                "kind",
+                "reasons",
+                "leg_a_category_id_at_mark",
+                "leg_b_category_id_at_mark",
+                "updated_at",
+            )
         )
-    )
-    label = "card payment" if pair.kind == TransferPair.Kind.CARD_PAYMENT else "transfer"
-    record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
-    record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
-    drop_refund_links_for_pair(locked_refund_links((left.pk, right.pk)), pair, (left, right), actor)
+        label = "card payment" if pair.kind == TransferPair.Kind.CARD_PAYMENT else "transfer"
+        record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
+        record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "included", f"excluded:{label}")
+        drop_refund_links_for_pair(locked_refund_links((left.pk, right.pk)), pair, (left, right), actor)
 
 
 def _pair_category_history_recorder(left, right):
@@ -374,7 +400,7 @@ def _lock_visible_transactions(person):
     )
     if not transactions:
         return []
-    lock_accounts({item.account_id for item in transactions}, pks_only=True)
+    lock_refund_dependency_accounts({item.account_id for item in transactions})
     tx_ids = sorted(item.pk for item in transactions)
     return list(
         Transaction.objects.select_for_update(of=("self",))
@@ -402,28 +428,37 @@ def _restore_snapshot_category(leg, category_id, actor, record_history):
         return
     previous = leg.category
     restored = None if category_id is None else Category.objects.get(pk=category_id)
+    previous_label = history_label(previous)
+    # An actor who sees this leg never puts back, or reads the name of, a category
+    # they cannot see (one from a household they left): the leg keeps its category.
+    # Cleanup that reaches a leg the actor cannot see restores it for its own viewers.
+    if actor is not None and actor.pk in account_viewer_ids(leg.account):
+        if not category_visible_to(actor, restored):
+            return
+        previous_label = visible_history_label(actor, previous)
     leg.category = restored
     leg.save(update_fields=("category", "updated_at"))
     record_history(
         leg,
         actor,
         TransactionCorrectionHistory.Field.CATEGORY,
-        history_label(previous),
+        previous_label,
         history_label(restored),
     )
 
 
 def _unmark_exclusion(pair, left, right, actor):
-    record_history = _pair_category_history_recorder(left, right)
-    _restore_snapshot_category(left, pair.leg_a_category_id_at_mark, actor, record_history)
-    _restore_snapshot_category(right, pair.leg_b_category_id_at_mark, actor, record_history)
-    restore_refund_categories(left, actor, record_history)
-    restore_refund_categories(right, actor, record_history)
-    pair.status = TransferPair.Status.UNDONE
-    pair.save(update_fields=("status", "updated_at"))
-    restore_refund_links_for_pair(pair, actor)
-    record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
-    record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
+    with track_deleted_refund_counting((left.pk, right.pk), actor):
+        record_history = _pair_category_history_recorder(left, right)
+        _restore_snapshot_category(left, pair.leg_a_category_id_at_mark, actor, record_history)
+        _restore_snapshot_category(right, pair.leg_b_category_id_at_mark, actor, record_history)
+        restore_refund_categories(left, actor, record_history)
+        restore_refund_categories(right, actor, record_history)
+        pair.status = TransferPair.Status.UNDONE
+        pair.save(update_fields=("status", "updated_at"))
+        restore_refund_links_for_pair(pair, actor)
+        record_text_history(left, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
+        record_text_history(right, actor, TransactionCorrectionHistory.Field.EXCLUSION, "excluded", "included")
 
 
 def _invalidate_suggestion(pair):
@@ -581,7 +616,7 @@ def revalidate_pairs_for_leg_ids(person, seed_leg_ids):
     if not rows:
         return
     all_leg_ids = sorted({leg_id for _pk, left_id, right_id in rows for leg_id in (left_id, right_id)})
-    lock_accounts(Transaction.objects.filter(pk__in=all_leg_ids).values_list("account_id", flat=True), pks_only=True)
+    lock_refund_dependency_accounts(Transaction.objects.filter(pk__in=all_leg_ids).values_list("account_id", flat=True))
     locked = list(
         Transaction.objects.select_for_update(of=("self",))
         .select_related("account", "account__household", "account__owner", "category")
@@ -596,7 +631,7 @@ def revalidate_pairs_for_leg_ids(person, seed_leg_ids):
     _revalidate_marked_pairs(existing, {item.pk: item for item in locked}, person)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def revalidate_pairs_touching_account(principal, account_id):
     person = require_person(principal)
     lock_actor_household(person)
@@ -604,7 +639,7 @@ def revalidate_pairs_touching_account(principal, account_id):
     revalidate_pairs_for_leg_ids(person, seed)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def revalidate_pairs_touching_import_batch(principal, batch_id):
     person = require_person(principal)
     lock_actor_household(person)
@@ -640,7 +675,7 @@ def _candidate_neighbors(person, keys, window):
     return found
 
 
-def _lock_affected_transactions(person, transaction_ids, previous_keys):
+def _lock_affected_transactions(person, transaction_ids, previous_keys, *, household):
     visible = visible_rows(Transaction, person)
     affected = {
         row.pk: row for row in visible.filter(pk__in=transaction_ids)
@@ -648,7 +683,6 @@ def _lock_affected_transactions(person, transaction_ids, previous_keys):
     }
     if not affected:
         return []
-    household = current_household(person)
     window = household.transfer_match_window_days if household else settings.TRANSFER_MATCH_WINDOW_DAYS
     frontier = list(affected.values())
     old_keys = previous_keys
@@ -666,7 +700,7 @@ def _lock_affected_transactions(person, transaction_ids, previous_keys):
         frontier = [row for pk, row in neighbors.items() if pk not in affected]
         affected.update((row.pk, row) for row in frontier)
         old_keys = ()
-    lock_accounts({row.account_id for row in affected.values()}, pks_only=True)
+    lock_refund_dependency_accounts({row.account_id for row in affected.values()})
     return list(
         Transaction.objects.select_for_update(of=("self",))
         .filter(pk__in=sorted(affected))
@@ -675,7 +709,7 @@ def _lock_affected_transactions(person, transaction_ids, previous_keys):
     )
 
 
-@transaction.atomic
+@refund_dependency_transaction
 @_cached_pair_run
 def refresh_transfer_pairs(principal, *, actor=None, transaction_ids=None, previous_keys=()):
     """Refresh affected candidate components; omit ids for a maintenance rebuild."""
@@ -685,14 +719,14 @@ def refresh_transfer_pairs(principal, *, actor=None, transaction_ids=None, previ
             return []
     person = require_person(principal)
     actor = person if actor is None else actor
-    lock_actor_household(person)
+    own, memberships = lock_actor_household(person)
     locked = (
         _lock_visible_transactions(person) if transaction_ids is None
-        else _lock_affected_transactions(person, transaction_ids, previous_keys)
+        else _lock_affected_transactions(person, transaction_ids, previous_keys, household=own.household if own else None)
     )
     if not locked:
         return []
-    _prime_pair_cache(locked)
+    _prime_pair_cache(locked, memberships, person)
     tx_ids = [item.pk for item in locked]
     existing = {
         (pair.leg_a_id, pair.leg_b_id): pair  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
@@ -794,7 +828,7 @@ def _relocked_pair(pair, statuses, legs=None):
     return locked
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def confirm_transfer_pair(principal, pair_id):
     person, pair = _visible_pair(principal, pair_id)
     if pair.status != TransferPair.Status.SUGGESTED:
@@ -809,7 +843,7 @@ def confirm_transfer_pair(principal, pair_id):
     return pair
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def dismiss_transfer_pair(principal, pair_id):
     person, pair = _visible_pair(principal, pair_id)
     if pair.status != TransferPair.Status.SUGGESTED:
@@ -822,7 +856,7 @@ def dismiss_transfer_pair(principal, pair_id):
     return pair
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def undo_transfer_pair(principal, pair_id):
     person, pair = _visible_pair(principal, pair_id)
     if pair.status not in (TransferPair.Status.AUTO_MARKED, TransferPair.Status.CONFIRMED):
@@ -868,7 +902,7 @@ def recently_undone_pairs(principal):
     )
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def restore_transfer_pair(principal, pair_id):
     """Confirm again a pair a member undid, if both legs still pair and nothing else excludes them (#635)."""
     person, pair = _visible_pair(principal, pair_id)

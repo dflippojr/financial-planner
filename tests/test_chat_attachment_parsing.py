@@ -60,6 +60,107 @@ def test_csv_sniffs_semicolons_and_decodes_windows_text():
     assert _rows(parsed) == [[1, ["Kategorie", "Betrag"]], [2, ["Café", "12,50"]]]
 
 
+@pytest.mark.parametrize(("bom", "encoding"), [(b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")])
+def test_utf16_csv_with_a_bom_reads_the_same_rows_as_utf8(bom, encoding):
+    text = 'Date;Description;Amount\r\n2026-03-04;"Synthetic café 👩\u200d💻\nsecond line";-4.20\r\n'
+    data = bom + text.encode(encoding)
+    parsed = parse_upload(upload("budget.CSV", data))
+    utf8 = parse_upload(upload("budget.csv", text.encode()))
+    assert parsed.kind == parsing.CSV
+    assert parsed.content == utf8.content
+    assert parsed.summary == utf8.summary
+    assert parsed.data == data
+    assert parsed.size_bytes == len(data)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_utf16_csv_without_a_bom_says_how_to_resave(encoding):
+    text = "Date,Description,Amount\r\n2026-03-04,Synthetic cafe,-4.20\r\n"
+    _rejected("budget.csv", text.encode(encoding),
+              "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("text", ["科目,金額", "科目;金額", "科目|金額", '"科目"', "科目\t金額", "科目 金額"],
+                         ids=["comma", "semicolon", "pipe", "quoted-field", "tab", "space"])
+def test_unmarked_utf16_non_latin_csv_says_how_to_resave(monkeypatch, encoding, text):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unmarked UTF-16 reached the CSV parser")
+
+    monkeypatch.setattr(parsing.csv, "reader", unexpected)
+    _rejected("budget.csv", text.encode(encoding),
+              "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("text", ["-", "..."])
+def test_unmarked_utf16_punctuation_only_field_says_how_to_resave(monkeypatch, encoding, text):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unmarked UTF-16 reached the CSV parser")
+
+    monkeypatch.setattr(parsing.csv, "reader", unexpected)
+    _rejected("budget.csv", text.encode(encoding),
+              "That CSV is saved as UTF-16. Save it as CSV UTF-8 and attach it again.")
+
+
+@pytest.mark.parametrize(("bom", "encoding"), [(b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")])
+def test_utf16_csv_uses_the_existing_limits(monkeypatch, bom, encoding):
+    def refused(text, message):
+        _rejected("budget.csv", bom + text.encode(encoding), message)
+
+    monkeypatch.setattr(parsing, "MAX_ROWS", 3)
+    refused("a\nb\nc\nd\n", parsing.TOO_MANY_ROWS)
+    refused(",".join(["v"] * 101), parsing.TOO_MANY_COLUMNS)
+    monkeypatch.setattr(parsing, "MAX_TEXT_CHARS", 10)
+    refused("abcdef\nghijkl\n", parsing.TOO_MUCH_TEXT)
+    monkeypatch.setattr(parsing, "MAX_TEXT_CHARS", 10_000)
+    parsed = parse_upload(upload("budget.csv", bom + ("x" * 5000).encode(encoding)))
+    assert _rows(parsed)[0][1] == ["x" * (parsing.MAX_CELL_CHARS - 1) + "…"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_csv_decoded_text_crosses_the_storable_text_boundary(monkeypatch, encoding):
+    text = "Description,Amount\nSynthetic café 😀,-4.20\n"
+    cleaned = []
+    original = parsing.storable_text
+
+    def track(value):
+        cleaned.append(value)
+        return original(value)
+
+    monkeypatch.setattr(parsing, "storable_text", track)
+    parsed = parse_upload(upload("budget.csv", text.encode(encoding)))
+    assert text in cleaned
+    assert _rows(parsed)[1][1] == ["Synthetic café 😀", "-4.20"]
+    assert all("\x00" not in cell for _number, cells in _rows(parsed) for cell in cells)
+
+
+@pytest.mark.parametrize(("data", "message"), [
+    (b"a\x00,b\n", parsing.UNSUPPORTED),
+    ("a\x00,b\n".encode("utf-16"), parsing.UNSUPPORTED),
+    ("a\x01,b\n".encode("utf-16"), parsing.UNSUPPORTED),
+    (b"\xff\xfeA", parsing.UNREADABLE),
+    (b"\xfe\xff\x00", parsing.UNREADABLE),
+    (b"\xff\xfe\x00\xd8", parsing.UNREADABLE),
+    (b"\xfe\xff\xdc\x00", parsing.UNREADABLE),
+    ("a,b\n".encode("utf-32"), parsing.UNSUPPORTED),
+    (b"\x00\x00", parsing.UNSUPPORTED),
+    (b"\x01\x00\x00\x01", parsing.UNSUPPORTED),
+], ids=["binary-nul", "decoded-nul", "binary-control", "truncated-le", "truncated-be",
+        "high-surrogate", "low-surrogate", "utf32", "unmarked-nul", "unmarked-controls"])
+def test_binary_or_malformed_csv_never_reaches_the_csv_reader(monkeypatch, data, message):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Rejected content reached the CSV parser")
+
+    monkeypatch.setattr(parsing.csv, "reader", unexpected)
+    _rejected("budget.csv", data, message)
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "budget.xlsx", "budget"])
+def test_utf16_text_under_another_name_is_unsupported(name):
+    _rejected(name, BUDGET_CSV.encode("utf-16"), parsing.UNSUPPORTED)
+
+
 def test_csv_cells_are_truncated_and_trailing_blanks_dropped():
     data = ("A," + "x" * 5000 + ",,\n").encode()
     row = _rows(parse_upload(upload("long.csv", data)))[0][1]
@@ -67,8 +168,18 @@ def test_csv_cells_are_truncated_and_trailing_blanks_dropped():
     assert len(row[1]) == parsing.MAX_CELL_CHARS and row[1].endswith("…")
 
 
-def test_csv_name_with_binary_bytes_is_unsupported():
-    _rejected("budget.csv", b"Category\x00,Amount", parsing.UNSUPPORTED)
+@pytest.mark.parametrize(("data", "message"), [
+    # This also decodes as UTF-16 BE text containing a comma: the encoding hint
+    # is still a refusal, and must never authorize parsing the ambiguous bytes.
+    (b"Category\x00,Amount", parsing.UTF16_WITHOUT_BOM),
+    (b"Category\x00,Amount\x01", parsing.UNSUPPORTED),
+])
+def test_csv_name_with_binary_bytes_is_unsupported(monkeypatch, data, message):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Binary content reached the CSV parser")
+
+    monkeypatch.setattr(parsing.csv, "reader", unexpected)
+    _rejected("budget.csv", data, message)
 
 
 def test_csv_cells_longer_than_the_csv_module_default_are_truncated_not_refused():

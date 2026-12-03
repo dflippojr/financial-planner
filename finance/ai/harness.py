@@ -15,6 +15,7 @@ from .types import (
     HOSTED_BACKENDS,
     LIMIT_REACHED,
     LOCAL_BACKEND,
+    MODEL_PARKED,
     PROVIDER_ERROR,
     UNAVAILABLE,
     BackendInfo,
@@ -153,6 +154,16 @@ def local_model_ready(statuses):
     if not local:
         return False
     return any(item.state == "ready" for item in local)
+
+
+# Agent Harness reports a model the GPU guard holds back as "paused" (harness/local_inference.py PAUSED).
+PARKED_STATE = "paused"
+
+
+def local_model_parked(statuses):
+    """The GPU guard holds the local model back: none is ready and one is paused."""
+    local = [item for item in statuses if item.name]
+    return any(item.state == PARKED_STATE for item in local) and not local_model_ready(local)
 
 
 def warm_local_model(base_url, token):
@@ -399,6 +410,11 @@ def _failed(session, usage=None, session_id=None, notices=()):
     )
 
 
+# The error type the harness's inference endpoint sends with a 503 while the GPU guard has
+# the model parked (agent-harness harness_modules/endpoint/service.py _acquire_slot, _ensure_model).
+PARKED_ERROR_TYPE = "overloaded_error"
+
+
 def failure_from_http(exc: HarnessHttpError) -> str:
     if exc.status in {401, 403}:
         return AUTHORIZATION_REQUIRED
@@ -406,6 +422,8 @@ def failure_from_http(exc: HarnessHttpError) -> str:
         return LIMIT_REACHED
     payload = exc.payload
     error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    if exc.status == 503 and PARKED_ERROR_TYPE in (error.get("type"), error.get("code")):  # pyright: ignore[reportOptionalMemberAccess] - error is a dict here, as the lines below
+        return MODEL_PARKED
     if error.get("code"):  # pyright: ignore[reportOptionalMemberAccess] - baselined under finance/ai_harness.py.py before the move (#771)
         return map_harness_failure(error.get("code"))  # pyright: ignore[reportOptionalMemberAccess] - baselined under finance/ai_harness.py.py before the move (#771)
     failure = payload.get("failure") if isinstance(payload.get("failure"), dict) else {}

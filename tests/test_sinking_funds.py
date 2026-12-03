@@ -31,7 +31,7 @@ from finance.fund_services import (
     suggested_set_aside,
     undo_draw_down,
 )
-from finance.funds import assigned_minor, fund_due_date
+from finance.funds import assigned_minor, fund_due_date, next_occurrence
 from finance.models import (
     Account,
     Alert,
@@ -1207,6 +1207,34 @@ def test_linking_an_annual_expense_that_starts_years_away_takes_its_first_date()
                                      "target_amount_minor": None, "target_date": None})
     assert goal.target_date == far
     assert goal_progress(owner, goal, today=timezone.localdate()).monthly_needed_minor is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("start", "cadence"), [
+    (date.max, PlannedItem.Cadence.ANNUAL),
+    (date(9998, 11, 30), PlannedItem.Cadence.ANNUAL),
+    (date(9999, 12, 28), PlannedItem.Cadence.MONTHLY),
+])
+def test_linking_an_expense_near_calendar_max_with_a_blank_target_date(start, cadence):
+    owner = make_person("owner")
+    account = make_account(owner)
+    item = make_item(owner, start=start, cadence=cadence)
+
+    goal = save_savings_goal(owner, {
+        "scope": "private", "name": "Synthetic Calendar Limit Fund", "share_of_account": True,
+        "linked_account": account, "funds_planned_item": item,
+        "target_amount_minor": None, "target_date": None,
+    })
+
+    goal.refresh_from_db()
+    assert goal.funds_planned_item_id == item.pk
+    assert goal.target_date == start
+
+
+@pytest.mark.parametrize("cadence", ["one_time", "weekly", "biweekly", "monthly", "quarterly", "annual"])
+def test_next_occurrence_returns_none_when_the_last_occurrence_is_skipped(cadence):
+    item = PlannedItem(start_date=date(9999, 12, 28), cadence=cadence)
+    assert next_occurrence(item, date(9999, 12, 28), skip=(date(9999, 12, 28),)) is None
 
 
 @pytest.mark.django_db

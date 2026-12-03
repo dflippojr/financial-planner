@@ -119,6 +119,185 @@ def signed_in(person):
     return client
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("correction,thresholds", [
+    ("amount-90", (90,)),
+    ("amount-100", (90, 100)),
+    ("date", (90, 100)),
+])
+def test_correction_route_raises_budget_alerts_after_commit(correction, thresholds):
+    owner = make_person("owner")
+    member = make_person("member")
+    make_household(owner, member)
+    today = timezone.localdate()
+    month = today.replace(day=1)
+    txn = make_transaction(
+        owner, make_account(owner),
+        transaction_date=month - timedelta(days=1) if correction == "date" else today,
+        amount_minor=-11_000 if correction == "date" else -5000,
+    )
+    budget = add_budget(owner, month=month)
+    assert not Alert.objects.exists()
+    client = signed_in(owner)
+
+    response = client.post(reverse("transaction-edit", args=[txn.pk]), {
+        "transaction_date": today.isoformat(),
+        "description": txn.description,
+        "amount": "-90.00" if correction == "amount-90" else "-110.00",
+    })
+
+    assert response.status_code == 302
+    txn.refresh_from_db()
+    assert txn.transaction_date == today
+    assert txn.amount_minor == (-9000 if correction == "amount-90" else -11_000)
+    expected = {f"budget:{budget.pk}:{month:%Y-%m}:{threshold}" for threshold in thresholds}
+    assert set(alerts_for(owner).values_list("dedupe_key", flat=True)) == expected
+    assert not alerts_for(member).exists()
+
+    # A later correction crosses the same threshold(s) in the same period.
+    response = client.post(reverse("transaction-edit", args=[txn.pk]), {
+        "transaction_date": today.isoformat(),
+        "description": txn.description,
+        "amount": "-95.00" if correction == "amount-90" else "-120.00",
+    })
+    assert response.status_code == 302
+    assert set(alerts_for(owner).values_list("dedupe_key", flat=True)) == expected
+    assert alerts_for(owner).count() == len(expected)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("edit", ["invalid", "split", "description", "unchanged"])
+def test_correction_route_does_not_recheck_budgets_without_amount_or_date_change(edit, monkeypatch):
+    import finance.alert_services as alert_services
+
+    owner = make_person("owner")
+    household = make_household(owner)
+    today = timezone.localdate()
+    txn = make_transaction(owner, make_account(owner), transaction_date=today, amount_minor=-11_000)
+    if edit == "split":
+        from finance.splits import split_transaction
+
+        split_transaction(owner, txn.pk, [
+            {"amount_minor": -5000, "category_id": household.categories.get(name="Dining").pk},
+            {"amount_minor": -6000, "category_id": household.categories.get(name="Groceries").pk},
+        ])
+    add_budget(owner, month=today.replace(day=1))
+    calls = []
+    evaluate = alert_services.after_category_change
+
+    def recheck():
+        calls.append(True)
+        return evaluate()
+
+    monkeypatch.setattr(alert_services, "after_category_change", recheck)
+    response = signed_in(owner).post(reverse("transaction-edit", args=[txn.pk]), {
+        "transaction_date": today.isoformat(),
+        "description": "Synthetic changed description" if edit == "description" else txn.description,
+        "amount": {"invalid": "invalid", "split": "-120.00"}.get(edit, "-110.00"),
+    })
+
+    assert response.status_code == (200 if edit in ("invalid", "split") else 302)
+    if edit in ("invalid", "split"):
+        assert response.context["form"].errors
+    txn.refresh_from_db()
+    assert txn.amount_minor == -11_000
+    assert calls == []
+    assert not Alert.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("enabled", [True, False])
+def test_correction_route_preserves_household_budget_recipients_and_preferences(enabled):
+    owner = make_person("owner")
+    member = make_person("member")
+    outsider = make_person("outsider")
+    household = make_household(owner, member)
+    AlertSettings.objects.create(person=owner, budget_enabled=enabled)
+    AlertSettings.objects.create(person=member, budget_enabled=enabled)
+    today = timezone.localdate()
+    shared = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    txn = make_transaction(owner, shared, transaction_date=today, amount_minor=-5000)
+    budget = add_budget(owner, month=today.replace(day=1), scope=Budget.Scope.HOUSEHOLD, household=household)
+
+    response = signed_in(member).post(reverse("transaction-edit", args=[txn.pk]), {
+        "transaction_date": today.isoformat(), "description": txn.description, "amount": "-110.00",
+    })
+
+    assert response.status_code == 302
+    assert set(Alert.objects.values_list("recipient_id", "dedupe_key")) == (
+        {(person.pk, f"budget:{budget.pk}:{today:%Y-%m}:{threshold}")
+         for person in (owner, member) for threshold in (90, 100)} if enabled else set()
+    )
+    assert not alerts_for(outsider).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("existing_pair", [True, False])
+def test_correction_route_rechecks_budget_after_transfer_exclusions_are_refreshed(existing_pair):
+    owner = make_person("owner")
+    make_household(owner)
+    today = timezone.localdate()
+    checking = make_account(owner)
+    savings = make_account(owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS)
+    outgoing = make_transaction(
+        owner, checking, transaction_date=today, amount_minor=-5000, description="Transfer to Savings",
+    )
+    make_transaction(
+        owner, savings, transaction_date=today, amount_minor=5000 if existing_pair else 11_000,
+        description="Transfer from Checking",
+    )
+    refresh_transfer_pairs(owner)
+    assert TransferPair.objects.filter(status=TransferPair.Status.AUTO_MARKED).exists() == existing_pair
+    budget = add_budget(owner, month=today.replace(day=1))
+
+    response = signed_in(owner).post(reverse("transaction-edit", args=[outgoing.pk]), {
+        "transaction_date": today.isoformat(), "description": outgoing.description, "amount": "-110.00",
+    })
+
+    assert response.status_code == 302
+    assert TransferPair.objects.filter(status=TransferPair.Status.AUTO_MARKED).exists() == (not existing_pair)
+    assert set(alerts_for(owner).values_list("dedupe_key", flat=True)) == (
+        {f"budget:{budget.pk}:{today:%Y-%m}:{threshold}" for threshold in (90, 100)} if existing_pair else set()
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("rollback", [False, True])
+def test_correction_route_defers_budget_recheck_until_commit_outside_locks(rollback, monkeypatch):
+    from django.db import connection
+    import finance.alert_services as alert_services
+
+    owner = make_person("owner")
+    make_household(owner)
+    today = timezone.localdate()
+    txn = make_transaction(owner, make_account(owner), transaction_date=today, amount_minor=-5000)
+    add_budget(owner, month=today.replace(day=1))
+    calls = []
+    evaluate = alert_services.after_category_change
+
+    def recheck():
+        assert not connection.in_atomic_block
+        calls.append(True)
+        return evaluate()
+
+    monkeypatch.setattr(alert_services, "after_category_change", recheck)
+    client = signed_in(owner)
+    with transaction.atomic():
+        response = client.post(reverse("transaction-edit", args=[txn.pk]), {
+            "transaction_date": today.isoformat(), "description": txn.description, "amount": "-90.00",
+        })
+        assert response.status_code == 302
+        assert calls == []
+        assert not Alert.objects.exists()
+        if rollback:
+            transaction.set_rollback(True)
+
+    assert calls == ([] if rollback else [True])
+    assert Alert.objects.count() == (0 if rollback else 1)
+    txn.refresh_from_db()
+    assert txn.amount_minor == (-5000 if rollback else -9000)
+
+
 @pytest.mark.django_db
 def test_raise_alert_dedupes_and_skips_disabled_kind():
     owner = make_person("owner")

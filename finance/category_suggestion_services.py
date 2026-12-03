@@ -13,14 +13,14 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .input_limits import MAX_DESCRIPTION_CHARS, MAX_PROMPT_CHARS, MAX_PROMPT_LINE_CHARS
-from .ai.jobs import enqueue_jobs
+from .ai.jobs import enqueue_jobs, parked_notice
 from .ai.services import member_has_ai, resolve_ai, run_structured
 from .ai.tools import ai_nameable_categories, visible_accounts
 from .ai.types import ProviderResult
 from .lifecycle_services import lock_actor_household
 from .access import DENIED, require_person
 from .category_services import assign_category, assignable_categories
-from .ledger_counting import exclusion_exists_for
+from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
 from .models import AiJob, Category, CategoryRule, CategorySuggestion, Transaction
 
 FEATURE = "category_suggestions"
@@ -48,8 +48,8 @@ def eligible_uncategorized(person, transaction_ids=None):
         )
         .filter(category_source=Transaction.CategorySource.UNSET)
         .filter(category__isnull=True)
-        .annotate(_excluded=exclusion_exists_for(person))
-        .filter(_excluded=False)
+        .annotate(_excluded=exclusion_exists_for(person), _edit_excluded=editing_exclusion_exists_for(person))
+        .filter(_edit_excluded=False)
     )
     if transaction_ids is not None:
         query = query.filter(pk__in=list(transaction_ids))
@@ -83,6 +83,13 @@ def suggestions_pending(person):
         feature=FEATURE,
         status__in=(AiJob.Status.QUEUED, AiJob.Status.WAITING_MODEL, AiJob.Status.RUNNING),
     ).exists()
+
+
+def suggestions_parked(person):
+    """The parked-model message while a suggestion job waits on the GPU guard, or "" (#833)."""
+    if person is None or not member_has_ai(person):
+        return ""
+    return parked_notice(person, FEATURE, retry="suggestions will try again")
 
 
 def pending_suggestions_for(person, transactions):
@@ -474,8 +481,8 @@ def _may_apply(person, txn):
         return False
     excluded = (
         Transaction.objects.filter(pk=txn.pk)
-        .annotate(_excluded=exclusion_exists_for(person))
-        .values_list("_excluded", flat=True)
+        .annotate(_edit_excluded=editing_exclusion_exists_for(person))
+        .values_list("_edit_excluded", flat=True)
         .first()
     )
     return not excluded

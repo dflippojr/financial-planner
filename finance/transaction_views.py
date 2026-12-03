@@ -15,6 +15,7 @@ from django.views.decorators.http import require_GET, require_http_methods
 from .access import first_message
 from .access import service_or_404
 from .access import visible_rows
+from .alert_services import schedule_after_category_change
 from .post_only import post_only
 from .transaction_services import correct_transaction
 from .forms import (
@@ -62,7 +63,7 @@ from .transaction_filters import (
     visible_transaction_queryset,
 )
 from .category_services import assign_category
-from .ledger_counting import exclusion_exists_for, income_and_spending_totals, with_transfer_state
+from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for, income_and_spending_totals, with_transfer_state
 from .refund_links import link_refund, REFUND_LINK_STANDS
 from .splits import assign_split_part_category, split_transaction, unsplit_transaction
 from .transfer_pairing import (
@@ -88,6 +89,7 @@ def transaction_list(request):
     from .category_suggestion_services import (
         pending_suggestions_for,
         proposed_rule_from_accepts,
+        suggestions_parked,
         suggestions_pending,
     )
 
@@ -156,6 +158,7 @@ def transaction_list(request):
             "show_ai_suggestions": show_ai,
             "uncategorized_filter": uncategorized_filter,
             "suggestions_pending": show_ai and suggestions_pending(person),
+            "suggestions_parked": suggestions_parked(person) if show_ai else "",
             "shown_suggestions": list(suggestions.values()),
             "suggestions": suggestions,
             "proposed_rule": proposed_rule_from_accepts(person) if show_ai else None,
@@ -218,7 +221,7 @@ def visible_active_transaction(principal, transaction_id):
     return get_object_or_404(
         visible_rows(Transaction, principal)
         .filter(status=Transaction.Status.ACTIVE)
-        .annotate(_excluded=exclusion_exists_for(principal))
+        .annotate(_excluded=exclusion_exists_for(principal), _edit_excluded=editing_exclusion_exists_for(principal))
         .select_related("account", "import_batch"),
         pk=transaction_id,
     )
@@ -251,6 +254,10 @@ def transaction_edit(request, transaction_id):
                     status=Transaction.Status.ACTIVE,
                 )
                 previous_key = transfer_matching_key(financial_transaction)
+                budget_changed = (
+                    financial_transaction.transaction_date != form.cleaned_data["transaction_date"]
+                    or financial_transaction.amount_minor != int(form.cleaned_data["amount"] * 100)
+                )
                 try:
                     correct_transaction(person, financial_transaction, form.cleaned_data)
                 except ValidationError as exc:
@@ -259,6 +266,10 @@ def transaction_edit(request, transaction_id):
             service_or_404(lambda: refresh_transfer_pairs(
                 request.user, transaction_ids=[financial_transaction.pk], previous_keys=[previous_key]
             ))
+            if budget_changed:
+                # Evaluate after both writes release their locks, using the
+                # refreshed transfer exclusions rather than the old pairs.
+                schedule_after_category_change()
             return redirect("transaction-list")
     else:
         form = TransactionCorrectionForm.for_transaction(financial_transaction)
@@ -269,7 +280,7 @@ def transaction_edit(request, transaction_id):
 def render_transaction_edit(
     request, financial_transaction, *, form=None, refund_form=None, split_form=None, note_form=None, receipt_form=None
 ):
-    if getattr(financial_transaction, "_excluded", None) is None:
+    if getattr(financial_transaction, "_edit_excluded", None) is None:
         # A locked reload after a failed POST drops the queryset annotation.
         with_transfer_state(request.user, financial_transaction)
     if form is None:
@@ -284,7 +295,9 @@ def render_transaction_edit(
     )
     can_link_refund = (
         financial_transaction.amount_minor > 0 and refund_link is None
-        and not financial_transaction.is_excluded_transfer
+        # A former refund can be neutral without itself being a transfer leg.
+        # Keep the report annotation, but use the service's editing rule here.
+        and not financial_transaction.is_excluded_transfer_for_editing
         # A visible refund may still have a link whose original is now private.
         # Check only this transaction's link existence; never expose that purchase.
         and not RefundLink.objects.filter(refund=financial_transaction).exists()

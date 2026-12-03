@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 
+# shellcheck source=ops/backup/audit.sh
 . "$(dirname "$0")/audit.sh"
 audit_operation=backup
 audit_line "$audit_operation" started
@@ -155,7 +156,7 @@ restore_check_due() {
 
 # A failed check is recorded but never unpublishes or deletes the dump.
 run_restore_check() {
-  if ! check_output=$(sh "$verify_script" "$1" 2>&1 >/dev/null); then
+  if ! sh "$verify_script" "$1" >/dev/null 2>&1; then
     restore_check_error="Restore check failed"
     echo "$restore_check_error" >&2
     restore_check_failed=1
@@ -260,7 +261,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-export PGPASSWORD=$POSTGRES_PASSWORD
+export PGPASSWORD="$POSTGRES_PASSWORD"
 dump_err="$backup_root/.dump.err"
 rm -f "$dump_err"
 if ! pg_dump \
@@ -273,7 +274,6 @@ if ! pg_dump \
   --no-privileges \
   --file "$partial" 2>"$dump_err"
 then
-  err=$(cat "$dump_err" 2>/dev/null || true)
   rm -f "$dump_err"
   fail_run "pg_dump failed"
 fi
@@ -282,7 +282,6 @@ rm -f "$dump_err"
 # Do not publish or prune around an unreadable dump.
 list_err="$backup_root/.restore.err"
 if ! table_list=$(pg_restore --list "$partial" 2>"$list_err"); then
-  err=$(cat "$list_err" 2>/dev/null || true)
   rm -f "$list_err"
   fail_run "pg_restore list failed"
 fi

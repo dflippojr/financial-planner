@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 
+# shellcheck source=ops/backup/audit.sh
 . "$(dirname "$0")/audit.sh"
 audit_operation=restore
 audit_line "$audit_operation" started
@@ -110,7 +111,7 @@ elif ! "$audit_python" "$extract_script" check "$receipts_archive"; then
   exit 1
 fi
 
-export PGPASSWORD=$POSTGRES_PASSWORD
+export PGPASSWORD="$POSTGRES_PASSWORD"
 pg_restore --list "$backup_file" >/dev/null 2>&1
 pg_restore \
   --host "$POSTGRES_HOST" \

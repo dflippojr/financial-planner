@@ -40,6 +40,7 @@ from finance.simplefin_services import (
     sync_connection,
 )
 from finance.simplefin_client import claim_access_url
+from finance.transfer_pairing import confirm_transfer_pair
 from tests.helpers import stamp_recent_auth
 
 PASSWORD = "Synthetic-passphrase-42!"
@@ -314,10 +315,12 @@ def test_sync_pairs_transfers_and_refreshes_recurring(monkeypatch):
     outbound = Transaction.objects.get(source_transaction_id="out-1")
     inbound = Transaction.objects.get(source_transaction_id="in-1")
 
-    assert exclusion_exists_for(outbound)
-    assert TransferPair.objects.filter(leg_a__in=(outbound, inbound)).exists() or TransferPair.objects.filter(
-        leg_b__in=(outbound, inbound)
-    ).exists()
+    pair = TransferPair.objects.get(leg_a__in=(outbound, inbound), leg_b__in=(outbound, inbound))
+    assert pair.status == TransferPair.Status.SUGGESTED
+    legs = Transaction.objects.filter(pk__in=(outbound.pk, inbound.pk))
+    assert not legs.filter(exclusion_exists_for(owner)).exists()
+    confirm_transfer_pair(owner, pair.pk)
+    assert set(legs.filter(exclusion_exists_for(owner)).values_list("pk", flat=True)) == {outbound.pk, inbound.pk}
     refresh_recurring_series(owner)
     assert RecurringSeries.objects.filter(person=owner, is_active=True).exists()
 
@@ -735,6 +738,33 @@ def test_a_provider_error_holds_back_only_the_accounts_it_may_affect(monkeypatch
         assert has_batch is (name in batched)
         assert Transaction.objects.filter(account=account).exists() is (name in batched)
         assert BalanceSnapshot.objects.filter(account=account, source=BalanceSnapshot.Source.SIMPLEFIN).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("with_empty_errlist", [True, False], ids=["errlist-empty", "errlist-absent"])
+def test_deprecated_errors_strings_are_shown_but_never_hold_back_coverage(monkeypatch, with_empty_errlist):
+    # Owner decision on #826 (display only): only errlist decides coverage.
+    # The same string in errlist holds back every account ("bare-string" above).
+    owner = make_person("owner")
+    make_household(owner)
+    payload = _two_institution_payload()
+    payload["errors"] = ["Incomplete data."]
+    if not with_empty_errlist:
+        del payload["errlist"]
+    first, second, connection = _link_two_institutions(owner, monkeypatch, payload)
+
+    with patch("django.utils.timezone.now", return_value=datetime(2026, 3, 20, 16, tzinfo=UTC)):
+        result = sync_connection(owner, connection.pk, ignore_rate_limit=True)
+
+    assert result["errors"] == ["Incomplete data."]
+    assert "Incomplete data." in result["result"]
+    connection.refresh_from_db()
+    assert "Incomplete data." in connection.last_sync_result
+    for account in (first, second):
+        assert ImportBatch.objects.filter(
+            account=account, source=ImportBatch.Source.SIMPLEFIN, status=ImportBatch.Status.ACTIVE
+        ).exists()
+        assert Transaction.objects.filter(account=account).exists()
 
 
 @pytest.mark.django_db

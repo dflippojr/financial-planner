@@ -34,6 +34,9 @@ MAX_TOOL_ROWS = 50
 # household's own label, shared household data under the AI consent rule (#521).
 BUILT_IN_CATEGORY_NAMES = ("Uncategorized", "Transfer", *STARTER_CUSTOM_NAMES)
 WITHHELD_CATEGORY_NAME = "Household category (name withheld)"
+# Every withheld category in a spending-by-category view is summed into this one row (#828).
+WITHHELD_CATEGORIES_NAME = "Household categories (names withheld)"
+WITHHELD_CATEGORIES_KEY = "withheld-categories"
 INSTRUCTION_CONTEXT = (
     "Answer only from tool results for this member. Every figure must come from a tool. "
     "Link numbers to the page URLs the tools return. Label suggestions as opinion, never "
@@ -254,6 +257,31 @@ def withheld_category_ids(person):
     )
 
 
+def merge_withheld_category_rows(person, rows):
+    """Spending-by-category rows with the withheld categories summed into one row, largest first (#828).
+
+    The row carries no category id, so it selects nothing and names nothing; the
+    total is unchanged. Without a withheld row the rows come back as they are.
+    """
+    withheld = withheld_category_ids(person)
+    hidden = [row for row in rows if str(row.key).isdigit() and int(row.key) in withheld]
+    if not hidden:
+        return rows
+    kept = [row for row in rows if not (str(row.key).isdigit() and int(row.key) in withheld)]
+    total = sum(row.spending_minor for row in hidden)
+    kept.append(
+        SimpleNamespace(
+            key=WITHHELD_CATEGORIES_KEY,
+            name=WITHHELD_CATEGORIES_NAME,
+            spending_minor=total,
+            spending_display=format_minor(total),
+            color_index=hidden[0].color_index,
+        )
+    )
+    kept.sort(key=lambda row: (-row.spending_minor, row.name))
+    return kept
+
+
 def list_accounts(person, args):
     rows = []
     for account in visible_accounts(person).order_by("name", "pk")[:MAX_TOOL_ROWS]:
@@ -442,24 +470,27 @@ def spending_by_category(person, args):
         accounts=accounts,
     )
     wanted = (args.get("category") or "").strip()
-    withheld = withheld_category_ids(person)
+    page_query = _range_query(date_from, date_to, account=account, scope=scope)
+    page_url = f"{reverse('spending-by-category')}?{urlencode(page_query)}"
     rows = []
     figures = []
-    for row in report.rows:
-        selectors = {row.name.lower(), str(row.key).lower()}
-        if str(row.key).isdigit() and int(row.key) in withheld:
-            # Neither the name nor the id selects a withheld row, so asking
-            # for one answers like asking for a missing category (#521).
-            row = SimpleNamespace(**{**vars(row), "name": WITHHELD_CATEGORY_NAME})
-            selectors = {WITHHELD_CATEGORY_NAME.lower()}
+    for row in merge_withheld_category_rows(person, report.rows):
+        merged = row.key == WITHHELD_CATEGORIES_KEY
+        # Neither the name nor the id selects a withheld category, so asking
+        # for one answers like asking for a missing category (#521).
+        selectors = {WITHHELD_CATEGORIES_NAME.lower()} if merged else {row.name.lower(), str(row.key).lower()}
         if wanted and wanted.lower() not in selectors:
             continue
-        query = _range_query(date_from, date_to, account=account, scope=scope)
-        if row.key == "uncategorized":
-            query["category"] = "uncategorized"
-        elif str(row.key).isdigit():
-            query["category"] = str(row.key)
-        url = f"{reverse('transaction-list')}?{urlencode(query)}"
+        if merged:
+            # One row covers several categories, so no single transaction filter fits it.
+            url = page_url
+        else:
+            query = _range_query(date_from, date_to, account=account, scope=scope)
+            if row.key == "uncategorized":
+                query["category"] = "uncategorized"
+            elif str(row.key).isdigit():
+                query["category"] = str(row.key)
+            url = f"{reverse('transaction-list')}?{urlencode(query)}"
         rows.append(
             {
                 "name": row.name,
@@ -469,13 +500,12 @@ def spending_by_category(person, args):
             }
         )
         figures.append(_figure(f"{row.name} spending", row.spending_minor, url))
-    page_query = _range_query(date_from, date_to, account=account, scope=scope)
     payload = {
         "date_from": date_from.isoformat(),  # pyright: ignore[reportOptionalMemberAccess] - baselined under finance/ai_tools.py.py before the move (#771)
         "date_to": date_to.isoformat(),  # pyright: ignore[reportOptionalMemberAccess] - baselined under finance/ai_tools.py.py before the move (#771)
         "total_spending_minor": report.total_spending_minor,
         "total_spending_display": report.total_spending_display,
-        "page_url": f"{reverse('spending-by-category')}?{urlencode(page_query)}",
+        "page_url": page_url,
         "rows": rows[:MAX_TOOL_ROWS],
     }
     figures.insert(0, _figure("Total spending", report.total_spending_minor, payload["page_url"]))

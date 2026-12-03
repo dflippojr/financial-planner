@@ -3,13 +3,13 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
 from django.utils import timezone
 
 from .access import DENIED
+from .access import visible_rows
 from .category_services import apply_manual_category, assignable_categories
-from .ledger_counting import exclusion_exists_for
-from .ledger_edits import history_label, record_text_history
+from .ledger_counting import editing_exclusion_exists_for
+from .ledger_edits import history_label, record_text_history, visible_history_label
 from .refund_links import (
     apply_inherited_category,
     dropped_refund_links,
@@ -17,6 +17,7 @@ from .refund_links import (
     lock_saved_drop_rows,
     restore_dropped_refund_links,
     transaction_is_linked_refund,
+    track_deleted_refund_counting,
 )
 from .audit_services import origin, record as audit_record
 from .lifecycle_services import lock_actor_household
@@ -24,6 +25,7 @@ from .models import (
     Account,
     AuditEvent,
     BulkEditUndo,
+    Category,
     Tag,
     Transaction,
     TransactionCorrectionHistory,
@@ -31,7 +33,7 @@ from .models import (
 )
 from .tag_services import NOTE_TOO_LONG
 from .untracked_transfers import set_mark
-from .account_locks import lock_accounts
+from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
 
 BULK_EDIT_CAP = 500
 UNDO_MINUTES = 10
@@ -126,7 +128,8 @@ def _candidate_rows(person, matching, transaction_ids, select_matching):
         if matching_count > BULK_EDIT_CAP:
             return matching_count, True, []
         rows = list(
-            matching.select_related("account", "category", "refund_link").prefetch_related("tags")[
+            matching.annotate(_edit_excluded=editing_exclusion_exists_for(person))
+            .select_related("account", "category", "refund_link").prefetch_related("tags")[
                 :BULK_EDIT_CAP
             ]
         )
@@ -139,7 +142,7 @@ def _candidate_rows(person, matching, transaction_ids, select_matching):
     rows = list(
         _visible_active(person)
         .filter(pk__in=ids)
-        .annotate(_excluded=exclusion_exists_for(person))
+        .annotate(_edit_excluded=editing_exclusion_exists_for(person))
         .select_related("account", "category", "refund_link")
         .prefetch_related("tags")
         .order_by("pk")
@@ -153,7 +156,7 @@ def _untracked_skip_reason(txn, action):
             return SKIP_INVESTMENT_ACCOUNT
         if transaction_is_linked_refund(txn):
             return SKIP_LINKED_REFUND
-        if txn.is_excluded_transfer and not txn.untracked_transfer:
+        if txn.is_excluded_transfer_for_editing and not txn.untracked_transfer:
             return SKIP_TRANSFER
     return None
 
@@ -168,7 +171,7 @@ def _skip_reason(txn, action, note_line=""):
             return SKIP_LINKED_REFUND
         if txn.category_source == Transaction.CategorySource.SPLIT:
             return SKIP_SPLIT
-        if txn.is_excluded_transfer:
+        if txn.is_excluded_transfer_for_editing:
             return SKIP_TRANSFER
     if action == ACTION_APPEND_NOTE:
         current = txn.note or ""
@@ -272,8 +275,7 @@ def _lock_rows(person, transactions, *, with_refunds=False, optional_ids=()):
     all_items = list(transactions) + [item for item in extra if item.pk not in set(required_ids)]
     ids = sorted({item.pk for item in all_items})
     optional = list(Transaction.objects.filter(pk__in=optional_ids).exclude(pk__in=ids).only("pk", "account_id"))
-    account_ids = sorted({item.account_id for item in all_items + optional})
-    lock_accounts(account_ids, pks_only=True)
+    lock_refund_dependency_accounts({item.account_id for item in all_items + optional})
     rows = list(
         Transaction.objects.select_for_update(of=("self",))
         .select_related("account", "category", "refund_link")
@@ -290,14 +292,14 @@ def _lock_rows(person, transactions, *, with_refunds=False, optional_ids=()):
         raise PermissionDenied(DENIED)
     excluded = {
         pk
-        for pk, is_excluded in _visible_active(person)
+        for pk, is_edit_excluded in _visible_active(person)
         .filter(pk__in=required_ids)
-        .annotate(_excluded=exclusion_exists_for(person))
-        .values_list("pk", "_excluded")
-        if is_excluded
+        .annotate(_edit_excluded=editing_exclusion_exists_for(person))
+        .values_list("pk", "_edit_excluded")
+        if is_edit_excluded
     }
     for txn in locked:
-        txn._excluded = txn.pk in excluded
+        txn._edit_excluded = txn.pk in excluded
     return locked, extra, optional_locked
 
 
@@ -402,7 +404,7 @@ def _record_bulk(person, audit_action, txns, operation_id, bulk_action):
                metadata={"row_count": count}, source=AuditEvent.Source.BULK, correlation_id=operation_id)
 
 
-@transaction.atomic
+@refund_dependency_transaction
 def apply_bulk_edit(
     principal,
     *,
@@ -490,7 +492,16 @@ def apply_bulk_edit(
     return preview, undo
 
 
-@transaction.atomic
+def _require_visible_previous_categories(person, rows):
+    """Refuse, before any write, to put back a category the actor can no longer see."""
+    wanted = {item["previous_category_id"] for item in rows} - {None}
+    if not wanted:
+        return
+    if visible_rows(Category, person).filter(pk__in=wanted).count() != len(wanted):
+        raise PermissionDenied(DENIED)
+
+
+@refund_dependency_transaction
 def undo_bulk_edit(principal, undo_id):
     person = person_for(principal)
     if person is None:
@@ -511,6 +522,10 @@ def undo_bulk_edit(principal, undo_id):
     locked, refunds, saved_refunds = _lock_rows(
         person, unlocked, with_refunds=action == ACTION_CATEGORY, optional_ids=_saved_refund_ids(rows)
     )
+    if action == ACTION_CATEGORY:
+        # After the household lock: a membership exit either committed first and is
+        # seen here, or waits for this undo to finish. Still before any write.
+        _require_visible_previous_categories(person, rows)
     by_id = {txn.pk: txn for txn in locked}
     # Members and pairs that saved refund link drops name, locked before anything reads them (#797).
     locked_drop_rows = lock_saved_drop_rows(
@@ -535,55 +550,56 @@ def undo_bulk_edit(principal, undo_id):
                 ):
                     raise ValidationError(CHANGED_SINCE)
     with origin(AuditEvent.Source.BULK, correlation_id=record.pk, per_row=False):
-        for item in rows:
-            txn = by_id[item["id"]]
-            if action == ACTION_CATEGORY:
-                previous_label = history_label(txn.category)
-                txn.category_id = item["previous_category_id"]
-                txn.category_source = item["previous_category_source"]
-                txn.save(update_fields=("category", "category_source", "updated_at"))
-                txn.refresh_from_db()
-                record_text_history(
-                    txn,
-                    person,
-                    TransactionCorrectionHistory.Field.CATEGORY,
-                    previous_label,
-                    history_label(txn.category),
-                )
-                for refund in refunds_by_original.get(txn.pk, []):
-                    apply_inherited_category(person, refund, txn.category)
-            elif action in (ACTION_ADD_TAGS, ACTION_REMOVE_TAGS):
-                previous = list(txn.tags.all())
-                restored = list(Tag.objects.visible_to(person).filter(pk__in=item["previous_tag_ids"]))
-                if {tag.pk for tag in restored} != set(item["previous_tag_ids"]):
-                    raise PermissionDenied(DENIED)
-                txn.tags.set(restored)
-                txn.save(update_fields=("updated_at",))
-                record_text_history(
-                    txn,
-                    person,
-                    TransactionCorrectionHistory.Field.TAGS,
-                    _tag_label(previous),
-                    _tag_label(restored),
-                )
-            elif action == ACTION_APPEND_NOTE:
-                previous = txn.note or ""
-                txn.note = item["previous_note"]
-                txn.save(update_fields=("note", "updated_at"))
-                record_text_history(
-                    txn,
-                    person,
-                    TransactionCorrectionHistory.Field.NOTE,
-                    previous,
-                    txn.note,
-                )
-            elif action in UNTRACKED_ACTIONS:
-                set_mark(person, txn, item["previous_untracked_transfer"])
-                # Full undo (#679): links the mark dropped come back unless a row moved since.
-                # Undo records written before #797 have no saved links.
-                restore_dropped_refund_links(
-                    txn, item.get("dropped_refund_links", []), saved_refunds, locked_drop_rows, person
-                )
+        with track_deleted_refund_counting(ids, person):
+            for item in rows:
+                txn = by_id[item["id"]]
+                if action == ACTION_CATEGORY:
+                    previous_label = visible_history_label(person, txn.category)
+                    txn.category_id = item["previous_category_id"]
+                    txn.category_source = item["previous_category_source"]
+                    txn.save(update_fields=("category", "category_source", "updated_at"))
+                    txn.refresh_from_db()
+                    record_text_history(
+                        txn,
+                        person,
+                        TransactionCorrectionHistory.Field.CATEGORY,
+                        previous_label,
+                        history_label(txn.category),
+                    )
+                    for refund in refunds_by_original.get(txn.pk, []):
+                        apply_inherited_category(person, refund, txn.category)
+                elif action in (ACTION_ADD_TAGS, ACTION_REMOVE_TAGS):
+                    previous = list(txn.tags.all())
+                    restored = list(Tag.objects.visible_to(person).filter(pk__in=item["previous_tag_ids"]))
+                    if {tag.pk for tag in restored} != set(item["previous_tag_ids"]):
+                        raise PermissionDenied(DENIED)
+                    txn.tags.set(restored)
+                    txn.save(update_fields=("updated_at",))
+                    record_text_history(
+                        txn,
+                        person,
+                        TransactionCorrectionHistory.Field.TAGS,
+                        _tag_label(previous),
+                        _tag_label(restored),
+                    )
+                elif action == ACTION_APPEND_NOTE:
+                    previous = txn.note or ""
+                    txn.note = item["previous_note"]
+                    txn.save(update_fields=("note", "updated_at"))
+                    record_text_history(
+                        txn,
+                        person,
+                        TransactionCorrectionHistory.Field.NOTE,
+                        previous,
+                        txn.note,
+                    )
+                elif action in UNTRACKED_ACTIONS:
+                    set_mark(person, txn, item["previous_untracked_transfer"])
+                    # Full undo (#679): links the mark dropped come back unless a row moved since.
+                    # Undo records written before #797 have no saved links.
+                    restore_dropped_refund_links(
+                        txn, item.get("dropped_refund_links", []), saved_refunds, locked_drop_rows, person
+                    )
     record.undone_at = timezone.now()
     record.save(update_fields=("undone_at",))
     _record_bulk(person, AuditEvent.Action.BULK_UNDONE, [by_id[item["id"]] for item in rows], record.pk, action)
