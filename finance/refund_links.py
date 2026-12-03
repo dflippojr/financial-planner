@@ -20,6 +20,7 @@ from .account_locks import refund_dependency_transaction, lock_refund_dependency
 from .ledger_counting import editing_exclusion_exists_for, refund_exclusion_exists_for
 from .ledger_edits import (
     account_viewer_ids,
+    category_visible_to,
     every_viewer_always_sees_legs,
     history_label,
     legs_seeing_viewers,
@@ -27,6 +28,7 @@ from .ledger_edits import (
     record_member_history,
     record_text_history,
     refund_counterpart_account_ids,
+    visible_history_label,
 )
 from .models import (
     Account,
@@ -130,12 +132,14 @@ def apply_inherited_category(person, refund, category, record_history=record_tex
     refund.category = category
     refund.category_source = Transaction.CategorySource.INHERITED
     refund.save(update_fields=("category", "category_source", "updated_at"))
+    # The labels name only categories the actor can see; operator maintenance has no actor.
+    label = history_label if person is None else (lambda item: visible_history_label(person, item))
     record_history(
         refund,
         person,
         TransactionCorrectionHistory.Field.CATEGORY,
-        history_label(previous),
-        history_label(category),
+        label(previous),
+        label(category),
     )
 
 
@@ -615,6 +619,10 @@ def restore_refund_categories(original, actor, record_history=record_text_histor
     for refund in refunds:
         part = parts.get(refund.pk)
         new_category = whole_category if part is None else part.category
+        if actor is not None and not category_visible_to(actor, new_category):
+            # The actor cannot see the original's category (one from a household
+            # they left), so the refund keeps its own.
+            continue
         if refund.category != new_category:
             apply_inherited_category(actor, refund, new_category, record_history)
 
