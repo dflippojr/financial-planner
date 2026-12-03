@@ -6,9 +6,10 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
 
 from .access import DENIED
+from .access import visible_rows
 from .category_services import apply_manual_category, assignable_categories
 from .ledger_counting import editing_exclusion_exists_for
-from .ledger_edits import history_label, record_text_history
+from .ledger_edits import history_label, record_text_history, visible_history_label
 from .refund_links import (
     apply_inherited_category,
     dropped_refund_links,
@@ -24,6 +25,7 @@ from .models import (
     Account,
     AuditEvent,
     BulkEditUndo,
+    Category,
     Tag,
     Transaction,
     TransactionCorrectionHistory,
@@ -490,6 +492,15 @@ def apply_bulk_edit(
     return preview, undo
 
 
+def _require_visible_previous_categories(person, rows):
+    """Refuse, before any write, to put back a category the actor can no longer see."""
+    wanted = {item["previous_category_id"] for item in rows} - {None}
+    if not wanted:
+        return
+    if visible_rows(Category, person).filter(pk__in=wanted).count() != len(wanted):
+        raise PermissionDenied(DENIED)
+
+
 @refund_dependency_transaction
 def undo_bulk_edit(principal, undo_id):
     person = person_for(principal)
@@ -511,6 +522,10 @@ def undo_bulk_edit(principal, undo_id):
     locked, refunds, saved_refunds = _lock_rows(
         person, unlocked, with_refunds=action == ACTION_CATEGORY, optional_ids=_saved_refund_ids(rows)
     )
+    if action == ACTION_CATEGORY:
+        # After the household lock: a membership exit either committed first and is
+        # seen here, or waits for this undo to finish. Still before any write.
+        _require_visible_previous_categories(person, rows)
     by_id = {txn.pk: txn for txn in locked}
     # Members and pairs that saved refund link drops name, locked before anything reads them (#797).
     locked_drop_rows = lock_saved_drop_rows(
@@ -539,7 +554,7 @@ def undo_bulk_edit(principal, undo_id):
             for item in rows:
                 txn = by_id[item["id"]]
                 if action == ACTION_CATEGORY:
-                    previous_label = history_label(txn.category)
+                    previous_label = visible_history_label(person, txn.category)
                     txn.category_id = item["previous_category_id"]
                     txn.category_source = item["previous_category_source"]
                     txn.save(update_fields=("category", "category_source", "updated_at"))

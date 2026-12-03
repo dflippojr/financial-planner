@@ -13,7 +13,7 @@ from .alert_services import schedule_after_category_change
 from .category_services import assignable_categories, ensure_household_categories
 from .households import current_household
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
-from .ledger_edits import history_label, record_text_history
+from .ledger_edits import category_visible_to, history_label, record_text_history, visible_history_label
 from .refund_links import drop_refund_links_to_originals, restore_refund_categories, track_deleted_refund_counting
 from .audit_services import changed_names, origin, record, snapshot
 from .auto_notes import (
@@ -1002,6 +1002,11 @@ def reverse_application(principal, application_id):
                 continue
             previous = txn.category
             restored_category, restored_source = _category_before(entry, application)
+            if not category_visible_to(person, restored_category):
+                # A category from a household the reverser has left: theirs no longer
+                # to put back, so the row keeps its category, as a superseded row does.
+                skipped_manual += 1
+                continue
             txn.category = restored_category
             txn.category_source = restored_source
             txn.save(update_fields=("category", "category_source", "updated_at"))
@@ -1009,7 +1014,7 @@ def reverse_application(principal, application_id):
                 txn,
                 person,
                 TransactionCorrectionHistory.Field.CATEGORY,
-                history_label(previous),
+                visible_history_label(person, previous),
                 history_label(restored_category),
             )
             _carry_into_transfer_snapshots(txn, previous, restored_category)

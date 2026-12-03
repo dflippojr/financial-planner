@@ -24,12 +24,14 @@ from .households import current_household
 from .input_limits import MAX_TRANSFER_CANDIDATES
 from .ledger_edits import (
     account_viewer_ids,
+    category_visible_to,
     every_viewer_always_sees_legs,
     history_label,
     legs_seeing_viewers,
     lock_accounts_and_transactions,
     record_member_history,
     record_text_history,
+    visible_history_label,
 )
 from .lifecycle_services import lock_actor_household
 from .models import (
@@ -426,13 +428,21 @@ def _restore_snapshot_category(leg, category_id, actor, record_history):
         return
     previous = leg.category
     restored = None if category_id is None else Category.objects.get(pk=category_id)
+    previous_label = history_label(previous)
+    # An actor who sees this leg never puts back, or reads the name of, a category
+    # they cannot see (one from a household they left): the leg keeps its category.
+    # Cleanup that reaches a leg the actor cannot see restores it for its own viewers.
+    if actor is not None and actor.pk in account_viewer_ids(leg.account):
+        if not category_visible_to(actor, restored):
+            return
+        previous_label = visible_history_label(actor, previous)
     leg.category = restored
     leg.save(update_fields=("category", "updated_at"))
     record_history(
         leg,
         actor,
         TransactionCorrectionHistory.Field.CATEGORY,
-        history_label(previous),
+        previous_label,
         history_label(restored),
     )
 
