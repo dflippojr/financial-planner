@@ -1664,12 +1664,15 @@ class HouseholdReview:
     bills: list
 
 
-def household_bills(principal, own_series):
+def household_bills(principal, own_series, *, confine=None):
     """Every household bill the viewer can see, grouped over their own and other members' confirmed copies.
 
     The Recurring page and the daily review alerts both start from these.
     Active and cancelled copies group together, so a cancelled copy still
-    links the active copies it shares charges with.
+    links the active copies it shares charges with. `confine`, given a
+    queryset of series, keeps those a report may show: a bill stays, whole, when
+    one of its copies is kept, so it shows and counts as on the Recurring page,
+    and a bill with no copy kept is dropped.
     """
     shared = list(
         RecurringSeries.objects.shared_with(principal, linkers=True)
@@ -1679,10 +1682,16 @@ def household_bills(principal, own_series):
     candidates = [series for series in [*own_series, *shared] if series.status == RecurringSeries.Status.CONFIRMED]
     household = household_only_ids(RecurringSeries.objects.filter(pk__in=[series.pk for series in candidates]))
     copies = [series for series in candidates if series.pk in household]
-    return resolve_household_bills(copies, eligible_bill_charges(principal))
+    bills = resolve_household_bills(copies, eligible_bill_charges(principal))
+    if confine is None:
+        return bills
+    allowed_ids = set(
+        confine(RecurringSeries.objects.filter(pk__in=[series.pk for series in copies])).values_list("pk", flat=True)
+    )
+    return [bill for bill in bills if any(series.pk in allowed_ids for series in bill.copies)]
 
 
-def household_review(principal, own_series):
+def household_review(principal, own_series, *, confine=None):
     """Household bills for the Recurring page, grouped like the plan and the cancel action.
 
     A household bill another member confirmed shows once. The viewer's own
@@ -1691,10 +1700,10 @@ def household_review(principal, own_series):
     separately. Each shared row is marked `shared_by_other`: the viewer may
     cancel or resume it, but grouping edits stay with its owner. Its dates and
     price state come from the bill's current household charges, not its stored
-    members.
+    members. `confine` keeps the copies a report may show (see `household_bills`).
     """
     own_ids = {series.pk for series in own_series}
-    bills = household_bills(principal, own_series)
+    bills = household_bills(principal, own_series, confine=confine)
     rows = []
     for bill in bills:
         for cancelled in (False, True):
@@ -1709,8 +1718,8 @@ def household_review(principal, own_series):
     return HouseholdReview(shared_rows=rows, bills=bills)
 
 
-def confirmed_totals_once_per_bill(confirmed, review):
-    """Monthly and annual totals with each household bill counted once, at the price the plan uses.
+def counted_once_per_bill(confirmed, review):
+    """The confirmed series that count, with each household bill counted once, at the price the plan uses.
 
     A member may confirm several copies of one bill, and each shows as its own
     row; the bill still costs one amount, so only the copy holding the current
@@ -1725,7 +1734,12 @@ def confirmed_totals_once_per_bill(confirmed, review):
         elif id(bill) not in seen:
             seen.add(id(bill))
             counted.append(bill.current or series)
-    return confirmed_totals(counted)
+    return counted
+
+
+def confirmed_totals_once_per_bill(confirmed, review):
+    """Monthly and annual totals with each household bill counted once (see `counted_once_per_bill`)."""
+    return confirmed_totals(counted_once_per_bill(confirmed, review))
 
 
 def _bill_candidates(person, series):
