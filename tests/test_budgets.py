@@ -1,4 +1,5 @@
 from datetime import date
+from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -469,3 +470,32 @@ def test_resetting_the_same_month_again_counts_in_the_new_rollover_period(same_c
     # The June reset is part of the current period again: only June's leftover carries.
     assert cards[budget.pk].carry_minor == 10_000
     assert BudgetRolloverReset.objects.filter(budget=budget, month=date(2026, 6, 1)).count() == 1
+
+
+@pytest.mark.django_db
+def test_home_budget_meter_never_shows_another_members_private_overall_budget():
+    """#847: the home meter lists only overall budgets the viewer may see."""
+    owner = make_person("owner")
+    member = make_person("member")
+    household = make_household(owner, member)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    member_card = make_account(member, name="Synthetic Member Card")
+    groceries = household.categories.get(name="Groceries")
+    shared_tx = make_transaction(owner, shared, amount_minor=-4_000, transaction_date=date(2026, 10, 3))
+    assign_category(owner, shared_tx.pk, groceries.pk)
+    private_tx = make_transaction(member, member_card, amount_minor=-77_700, transaction_date=date(2026, 10, 4))
+    assign_category(member, private_tx.pk, groceries.pk)
+    add_budget(owner, category=None, amount_minor=50_000, month=date(2026, 10, 1),
+               scope=Budget.Scope.HOUSEHOLD, household=household)
+    add_budget(member, category=None, amount_minor=123_400, month=date(2026, 10, 1))
+
+    with patch("finance.dashboard_views.timezone.localdate", return_value=date(2026, 10, 15)):
+        body = signed_in(owner).get(reverse("home")).content.decode()
+
+    assert body.count("data-budget-meter=") == 1
+    assert 'data-budget-meter="household"' in body
+    assert "Household overall" in body
+    assert "$40.00</span> of $500.00" in body
+    assert "Private overall" not in body
+    assert "1,234.00" not in body
+    assert "777.00" not in body

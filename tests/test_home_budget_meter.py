@@ -1,0 +1,217 @@
+"""Home "this month" budget meter (#847): overall, fallback, over, scopes, none and pace."""
+
+from datetime import date
+from unittest.mock import patch
+
+import pytest
+from django.urls import reverse
+
+from finance.budget_services import dashboard_budget_summary, month_budget_cards
+from finance.category_services import assign_category
+from finance.models import Account, Budget
+from finance.refund_links import link_refund
+from finance.untracked_transfers import mark_untracked_transfer
+from tests.test_budgets import (
+    add_budget,
+    make_account,
+    make_household,
+    make_person,
+    make_transaction,
+    signed_in,
+)
+
+OCTOBER = date(2026, 10, 1)
+MID_OCTOBER = date(2026, 10, 16)
+
+pytestmark = pytest.mark.django_db
+
+
+def _spend(person, account, amount_minor, category, *, day=2, tag="a"):
+    tx = make_transaction(
+        person,
+        account,
+        amount_minor=amount_minor,
+        transaction_date=date(2026, 10, day),
+        fingerprint=f"{tag}{account.pk}{amount_minor}{day}".encode().hex().ljust(64, "d")[:64],
+    )
+    assign_category(person, tx.pk, category.pk)
+    return tx
+
+
+def _home(person, today):
+    with patch("finance.dashboard_views.timezone.localdate", return_value=today):
+        return signed_in(person).get(reverse("home")).content.decode()
+
+
+def test_overall_budget_meter_shows_spent_of_total_percent_and_left():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    _spend(owner, checking, -30_000, household.categories.get(name="Groceries"))
+    add_budget(owner, category=None, amount_minor=100_000, month=OCTOBER)
+
+    summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
+
+    [meter] = summary.meters
+    assert (meter.label, meter.fallback, meter.scope) == ("Private overall", False, Budget.Scope.PRIVATE)
+    assert (meter.spent_minor, meter.amount_minor, meter.percent) == (30_000, 100_000, 30)
+    assert (meter.remaining_minor, meter.over_budget) == (70_000, False)
+    body = _home(owner, MID_OCTOBER)
+    assert 'data-budget-meter="private"' in body
+    assert "$300.00</span> of $1,000.00 · 30%" in body
+    assert "$700.00 left" in body
+    assert "Sum of category budgets" not in body
+
+
+def test_over_budget_meter_says_over_by():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    _spend(owner, checking, -125_000, household.categories.get(name="Dining"))
+    add_budget(owner, category=None, amount_minor=100_000, month=OCTOBER)
+
+    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
+
+    assert (meter.over_budget, meter.over_by_minor, meter.percent) == (True, 25_000, 100)
+    body = _home(owner, MID_OCTOBER)
+    assert "Over by $250.00" in body
+    assert "progress-warning" in body
+
+
+def test_without_an_overall_budget_one_meter_sums_category_budgets_and_links_to_add_one():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    dining = household.categories.get(name="Dining")
+    _spend(owner, checking, -20_000, groceries)
+    _spend(owner, checking, -5_000, dining)
+    # Spending outside every category budget stays out of the fallback.
+    _spend(owner, checking, -90_000, household.categories.get(name="Utilities"), tag="u")
+    add_budget(owner, category=groceries, amount_minor=40_000, month=OCTOBER)
+    add_budget(owner, category=dining, amount_minor=10_000, month=OCTOBER)
+
+    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
+
+    assert meter.fallback
+    assert meter.caption == "Sum of category budgets"
+    assert (meter.spent_minor, meter.amount_minor, meter.percent) == (25_000, 50_000, 50)
+    body = _home(owner, MID_OCTOBER)
+    assert 'data-budget-meter="fallback"' in body
+    assert "Sum of category budgets" in body
+    assert f'<a class="link" href="{reverse("budgets")}">Add an overall budget</a>' in body
+
+
+def test_private_and_household_overall_budgets_get_separate_labelled_meters():
+    owner = make_person("owner")
+    household = make_household(owner)
+    personal = make_account(owner)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    groceries = household.categories.get(name="Groceries")
+    _spend(owner, personal, -10_000, groceries)
+    _spend(owner, shared, -40_000, groceries, tag="s")
+    add_budget(owner, category=None, amount_minor=200_000, month=OCTOBER)
+    add_budget(owner, category=None, amount_minor=300_000, month=OCTOBER,
+               scope=Budget.Scope.HOUSEHOLD, household=household)
+
+    meters = {meter.scope: meter for meter in dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters}
+
+    assert set(meters) == {Budget.Scope.PRIVATE, Budget.Scope.HOUSEHOLD}
+    # A private budget measures every account its owner sees; a household one shared accounts only.
+    assert (meters["private"].label, meters["private"].spent_minor) == ("Private overall", 50_000)
+    assert (meters["household"].label, meters["household"].spent_minor) == ("Household overall", 40_000)
+    body = _home(owner, MID_OCTOBER)
+    assert "Private overall" in body
+    assert "Household overall" in body
+
+
+def test_meter_uses_budgets_page_semantics_for_refunds_and_transfers():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    purchase = _spend(owner, checking, -50_000, groceries)
+    refund = _spend(owner, checking, 8_000, groceries, day=5, tag="r")
+    link_refund(owner, refund.pk, purchase.pk)
+    moved = make_transaction(owner, checking, amount_minor=-70_000, transaction_date=date(2026, 10, 6),
+                             fingerprint="e" * 64)
+    mark_untracked_transfer(owner, moved.pk)
+    add_budget(owner, category=None, amount_minor=100_000, month=OCTOBER)
+
+    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
+    [card] = [card for card in month_budget_cards(owner.user, OCTOBER) if card.budget.category_id is None]
+    page = signed_in(owner).get(reverse("budgets") + "?month=2026-10")
+    [page_card] = page.context["overall_cards"]
+
+    assert meter.spent_minor == card.spent_minor == page_card.spent_minor == 42_000
+    assert meter.remaining_minor == page_card.remaining_minor
+    assert meter.percent == page_card.percent
+
+
+def test_no_budgets_keeps_the_empty_state_and_shows_no_meter():
+    owner = make_person("owner")
+    make_household(owner)
+
+    summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
+
+    assert summary.meters == []
+    body = _home(owner, MID_OCTOBER)
+    assert "No budgets yet." in body
+    assert "data-budget-meter" not in body
+
+
+def test_meter_sits_above_the_category_list():
+    owner = make_person("owner")
+    household = make_household(owner)
+    make_account(owner)
+    add_budget(owner, category=household.categories.get(name="Groceries"), amount_minor=40_000, month=OCTOBER)
+    add_budget(owner, category=None, amount_minor=100_000, month=OCTOBER)
+
+    body = _home(owner, MID_OCTOBER)
+
+    assert body.index("data-budget-meter") < body.index('<ul class="flex flex-col gap-3 md:hidden">')
+    assert "Groceries: 0 percent of budget spent" in body
+    assert "Open budgets" in body
+
+
+@pytest.mark.parametrize(
+    ("today", "pace_minor", "pace_percent", "state", "delta"),
+    [
+        # Day 1 expects one day's share, not zero: 93,000 x 1 / 31.
+        (date(2026, 10, 1), 3_000, 3.2, "ahead", 27_000),
+        # The last day expects the whole month.
+        (date(2026, 10, 31), 93_000, 100.0, "behind", 63_000),
+        # 30,000 spent by day 10 of 31 is exactly on pace.
+        (date(2026, 10, 10), 30_000, 32.3, "on", 0),
+    ],
+)
+def test_pace_is_total_times_day_over_days_in_month(today, pace_minor, pace_percent, state, delta):
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    _spend(owner, checking, -30_000, household.categories.get(name="Groceries"), day=1)
+    add_budget(owner, category=None, amount_minor=93_000, month=OCTOBER)
+
+    [meter] = dashboard_budget_summary(owner.user, today=today).meters
+
+    assert (meter.day, meter.days_in_month) == (today.day, 31)
+    assert (meter.pace_minor, meter.pace_percent) == (pace_minor, pace_percent)
+    assert (meter.pace_state, meter.pace_delta_minor) == (state, delta)
+    body = _home(owner, today)
+    assert f"left: {pace_percent:.1f}%" in body
+    if state == "on":
+        assert "On pace · $300.00 expected by day 10 of 31" in body
+    else:
+        assert f"${delta / 100:,.2f} {state} {'of ' if state == 'ahead' else ''}pace" in body
+
+
+def test_pace_on_the_last_day_of_february():
+    owner = make_person("owner")
+    household = make_household(owner)
+    make_account(owner)
+    add_budget(owner, category=household.categories.get(name="Groceries"), amount_minor=28_000,
+               month=date(2026, 2, 1))
+
+    [meter] = dashboard_budget_summary(owner.user, today=date(2026, 2, 28)).meters
+
+    assert (meter.days_in_month, meter.pace_minor, meter.pace_percent) == (28, 28_000, 100.0)
