@@ -616,7 +616,7 @@ def test_carry_ignores_months_before_the_first_amount_for_an_existing_early_star
 
 @pytest.mark.django_db
 def test_budgets_phone_cards_show_left_carried_and_overall_in_the_shared_money_format():
-    # #857: the phone branch printed "80.00 USD left" while the table used "$80.00".
+    # #857: the phone branch printed "180.00 USD left" while the table used "$180.00".
     owner = make_person("owner")
     household = make_household(owner)
     checking = make_account(owner)
@@ -627,7 +627,8 @@ def test_budgets_phone_cards_show_left_carried_and_overall_in_the_shared_money_f
     add_budget(owner, category=None, amount_minor=50_000, month=date(2026, 10, 1))
     body = signed_in(owner).get(reverse("budgets") + "?month=2026-10").content.decode()
     phone = body.split('<div class="md:hidden">', 1)[1].split('<div class="page-columns', 1)[0]
-    assert '<span class="font-semibold">$80.00 left</span>' in phone
+    assert '<span class="font-semibold">$180.00 left</span>' in phone
+    assert '+$100.00 carried' in phone
     assert "of $500.00</span>" in phone
     assert "$480.00 left" in phone
     assert re.search(r"\d USD", phone) is None
