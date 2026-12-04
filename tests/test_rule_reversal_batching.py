@@ -5,8 +5,10 @@ differently: plain rows, rows with earlier rule history (still in effect, or
 reversed while this one was in place), a superseded row, a hand-set row, a
 linked refund original, a marked transfer leg, and rows already reverted by an
 earlier, partial reversal. A second application marks rows as untracked
-transfers. The end state, history rows (in order) and audit events are pinned
-here, so batching the reversal's reads and writes cannot change them.
+transfers. The end state, history rows (in order) and audit events were pinned
+here against the per-row reversal before it was batched, and the batched
+reversal must still give them, as must the same code writing every row on
+its own.
 """
 
 import pytest
@@ -22,6 +24,7 @@ from finance.models import (
     TransactionCorrectionHistory,
     TransferPair,
 )
+from finance import rule_services
 from finance.refund_links import link_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule, set_rule_enabled
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
@@ -171,8 +174,22 @@ UNTRACKED = TransactionCorrectionHistory.Field.UNTRACKED
 RULE, UNSET = Transaction.CategorySource.RULE, Transaction.CategorySource.UNSET
 
 
+@pytest.fixture(params=["batched", "per_row"])
+def writes(request, monkeypatch):
+    """Batched writes, or each restored row written (and its history added) before the next."""
+    if request.param == "per_row":
+        add = rule_services._PendingRestores.add
+
+        def add_and_flush(self, txn, previous_label, new_label):
+            add(self, txn, previous_label, new_label)
+            self.flush()
+
+        monkeypatch.setattr(rule_services._PendingRestores, "add", add_and_flush)
+    return request.param
+
+
 @pytest.mark.django_db
-def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit():
+def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
     world = build_mixed_world()
     floor, results = run_reversals(world)
     result = outcome(world, floor)
