@@ -7,9 +7,12 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from django.template.defaultfilters import date as date_filter
 from django.utils import timezone
 
 from finance.models import Account, RecurringSeries, TransferPair
+from finance.recurring_review import next_charge
+from finance.templatetags.ui import amount_text
 from tests.browser_support import CSS, SCREEN_DIR, browser, sync_api  # noqa: F401 - browser is a fixture
 from tests.mobile_seed import seed_phone_data
 from tests.test_recurring_review import add_member, make_account, make_series, make_transaction
@@ -214,3 +217,25 @@ def test_undo_and_restore_labels_stay_on_one_line(open_page, width):
     lines = page.evaluate(LABEL_LINES_JS, ["Undo exclusion", "Restore"])
     assert sorted(label for label, _count in lines) == ["Restore", "Restore", "Undo exclusion"], lines
     assert all(count == 1 for _label, count in lines), lines
+
+
+def test_phone_confirmed_row_shows_next_charge_and_annual_cost(open_page):
+    """At 390 px the Annual column is hidden, so the stacked line carries the annual cost and next date (#849)."""
+    page = open_page("/recurring/", 390)
+    assert not page.evaluate(LAYOUT_JS)["scroll"]
+    for prefix in ("Synthetic Streaming Service", "Synthetic Car Insurance With A Long Name"):
+        series = RecurringSeries.objects.filter(display_name__startswith=prefix).get()
+        row = page.locator(f"tr#series-{series.pk}")
+        next_line = row.locator("[data-next-charge]")
+        expect(next_line).to_be_visible()
+        # The seed dates follow the clock, so a month-ago charge can read as due; the date shows either way.
+        expected_on = next_charge(series, today=timezone.localdate()).expected_on
+        expect(next_line).to_contain_text(date_filter(expected_on))
+        stacked = row.locator("span.md\\:hidden").first
+        expect(stacked).to_be_visible()
+        expect(stacked).to_contain_text(f"annual {amount_text(series.annual_display, 'out')}")
+        overflow = row.evaluate(
+            "tr => [tr, ...tr.querySelectorAll('td')].some((el) => el.scrollWidth > el.clientWidth + 1)"
+            " || tr.getBoundingClientRect().right > document.documentElement.clientWidth"
+        )
+        assert overflow is False

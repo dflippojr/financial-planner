@@ -169,6 +169,32 @@ def upcoming_charge(series, *, today):
     )
 
 
+@dataclass(frozen=True)
+class NextCharge:
+    """A confirmed series' next expected charge as its Confirmed row shows it.
+
+    `state` is "upcoming" (today or later), "due" (late but inside the cadence
+    tolerance, as the Upcoming list says) or "missed" (late past it, as Needs
+    attention says). `expected_on` is None, and `state` empty, when there is
+    no expected date.
+    """
+
+    expected_on: object = None
+    state: str = ""
+
+
+def next_charge(series, *, today):
+    """The date `upcoming_charge` and `missed_charge` judge, with no horizon (#849)."""
+    expected = next_expected_date(series)
+    if expected is None:
+        return NextCharge()
+    if expected >= today:
+        return NextCharge(expected, "upcoming")
+    if is_overdue(expected, series.cadence, today):
+        return NextCharge(expected, "due")
+    return NextCharge(expected, "missed")
+
+
 def _dismissals(groups, *, person_ids=None):
     """Members' dismissed price-change amounts per group, as [{person id: set of amount_minor}].
 

@@ -41,7 +41,8 @@
           <tr id="series-{{ series.pk }}">
             <td class="sm:pl-5">
               <span class="font-semibold">{{ series.display_name }}</span>
-              <span class="block text-sm opacity-80"><span class="md:hidden">{{ series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=series.amount_display tone="" %} · </span>{{ series.members.all|length }} charge{{ series.members.all|length|pluralize }} · {{ series.get_confidence_display|lower }} confidence</span>
+              <span class="block text-sm opacity-80"><span class="md:hidden">{{ series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=series.amount_display tone="" %} · <span class="whitespace-nowrap">annual {% include "finance/_amount.html" with value=series.annual_display tone="out" %}</span> · </span>{{ series.members.all|length }} charge{{ series.members.all|length|pluralize }} · {{ series.get_confidence_display|lower }} confidence</span>
+              {% with next=series.next_charge %}<span class="block text-sm" data-next-charge>{% if next.state == "missed" %}{% include "finance/_status.html" with word="Missed" %} expected {{ next.expected_on }}, not seen{% elif next.state == "due" %}Due, expected {{ next.expected_on }}{% elif next.expected_on %}Next charge {{ next.expected_on }}{% else %}Next charge —{% endif %}</span>{% endwith %}
             </td>
             <td class="whitespace-nowrap max-md:hidden">{{ series.get_cadence_display }}</td>
             <td class="whitespace-nowrap text-right max-md:hidden">{% include "finance/_amount.html" with value=series.amount_display tone="" %}</td>

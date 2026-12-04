@@ -1526,3 +1526,81 @@ def test_merging_keeps_each_members_latest_dismissal_when_both_series_had_one():
     assert sorted(RecurringPriceAcknowledgement.objects.values_list("person_id", "series_id", "transaction_id")) == sorted(
         [(member.pk, target.pk, newer.transaction_id), (owner.pk, target.pk, newer.transaction_id)]
     )
+
+
+def _confirmed_row(html, series):
+    start = html.index(f'<tr id="series-{series.pk}">')
+    return html[start:html.index("</tr>", start)]
+
+
+def _upcoming_section(html):
+    start = html.index('aria-labelledby="recurring-upcoming"')
+    return html[start:html.index("</section>", start)]
+
+
+@pytest.mark.django_db
+@patch("finance.recurring_views.timezone.localdate", return_value=TODAY)
+@patch("finance.recurring_services.timezone.localdate", return_value=TODAY)
+def test_confirmed_rows_show_the_next_charge_date_past_the_upcoming_horizon(_refresh_today, _view_today):
+    from django.template.defaultfilters import date as date_filter
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    rows = {}
+    for name, cadence, last_on in (
+        ("Synthetic Annual Renewal", RecurringSeries.Cadence.ANNUAL, date(2025, 12, 10)),
+        ("Synthetic Monthly Stream", RecurringSeries.Cadence.MONTHLY, date(2026, 9, 15)),
+        ("Synthetic Late Gym", RecurringSeries.Cadence.MONTHLY, date(2026, 9, 1)),
+        ("Synthetic Lost Club", RecurringSeries.Cadence.MONTHLY, date(2026, 8, 1)),
+    ):
+        rows[name] = make_series(owner, name=name, cadence=cadence)
+        add_member(rows[name], make_transaction(owner, account, transaction_date=last_on, description=name))
+    # A charge so late that the next one would fall past the end of the calendar: no expected date.
+    rows["Synthetic Empty"] = make_series(owner, name="Synthetic Empty", cadence=RecurringSeries.Cadence.ANNUAL)
+    add_member(
+        rows["Synthetic Empty"],
+        make_transaction(owner, account, transaction_date=date(9999, 6, 1), description="Synthetic Empty"),
+    )
+
+    client = Client()
+    client.force_login(owner.user)
+    html = client.get(reverse("recurring-review")).content.decode()
+    upcoming = _upcoming_section(html)
+
+    annual = _confirmed_row(html, rows["Synthetic Annual Renewal"])
+    assert f"Next charge {date_filter(date(2026, 12, 10))}" in annual  # 68 days out
+    assert "Synthetic Annual Renewal" not in upcoming
+    monthly = _confirmed_row(html, rows["Synthetic Monthly Stream"])
+    assert f"Next charge {date_filter(date(2026, 10, 15))}" in monthly
+    assert "Synthetic Monthly Stream" in upcoming
+    assert "Next charge —" in _confirmed_row(html, rows["Synthetic Empty"])
+    # Late inside the tolerance reads as due, as in Upcoming; past it, as missed.
+    assert f"Due, expected {date_filter(date(2026, 10, 1))}" in _confirmed_row(html, rows["Synthetic Late Gym"])
+    lost = _confirmed_row(html, rows["Synthetic Lost Club"])
+    assert "Missed" in lost and f"expected {date_filter(date(2026, 9, 1))}" in lost
+    assert "Next charge" not in lost
+    # Phones read the annual cost on the stacked line; the Annual column is hidden there.
+    flat = " ".join(annual.split())
+    assert f"annual {render_amount(rows['Synthetic Annual Renewal'].annual_display)}" in flat
+
+
+def render_amount(display):
+    from django.template.loader import render_to_string
+
+    return " ".join(render_to_string("finance/_amount.html", {"value": display, "tone": "out"}).split())
+
+
+@pytest.mark.django_db
+@patch("finance.recurring_views.timezone.localdate", return_value=TODAY)
+@patch("finance.recurring_services.timezone.localdate", return_value=TODAY)
+def test_a_shared_bill_row_shows_the_date_the_upcoming_list_uses(_refresh, _view):
+    _owner, member, _outsider, series = _shared_bill()
+    client = Client()
+    client.force_login(member.user)
+    page = client.get(reverse("recurring-review"))
+    [item] = page.context["upcoming"]
+    assert item.series.pk == series.pk
+    [row] = page.context["confirmed"]
+    assert row.next_charge.expected_on == item.expected_on == date(2026, 10, 12)
+    assert "Next charge Oct. 12, 2026" in _confirmed_row(page.content.decode(), series)
