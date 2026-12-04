@@ -73,7 +73,7 @@
         <li>
           <div class="flex flex-wrap justify-between gap-2 text-sm">
             <span>{{ card.name }}</span>
-            <span class="tabular-nums{% if card.over_budget %} font-semibold{% endif %}">{{ card.spent_display|amount_text|cut:"+" }} of {{ card.available_display|amount_text|cut:"+" }}{% if card.over_budget %} · Over by {{ card.over_by_display|amount_text|cut:"+" }}{% endif %}</span>
+            <span class="tabular-nums{% if card.over_budget %} font-semibold{% endif %}">{{ card.spent_display }} of {{ card.amount_display }}{% if card.over_budget %} · Over by {{ card.over_by_display }}{% endif %}</span>
           </div>
           <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.name }}: {{ card.percent }} percent of budget spent"></progress>
         </li>
