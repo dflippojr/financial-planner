@@ -334,10 +334,3 @@ def pytest_configure(config):
     traces = _BrowserTraces(directory)
     traces.install()
     config.pluginmanager.register(traces, "browser-traces")
-
-
-# TEMPORARY profiling for #846: list every test over 0.5s. Reverted before the PR.
-def pytest_sessionstart(session):
-    if os.environ.get("GITHUB_ACTIONS") and session.config.getoption("durations", None):
-        session.config.option.durations = 0
-        session.config.option.durations_min = 0.5
