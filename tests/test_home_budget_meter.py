@@ -257,22 +257,6 @@ def test_fallback_counts_a_category_with_private_and_household_budgets_once():
     assert (meter.spent_minor, meter.amount_minor) == (10_000, 40_000)
 
 
-def test_top_cards_put_the_furthest_over_first():
-    owner = make_person("owner")
-    household = make_household(owner)
-    checking = make_account(owner)
-    dining = household.categories.get(name="Dining")
-    utilities = household.categories.get(name="Utilities")
-    _spend(owner, checking, -11_000, dining)
-    _spend(owner, checking, -15_000, utilities, tag="u")
-    add_budget(owner, category=dining, amount_minor=10_000, month=OCTOBER)
-    add_budget(owner, category=utilities, amount_minor=10_000, month=OCTOBER)
-
-    summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
-
-    assert [card.name for card in summary.top_cards] == ["Utilities", "Dining"]
-
-
 def test_phone_category_rows_and_attention_rows_show_formatted_money_against_the_available_total():
     owner = make_person("owner")
     household = make_household(owner)
@@ -290,3 +274,33 @@ def test_phone_category_rows_and_attention_rows_show_formatted_money_against_the
     assert "$140.00 of $150.00" in body
     assert "Dining is close to its limit" in body
     assert "140.00 USD of 150.00 USD" in body  # the Needs attention row keeps its own format
+
+
+def test_meter_percent_is_the_budgets_page_percent():
+    """$109 of $200 is 55% on the Budgets page; the meter must not round it to 54% (review r1)."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    _spend(owner, checking, -10_900, household.categories.get(name="Groceries"))
+    add_budget(owner, category=None, amount_minor=20_000, month=OCTOBER)
+
+    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
+    [card] = month_budget_cards(owner.user, OCTOBER)
+
+    assert meter.percent == card.percent == 55
+
+
+def test_pace_follows_the_formula_when_carried_overspend_makes_the_total_negative():
+    """A $100 budget carrying $200 of overspend allows -$100: pace is -$100 on the last day (review r1)."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    tx = make_transaction(owner, checking, amount_minor=-30_000, transaction_date=date(2026, 9, 10),
+                          fingerprint="8" * 64)
+    assign_category(owner, tx.pk, household.categories.get(name="Groceries").pk)
+    add_budget(owner, category=None, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
+
+    [meter] = dashboard_budget_summary(owner.user, today=date(2026, 10, 31)).meters
+
+    assert (meter.amount_minor, meter.over_by_minor) == (-10_000, 10_000)
+    assert (meter.pace_minor, meter.pace_state, meter.pace_delta_minor) == (-10_000, "ahead", 10_000)

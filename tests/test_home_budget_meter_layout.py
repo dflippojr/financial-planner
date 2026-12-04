@@ -1,29 +1,18 @@
 """Home "this month" budget meter at phone and desktop widths in a real browser (#847).
 
-Needs Playwright with Chromium and a compiled static/dist/app.css; skipped otherwise.
+Needs Playwright with Chromium and a compiled static/dist/app.css (CI's browser job).
 """
 
-import os
-from pathlib import Path
-
 import pytest
-from django.conf import settings
 from django.utils import timezone
+from playwright.sync_api import expect
 
 from finance.budget_services import save_budget
 from finance.models import Budget
+from tests.browser_support import browser, visit  # noqa: F401
 from tests.mobile_seed import seed_phone_data
 
-os.environ.setdefault("DJANGO_ALLOW_ASYNC_UNSAFE", "true")
-
-sync_api = pytest.importorskip("playwright.sync_api")
-expect = sync_api.expect
-
-CSS = Path(settings.BASE_DIR) / "static" / "dist" / "app.css"
-pytestmark = [
-    pytest.mark.django_db(transaction=True),
-    pytest.mark.skipif(not CSS.exists(), reason="static/dist/app.css is not built"),
-]
+pytestmark = pytest.mark.django_db(transaction=True)
 
 VIEWPORTS = {"phone": (390, 844), "desktop": (1440, 900)}
 
@@ -51,19 +40,8 @@ GEOMETRY_JS = """() => {
 }"""
 
 
-@pytest.fixture(scope="module")
-def browser():
-    with sync_api.sync_playwright() as playwright:
-        try:
-            instance = playwright.chromium.launch()
-        except Exception as error:  # noqa: BLE001 - browser binaries are optional locally
-            pytest.skip(f"Chromium is not installed: {error}")
-        yield instance
-        instance.close()
-
-
 @pytest.fixture
-def home_page(live_server, client, browser):
+def home_page(live_server, client, browser):  # noqa: F811 - the shared fixture
     contexts = []
 
     def open_page(person, viewport):
@@ -73,8 +51,7 @@ def home_page(live_server, client, browser):
         contexts.append(context)
         context.add_cookies([{"name": "sessionid", "value": client.cookies["sessionid"].value, "url": live_server.url}])
         page = context.new_page()
-        page.goto(live_server.url + "/")
-        page.wait_for_load_state("networkidle")
+        visit(page, live_server.url, "/")
         return page
 
     yield open_page

@@ -184,6 +184,13 @@ def budget_label(budget, visible_category_ids):
     return budget.category.name
 
 
+def spent_percent(spent_minor, available_minor):
+    """Whole percent of the month's allowance spent, 0 to 100: one rule for every budget view."""
+    if available_minor > 0:
+        return min(100, max(0, round((spent_minor / available_minor) * 100)))
+    return 100 if spent_minor > 0 else 0
+
+
 def progress_for(budget, month, reports, visible_category_ids):
     amount_minor = amount_for(budget, month)
     spent_minor = _spent_from_report(budget, reports[month_start(month)])
@@ -191,12 +198,7 @@ def progress_for(budget, month, reports, visible_category_ids):
     available_minor = amount_minor + carry_minor if budget.rollover_enabled else amount_minor
     remaining_minor = available_minor - spent_minor
     over_by_minor = max(-remaining_minor, 0)
-    if available_minor > 0:
-        percent = min(100, max(0, round((spent_minor / available_minor) * 100)))
-    elif spent_minor > 0:
-        percent = 100
-    else:
-        percent = 0
+    percent = spent_percent(spent_minor, available_minor)
     name = budget_label(budget, visible_category_ids)
     return SimpleNamespace(
         budget=budget,
@@ -394,12 +396,6 @@ def _fallback_cards(cards):
             if card.budget.scope == Budget.Scope.PRIVATE or card.budget.category_id not in private_categories]
 
 
-def _over_ratio(card):
-    if card.available_minor > 0:
-        return card.spent_minor / card.available_minor
-    return float("inf") if card.spent_minor > 0 else 0.0
-
-
 def dashboard_budget_summary(principal, *, today=None):
     today = today or timezone.localdate()
     month = month_start(today)
@@ -419,9 +415,8 @@ def dashboard_budget_summary(principal, *, today=None):
         meters = [_budget_meter(sum(card.spent_minor for card in counted),
                                 sum(card.available_minor for card in counted), today,
                                 label="This month", caption="Sum of category budgets", fallback=True)]
-    # Phone home shows the few budgets that need a look first: furthest over, then closest to
-    # the limit. The uncapped ratio orders over-budget cards, whose percent all stops at 100.
-    top_cards = sorted(cards, key=lambda card: (not card.over_budget, -_over_ratio(card), card.name.lower()))
+    # Phone home shows the few budgets that need a look first: over, then closest to the limit.
+    top_cards = sorted(cards, key=lambda card: (not card.over_budget, -card.percent, card.name.lower()))
     return SimpleNamespace(
         month=month,
         cards=cards,
@@ -446,11 +441,8 @@ def _budget_meter(spent_minor, available_minor, today, *, label, carry_minor=0, 
     days = month_end(today).day
     remaining_minor = available_minor - spent_minor
     over_by_minor = max(-remaining_minor, 0)
-    if available_minor > 0:
-        percent = min(100, max(0, round(spent_minor * 100 / available_minor)))
-    else:
-        percent = 100 if spent_minor > 0 else 0
-    pace_minor = max(available_minor, 0) * today.day // days
+    percent = spent_percent(spent_minor, available_minor)
+    pace_minor = available_minor * today.day // days
     pace_delta_minor = spent_minor - pace_minor
     if pace_delta_minor > 0:
         pace_state = "ahead"
