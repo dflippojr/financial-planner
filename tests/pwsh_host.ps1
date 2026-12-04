@@ -77,10 +77,11 @@ namespace FpPwshHost {
         private static string Prefixed(string style, string label, string message) {
             return style + label + message + PSStyle.Instance.Reset;
         }
-        // While set, what would go to stdout goes to stderr: pwsh writes the
-        // error that ended a command or script there.
-        public bool ToError { get; set; }
-        private TextWriter Target { get { return ToError ? error : output; } }
+        // While set, what would go to stdout goes here instead: the error that
+        // ended a command or script is rendered into it and then written to
+        // stderr as pwsh reports it.
+        public TextWriter Diverted { get; set; }
+        private TextWriter Target { get { return Diverted ?? output; } }
         // As the console host does, escape sequences are removed when output
         // is plain text or the terminal is dumb.
         private string Shown(string value) {
@@ -122,18 +123,21 @@ function Set-ProcessEnvironment([Collections.IDictionary]$Values) {
     }
 }
 
-function Write-HostError($Runspace, $HostUI, $ErrorRecord) {
+function Write-HostError($Runspace, $HostUI, $ErrorRecord, $Writer) {
     # How pwsh reports the error that ended its command or script: the error
-    # view, written by the host to stderr.
+    # view as the host renders it, on stderr, ending in one newline whatever
+    # blank line this pwsh version's Out-Default adds after it.
     $shell = [powershell]::Create()
+    $rendered = [IO.StringWriter]::new()
     try {
         $shell.Runspace = $Runspace
-        $HostUI.UI.ToError = $true
+        $HostUI.UI.Diverted = $rendered
         [void]$shell.AddCommand('Out-Default').Invoke(@($ErrorRecord))
     } finally {
-        $HostUI.UI.ToError = $false
+        $HostUI.UI.Diverted = $null
         $shell.Dispose()
     }
+    $Writer.Write($rendered.ToString().TrimEnd("`r", "`n") + "`n")
 }
 
 function Invoke-Request($Request) {
@@ -181,7 +185,7 @@ function Invoke-Request($Request) {
             $inner = $_.Exception
             while ($inner -is [Management.Automation.MethodInvocationException] -and $inner.InnerException) { $inner = $inner.InnerException }
             $record = if ($inner -is [Management.Automation.IContainsErrorRecord]) { $inner.ErrorRecord } else { $_ }
-            Write-HostError $runspace $hostUI $record
+            Write-HostError $runspace $hostUI $record $stderr
             $code = 1
         }
     } catch {
