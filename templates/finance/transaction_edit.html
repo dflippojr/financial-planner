@@ -155,7 +155,7 @@
 <h2 class="mb-3 text-xl font-semibold">Correction history</h2>
 <ol class="list-decimal pl-6">
   {% for entry in correction_history %}
-  <li>{{ entry.recorded_at }} · {{ entry.actor_label }} · {{ entry.get_field_name_display }}: {{ entry.previous_display|amount_text }} → {{ entry.new_display|amount_text }}</li>
+  <li>{{ entry.recorded_at }} · {{ entry.actor_label }} · {{ entry.get_field_name_display }}: {% if entry.field_name == "amount_minor" %}{{ entry.previous_display|amount_text }} → {{ entry.new_display|amount_text }}{% else %}{{ entry.previous_display }} → {{ entry.new_display }}{% endif %}</li>
   {% endfor %}
 </ol>
 {% endif %}
