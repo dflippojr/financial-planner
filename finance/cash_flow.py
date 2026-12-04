@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 from django.urls import reverse
 from django.utils import timezone
 
+from .access import visible_rows
 from .ledger_counting import (
     income_and_spending_by_window,
     income_and_spending_totals,
@@ -484,7 +485,7 @@ def spending_by_category_key_by_window(principal, windows, *, accounts, tag=None
     (`selected_accounts(..., cash_flow_only=True)`). Every window has the
     Uncategorized key, as every report has its row.
     """
-    named = {item.pk: item for item in Category.objects.visible_to(principal)}
+    named = {item.pk: item for item in visible_rows(Category, principal)}
     return [
         {
             item["filter_value"]: item["spending_minor"]
