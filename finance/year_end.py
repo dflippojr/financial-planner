@@ -133,10 +133,11 @@ def _tag_rows(principal, date_from, date_to, accounts):
 def _recurring_rows(principal, accounts):
     """Confirmed recurring series in `accounts`, each household bill once, as the Recurring page counts (#862).
 
-    Only series whose charges all sit in the selected accounts show or count,
-    so a private subscription never counts toward a household-only report.
-    Copies are confined before a bill's shared row and current copy are
-    chosen; a copy outside the accounts may still link one bill's copies.
+    A series counts when its charges all sit in the selected accounts, so a
+    private subscription never counts toward a household-only report. A
+    household bill counts when one of its copies does, and then exactly as the
+    page counts it, from the copy with the latest charge; a bill with no copy
+    in the accounts drops out.
     """
 
     def confine(series_qs):
@@ -145,10 +146,11 @@ def _recurring_rows(principal, accounts):
     visible = RecurringSeries.objects.visible_to(principal).prefetch_related("members__transaction__account")
     own = list(visible.order_by("display_name", "pk"))
     review = household_review(principal, own, confine=confine)
-    in_accounts = set(confine(visible).values_list("pk", flat=True))
+    counts = set(confine(visible).values_list("pk", flat=True))
+    counts.update(series.pk for bill in review.bills for series in bill.copies)
     confirmed = [
         series
-        for series in [*(series for series in own if series.pk in in_accounts), *review.shared_rows]
+        for series in [*(series for series in own if series.pk in counts), *review.shared_rows]
         if series.status == RecurringSeries.Status.CONFIRMED and series.is_active and series.cancelled_at is None
     ]
     # One row per counted series, so the rows (and the CSV) add up to the total.

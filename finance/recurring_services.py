@@ -1545,18 +1545,6 @@ class HouseholdBill:
         """The copy whose cadence and amount continue the history, cancelled or not."""
         return self.current or self.copy_in_state(cancelled=True)
 
-    def within(self, allowed_ids):
-        """This bill with only the copies in `allowed_ids` left to show or count it, or None when none is.
-
-        The other copies still linked the bill, so it stays one bill; its
-        charges stay whole, as the plan keeps a bill's schedule.
-        """
-        copies = [series for series in self.copies if series.pk in allowed_ids]
-        if not copies:
-            return None
-        latest = {pk: value for pk, value in self.latest.items() if pk in allowed_ids}
-        return HouseholdBill(copies=copies, latest=latest, charges=self.charges)
-
 
 def resolve_household_bills(copies, eligible):
     """Group confirmed household series into bills, judged by the charges in `eligible`.
@@ -1682,9 +1670,9 @@ def household_bills(principal, own_series, *, confine=None):
     The Recurring page and the daily review alerts both start from these.
     Active and cancelled copies group together, so a cancelled copy still
     links the active copies it shares charges with. `confine`, given a
-    queryset of series, keeps those a report may show: the others still link
-    copies into one bill but never show or count it, and a bill with none left
-    is dropped.
+    queryset of series, keeps those a report may show: a bill stays, whole, when
+    one of its copies is kept, so it shows and counts as on the Recurring page,
+    and a bill with no copy kept is dropped.
     """
     shared = list(
         RecurringSeries.objects.shared_with(principal, linkers=True)
@@ -1700,7 +1688,7 @@ def household_bills(principal, own_series, *, confine=None):
     allowed_ids = set(
         confine(RecurringSeries.objects.filter(pk__in=[series.pk for series in copies])).values_list("pk", flat=True)
     )
-    return [kept for kept in (bill.within(allowed_ids) for bill in bills) if kept is not None]
+    return [bill for bill in bills if any(series.pk in allowed_ids for series in bill.copies)]
 
 
 def household_review(principal, own_series, *, confine=None):

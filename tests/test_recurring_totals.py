@@ -156,10 +156,11 @@ def test_a_household_only_year_end_still_excludes_a_private_subscription():
 
 
 @pytest.mark.django_db
-def test_year_end_never_lets_a_copy_outside_its_accounts_stand_in_for_a_household_bill():
+def test_an_eligible_copy_keeps_a_household_bill_on_year_end_priced_by_its_newest_copy():
     # The owner's copy also holds a later charge in a joint loan account, which
-    # year-end's cash-flow accounts leave out, so it never prices the bill there;
-    # the member's own copy, wholly in the joint checking account, counts instead.
+    # year-end's cash-flow accounts leave out. The member's own copy sits wholly
+    # in joint checking, so the bill still counts, and as the page counts it:
+    # from the owner's copy, whose charge is the latest (liaison, #870 round 4).
     owner, member, _outsider, series = _shared_bill()
     household = series.members.first().transaction.account.household
     loan = make_account(
@@ -175,8 +176,10 @@ def test_year_end_never_lets_a_copy_outside_its_accounts_stand_in_for_a_househol
         add_member(copy, row.transaction)
 
     year_end = _year_end(member)
-    assert (year_end.monthly_minor, year_end.annual_minor) == (6000, 72000)
-    assert [row.series_id for row in year_end.rows] == [copy.pk]
+    assert (year_end.monthly_minor, year_end.annual_minor) == (7000, 84000)
+    assert [row.series_id for row in year_end.rows] == [series.pk]
+    with patch("finance.recurring_views.refresh_recurring_series"):
+        assert _page_totals(member) == (7000, 84000)
 
 
 # The class (#862 review rounds 2 and 3): which copy shows and counts a household
@@ -299,10 +302,11 @@ def test_year_end_prices_a_household_bill_like_the_page_when_its_newest_copy_has
     )
 
     for person in (owner, member):
-        before = _year_end(person)
-        page = _page_totals(person)
-        after = _year_end(person)
+        # Both views count the same copies: the page's refresh would reshape
+        # the viewer's own copies first, so it is held back.
+        with patch("finance.recurring_views.refresh_recurring_series"):
+            page = _page_totals(person)
+        report = _year_end(person)
         assert page == (7000, 84000)
-        assert (before.monthly_minor, before.annual_minor) == page
-        assert (after.monthly_minor, after.annual_minor) == page
-        assert sum(row.annual_minor for row in after.rows) == 84000
+        assert (report.monthly_minor, report.annual_minor) == page
+        assert sum(row.annual_minor for row in report.rows) == 84000
