@@ -351,6 +351,11 @@
     white-space: nowrap;
   }
 
+  /* Opt-in for a status inside a narrow card: it wraps at 320 px with enlarged text (#850). */
+  .status-tag-wrap {
+    white-space: normal;
+  }
+
   .status-tag > svg {
     flex: none;
     width: 1rem;

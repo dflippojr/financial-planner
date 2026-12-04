@@ -159,11 +159,7 @@
         </li>
         {% endfor %}
         {% for item in missed_charges %}
-        <li class="flex flex-col gap-1 rounded-box border border-warning bg-base-100 px-4 py-3">
-          <span class="font-semibold">{% include "finance/_status.html" with word="Missed" %} {{ item.series.display_name }}</span>
-          <span class="text-sm opacity-80">Expected {{ item.expected_on }}, not seen · {% include "finance/_amount.html" with value=item.amount_display tone="" %}</span>
-          <span class="text-sm">{% if item.missing_import %}{% include "finance/_status.html" with word="Missing import" %}{% else %}Import present{% endif %}</span>
-        </li>
+        {% include "finance/_recurring_missed_card.html" %}
         {% endfor %}
       </ul>
       {% else %}
