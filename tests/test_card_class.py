@@ -37,7 +37,7 @@ def card_violations(tag: str, raw_class: str, filename: str) -> list[str]:
         return []
     shadows = sorted(t for t in tokens if SHADOW.fullmatch(t))
     is_card = "card" in tokens
-    outlined_panel = {"rounded-box", "border", "border-base-300", "bg-base-100"} <= tokens
+    outlined_panel = {"rounded-box", "border", "bg-base-100"} <= tokens
     shadow_panel = "rounded-box" in tokens and bool(shadows)
     problems = []
     if is_card and "app-card" not in tokens and filename not in INSET_CARDS:
@@ -85,6 +85,7 @@ def test_shared_class_is_defined_once_in_the_stylesheet():
         ("section", "card border border-base-300 bg-base-100 p-4", "x.html", ["card without app-card", "app-card"]),
         ("section", "rounded-box border border-base-300 bg-base-100 p-4", "x.html", ["card-like panel"]),
         ("div", "h-72 rounded-box bg-base-100 p-2 shadow", "x.html", ["card-like panel"]),
+        ("li", "flex rounded-box border border-warning bg-base-100 px-4", "x.html", ["card-like panel"]),
         ("section", "app-card border border-base-300", "x.html", ["app-card repeats"]),
         ("div", "card w-full {% if wide %}max-w-3xl{% endif %} bg-base-100 shadow-xl", "x.html", ["card without app-card"]),
     ],
@@ -101,6 +102,7 @@ def test_scanner_rejects_ad_hoc_card_styles(tag, classes, filename, expected):
         ("div", "card app-card max-w-lg", "x.html"),
         ("li", "card app-card {% if day.below_threshold %}border-warning{% endif %}", "x.html"),
         ("section", "app-card px-4 md:px-5", "x.html"),
+        ("li", "flex app-card border-warning px-4 py-3", "x.html"),
         ("nav", "flex rounded-box border border-base-300 bg-base-100 p-1", "x.html"),
         ("div", "card bg-base-200 mb-6", "invite.html"),
         ("section", "mb-6 rounded-box border border-base-300 p-4", "x.html"),

@@ -144,7 +144,7 @@
       {% if price_changes or missed_charges %}
       <ul class="flex flex-col gap-2">
         {% for item in price_changes %}
-        <li class="flex items-start gap-3 rounded-box border border-warning bg-base-100 px-4 py-3">
+        <li class="flex items-start gap-3 app-card border-warning px-4 py-3">
           <span class="min-w-0 flex-1">
             <span class="block font-semibold">{% include "finance/_status.html" with word="Price change" %} {{ item.series.display_name }}</span>
             <span class="block text-sm opacity-80">Usual price {% include "finance/_amount.html" with value=item.previous_display tone="out" %}, charged {% include "finance/_amount.html" with value=item.new_display tone="out" %} on {{ item.charge_date }}</span>

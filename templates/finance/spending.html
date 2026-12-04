@@ -133,7 +133,7 @@
   </figure>
   {% for row in report.rows %}
   {% if row.key == "uncategorized" and row.spending_minor > 0 %}
-  <a href="{{ row.drilldown_url }}" class="flex min-h-14 items-center gap-3 rounded-box border border-warning bg-base-100 px-4 py-2">
+  <a href="{{ row.drilldown_url }}" class="flex min-h-14 items-center gap-3 app-card border-warning px-4 py-2">
     <span class="flex min-w-0 flex-1 flex-col gap-1">
       {% include "finance/_status.html" with word="Uncategorized" %}
       <span class="font-medium">{{ row.percent_display }} of spending has no category</span>
