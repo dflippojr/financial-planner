@@ -31,6 +31,7 @@ from collections.abc import Callable
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.db.models import Model
 from django.urls import URLPattern, URLResolver, get_resolver, resolve, reverse
 from django.utils import timezone
@@ -1333,13 +1334,34 @@ def _personal_rows(side):
     )
 
 
+@pytest.fixture(scope="module")
+def world_rows(django_db_setup, django_db_blocker):
+    """The sweep's rows, written once per module (#846) in a transaction rolled back after its last test.
+
+    Seeding took about a fifth of a second for each of the sweep's thousand tests. Each test still
+    starts from exactly these rows: its own transaction is a savepoint inside this one, so whatever it
+    writes is rolled back before the next test. Nothing here is a file, a setting or a patch; `world`
+    adds those for each test.
+    """
+    with django_db_blocker.unblock(), transaction.atomic():
+        yield _seed_world()
+        transaction.set_rollback(True)
+
+
 @pytest.fixture
-def world(db, settings, tmp_path, monkeypatch):
+def world(db, world_rows, settings, tmp_path, monkeypatch):
     settings.RECEIPTS_DIR = str(tmp_path)
     # Every connection lists one synthetic SimpleFIN account, and a sync never leaves the test.
     remote = {"id": REMOTE_ID, "name": "SYN remote", "institution": "", "type": "", "currency": "USD"}
     monkeypatch.setattr("finance.simplefin_views.load_remote_accounts", lambda connection: ([remote], []))
     monkeypatch.setattr("finance.simplefin_views.sync_connection", lambda *args: {"result": "SYN synced"})
+    # A fresh copy of each receipt file, since a test may delete one and a rollback cannot restore it.
+    for side in world_rows.sides.values():
+        (tmp_path / side.receipt.stored_name).write_bytes(PNG)
+    return world_rows
+
+
+def _seed_world():
     base = build_report_world()
     owner, household, when = base.owner, base.household, base.when
     outsider = make_person("outsider")
@@ -1379,7 +1401,6 @@ def world(db, settings, tmp_path, monkeypatch):
     shared = _side_rows(owner, household, shared_account, shared_card, HOUSEHOLD_CANARY, SHARED_MINOR, when, 200)
     tag = Tag.objects.create(household=household, name="SYN trip")
     for side in (private, shared):
-        (tmp_path / side.receipt.stored_name).write_bytes(PNG)
         TransactionTag.objects.create(transaction=side.txn, tag=tag)
         side.tag = tag
     _personal_rows(private)
