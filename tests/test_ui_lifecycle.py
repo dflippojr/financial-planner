@@ -1,4 +1,5 @@
 """Exercise the UI server lifecycle without requiring Chromium."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,16 +23,20 @@ from tests.ui_diagnostics import diagnostic_summary
 
 @pytest.fixture(scope="session")
 def ui_template(tmp_path_factory):
-    """Where the first real launch publishes its migrated, unseeded database (#887).
+    """The key under which the first real launch publishes its migrated, unseeded database (#887).
 
     Later launches copy it instead of rendering the whole migration history
-    again. The directory is shared by xdist workers, so each run migrates about
-    once; a worker that starts before the copy exists just migrates itself.
+    again. The key comes from the base temp that xdist workers share, so each
+    run migrates about once; a worker that starts before the copy exists just
+    migrates itself.
     """
     root = tmp_path_factory.getbasetemp()
     if os.environ.get("PYTEST_XDIST_WORKER"):
         root = root.parent
-    return root / "ui-template.sqlite3"
+    key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:32]
+    yield key
+    # A worker that finishes first may remove it early; a later launch then migrates again.
+    ui_instance.template_path(key).unlink(missing_ok=True)
 
 
 def test_idle_browser_preconnection_does_not_block_shutdown():
@@ -139,7 +144,7 @@ def observed_start(thread):
 
 threading.Thread.start = observed_start
 try:
-    ui_instance.serve(__import__("pathlib").Path(directory), __import__("pathlib").Path(template))
+    ui_instance.serve(__import__("pathlib").Path(directory), ui_instance.template_path(template))
 except Stop:
     pass
 finally:
@@ -171,7 +176,7 @@ def test_preload_thread_imports_loads_the_sign_in_route_and_chat_runner():
 def test_http_lifecycle_seeds_sign_in_chat_and_authenticated_teardown(monkeypatch, tmp_path, ui_template):
     # Run the real launcher in a separate interpreter: pytest's initialized
     # Django settings must never replace its fresh file-backed SQLite database.
-    with ui_process(tmp_path, template=ui_template) as instance:
+    with ui_process(tmp_path, template_key=ui_template) as instance:
         directory = ui_instance.disposable_directory(instance["directory"])
         base = instance["url"]
         assert (directory / "db.sqlite3").is_file()
@@ -422,7 +427,7 @@ django.db.utils.OperationalError: database is locked
 
 def test_http_instance_cleanup_on_assertion_failure(tmp_path, ui_template):
     with pytest.raises(AssertionError, match="Synthetic journey failure"):
-        with ui_process(tmp_path, template=ui_template) as instance:
+        with ui_process(tmp_path, template_key=ui_template) as instance:
             directory = ui_instance.disposable_directory(instance["directory"])
             port = json.loads((directory / "instance.json").read_text())["port"]
             raise AssertionError("Synthetic journey failure")
@@ -497,7 +502,31 @@ def test_template_publish_tolerates_another_file_system(tmp_path, monkeypatch):
     assert warnings == ["Could not publish the template database; later launches migrate again"]
 
 
-@pytest.mark.parametrize("kind", ["seeded", "not-a-database", "symlink", "directory"])
+@pytest.mark.parametrize("key", ["", "abc", "../" + "a" * 16, "A" * 16, "a" * 65])
+def test_template_key_never_names_a_path(key):
+    with pytest.raises(RuntimeError, match="template key"):
+        ui_instance.template_path(key)
+
+
+def test_template_key_names_a_file_in_the_system_temp_folder():
+    template = ui_instance.template_path("0123456789abcdef")
+    assert template.parent == Path(ui_instance.tempfile.gettempdir()).resolve()
+    assert template.name == "financial-planner-template-0123456789abcdef.sqlite3"
+    assert not template.name.startswith(ui_instance.PREFIX)
+
+
+def test_template_copy_refuses_a_file_swapped_after_the_check(tmp_path, monkeypatch):
+    template = tmp_path / "template.sqlite3"
+    _schema(template)
+    _schema(tmp_path / "other.sqlite3")
+    checked = os.lstat(tmp_path / "other.sqlite3")
+    monkeypatch.setattr(ui_instance.os, "lstat", lambda _path: checked)
+    with pytest.raises(RuntimeError, match="Refusing the template database"):
+        ui_instance.copy_template(template, tmp_path / "db.sqlite3")
+    assert not (tmp_path / "db.sqlite3").exists()
+
+
+@pytest.mark.parametrize("kind", ["seeded", "not-a-database", "symlink", "directory", "pipe"])
 def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, kind):
     template = tmp_path / "template.sqlite3"
     if kind == "seeded":
@@ -507,6 +536,8 @@ def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, k
     elif kind == "symlink":
         _schema(tmp_path / "elsewhere.sqlite3")
         template.symlink_to(tmp_path / "elsewhere.sqlite3")
+    elif kind == "pipe":
+        os.mkfifo(template)  # Opening it for reading would block until a writer came.
     else:
         template.mkdir()
     with pytest.raises(RuntimeError, match="Refusing the template database"):

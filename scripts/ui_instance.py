@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import shutil
@@ -25,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 USERNAME = "synthetic_alex"
 PASSWORD = "Synthetic-passphrase-42!"  # noqa: S105 - synthetic login for a disposable instance
 PREFIX = "financial-planner-ui-"
+TEMPLATE_PREFIX = "financial-planner-template-"
 ENV_ALLOWLIST = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
                  "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL"}
 logger = logging.getLogger(__name__)
@@ -271,22 +273,43 @@ def preload_thread_imports():
     return get_resolver().url_patterns
 
 
+def template_path(key):
+    """The template database for a harness key: a fixed name in the system temp folder.
+
+    The key, never a path, comes from the command line, so a launch can only
+    read or write its own kind of file there.
+    """
+    if not re.fullmatch(r"[0-9a-f]{16,64}", key or ""):
+        raise RuntimeError("A template key is 16 to 64 lowercase hexadecimal characters.")
+    return Path(tempfile.gettempdir()).resolve() / f"{TEMPLATE_PREFIX}{key}.sqlite3"
+
+
 def copy_template(template, database):
     """Copy a schema-only database another launch published; False when there is none yet.
 
     The template is only a migrated schema, never seeded data: the copy must be
-    a regular file owned by this user (not a link) with no login in it.
+    a regular file owned by this user (not a link or a pipe) with no login in it.
     """
+    refused = RuntimeError("Refusing the template database: it is not a regular file this user owns.")
     try:
-        source = os.open(template, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        named = os.lstat(template)
+    except FileNotFoundError:
+        return False
+    # Checked before opening, so a link or a pipe is refused without following or blocking on it.
+    if not stat.S_ISREG(named.st_mode) or (hasattr(os, "getuid") and named.st_uid != os.getuid()):
+        raise refused
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        source = os.open(template, flags)
     except FileNotFoundError:
         return False
     except OSError as error:
-        raise RuntimeError("Refusing the template database: it is not a regular file.") from error
-    info = os.fstat(source)
-    if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+        raise refused from error
+    # The opened file must be the one checked, even where links cannot be refused at open.
+    opened = os.fstat(source)
+    if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
         os.close(source)
-        raise RuntimeError("Refusing the template database: it is not a regular file this user owns.")
+        raise refused
     with os.fdopen(source, "rb") as handle:
         with open(database, "xb") as copy:
             shutil.copyfileobj(handle, copy)
@@ -423,8 +446,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teardown", metavar="DIRECTORY", help="Stop the instance printed at startup")
     parser.add_argument("--startup-handle", type=Path, help="Publish a token-free cleanup handle before startup")
-    parser.add_argument("--template-db", type=Path, help="Start from this migrated, unseeded SQLite copy, "
-                        "or publish one there after migrating (test harness reuse)")
+    parser.add_argument("--template-key", help="Test harness reuse: start from the migrated, unseeded SQLite "
+                        "copy published under this key in the system temp folder, or publish one after migrating")
     args = parser.parse_args()
     if args.teardown:
         teardown(args.teardown)
@@ -439,7 +462,8 @@ def main():
             pending = args.startup_handle.with_suffix(".tmp")
             pending.write_text(json.dumps({"directory": str(directory)}))
             pending.replace(args.startup_handle)
-        run_ui_startup(directory, startup_failures, args.template_db)
+        template = template_path(args.template_key) if args.template_key else None
+        run_ui_startup(directory, startup_failures, template)
     except BaseException as error:
         initial_error = startup_failures[0] if startup_failures else error
         if initial_error is not error:
