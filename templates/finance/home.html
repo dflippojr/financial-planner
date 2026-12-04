@@ -26,7 +26,7 @@
 <div class="page-columns">
 {% if report %}
 <div class="home-chart-main flex flex-col gap-4">
-  <section aria-label="Key numbers" class="card bg-base-100 shadow">
+  <section aria-label="Key numbers" class="card app-card">
     <div class="grid grid-cols-2 gap-x-4 gap-y-3 p-4 md:grid-cols-[1.3fr_1fr_1fr] md:gap-6 md:px-6 md:py-5">
       <div class="col-span-2 flex flex-col gap-1 md:col-span-1">
         <h2 class="text-sm font-semibold opacity-80">Net cash flow</h2>
@@ -57,7 +57,7 @@
   </section>
   {% endif %}
   {% if budget_summary %}
-  <article class="card bg-base-100 shadow">
+  <article class="card app-card">
     <div class="card-body max-md:p-4">
       <div class="flex items-center justify-between gap-3">
         <h2 class="card-title">Budgets</h2>
@@ -101,7 +101,7 @@
   {% include "finance/_weekly_digest.html" %}
   <section class="md:hidden" aria-labelledby="accounts-heading-mobile">
     <h2 id="accounts-heading-mobile" class="mb-2 px-1 font-semibold">Accounts</h2>
-    <ul class="rounded-box border border-base-300 bg-base-100 px-4">
+    <ul class="app-card px-4">
       {% for account in accounts %}
       <li class="flex min-h-12 items-center justify-between gap-3 border-b border-base-300 last:border-b-0">
         <span class="min-w-0 truncate">{{ account.name }}</span>
@@ -115,7 +115,7 @@
     </ul>
   </section>
   {{ chart_data|json_script:"cash-flow-chart-data" }}
-  <details class="min-w-0 flex flex-col gap-4 max-md:rounded-box max-md:border max-md:border-base-300 max-md:bg-base-100 max-md:px-4" data-open-from="md">
+  <details class="min-w-0 flex flex-col gap-4 max-md:app-card max-md:px-4" data-open-from="md">
     <summary class="flex min-h-12 cursor-pointer items-center font-medium md:hidden">Income, spending, and net by period</summary>
   <figure class="min-w-0">
     <div class="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
@@ -129,7 +129,7 @@
         {% if report.projected_periods %}<li class="flex items-center gap-1.5"><span aria-hidden="true" class="chart-legend-swatch chart-legend-projected"></span>Projected (estimate)</li>{% endif %}
       </ul>
     </div>
-    <div class="relative h-72 min-w-0 w-full rounded-box bg-base-100 p-2 shadow">
+    <div class="relative h-72 min-w-0 w-full app-card p-2">
       <canvas id="cash-flow-chart" data-chart="cash-flow" data-chart-payload="cash-flow-chart-data" role="img" aria-label="Bar chart of income and spending by period with baseline and scenario net cash flow lines. Projected months use a dashed outline. Periods missing an import are marked. The table below lists the same numbers."></canvas>
     </div>
   </figure>
@@ -194,7 +194,7 @@
   </div>
   </section>
   </details>
-  <details class="flex flex-col gap-4 rounded-box border border-base-300 bg-base-100 px-4 md:px-5"{% if scenario_listed_changes or scenario_form.errors %} open{% endif %}>
+  <details class="flex flex-col gap-4 app-card px-4 md:px-5"{% if scenario_listed_changes or scenario_form.errors %} open{% endif %}>
     <summary class="flex min-h-12 cursor-pointer items-center font-medium">What-if scenario</summary>
   <section aria-labelledby="scenario-heading">
     <div class="pb-4">
@@ -253,7 +253,7 @@
   {% endif %}
   </details>
   {% if report.savings_goal_dates %}
-  <details class="rounded-box border border-base-300 bg-base-100 px-4 md:px-5">
+  <details class="app-card px-4 md:px-5">
     <summary class="flex min-h-12 cursor-pointer items-center font-medium">Savings goal dates</summary>
   <section aria-labelledby="scenario-goals-heading" class="pb-4">
     <h2 id="scenario-goals-heading" class="sr-only">Savings goal dates</h2>
@@ -299,7 +299,7 @@
     </ul>
   </section>
   {% endif %}
-  <section aria-labelledby="accounts-heading" class="rounded-box border border-base-300 bg-base-100 px-4">
+  <section aria-labelledby="accounts-heading" class="app-card px-4">
     <div class="flex min-h-12 items-center justify-between gap-3">
       <h2 id="accounts-heading" class="font-semibold">Accounts</h2>
       <a class="link inline-flex min-h-11 items-center text-sm" href="{% url 'account-list' %}">Manage</a>

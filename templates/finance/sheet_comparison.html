@@ -13,7 +13,7 @@
 <div class="page-columns">
 <div class="flex flex-col gap-4">
 {% if report.rows %}
-<section class="card bg-base-100 shadow-sm" aria-labelledby="sheet-match-heading">
+<section class="card app-card" aria-labelledby="sheet-match-heading">
   <div class="card-body">
     <h2 id="sheet-match-heading" class="card-title text-base">Recent months</h2>
     <p class="tabular-nums">{{ report.recent_matched }} of {{ report.recent_count }} recent months match within {{ report.tolerance_display|amount_text }}.</p>
@@ -26,7 +26,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm" aria-labelledby="sheet-months-heading">
+<section class="card app-card" aria-labelledby="sheet-months-heading">
   <div class="card-body">
     <h2 id="sheet-months-heading" class="card-title text-base">Month by month</h2>
     <div class="overflow-x-auto">
@@ -80,7 +80,7 @@
 </div>
 
 <aside class="page-side" aria-label="Sheet upload">
-<section class="card bg-base-100 shadow-sm" aria-labelledby="sheet-upload-heading">
+<section class="card app-card" aria-labelledby="sheet-upload-heading">
   <div class="card-body">
     <h2 id="sheet-upload-heading" class="card-title text-base">{% if pending %}Map columns{% else %}Upload month totals{% endif %}</h2>
     {% if pending %}

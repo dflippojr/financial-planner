@@ -11,7 +11,7 @@
 <div class="mb-6 max-w-lg">{% include "finance/_fund_account_panel.html" with position=fund_position %}</div>
 {% endif %}
 {% if pair_form %}
-<section class="card bg-base-100 shadow-sm mb-6 max-w-lg">
+<section class="card app-card mb-6 max-w-lg">
   <div class="card-body">
     <h2 class="card-title">Home equity pairing</h2>
     <p>Pair this loan with an asset of the same scope. Net worth totals stay the same; pairing only adds an equity line.</p>
@@ -24,7 +24,7 @@
 </section>
 {% endif %}
 {% if debt_terms_form %}
-<section class="card bg-base-100 shadow-sm mb-6 max-w-lg">
+<section class="card app-card mb-6 max-w-lg">
   <div class="card-body">
     <h2 class="card-title">Debt payoff details</h2>
     <p>Used by the debt payoff planner. These figures are estimates, not advice.</p>
@@ -37,7 +37,7 @@
   </div>
 </section>
 {% endif %}
-<section class="card bg-base-100 shadow-sm mb-6 max-w-lg">
+<section class="card app-card mb-6 max-w-lg">
   <div class="card-body">
     <h2 class="card-title">{% if account.is_physical_asset %}New estimated value{% else %}New manual balance{% endif %}</h2>
     <form method="post">
@@ -48,7 +48,7 @@
   </div>
 </section>
 {% if can_calculate or calculated_count %}
-<section class="card bg-base-100 shadow-sm mb-6 max-w-lg" aria-labelledby="past-balances">
+<section class="card app-card mb-6 max-w-lg" aria-labelledby="past-balances">
   <div class="card-body">
     <h2 id="past-balances" class="card-title">Past balances</h2>
     <p>Fill in month-end balances before the earliest SimpleFIN or manual balance, worked back from it through this account's transactions. Net worth labels them calculated.{% if calculated_count %} This account has {{ calculated_count }} calculated balance{{ calculated_count|pluralize }}. They update on their own when its transactions or balances change.{% endif %}</p>

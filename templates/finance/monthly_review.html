@@ -22,7 +22,7 @@
 </div>
 {% endif %}
 
-<section class="card mb-4 bg-base-100 shadow-sm" aria-labelledby="key-numbers-heading">
+<section class="card app-card mb-4" aria-labelledby="key-numbers-heading">
   <div class="card-body gap-4">
     <h2 id="key-numbers-heading" class="sr-only">Income, spending, and net</h2>
       {% if facts.income_minor or facts.spending_minor %}{% ai_tile "review-totals" has_data=True month=month %}{% endif %}
@@ -43,7 +43,7 @@
 </section>
 
 {% if ai_paragraph %}
-<section class="card mb-4 bg-base-100 shadow-sm" aria-label="AI summary">
+<section class="card app-card mb-4" aria-label="AI summary">
   <div class="card-body">
     <p class="text-sm opacity-80">{{ ai_label }}</p>
     <p class="mt-2 max-w-3xl">{{ ai_paragraph }}</p>
@@ -54,7 +54,7 @@
 {% endif %}
 
 <div class="grid items-start gap-4 *:min-w-0 xl:grid-cols-2">
-<section class="card bg-base-100 shadow-sm" aria-labelledby="review-categories">
+<section class="card app-card" aria-labelledby="review-categories">
   <div class="card-body gap-1">
     <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
       <h2 id="review-categories" class="card-title text-base">Category changes</h2>
@@ -84,7 +84,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm" aria-labelledby="review-budgets">
+<section class="card app-card" aria-labelledby="review-budgets">
   <div class="card-body gap-1">
     <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
       <h2 id="review-budgets" class="card-title text-base">Budgets</h2>
@@ -110,7 +110,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm" aria-labelledby="review-recurring">
+<section class="card app-card" aria-labelledby="review-recurring">
   <div class="card-body gap-1">
     <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
       <h2 id="review-recurring" class="card-title text-base">Recurring</h2>
@@ -159,7 +159,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm" aria-labelledby="review-unusual">
+<section class="card app-card" aria-labelledby="review-unusual">
   <div class="card-body gap-1">
     <h2 id="review-unusual" class="card-title mb-1 text-base">Unusual this month</h2>
     {% if unusual_paragraph %}
@@ -192,7 +192,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm" aria-labelledby="review-goals">
+<section class="card app-card" aria-labelledby="review-goals">
   <div class="card-body gap-1">
     <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
       <h2 id="review-goals" class="card-title text-base">Savings goals</h2>
@@ -210,7 +210,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm" aria-labelledby="review-net-worth">
+<section class="card app-card" aria-labelledby="review-net-worth">
   <div class="card-body gap-1">
     <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
       <h2 id="review-net-worth" class="card-title text-base">Net worth</h2>
@@ -223,7 +223,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm" aria-labelledby="review-large">
+<section class="card app-card" aria-labelledby="review-large">
   <div class="card-body gap-1">
     <h2 id="review-large" class="card-title mb-1 text-base">Unusually large transactions</h2>
     {% if facts.large_transactions %}
