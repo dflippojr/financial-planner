@@ -69,9 +69,16 @@ def build_mixed_world():
         ("original", shared, -5000, "SYNTHETIC KROGER ORIG"),
         ("refund", shared, 2000, "SYNTHETIC KROGER RETURN"),
         ("leg", shared, -1600, "SYNTHETIC KROGER LEG"),
+        ("leg_hist", shared, -1650, "SYNTHETIC KROGER HIST LEG"),
+        ("two_refunds", shared, -6000, "SYNTHETIC KROGER PAIR ORIG"),
+        ("refund_a", shared, 1000, "SYNTHETIC RETURN A"),
+        ("refund_b", shared, 1100, "SYNTHETIC RETURN B"),
+        ("hist_original", shared, -7000, "SYNTHETIC KROGER HIST ORIG"),
+        ("settled_refund", shared, 1200, "SYNTHETIC RETURN SETTLED"),
         ("hidden_1", later_private, -1700, "SYNTHETIC KROGER SAVE ONE"),
         ("hidden_2", later_private, -1800, "SYNTHETIC KROGER SAVE TWO"),
         ("leg_other", elsewhere, 1600, "SYNTHETIC INFLOW"),
+        ("leg_hist_other", elsewhere, 1650, "SYNTHETIC INFLOW HIST"),
         ("marked", shared, -2000, "SYNTHETIC BROKERAGE ONE"),
         ("remarked", shared, -2100, "SYNTHETIC BROKERAGE TWO"),
         ("marked_refunded", shared, -2200, "SYNTHETIC BROKERAGE THREE"),
@@ -89,13 +96,19 @@ def build_mixed_world():
     assign_category(owner, rows["manual"].pk, groceries(household).pk)
     _applied(owner, _rule(owner, "kroger late", groceries(household), priority=2))
     link_refund(owner, rows["refund"].pk, rows["original"].pk)
-    first, second = sorted((rows["leg"], rows["leg_other"]), key=lambda item: item.pk)
-    TransferPair.objects.create(
-        leg_a=first, leg_b=second, status=TransferPair.Status.CONFIRMED, kind=TransferPair.Kind.TRANSFER,
-        confidence=TransferPair.Confidence.HIGH, reasons=["synthetic"],
-        leg_a_category_id_at_mark=dining(household).pk if first == rows["leg"] else None,
-        leg_b_category_id_at_mark=dining(household).pk if second == rows["leg"] else None,
-    )
+    link_refund(owner, rows["refund_a"].pk, rows["two_refunds"].pk)
+    link_refund(owner, rows["refund_b"].pk, rows["two_refunds"].pk)
+    # A refund already where its original goes back to (Groceries) gets no history row.
+    link_refund(owner, rows["settled_refund"].pk, rows["hist_original"].pk)
+    Transaction.objects.filter(pk=rows["settled_refund"].pk).update(category=groceries(household))
+    for leg, other in (("leg", "leg_other"), ("leg_hist", "leg_hist_other")):
+        first, second = sorted((rows[leg], rows[other]), key=lambda item: item.pk)
+        TransferPair.objects.create(
+            leg_a=first, leg_b=second, status=TransferPair.Status.CONFIRMED, kind=TransferPair.Kind.TRANSFER,
+            confidence=TransferPair.Confidence.HIGH, reasons=["synthetic"],
+            leg_a_category_id_at_mark=dining(household).pk if first == rows[leg] else None,
+            leg_b_category_id_at_mark=dining(household).pk if second == rows[leg] else None,
+        )
     # Marking a purchase drops its refund link; unmarking it signals refund counting again.
     link_refund(owner, rows["marked_refund"].pk, rows["marked_refunded"].pk)
     marking = _applied(owner, _rule(owner, "brokerage"))
@@ -162,16 +175,18 @@ def outcome(world, floor):
         pk for pk in RuleApplication.objects.filter(reversed_at__isnull=False).values_list("pk", flat=True)
         if pk in (world["target"].pk, world["marking"].pk)
     )
-    leg = world["rows"]["leg"]
-    pair = TransferPair.objects.get()
-    snapshot = pair.leg_a_category_id_at_mark if pair.leg_a_id == leg.pk else pair.leg_b_category_id_at_mark
+    snapshots = {}
+    for pair in TransferPair.objects.all():
+        for leg_id, category_id in ((pair.leg_a_id, pair.leg_a_category_id_at_mark),
+                                    (pair.leg_b_id, pair.leg_b_category_id_at_mark)):
+            snapshots[names[leg_id]] = category_id
     return {
         "transactions": transactions,
         "history": history,
         "audit": audit,
         "pending": pending,
         "reversed": [applications[pk] for pk in reversed_applications],
-        "leg_snapshot": snapshot,
+        "leg_snapshots": snapshots,
     }
 
 
@@ -182,22 +197,20 @@ REFUND_LINK = TransactionCorrectionHistory.Field.REFUND_LINK
 RULE, UNSET = Transaction.CategorySource.RULE, Transaction.CategorySource.UNSET
 
 
+def _write_now(write):
+    def write_and_flush(self, *args, **kwargs):
+        write(self, *args, **kwargs)
+        self.flush()
+    return write_and_flush
+
+
 @pytest.fixture(params=["batched", "per_row"])
 def writes(request, monkeypatch):
     """Batched writes, or each restored row written (and its history added) before the next."""
     if request.param == "per_row":
-        add, unmark = rule_services._PendingRestores.add, rule_services._PendingRestores.unmark
-
-        def add_and_flush(self, txn, previous_label, new_label):
-            add(self, txn, previous_label, new_label)
-            self.flush()
-
-        def unmark_and_flush(self, txn):
-            unmark(self, txn)
-            self.flush()
-
-        monkeypatch.setattr(rule_services._PendingRestores, "add", add_and_flush)
-        monkeypatch.setattr(rule_services._PendingRestores, "unmark", unmark_and_flush)
+        pending = rule_services._PendingReversal
+        for name in ("restore", "unmark", "carry"):
+            monkeypatch.setattr(pending, name, _write_now(getattr(pending, name)))
     return request.param
 
 
@@ -207,9 +220,9 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
     floor, results = run_reversals(world)
     result = outcome(world, floor)
 
-    # The member restores plain_1, plain_2, history, chain, original and leg, and skips
-    # manual, superseded and the refund (which already follows its original).
-    assert [(item.restored, item.skipped_manual) for item in results] == [(6, 3), (2, 0), (0, 0), (3, 1)]
+    # The member restores plain_1, plain_2, history, chain, original, leg, leg_hist, two_refunds
+    # and hist_original, and skips manual, superseded and the refund (which already follows its original).
+    assert [(item.restored, item.skipped_manual) for item in results] == [(9, 3), (2, 0), (0, 0), (3, 1)]
     assert result["transactions"] == {
         "plain_1": (None, UNSET, False),
         "plain_2": (None, UNSET, False),
@@ -223,6 +236,14 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
         # The refund follows its original back.
         "refund": (None, Transaction.CategorySource.INHERITED, False),
         "leg": (None, UNSET, False),
+        "leg_hist": ("Groceries", RULE, False),
+        "two_refunds": (None, UNSET, False),
+        "refund_a": (None, Transaction.CategorySource.INHERITED, False),
+        "refund_b": (None, Transaction.CategorySource.INHERITED, False),
+        "hist_original": ("Groceries", RULE, False),
+        # Already in its original's restored category: left alone.
+        "settled_refund": ("Groceries", Transaction.CategorySource.INHERITED, False),
+        "leg_hist_other": (None, UNSET, False),
         "hidden_1": (None, UNSET, False),
         "hidden_2": (None, UNSET, False),
         "leg_other": (None, UNSET, False),
@@ -241,6 +262,12 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
         ("original", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
         ("refund", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
         ("leg", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("leg_hist", MEMBER, CATEGORY, "Dining", "Groceries", None),
+        # Each refund's history row follows its original's.
+        ("two_refunds", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("refund_a", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("refund_b", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("hist_original", MEMBER, CATEGORY, "Dining", "Groceries", None),
         ("hidden_1", OWNER, CATEGORY, "Dining", "Uncategorized", None),
         ("hidden_2", OWNER, CATEGORY, "Dining", "Uncategorized", None),
         ("marked", OWNER, UNTRACKED, "Transfer (untracked account)", "Counted in income and spending", None),
@@ -252,32 +279,66 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
     reversed_, rule, ui = AuditEvent.Action.RULE_REVERSED, AuditEvent.TargetType.RULE, AuditEvent.Source.UI
     # One bounded event per reversal that had rows; no per-row correction events.
     assert result["audit"] == [
-        (reversed_, rule, "target", ui, MEMBER, "Synthetic Household", None, [], "target", 6),
+        (reversed_, rule, "target", ui, MEMBER, "Synthetic Household", None, [], "target", 9),
         (reversed_, rule, "target", ui, OWNER, "Synthetic Household", None, [], "target", 2),
         (reversed_, rule, "marking", ui, OWNER, "Synthetic Household", None, [], "marking", 3),
     ]
     assert result["pending"] == {world["target"].pk: [], world["marking"].pk: []}
     assert result["reversed"] == ["target", "marking"]
-    # The marked leg's snapshot follows the reversal, so undoing the transfer cannot bring Dining back.
-    assert result["leg_snapshot"] is None
+    # Marked legs' snapshots follow the reversal, so undoing a transfer cannot bring Dining back.
+    assert result["leg_snapshots"] == {
+        "leg": None, "leg_other": None, "leg_hist": groceries(world["household"]).pk, "leg_hist_other": None,
+    }
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("marks", [False, True])
-def test_reversal_queries_do_not_grow_with_rows(marks):
-    """Ten times the rows, the same queries: for categories and for untracked-transfer marks alike."""
+@pytest.mark.parametrize("kind", ["categories", "marks", "refunds", "transfer_legs", "counting_signals"])
+def test_reversal_queries_do_not_grow_with_rows(kind):
+    """Ten times the rows, the same queries, for each kind of row a reversal writes.
+
+    refunds: each row is an original with a linked refund that follows it back.
+    transfer_legs: each row is a marked transfer leg whose snapshot follows the reversal.
+    counting_signals: each marked row had its refund link dropped by the mark, so
+    unmarking it signals refund counting again.
+    """
     owner = make_person("owner-scale")
     household = make_household(owner)
     # The rules are household rules, so the rows sit on a household-shared account.
     account = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    elsewhere = make_account(owner, name="Synthetic Elsewhere")
+    marks = kind in ("marks", "counting_signals")
     counts = []
     for size, word in ((3, "SMALL"), (30, "LARGE")):
-        for index in range(size):
-            make_transaction(owner, account, amount_minor=-100 - index, description=f"SYNTHETIC {word} {index}")
-        rule = _rule(owner, f"synthetic {word.lower()}", None if marks else groceries(household))
+        rows = [make_transaction(owner, account, amount_minor=-100 - index, description=f"SYNTHETIC {word} {index}")
+                for index in range(size)]
+        rule = _rule(owner, f"synthetic {word.lower()}", None if marks else dining(household))
+        if kind == "counting_signals":
+            for index, row in enumerate(rows):
+                refund = make_transaction(owner, account, amount_minor=50 + index, description=f"RETURN {word} {index}")
+                link_refund(owner, refund.pk, row.pk)
         application = _applied(owner, rule)
+        if kind == "refunds":
+            for index, row in enumerate(rows):
+                refund = make_transaction(owner, account, amount_minor=50 + index, description=f"RETURN {word} {index}")
+                link_refund(owner, refund.pk, row.pk)
+        if kind == "transfer_legs":
+            for index, row in enumerate(rows):
+                other = make_transaction(owner, elsewhere, amount_minor=100 + index, description=f"INFLOW {word} {index}")
+                TransferPair.objects.create(
+                    leg_a=row, leg_b=other, status=TransferPair.Status.CONFIRMED, kind=TransferPair.Kind.TRANSFER,
+                    confidence=TransferPair.Confidence.HIGH, reasons=["synthetic"],
+                    leg_a_category_id_at_mark=dining(household).pk,
+                )
         with CaptureQueriesContext(connection) as queries:
             result = reverse_application(owner, application.pk)
         assert result.restored == size
         counts.append(len(queries))
     assert counts[1] == counts[0]
+    if kind == "refunds":
+        assert not Transaction.objects.filter(description__startswith="RETURN", category__isnull=False).exists()
+    if kind == "transfer_legs":
+        assert not TransferPair.objects.filter(leg_a_category_id_at_mark__isnull=False).exists()
+    if kind == "counting_signals":
+        assert TransactionCorrectionHistory.objects.filter(
+            field_name=REFUND_LINK, transaction__description__startswith="RETURN", new_description="unlinked",
+        ).count() == 2 * 33  # the mark dropped each link, and each unmark signals it again
