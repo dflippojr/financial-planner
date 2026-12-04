@@ -463,7 +463,11 @@ def test_capital_one_upload_check_ignores_per_run_values_that_hold_the_card_digi
     response = upload(p, client, account)
 
     assert response.status_code == 200
-    assert response.content.count(b"1234") >= 3  # the forced values do reach the page
+    # Each forced value reaches the page.
+    assert response.context["mapping_form"].data["token"] == "12340000000040008000000000001234"
+    assert b'name="token" value="12340000000040008000000000001234"' in response.content
+    assert b'name="csrfmiddlewaretoken" value="' + b"1234" * 16 + b'"' in response.content
+    assert b"/accounts/1234/" in response.content
     p.check_upload(response)
 
 
