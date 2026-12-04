@@ -290,13 +290,17 @@ def copy_template(template, database):
     The template is only a migrated schema, never seeded data: the copy must be
     a regular file owned by this user (not a link or a pipe) with no login in it.
     """
+    if not hasattr(os, "getuid"):
+        # Without an owner check (Windows) a template another account left in
+        # a shared temp folder cannot be trusted: migrate a fresh database.
+        return False
     refused = RuntimeError("Refusing the template database: it is not a regular file this user owns.")
     try:
         named = os.lstat(template)
     except FileNotFoundError:
         return False
     # Checked before opening, so a link or a pipe is refused without following or blocking on it.
-    if not stat.S_ISREG(named.st_mode) or (hasattr(os, "getuid") and named.st_uid != os.getuid()):
+    if not stat.S_ISREG(named.st_mode) or named.st_uid != os.getuid():
         raise refused
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
@@ -332,6 +336,8 @@ def publish_template(database, template):
     one step, so a reader never sees a partial file and an interrupted publish
     leaves its partial copy in storage that teardown removes.
     """
+    if not hasattr(os, "getuid"):
+        return  # copy_template would never reuse it.
     pending = Path(database).with_name("template.sqlite3.pending")
     source = sqlite3.connect(database)
     try:

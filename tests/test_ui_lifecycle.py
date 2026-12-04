@@ -526,7 +526,11 @@ def test_template_copy_refuses_a_file_swapped_after_the_check(tmp_path, monkeypa
     assert not (tmp_path / "db.sqlite3").exists()
 
 
-@pytest.mark.parametrize("kind", ["seeded", "not-a-database", "symlink", "directory", "pipe"])
+# A named pipe exists only where os.mkfifo does; the other kinds run everywhere.
+REFUSED_TEMPLATES = ["seeded", "not-a-database", "symlink", "directory"] + (["pipe"] if hasattr(os, "mkfifo") else [])
+
+
+@pytest.mark.parametrize("kind", REFUSED_TEMPLATES)
 def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, kind):
     template = tmp_path / "template.sqlite3"
     if kind == "seeded":
@@ -542,3 +546,18 @@ def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, k
         template.mkdir()
     with pytest.raises(RuntimeError, match="Refusing the template database"):
         ui_instance.copy_template(template, tmp_path / "db.sqlite3")
+
+
+def test_template_is_neither_reused_nor_published_where_ownership_cannot_be_checked(tmp_path, monkeypatch):
+    # Windows has no os.getuid: a template another account left in a shared
+    # temp folder must not be trusted, so the launch migrates a fresh database.
+    instance = tmp_path / (ui_instance.PREFIX + "publisher")
+    instance.mkdir()
+    _schema(instance / "db.sqlite3")
+    template = tmp_path / "template.sqlite3"
+    ui_instance.publish_template(instance / "db.sqlite3", template)
+    monkeypatch.delattr(ui_instance.os, "getuid")
+    assert ui_instance.copy_template(template, tmp_path / "db.sqlite3") is False
+    assert not (tmp_path / "db.sqlite3").exists()
+    ui_instance.publish_template(instance / "db.sqlite3", tmp_path / "unpublished.sqlite3")
+    assert not (tmp_path / "unpublished.sqlite3").exists()
