@@ -176,3 +176,93 @@ def test_year_end_never_lets_a_copy_outside_its_accounts_stand_in_for_a_househol
     year_end = _year_end(member)
     assert (year_end.monthly_minor, year_end.annual_minor) == (6000, 72000)
     assert [row.series_id for row in year_end.rows] == [copy.pk]
+
+
+# The class (#862 review rounds 2 and 3): which copy shows and counts a household
+# bill is chosen only from copies inside the report's accounts. A joint loan
+# account sits outside year-end's cash-flow accounts. Every copy is the same
+# $60/month bill over joint checking charges from June to September.
+
+GRID_HOLDERS = {
+    "viewer": ("viewer",),
+    "other": ("other",),
+    "both": ("viewer", "other"),
+    "viewer twice": ("viewer", "viewer"),
+    "two others": ("other", "third"),
+}
+GRID_POSITIONS = ("all in checking", "newest has a loan charge", "oldest has a loan charge", "bridge has a loan charge")
+MONTHS = (6, 7, 8, 9)
+
+
+def _grid_bill(holders, position):
+    people = {name: make_person(name) for name in ("viewer", "other", "third", "bridger")}
+    household = make_household(*people.values())
+    checking = make_account(people["other"], name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    loan = make_account(
+        people["other"], name="Synthetic Joint Loan", account_type=Account.Type.LOAN,
+        scope=Account.Scope.HOUSEHOLD, household=household,
+    )
+
+    def charge(account, month, day=12):
+        return make_transaction(
+            people["other"], account, transaction_date=date(2026, month, day), amount_minor=-6000,
+            description="Synthetic Internet",
+        )
+
+    paid = {month: charge(checking, month) for month in MONTHS}
+    bridged = position == "bridge has a loan charge"
+    if len(holders) == 1:
+        spans = [MONTHS]
+    elif bridged:
+        spans = [MONTHS[:2], MONTHS[2:]]  # disjoint: only the bridge links them
+    else:
+        spans = [MONTHS[:2], MONTHS[1:]]  # share July
+    copies = []
+    for index, (holder, span) in enumerate(zip(holders, spans, strict=True)):
+        copy = make_series(
+            people[holder], name="Synthetic Internet", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-6000,
+            fingerprint=f"grid-{index}",
+        )
+        for month in span:
+            add_member(copy, paid[month])
+        copies.append(copy)
+    if position == "newest has a loan charge":
+        add_member(copies[-1], charge(loan, 10))
+    elif position == "oldest has a loan charge":
+        add_member(copies[0], charge(loan, 5))
+    elif bridged:
+        bridge = make_series(
+            people["bridger"], name="Synthetic Internet", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-6000,
+            fingerprint="grid-bridge",
+        )
+        for month in (7, 8):
+            add_member(bridge, paid[month])
+        add_member(bridge, charge(loan, 10))
+    return people["viewer"], len(holders) > 1 or position == "all in checking" or bridged
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("position", GRID_POSITIONS)
+@pytest.mark.parametrize("holders", GRID_HOLDERS)
+def test_year_end_shows_and_counts_a_household_bill_once_through_a_copy_inside_its_accounts(holders, position):
+    viewer, a_copy_in_checking = _grid_bill(GRID_HOLDERS[holders], position)
+    # Independent of how copies group: the bill counts once, at $60 a month,
+    # exactly when one copy sits wholly in joint checking and the report
+    # includes household accounts. Nothing here is private.
+    expected = {
+        "": 72000 if a_copy_in_checking else 0,
+        "household": 72000 if a_copy_in_checking else 0,
+        "private": 0,
+    }
+    for scope, annual in expected.items():
+        report = _year_end(viewer, scope=scope)
+        assert (report.monthly_minor, report.annual_minor) == (annual // 12, annual), scope
+        assert sum(row.annual_minor for row in report.rows) == annual, scope
+        assert len(report.rows) == (1 if annual else 0), scope
+    if position == "all in checking":
+        # Same data on both sides: loading the page refreshes the viewer's own
+        # series (one person's charge belongs to one of their series), so
+        # year-end is read again after it.
+        page = _page_totals(viewer)
+        report = _year_end(viewer)
+        assert page == (report.monthly_minor, report.annual_minor)
