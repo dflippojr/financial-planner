@@ -442,3 +442,35 @@ def test_year_end_points_and_monthly_review_drop_an_archived_account():
     assert facts["net_worth_prior_minor"] == 700_000
     assert facts["net_worth_minor"] == 200_000
     assert facts["net_worth_change_minor"] == -500_000
+
+
+@pytest.mark.django_db
+def test_net_worth_page_shows_only_the_empty_state_without_balances():
+    """Issue #856: with no balances, no 0.00 key numbers, chart or by-month table."""
+    empty = make_person("empty")
+    make_household(empty)
+    make_account(empty, name="Synthetic Unbalanced Checking")
+    recorded = make_person("recorded")
+    make_household(recorded, name="Recorded Household")
+    checking = make_account(recorded, name="Synthetic Recorded Checking")
+    add_snapshot(checking, date(2026, 2, 10), 123_45, BalanceSnapshot.Source.MANUAL)
+    query = {"date_from": "2026-01-01", "date_to": "2026-03-31"}
+
+    empty_page = signed_in(empty).get(reverse("net-worth"), query)
+    recorded_page = signed_in(recorded).get(reverse("net-worth"), query)
+    empty_html = empty_page.content.decode()
+    recorded_html = recorded_page.content.decode()
+
+    assert empty_page.status_code == recorded_page.status_code == 200
+    assert "No balances yet." in empty_html
+    assert f'href="{reverse("account-list")}">Record a balance</a>' in empty_html
+    assert 'aria-label="Date range"' in empty_html
+    assert 'aria-label="Key numbers"' not in empty_html
+    assert 'id="net-worth-chart"' not in empty_html
+    assert 'id="net-worth-chart-data"' not in empty_html
+    assert 'id="net-worth-months"' not in empty_html
+    assert "No balances yet." not in recorded_html
+    assert 'aria-label="Key numbers"' in recorded_html
+    assert 'id="net-worth-chart"' in recorded_html
+    assert 'id="net-worth-months"' in recorded_html
+    assert "123.45" in recorded_html
