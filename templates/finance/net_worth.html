@@ -17,7 +17,7 @@
 {% with latest=report.periods|last %}
 <div class="page-columns">
 <div class="flex flex-col gap-4">
-  <section aria-label="Key numbers" class="grid gap-4 rounded-box border border-base-300 bg-base-100 p-5 sm:grid-cols-3 sm:gap-6">
+  <section aria-label="Key numbers" class="grid gap-4 app-card p-5 sm:grid-cols-3 sm:gap-6">
     <div class="flex min-w-0 flex-col gap-1">
       <h2 class="text-sm font-semibold opacity-80">Current net worth</h2>
       {% ai_tile "net-worth-totals" has_data=report.has_snapshots date_from=range_from date_to=range_to %}
@@ -36,13 +36,13 @@
     </div>
   </section>
   {{ chart_data|json_script:"net-worth-chart-data" }}
-  <figure class="rounded-box border border-base-300 bg-base-100 p-4">
+  <figure class="app-card p-4">
     <figcaption class="mb-2 font-semibold">Net worth with assets and liabilities by month</figcaption>
     <div class="h-72 w-full">
       <canvas id="net-worth-chart" data-chart="net-worth" data-chart-payload="net-worth-chart-data" role="img" aria-label="Line chart of net worth with stacked assets and liabilities. The By month table lists the same numbers."></canvas>
     </div>
   </figure>
-  <section aria-labelledby="net-worth-months" class="rounded-box border border-base-300 bg-base-100">
+  <section aria-labelledby="net-worth-months" class="app-card">
     <h2 id="net-worth-months" class="px-4 pt-4 font-semibold">By month</h2>
       {% ai_tile "net-worth-months" has_data=report.has_snapshots date_from=range_from date_to=range_to %}
     <div class="overflow-x-auto">
@@ -109,7 +109,7 @@
 </div>
 <aside class="page-side" aria-label="Net worth details">
   {% if latest %}
-  <section aria-labelledby="net-worth-accounts" class="rounded-box border border-base-300 bg-base-100 px-4 pb-2">
+  <section aria-labelledby="net-worth-accounts" class="app-card px-4 pb-2">
     <h2 id="net-worth-accounts" class="pt-4 pb-2 font-semibold">By account · {{ latest.label }}</h2>
     {% if panel_accounts %}
     <div class="pb-3">
@@ -144,7 +144,7 @@
   </section>
   {% endif %}
   {% if performance_rows %}
-  <section aria-labelledby="net-worth-performance" class="rounded-box border border-base-300 bg-base-100 px-4 pb-3">
+  <section aria-labelledby="net-worth-performance" class="app-card px-4 pb-3">
     <h2 id="net-worth-performance" class="pt-4 pb-2 font-semibold">Investment performance (all time)</h2>
     <ul>
       {% for performance in performance_rows %}

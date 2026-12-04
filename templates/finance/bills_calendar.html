@@ -56,7 +56,7 @@
 </div>
 <div class="md:hidden space-y-4">
   {% for day in calendar.days %}
-  <article class="card bg-base-100 shadow-sm {% if day.below_threshold %}border border-warning{% endif %}">
+  <article class="card app-card {% if day.below_threshold %}border-warning{% endif %}">
     <div class="card-body p-4">
       <h3 class="font-semibold">{{ day.date|date:"D j M" }}</h3>
       {% if day.balance_display %}
@@ -82,7 +82,7 @@
 </div>
 </div>
 <aside class="page-side max-md:order-first" aria-label="Upcoming and settings">
-  <section class="card bg-base-100 shadow-sm" aria-labelledby="bills-upcoming-heading">
+  <section class="card app-card" aria-labelledby="bills-upcoming-heading">
     <div class="card-body gap-0 p-4">
       <h2 id="bills-upcoming-heading" class="mb-2 text-base font-semibold">Due in the next 7 days</h2>
       {% if calendar.upcoming %}
@@ -105,7 +105,7 @@
       {% endif %}
     </div>
   </section>
-  <section class="card bg-base-100 shadow-sm" aria-labelledby="bills-settings-heading">
+  <section class="card app-card" aria-labelledby="bills-settings-heading">
     <div class="card-body p-4">
       <h2 id="bills-settings-heading" class="text-base font-semibold">Expected balance</h2>
       <form method="post" class="flex flex-col gap-3">

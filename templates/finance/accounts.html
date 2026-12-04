@@ -9,7 +9,7 @@
 </div>
 {% endif %}
 <div class="page-columns">
-<section class="card border border-base-300 bg-base-100" aria-labelledby="accounts-list-heading">
+<section class="card app-card" aria-labelledby="accounts-list-heading">
   <h2 id="accounts-list-heading" class="sr-only">Your accounts</h2>
   {% if accounts %}
   <div class="border-b border-base-300 p-4">
@@ -119,7 +119,7 @@
   </table>
 </section>
 <aside class="page-side" aria-label="Add an account and bank connections">
-  <section id="add-account" class="card border border-base-300 bg-base-100" aria-labelledby="add-account-heading">
+  <section id="add-account" class="card app-card" aria-labelledby="add-account-heading">
     <div class="card-body">
       <h2 id="add-account-heading" class="card-title text-base">Add account</h2>
       <form method="post">
@@ -129,7 +129,7 @@
       </form>
     </div>
   </section>
-  <a class="card border border-base-300 bg-base-100 flex flex-row items-center gap-3 p-4 hover:bg-base-200" href="{% url 'simplefin-connections' %}">
+  <a class="card app-card flex flex-row items-center gap-3 p-4 hover:bg-base-200" href="{% url 'simplefin-connections' %}">
     <svg aria-hidden="true" class="size-5 flex-none text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
     <span class="flex flex-1 flex-col">
       <span class="font-semibold">Connections</span>

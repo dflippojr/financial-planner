@@ -7,7 +7,7 @@
 {% include "finance/_investment_notice.html" %}
 {% if report %}
 <div class="flex flex-col gap-4">
-  <section aria-label="Key numbers" class="grid gap-4 rounded-box border border-base-300 bg-base-100 p-5 sm:grid-cols-3 sm:gap-6">
+  <section aria-label="Key numbers" class="grid gap-4 app-card p-5 sm:grid-cols-3 sm:gap-6">
     <div class="flex min-w-0 flex-col gap-1">
       <h2 class="flex items-center gap-2 text-sm font-semibold opacity-80"><span aria-hidden="true" class="category-swatch" data-color="{{ report.color_index }}"></span>Spending</h2>
       <p class="text-3xl font-bold">{% include "finance/_amount.html" with value=report.total_spending_display tone="out" %}</p>
@@ -23,13 +23,13 @@
     </div>
   </section>
   {{ chart_data|json_script:"category-trend-chart-data" }}
-  <figure class="rounded-box border border-base-300 bg-base-100 p-4">
+  <figure class="app-card p-4">
     <figcaption class="mb-2 font-semibold">{{ category.name }} over time</figcaption>
     <div class="h-72 w-full">
       <canvas id="category-trend-chart" data-chart="category-trend" data-chart-payload="category-trend-chart-data" role="img" aria-label="Bar chart of spending in this category by period. The table below lists the same numbers."></canvas>
     </div>
   </figure>
-  <div class="overflow-x-auto rounded-box border border-base-300 bg-base-100 lg:max-w-xl">
+  <div class="overflow-x-auto app-card lg:max-w-xl">
     <table class="table">
       <thead>
         <tr>
