@@ -4,7 +4,7 @@ from urllib.parse import urlencode
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, OuterRef, Prefetch, Q, Subquery, Value, When
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Cast, Coalesce
 from django.urls import reverse
 from django.utils import timezone
 
@@ -1109,7 +1109,7 @@ def _transfer_legs(transaction_ids):
     return legs
 
 
-def _reversal_hooks(category_ids, unmark_ids):
+def _reversal_hooks(category_transaction_ids, unmark_ids):
     """Rows whose reversal reaches past the row itself, found in a few queries.
 
     A transfer leg's category snapshot follows the reversal, and an original's
@@ -1121,9 +1121,9 @@ def _reversal_hooks(category_ids, unmark_ids):
     before batching.
     """
     legs, originals, signals = set(), set(), set()
-    if category_ids:
-        legs = _transfer_legs(category_ids)
-        originals = set(RefundLink.objects.filter(original_id__in=category_ids).values_list("original_id", flat=True))
+    if category_transaction_ids:
+        legs = _transfer_legs(category_transaction_ids)
+        originals = set(RefundLink.objects.filter(original_id__in=category_transaction_ids).values_list("original_id", flat=True))
     if unmark_ids:
         signals = _transfer_legs(unmark_ids) | set(
             DeletedRefundLink.objects.filter(original_id__in=unmark_ids).values_list("original_id", flat=True)
@@ -1185,9 +1185,11 @@ class _PendingRestores:
             by_source.setdefault(txn.category_source, []).append(txn.pk)
         # One branch per restored category and source, not per row.
         Transaction.objects.filter(pk__in=[txn.pk for txn in self.rows]).update(
-            category_id=Case(*[
+            # Cast: PostgreSQL types a CASE whose branches are all NULL (every row back to
+            # uncategorized) as text, which a bigint column refuses.
+            category_id=Cast(Case(*[
                 When(pk__in=pks, then=Value(category_id)) for category_id, pks in by_category.items()
-            ], output_field=_category_key_field()),
+            ], output_field=_category_key_field()), output_field=_category_key_field()),
             category_source=Case(*[
                 When(pk__in=pks, then=Value(source)) for source, pks in by_source.items()
             ], output_field=Transaction._meta.get_field("category_source")),
