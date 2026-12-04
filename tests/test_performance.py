@@ -277,3 +277,39 @@ def test_recording_a_statement_entry_parses_net_contribution():
     assert snapshot.net_contribution_minor == 500
 
 
+
+
+def performance_section(response):
+    html = response.content.decode()
+    start = html.index('aria-labelledby="performance-heading"')
+    return html[start:html.index("</section>", start)]
+
+
+@pytest.mark.django_db
+def test_cards_with_too_little_history_show_a_dash_and_the_note_never_none():
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    statement(account, date(2026, 1, 31), 10_000, 0)
+
+    section = performance_section(signed_in(owner).get(reverse("account-balances", args=[account.pk])))
+
+    assert "None" not in section
+    assert section.count("Fewer than two statement entries recorded.") == 3
+    assert section.count('<p class="text-2xl font-semibold">—</p>') == 3
+
+
+@pytest.mark.django_db
+def test_cards_with_two_statement_entries_still_show_growth():
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    statement(account, date(2025, 12, 31), 10_000, 0)
+    statement(account, date(2026, 1, 31), 11_000, 500)
+
+    section = performance_section(signed_in(owner).get(reverse("account-balances", args=[account.pk])))
+
+    assert "None" not in section
+    assert "Growth" in section
+    assert "$5.00" in section
+    assert "Fewer than two statement entries recorded." not in section

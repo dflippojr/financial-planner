@@ -19,7 +19,7 @@
 <section aria-labelledby="funds-heading" class="flex flex-col gap-4">
   <h2 id="funds-heading" class="text-lg font-semibold">Sinking funds</h2>
   {% if set_asides %}
-  <div class="card border border-base-300 bg-base-100">
+  <div class="card app-card">
     <div class="card-body gap-2 p-4">
       <h3 class="text-base font-semibold">Set-asides for {{ set_asides.month|date:"F Y" }}</h3>
       {% if set_asides.pending %}
@@ -43,7 +43,7 @@
   {% if cards %}
   <ul class="grid gap-4 md:grid-cols-2">
   {% for card in cards %}
-    <li class="card border border-base-300 bg-base-100">
+    <li class="card app-card">
       <div class="card-body gap-2 p-4">
         <div class="flex items-start justify-between gap-2">
           <h3 class="text-base font-semibold break-words">{{ card.goal.name }}</h3>
@@ -85,7 +85,7 @@
           {% if card.goal.depends_on %}· Buy after {{ card.goal.depends_on.name }}{% endif %}
           · {{ card.percent }}% complete
         </p>
-        {% if not card.reached and not card.past_due %}
+        {% if not card.reached and not card.past_due or not card.reached and not card.completed %}
         <p class="text-sm tabular-nums opacity-80">{{ card.remaining_display|amount_text|cut:"+" }} remaining{% if card.monthly_needed_display %} · {{ card.monthly_needed_display|amount_text|cut:"+" }}/month {% if card.share_of_account %}set-aside{% else %}needed{% endif %}{% endif %}</p>
         {% endif %}
         <p class="text-xs opacity-80">
@@ -104,12 +104,12 @@
   {% endfor %}
   </ul>
   {% else %}
-  <p class="card border border-base-300 bg-base-100 p-4">No savings goals yet.</p>
+  <p class="card app-card p-4">No savings goals yet.</p>
   {% endif %}
 </section>
 </div>
 <aside class="page-side" aria-label="Add a savings goal">
-  <section id="add-goal" class="card border border-base-300 bg-base-100" aria-labelledby="add-goal-heading"{% if open_add_form %} data-prefilled="fund"{% endif %}>
+  <section id="add-goal" class="card app-card" aria-labelledby="add-goal-heading"{% if open_add_form %} data-prefilled="fund"{% endif %}>
     <div class="card-body">
       <h2 id="add-goal-heading" class="card-title text-base">Add savings goal</h2>
       <form method="post">

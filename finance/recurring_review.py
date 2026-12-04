@@ -19,7 +19,7 @@ from .models import (
     RecurringSeries,
     person_for,
 )
-from .recurring_services import cadence_tolerance_days, next_charge_date
+from .recurring_services import cadence_interval_days, cadence_tolerance_days, next_charge_date
 
 # A member's AlertSettings.recurring_price_percent; this is its default.
 DEFAULT_PRICE_CHANGE_PERCENT = 10
@@ -27,6 +27,8 @@ DEFAULT_PRICE_CHANGE_PERCENT = 10
 PRICE_BASELINE_CHARGES = 12
 MIN_PRIOR_CHARGES = 2
 UPCOMING_DAYS = 30
+# A missed card says "May have ended" once this many cadence periods pass with no charge (#850).
+ENDED_AFTER_PERIODS = 2
 
 
 def _ordered_transactions(series):
@@ -148,6 +150,8 @@ class MissedCharge:
     expected_on: object
     amount_display: str
     missing_import: bool
+    # Two or more cadence periods past the expected date with no charge (#850).
+    may_have_ended: bool = False
 
 
 def upcoming_charge(series, *, today):
@@ -167,6 +171,32 @@ def upcoming_charge(series, *, today):
         amount_display=series.amount_display,
         due=due,
     )
+
+
+@dataclass(frozen=True)
+class NextCharge:
+    """A confirmed series' next expected charge as its Confirmed row shows it.
+
+    `state` is "upcoming" (today or later), "due" (late but inside the cadence
+    tolerance, as the Upcoming list says) or "missed" (late past it, as Needs
+    attention says). `expected_on` is None, and `state` empty, when there is
+    no expected date.
+    """
+
+    expected_on: object = None
+    state: str = ""
+
+
+def next_charge(series, *, today):
+    """The date `upcoming_charge` and `missed_charge` judge, with no horizon (#849)."""
+    expected = next_expected_date(series)
+    if expected is None:
+        return NextCharge()
+    if expected >= today:
+        return NextCharge(expected, "upcoming")
+    if is_overdue(expected, series.cadence, today):
+        return NextCharge(expected, "due")
+    return NextCharge(expected, "missed")
 
 
 def _dismissals(groups, *, person_ids=None):
@@ -300,6 +330,11 @@ def price_change_percent_for(principal):
     return value or DEFAULT_PRICE_CHANGE_PERCENT
 
 
+def may_have_ended(expected, cadence, today):
+    """Two or more whole cadence periods past the expected date: the series may have stopped."""
+    return (today - expected).days >= ENDED_AFTER_PERIODS * cadence_interval_days(cadence)
+
+
 def missed_charge(series, principal, *, today):
     if not _counts_in_review(series):
         return None
@@ -316,6 +351,7 @@ def missed_charge(series, principal, *, today):
         expected_on=expected,
         amount_display=series.amount_display,
         missing_import=missing_import_on(principal, accounts, expected),
+        may_have_ended=may_have_ended(expected, series.cadence, today),
     )
 
 
@@ -345,6 +381,18 @@ def price_changes(series_list, percent=DEFAULT_PRICE_CHANGE_PERCENT, acknowledge
     ]
     rows.sort(key=lambda item: (item.charge_date, item.series.display_name, item.series.pk), reverse=True)
     return rows
+
+
+def cancellable_series_ids(principal, series_list):
+    """The ids among `series_list` the viewer may cancel: the cancel action's own `actionable_by` check.
+
+    A missed card offers Mark cancelled only for these (#850).
+    """
+    return set(
+        RecurringSeries.objects.actionable_by(principal)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped
+        .filter(pk__in=[series.pk for series in series_list])
+        .values_list("pk", flat=True)
+    )
 
 
 def missed_charges(series_list, principal, *, today):

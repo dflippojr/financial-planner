@@ -4,6 +4,7 @@ import logging
 from calendar import month_name
 from datetime import date
 from hashlib import sha256
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 from django.db import transaction
@@ -25,7 +26,7 @@ from .cash_flow import (
     spending_category_detail_url,
 )
 from .ledger_counting import excluded_transfer_ids as _excluded_transfer_ids
-from .ledger_counting import income_and_spending_totals
+from .ledger_counting import income_and_spending_by_window, income_and_spending_totals
 from .models import (
     Account,
     Alert,
@@ -124,11 +125,24 @@ def _review_url(month):
     return f"{reverse('monthly-review')}?month={month_start(month).isoformat()[:7]}"
 
 
+def _cash_flow_accounts(principal):
+    return list(Account.objects.visible_to(principal).for_cash_flow())
+
+
 def _totals(principal, start, end):
-    accounts = list(Account.objects.visible_to(principal).for_cash_flow())
     return income_and_spending_totals(
-        principal, date_from=start, date_to=end, accounts=accounts
+        principal, date_from=start, date_to=end, accounts=_cash_flow_accounts(principal)
     )
+
+
+def _window_totals(principal, windows):
+    """`_totals` for several non-overlapping windows, from one grouped query (#884)."""
+    return [
+        SimpleNamespace(income_minor=income, spending_minor=spending, net_minor=income - spending)
+        for income, spending in income_and_spending_by_window(
+            principal, windows, accounts=_cash_flow_accounts(principal)
+        )
+    ]
 
 
 def _change_block(current, previous):
@@ -168,8 +182,7 @@ def _cash_flow_facts(principal, start, end, current):
     prior_end = month_end(prior_start)
     year_start = add_months(start, -12)
     year_end = month_end(year_start)
-    prior = _totals(principal, prior_start, prior_end)
-    year_ago = _totals(principal, year_start, year_end)
+    prior, year_ago = _window_totals(principal, [(prior_start, prior_end), (year_start, year_end)])
     report = cash_flow_report(
         principal,
         date_from=start,
@@ -380,7 +393,10 @@ def _net_worth_facts(principal, start, end):
     current_period = next((period for period in report.periods if period.start == start), None)
     prior_period = next((period for period in report.periods if period.start == prior_start), None)
     current_minor = current_period.net_minor if current_period is not None else 0
-    prior_minor = prior_period.net_minor if prior_period is not None else None
+    # A prior month in which no account had a balance is unknown, not 0.00 (#854).
+    prior_minor = None
+    if prior_period is not None and prior_period.has_balances:
+        prior_minor = prior_period.net_minor
     change_minor = None if prior_minor is None else current_minor - prior_minor
     return {
         "net_worth_minor": current_minor,

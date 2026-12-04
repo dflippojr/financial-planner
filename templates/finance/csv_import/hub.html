@@ -8,7 +8,7 @@
 {% endif %}
 {% include "finance/_messages.html" %}
 <div class="grid items-start gap-6 xl:grid-cols-[minmax(0,28rem)_minmax(0,1fr)]">
-<section class="card border border-base-300 bg-base-100 min-w-0" aria-labelledby="import-form-heading">
+<section class="card app-card min-w-0" aria-labelledby="import-form-heading">
   <div class="card-body">
     <h2 id="import-form-heading" class="card-title text-base">Import statement</h2>
     {% if accounts %}
@@ -44,7 +44,7 @@
     {% endif %}
   </div>
 </section>
-<section class="card border border-base-300 bg-base-100 min-w-0" aria-labelledby="recent-imports-heading">
+<section class="card app-card min-w-0" aria-labelledby="recent-imports-heading">
   <div class="card-body gap-0 p-0">
     <h2 id="recent-imports-heading" class="card-title px-4 pt-4 pb-2 text-base">Recent imports</h2>
     {% if recent_batches %}

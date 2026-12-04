@@ -1,3 +1,4 @@
+from datetime import date
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -113,6 +114,7 @@ def _month_period(window, accounts, indexed, today):
         assets_display=format_minor(assets),
         liabilities_display=format_minor(liabilities),
         net_display=format_minor(net),
+        has_balances=bool(rows),
         omitted_untracked=omitted,
         carried_forward=sum(1 for row in rows if row.carried_forward),
         calculated=sum(1 for row in rows if row.is_calculated),
@@ -177,10 +179,39 @@ def _delta(current_minor, previous_minor, versus):
     )
 
 
-def _summary(periods):
-    current_net = periods[-1].net_minor if periods else 0
-    previous_net = periods[-2].net_minor if len(periods) > 1 else None
-    first_net = periods[0].net_minor if periods else None
+def _baseline_net(as_of, accounts, indexed, today):
+    """Net worth as of a day just before a period, or None when no account had a balance (#854).
+
+    Unknown is never zero: a day on which no counted account had a snapshot is
+    no baseline, so a change from it shows as missing rather than from 0.00.
+    """
+    if as_of is None:
+        return None
+    calendar_start = as_of.replace(day=1)
+    window = SimpleNamespace(
+        grouping=GROUPING_MONTH,
+        calendar_start=calendar_start,
+        calendar_end=as_of,
+        start=calendar_start,
+        end=as_of,
+    )
+    period = _month_period(window, accounts, indexed, today)
+    return period.net_minor if period.has_balances else None
+
+
+def _day_before(day):
+    return None if day <= date.min else day - date.resolution
+
+
+def _summary(periods, *, date_from, accounts, indexed, today):
+    if not periods:
+        current_net = 0
+        previous_net = first_net = None
+    else:
+        current_net = periods[-1].net_minor
+        month_start = periods[-1].start.replace(day=1)
+        previous_net = _baseline_net(_day_before(month_start), accounts, indexed, today)
+        first_net = _baseline_net(_day_before(date_from), accounts, indexed, today)
     return SimpleNamespace(
         net_minor=current_net,
         net_display=format_minor(current_net),
@@ -194,18 +225,28 @@ def net_worth_report(principal, *, date_from, date_to, scope="", today=None, acc
         raise ValueError("Too many periods for one report.")
     today = today or timezone.localdate()
     windows = list(iter_period_windows(date_from, date_to, GROUPING_MONTH))
-    accounts = [
+    candidates = selected_accounts(principal, scope=scope, accounts=accounts)
+    accounts = [account for account in candidates if any(counts_on(account, window.end) for window in windows)]
+    # The change baselines fall before the range, where an account archived
+    # inside it still counted, as on year-end's opening balance.
+    baseline_days = [_day_before(date_from)]
+    if windows:
+        baseline_days.append(_day_before(windows[-1].calendar_start))
+    in_range = {account.pk for account in accounts}
+    summary_accounts = [
         account
-        for account in selected_accounts(principal, scope=scope, accounts=accounts)
-        if any(counts_on(account, window.end) for window in windows)
+        for account in candidates
+        if account.pk in in_range or any(day and counts_on(account, day) for day in baseline_days)
     ]
-    indexed = indexed_histories(principal, accounts, date_to)
+    indexed = indexed_histories(principal, summary_accounts, date_to)
     periods = [_month_period(window, accounts, indexed, today) for window in windows]
     return SimpleNamespace(
         accounts=accounts,
         periods=periods,
         has_snapshots=any(indexed[account.pk][0] for account in accounts),
-        summary=_summary(periods),
+        # Every account the summary's changes may draw on, for access tracking (#854).
+        summary_accounts=summary_accounts,
+        summary=_summary(periods, date_from=date_from, accounts=summary_accounts, indexed=indexed, today=today),
     )
 
 

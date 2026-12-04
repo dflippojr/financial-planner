@@ -7,7 +7,7 @@
 {% include "finance/_messages.html" %}
 <div class="page-columns">
 <section aria-labelledby="fund-summary-heading" class="flex flex-col gap-4">
-  <div class="card border border-base-300 bg-base-100">
+  <div class="card app-card">
     <div class="card-body gap-2 p-4">
       <h2 id="fund-summary-heading" class="card-title text-base">Progress</h2>
       <p class="flex flex-wrap items-baseline justify-between gap-x-2">
@@ -27,7 +27,7 @@
     </div>
   </div>
   {% if position %}{% include "finance/_fund_account_panel.html" with position=position %}{% endif %}
-  <section class="card border border-base-300 bg-base-100" aria-labelledby="fund-history-heading">
+  <section class="card app-card" aria-labelledby="fund-history-heading">
     <div class="card-body gap-2 p-4">
       <h2 id="fund-history-heading" class="card-title text-base">History</h2>
       {% if entries %}
@@ -66,7 +66,7 @@
   </section>
 </section>
 <aside class="page-side" aria-label="Move money">
-  <section class="card border border-base-300 bg-base-100" aria-labelledby="fund-move-heading">
+  <section class="card app-card" aria-labelledby="fund-move-heading">
     <div class="card-body">
       <h2 id="fund-move-heading" class="card-title text-base">Assign or release</h2>
       <form method="post">

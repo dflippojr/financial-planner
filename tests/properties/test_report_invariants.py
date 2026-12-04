@@ -29,6 +29,7 @@ from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit
 from finance.cash_flow import (
     cash_flow_report,
     selected_accounts,
+    spending_by_category_key_by_window,
     spending_by_category_report,
     spending_chart_data,
 )
@@ -654,6 +655,76 @@ def test_recurring_monthly_total_is_the_annual_total_over_twelve_on_every_view(c
         assert (year_end.monthly_minor, year_end.annual_minor) == expected
 
 
+
+# Two members (#862): year-end counts each household bill once, as the Recurring page does.
+# A household bill may be confirmed by the viewer, by the other member only, by both, or
+# twice by the viewer; a private one only by the viewer. Every copy of a bill shares its
+# charge, status and cancellation.
+
+BILL_HOLDERS = (("viewer",), ("other",), ("viewer", "other"), ("viewer", "viewer"))
+
+
+@st.composite
+def household_bill_cases(draw):
+    cases = draw(recurring_cases())
+    return tuple(
+        (case, draw(st.sampled_from(BILL_HOLDERS)) if case.shared else ("viewer",))
+        for case in cases
+    )
+
+
+@given(household_bill_cases())
+def test_year_end_recurring_totals_equal_the_recurring_page_with_each_household_bill_once(cases):
+    with ledger.isolated():
+        viewer = ledger.make_member("viewer")
+        other = ledger.make_member("other")
+        household = ledger.make_household(viewer, other)
+        accounts = {
+            False: ledger.make_account(viewer, Account.Type.CHECKING, name="Synthetic Private"),
+            True: ledger.make_account(viewer, Account.Type.CHECKING, name="Synthetic Joint", household=household),
+        }
+        charges = [(case.shared, _row(i, date(2026, 9, 2), case.typical_minor, "BILL")) for i, (case, _) in enumerate(cases)]
+        for shared, account in accounts.items():
+            ledger.import_rows(viewer, account, HUNTINGTON, [row for where, row in charges if where == shared])
+        pks = _rows_by_description(list(accounts.values()))
+        people = {"viewer": viewer, "other": other}
+        for (case, holders), (_shared, row) in zip(cases, charges, strict=True):
+            charge = ledger.active_rows(list(accounts.values())).get(pk=pks[row.payee])
+            for copy, holder in enumerate(holders):
+                series = make_series(
+                    people[holder], name=row.payee, cadence=case.cadence, typical_minor=case.typical_minor,
+                    fingerprint=f"{holder}-{copy}-{row.payee}", cancelled_at=timezone.now() if case.cancelled else None,
+                )
+                RecurringSeries.objects.filter(pk=series.pk).update(status=case.status)
+                add_member(series, charge)
+
+        def annual(shared=None):
+            return sum(
+                abs(case.typical_minor) * PER_YEAR[case.cadence]
+                for case, _ in cases
+                if case.counted and shared in (None, case.shared)
+            )
+
+        def totals(report):
+            return report.monthly_minor, report.annual_minor
+
+        def expected(shared=None):
+            return _annual_over_twelve(annual(shared)), annual(shared)
+
+        # Year-end before the page: loading the page refreshes the viewer's series.
+        assert totals(year_end_report(viewer, year=2026, scope="", today=TODAY).recurring) == expected()
+        client = Client()
+        client.force_login(viewer.user)
+        page = client.get(reverse("recurring-review"))
+        assert (page.context["monthly_minor"], page.context["annual_minor"]) == expected()
+        after = year_end_report(viewer, year=2026, scope="", today=TODAY).recurring
+        assert totals(after) == expected()
+        # One row per counted bill: the rows, as the CSV exports them, add up to the total.
+        assert sum(row.annual_minor for row in after.rows) == annual()
+        assert totals(year_end_report(viewer, year=2026, scope="household", today=TODAY).recurring) == expected(True)
+        assert totals(year_end_report(viewer, year=2026, scope="private", today=TODAY).recurring) == expected(False)
+
+
 # 5. Projection: each planned occurrence counts once, and day 0 is the latest actual balance.
 
 PLAN_CADENCES = (
@@ -1006,6 +1077,12 @@ def test_rows_marked_as_untracked_transfers_leave_every_view_in_every_scope(data
                 assert by_month[first] == _month_totals(viewer, scope, first, last) == _period_sums(counted, first, last)
             spending = spending_by_category_report(viewer, date_from=FIRST_MONTH, date_to=LAST_DAY, scope=scope)
             assert spending.total_spending_minor == _period_sums(counted, FIRST_MONTH, LAST_DAY).spending
+            # The unusual-spending baseline reads months by key in one query (#884): its months add up to
+            # the report's rows for the whole range, key by key.
+            by_key = Counter()
+            for month in spending_by_category_key_by_window(viewer, list(_months()), accounts=spending.accounts):
+                by_key.update(month)
+            assert dict(by_key) == {row.key: row.spending_minor for row in spending.rows}
         assert _report_by_month(people["other"], HOUSEHOLD) == _report_by_month(viewer, HOUSEHOLD)
         review = review_for_viewer(viewer, case.review_month, today=TODAY)
         assert _review_totals(review) == _report_by_month(viewer, "")[case.review_month]

@@ -3,7 +3,7 @@ One account's sinking funds (#670): balance, what each fund holds, and the unass
 Pass position (fund_services.account_position) and optionally heading_level (h2 default, h3).
 {% endcomment %}
 {% load ui %}
-<section class="card border border-base-300 bg-base-100" aria-labelledby="fund-account-{{ position.account.pk }}">
+<section class="card app-card" aria-labelledby="fund-account-{{ position.account.pk }}">
   <div class="card-body gap-2 p-4">
     {% if heading_level == "h3" %}
     <h3 id="fund-account-{{ position.account.pk }}" class="text-base font-semibold break-words">Funds in {{ position.account.name }}</h3>
