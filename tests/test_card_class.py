@@ -18,37 +18,60 @@ TEMPLATE_TAG = re.compile(r"{%.*?%}|{{.*?}}", re.S)
 SHADOW = re.compile(r"shadow(-(2xs|xs|sm|md|lg|xl|2xl))?")
 
 # Containers that look like cards but are something else, each with its reason.
-NOT_CARD_TAGS = {
-    "nav": "segmented controls (month, date range, digest week) share the outline but are not cards",
-    "dialog": "overlay dialogs float above the page and keep their own shadow",
-}
-# Small outlined pieces that are not card surfaces, by template and element.
+NOT_CARD_TAGS = {"dialog": "overlay dialogs float above the page and keep their own shadow"}
+# Outlined pieces that are not card surfaces, by template and element.
 NOT_CARD_ELEMENTS = {
     ("_chat_messages.html", "article"): "chat message bubbles, tinted by who wrote them",
     ("_chat_messages.html", "li"): "attachment chips inside a chat turn",
+    ("_range_filters.html", "nav"): "segmented date-range control",
+    ("budgets.html", "nav"): "segmented month control",
+    ("_weekly_digest.html", "nav"): "segmented digest-week control",
 }
-# Chrome that app-card now supplies; on an app-card element these tokens are ad hoc styling.
+# Chrome that app-card now supplies; beside app-card (at the same variant) these tokens are ad hoc.
 CARD_CHROME = {"border", "border-base-300", "rounded-box", "bg-base-100"}
 
 
+def split_variant(token: str) -> tuple[str, str]:
+    """Split md:rounded-box into ("md:", "rounded-box"), ignoring colons inside [arbitrary values]."""
+    depth = 0
+    cut = 0
+    for index, char in enumerate(token):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        elif char == ":" and depth == 0:
+            cut = index + 1
+    return token[:cut], token[cut:]
+
+
 def card_violations(tag: str, raw_class: str, filename: str) -> list[str]:
-    """Return why one element's class list breaks the shared card rule (empty when it is fine)."""
-    tokens = set(TEMPLATE_TAG.sub(" ", raw_class).split())
+    """Return why one element's class list breaks the shared card rule (empty when it is fine).
+
+    Each variant (none, md:, xl:, max-md:, hover: and so on) is checked on its own, so a card
+    surface shown only at some widths still has to come from app-card at that variant.
+    """
     if tag.lower() in NOT_CARD_TAGS or (filename, tag.lower()) in NOT_CARD_ELEMENTS:
         return []
-    shadows = sorted(t for t in tokens if SHADOW.fullmatch(t))
-    is_card = "card" in tokens
-    outlined_panel = {"rounded-box", "border", "bg-base-100"} <= tokens
-    shadow_panel = "rounded-box" in tokens and bool(shadows)
+    groups: dict[str, set[str]] = {}
+    for token in TEMPLATE_TAG.sub(" ", raw_class).split():
+        variant, utility = split_variant(token)
+        groups.setdefault(variant, set()).add(utility)
+    base = groups.get("", set())
     problems = []
-    if is_card and "app-card" not in tokens:
+    if "card" in base and "app-card" not in base:
         problems.append("card without app-card")
-    if (outlined_panel or shadow_panel) and "app-card" not in tokens:
-        problems.append("card-like panel styled with border or shadow utilities instead of app-card")
-    if (is_card or "app-card" in tokens) and shadows:
-        problems.append(f"card with a shadow utility {shadows}")
-    if "app-card" in tokens and tokens & CARD_CHROME:
-        problems.append(f"app-card repeats its own chrome {sorted(tokens & CARD_CHROME)}")
+    for variant, tokens in sorted(groups.items()):
+        shadows = sorted(variant + t for t in tokens if SHADOW.fullmatch(t))
+        has_app_card = "app-card" in tokens or "app-card" in base
+        outlined_panel = {"rounded-box", "border", "bg-base-100"} <= tokens
+        shadow_panel = "rounded-box" in tokens and bool(shadows)
+        if (outlined_panel or shadow_panel) and not has_app_card:
+            problems.append(f"card-like panel styled with {variant or 'unprefixed '}border or shadow utilities instead of {variant}app-card")
+        if ("card" in base or has_app_card) and shadows:
+            problems.append(f"card with a shadow utility {shadows}")
+        if "app-card" in tokens and tokens & CARD_CHROME:
+            problems.append(f"app-card repeats its own chrome {sorted(variant + t for t in tokens & CARD_CHROME)}")
     return problems
 
 
@@ -88,7 +111,7 @@ def test_every_card_uses_the_shared_class():
 
 def test_shared_class_is_defined_once_in_the_stylesheet():
     css = APP_CSS.read_text(encoding="utf-8")
-    rules = re.findall(r"^\s*\.app-card\s*{([^}]*)}", css, re.M)
+    rules = re.findall(r"^@utility app-card\s*{([^}]*)}", css, re.M)
     assert len(rules) == 1
     assert "border:" in rules[0] and "var(--color-base-300)" in rules[0]
     assert "background-color: var(--color-base-100)" in rules[0]
@@ -105,6 +128,12 @@ def test_shared_class_is_defined_once_in_the_stylesheet():
         ("section", "app-card border border-base-300", "x.html", ["app-card repeats"]),
         ("div", "card w-full {% if wide %}max-w-3xl{% endif %} bg-base-100 shadow-xl", "x.html", ["card without app-card"]),
         ("div", "card bg-base-200 mb-6", "invite.html", ["card without app-card"]),
+        ("section", "md:rounded-box md:border md:border-base-300 md:bg-base-100", "x.html", ["instead of md:app-card"]),
+        ("section", "xl:rounded-box xl:border xl:border-base-300 xl:bg-base-100 xl:p-4", "x.html", ["instead of xl:app-card"]),
+        ("details", "flex max-md:rounded-box max-md:border max-md:border-base-300 max-md:bg-base-100", "x.html", ["instead of max-md:app-card"]),
+        ("nav", "lg:flex lg:rounded-box lg:border lg:border-base-300 lg:bg-base-100 lg:p-3", "_chat_thread.html", ["instead of lg:app-card"]),
+        ("section", "md:app-card md:border md:border-base-300", "x.html", ["app-card repeats"]),
+        ("div", "lg:app-card lg:shadow-sm", "x.html", ["shadow utility"]),
     ],
 )
 def test_scanner_rejects_ad_hoc_card_styles(tag, classes, filename, expected):
@@ -120,11 +149,13 @@ def test_scanner_rejects_ad_hoc_card_styles(tag, classes, filename, expected):
         ("li", "card app-card {% if day.below_threshold %}border-warning{% endif %}", "x.html"),
         ("section", "app-card px-4 md:px-5", "x.html"),
         ("li", "flex app-card border-warning px-4 py-3", "x.html"),
-        ("nav", "flex rounded-box border border-base-300 bg-base-100 p-1", "x.html"),
         ("section", "mb-6 rounded-box border border-base-300 p-4", "x.html"),
-        ("section", "md:rounded-box md:border md:border-base-300 md:bg-base-100", "x.html"),
+        ("section", "md:app-card", "x.html"),
+        ("section", "xl:app-card xl:p-4 [&>td]:border-0", "x.html"),
+        ("nav", "flex rounded-box border border-base-300 bg-base-100 p-1", "budgets.html"),
         ("article", "stats bg-base-100 shadow", "x.html"),
         ("li", "flex rounded-box border border-base-300 bg-base-100 pl-2", "_chat_messages.html"),
+        ("li", "flex rounded-box border border-base-300 bg-base-100 hover:bg-base-200", "_chat_messages.html"),
         ("div", "card app-card bg-base-200 mb-6", "invite.html"),
     ],
 )
@@ -151,3 +182,51 @@ def test_full_scan_keeps_line_numbers_and_accepts_conditional_status_borders():
     seen, failures = scan_text(template, "x.html")
     assert seen == 2
     assert len(failures) == 1 and failures[0].startswith("4: card without app-card")
+
+
+CSS_RULE = re.compile(r"([^{}]+){([^{}]*)}")
+# Rules outside app-card that may draw the card outline, each with its reason.
+CSS_OUTLINE_ALLOWED = {".filters-panel": "a dropdown overlay with its own shadow, not a card on the page"}
+
+
+def card_outline_redeclarations(css: str) -> list[str]:
+    """Return selectors other than app-card that declare the card border or radius themselves.
+
+    A rule that re-declares them on a card (as .ai-tile once did on desktop) overrides app-card,
+    so a later change to the shared class would not reach those cards.
+    """
+    found = []
+    for match in CSS_RULE.finditer(css):
+        selector = " ".join(match.group(1).split()).split("*/")[-1].strip()
+        body = match.group(2)
+        if selector.startswith("@utility app-card") or selector in CSS_OUTLINE_ALLOWED:
+            continue
+        outline = re.search(r"(^|;|\s)border\s*:[^;]*var\(--color-base-300\)", body)
+        radius = re.search(r"border-radius\s*:\s*var\(--radius-box\)", body)
+        if (outline and radius) or (".ai-tile" in selector and re.search(r"(^|;|\s)border(-radius)?\s*:", body)):
+            found.append(selector)
+    return found
+
+
+def test_no_other_rule_redeclares_the_card_outline():
+    assert card_outline_redeclarations(APP_CSS.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(
+    "css",
+    [
+        "@media (min-width: 1024px) {\n  .ai-tile { border: 1px solid var(--color-base-300); border-radius: var(--radius-box); }\n}",
+        ".ai-tile { border-radius: 4px; }",
+        ".tile-box { border: 1px solid var(--color-base-300); border-radius: var(--radius-box); }",
+    ],
+)
+def test_outline_check_catches_a_redeclaration(css):
+    assert card_outline_redeclarations(css)
+
+
+def test_outline_check_allows_the_shared_utility_and_unrelated_borders():
+    css = (
+        "@utility app-card {\n  border: 1px solid var(--color-base-300);\n  border-radius: var(--radius-box);\n}\n"
+        ".ai-tile { position: relative; }\n.range-control { border: 1px solid var(--color-base-300); border-radius: 0.625rem; }"
+    )
+    assert card_outline_redeclarations(css) == []
