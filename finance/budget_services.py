@@ -1,3 +1,4 @@
+import re
 from datetime import date, timedelta
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -55,6 +56,30 @@ def parse_month(raw, *, today=None):
                add_months(month_start(today), BUDGET_FUTURE_MONTHS))
 
 
+BUDGET_MONTH_FORMAT_ERROR = "Enter the effective month as YYYY-MM."
+_TYPED_MONTH = re.compile(r"[0-9]{4}-[0-9]{2}(?:-[0-9]{2})?")
+
+
+def parse_budget_month(raw):
+    """Parse a typed YYYY-MM or YYYY-MM-DD month into a date, or raise.
+
+    A bare YYYY-MM gives day 1; a full date keeps its typed day. Callers that
+    store a budget month pass the result through validate_budget_month, which
+    normalizes it to the first of the month.
+
+    Unlike parse_month, which serves lenient URL parameters, this never swaps in
+    another month: anything that is not a real month is a ValidationError.
+    """
+    text = str(raw or "").strip()
+    if not _TYPED_MONTH.fullmatch(text):
+        raise ValidationError(BUDGET_MONTH_FORMAT_ERROR)
+    parts = [int(part) for part in text.split("-")]
+    try:
+        return date(parts[0], parts[1], parts[2] if len(parts) == 3 else 1)
+    except ValueError as exc:
+        raise ValidationError(BUDGET_MONTH_FORMAT_ERROR) from exc
+
+
 def report_scope_for(budget):
     if budget.scope == Budget.Scope.HOUSEHOLD:
         return Account.Scope.HOUSEHOLD
@@ -73,6 +98,30 @@ def amount_for(budget, month):
         .first()
     )
     return 0 if row is None else row.amount_minor
+
+
+def first_effective_month(budget):
+    """The month of a budget's earliest amount, or None if it has none.
+
+    A budget counts only from this month (#851): earlier months neither show
+    it, cover spending with it, alert on it nor carry rollover from it.
+    """
+    cached = getattr(budget, "_prefetched_objects_cache", {}).get("amounts")
+    if cached is not None:
+        return min((row.effective_month for row in cached), default=None)
+    if budget.pk is None:
+        return None
+    return (
+        BudgetAmount.objects.filter(budget=budget)
+        .order_by("effective_month")
+        .values_list("effective_month", flat=True)
+        .first()
+    )
+
+
+def budget_started(budget, month):
+    first = first_effective_month(budget)
+    return first is not None and first <= month_start(month)
 
 
 def _spent_from_report(budget, report):
@@ -132,6 +181,9 @@ def carry_start_month(budget, month):
         return None
     start = max(month_start(budget.rollover_started_month), BUDGET_MONTH_FLOOR,
                 add_months(month_start(month), -MAX_CARRY_MONTHS))
+    first = first_effective_month(budget)
+    if first is not None and first > start:
+        start = first
     reset = last_reset_month(budget, month)
     if reset is not None and reset > start:
         start = reset
@@ -262,7 +314,8 @@ def month_budget_cards(principal, month, *, include_archived=False, accounts=Non
     if not include_household:
         person = _person(principal, check_authenticated=False)
         budgets = budgets.filter(scope=Budget.Scope.PRIVATE, owner=person)
-    budgets = list(budgets.order_by("scope", "category__name", "pk"))
+    budgets = [budget for budget in budgets.order_by("scope", "category__name", "pk")
+               if budget_started(budget, month)]
     by_scope = {}
     for budget in budgets:
         by_scope.setdefault(report_scope_for(budget), []).append(budget)
@@ -312,7 +365,10 @@ def budget_coverage(principal, month, *, scope=""):
     budgets = (
         visible_rows(Budget, principal)
         .filter(status=Budget.Status.ACTIVE, category__isnull=False)
+        # A budget covers spending only from its first amount (#851).
+        .filter(amounts__effective_month__lte=month)
         .select_related("category")
+        .distinct()
     )
     private_keys = set()
     household_keys = set()
@@ -553,7 +609,9 @@ def set_budget_rollover(principal, budget, enabled, *, month):
         turning_on = not budget.rollover_enabled
         budget.rollover_enabled = True
         if budget.rollover_started_month is None:
-            budget.rollover_started_month = month
+            # Never before the first amount, so no carry builds from months it did not exist (#851).
+            first = first_effective_month(budget)
+            budget.rollover_started_month = month if first is None else max(month, first)
         if turning_on:
             budget.rollover_enabled_at = _new_rollover_period_start(budget)
     else:

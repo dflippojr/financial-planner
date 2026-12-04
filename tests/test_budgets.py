@@ -17,9 +17,12 @@ from finance.budget_services import (
 from finance.cash_flow import spending_by_category_report
 from finance.category_services import assign_category
 from finance.export import collect_export_tables
+from finance.input_limits import BUDGET_FUTURE_MONTHS
+from finance.months import add_months, month_start
 from finance.models import (
     Account,
     Budget,
+    BudgetAmount,
     BudgetRolloverReset,
     Household,
     ImportBatch,
@@ -469,3 +472,140 @@ def test_resetting_the_same_month_again_counts_in_the_new_rollover_period(same_c
     # The June reset is part of the current period again: only June's leftover carries.
     assert cards[budget.pk].carry_minor == 10_000
     assert BudgetRolloverReset.objects.filter(budget=budget, month=date(2026, 6, 1)).count() == 1
+
+
+MONTH_WINDOW_ERROR = "Budget month must be from January 2000 through the next 24 months."
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("mistyped", ["abc", "2026-13", "2026-00", "2026-02-30", "2026-1"])
+def test_add_budget_rejects_a_mistyped_effective_month_and_saves_nothing(mistyped):
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    response = signed_in(owner).post(
+        reverse("budgets") + "?month=2026-10",
+        {"scope": "private", "category": str(groceries.pk), "amount": "40.00",
+         "effective_month": mistyped, "month": "2026-10"},
+    )
+    assert response.status_code == 200
+    assert response.context["add_form"].errors["effective_month"]
+    assert not Budget.objects.exists()
+    assert not BudgetAmount.objects.exists()
+
+
+@pytest.mark.django_db
+def test_add_budget_rejects_a_month_outside_the_window_as_a_field_error():
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    too_late = add_months(month_start(timezone.localdate()), BUDGET_FUTURE_MONTHS + 1)
+    client = signed_in(owner)
+    for month in ("1999-12", too_late.isoformat()[:7]):
+        response = client.post(
+            reverse("budgets") + "?month=2026-10",
+            {"scope": "private", "category": str(groceries.pk), "amount": "40.00",
+             "effective_month": month, "month": "2026-10"},
+        )
+        assert response.status_code == 200
+        assert response.context["add_form"].errors["effective_month"] == [MONTH_WINDOW_ERROR]
+    assert not BudgetAmount.objects.exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("accepted", ["2026-10", "2026-10-15"])
+def test_add_budget_saves_a_valid_effective_month_to_that_month(accepted):
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    response = signed_in(owner).post(
+        reverse("budgets") + "?month=2026-10",
+        {"scope": "private", "category": str(groceries.pk), "amount": "40.00",
+         "effective_month": accepted, "month": "2026-10"},
+    )
+    assert response.status_code == 302
+    budget = Budget.objects.get(owner=owner, category=groceries)
+    assert list(budget.amounts.values_list("effective_month", "amount_minor")) == [(date(2026, 10, 1), 4000)]
+
+
+@pytest.mark.django_db
+def test_edit_budget_rejects_a_mistyped_effective_month_and_keeps_the_amount():
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    budget = add_budget(owner, category=groceries, amount_minor=4000, month=date(2026, 10, 1))
+    response = signed_in(owner).post(
+        reverse("budget-edit", args=[budget.pk]) + "?month=2026-10",
+        {"amount": "50.00", "effective_month": "2026-1x", "month": "2026-10"},
+    )
+    assert response.status_code == 200
+    assert response.context["form"].errors["effective_month"]
+    assert list(budget.amounts.values_list("effective_month", "amount_minor")) == [(date(2026, 10, 1), 4000)]
+
+
+@pytest.mark.django_db
+def test_budgets_page_url_month_stays_lenient_and_shows_the_current_month():
+    owner = make_person("owner")
+    make_household(owner)
+    response = signed_in(owner).get(reverse("budgets") + "?month=garbage")
+    assert response.status_code == 200
+    assert response.context["month"] == month_start(timezone.localdate())
+
+
+@pytest.mark.django_db
+def test_budget_is_left_out_of_months_before_its_first_amount():
+    """#851: a budget effective next month is not shown over this month."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    jan = make_transaction(owner, checking, amount_minor=-12_000, transaction_date=date(2026, 1, 10))
+    assign_category(owner, jan.pk, groceries.pk)
+    budget = add_budget(owner, category=groceries, amount_minor=30_000, month=date(2026, 2, 1))
+
+    january = {card.budget.pk for card in month_budget_cards(owner.user, date(2026, 1, 1))}
+    assert budget.pk not in january
+
+    february = {card.budget.pk: card for card in month_budget_cards(owner.user, date(2026, 2, 1))}
+    card = february[budget.pk]
+    assert card.amount_minor == 30_000
+    assert card.spent_minor == 0
+    assert not card.over_budget
+
+
+@pytest.mark.django_db
+def test_rollover_enabled_from_an_earlier_month_starts_at_the_first_amount():
+    """#851: no carry builds from months before the budget's first amount."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    for day, amount in ((date(2026, 1, 10), -5000), (date(2026, 2, 10), -6000), (date(2026, 3, 10), -4000)):
+        txn = make_transaction(owner, checking, amount_minor=amount, transaction_date=day)
+        assign_category(owner, txn.pk, groceries.pk)
+    budget = add_budget(owner, category=groceries, amount_minor=10_000, month=date(2026, 3, 1))
+    set_budget_rollover(owner.user, budget, True, month=date(2026, 1, 1))
+    budget.refresh_from_db()
+
+    assert budget.rollover_started_month == date(2026, 3, 1)
+    cards = {card.budget.pk: card for card in month_budget_cards(owner.user, date(2026, 4, 1))}
+    # Only March's leftover: 100.00 budgeted minus 40.00 spent.
+    assert cards[budget.pk].carry_minor == 6000
+
+
+@pytest.mark.django_db
+def test_carry_ignores_months_before_the_first_amount_for_an_existing_early_start():
+    """#851: a budget saved earlier with a start before its first amount carries
+    nothing from those months."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    txn = make_transaction(owner, checking, amount_minor=-5000, transaction_date=date(2026, 1, 10))
+    assign_category(owner, txn.pk, groceries.pk)
+    budget = add_budget(owner, category=groceries, amount_minor=10_000, month=date(2026, 3, 1))
+    Budget.objects.filter(pk=budget.pk).update(
+        rollover_enabled=True, rollover_started_month=date(2026, 1, 1), rollover_enabled_at=timezone.now()
+    )
+    cards = {card.budget.pk: card for card in month_budget_cards(owner.user, date(2026, 4, 1))}
+    assert cards[budget.pk].carry_minor == 10_000

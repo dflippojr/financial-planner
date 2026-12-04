@@ -660,3 +660,22 @@ def test_account_with_large_transaction_alert_can_be_deleted():
     assert not Account.objects.filter(pk=account_id).exists()
     assert not Alert.objects.filter(recipient=owner, kind=Alert.Kind.LARGE_TRANSACTION).exists()
     assert alerts_for(owner).count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("batch", [False, True])
+def test_budget_raises_no_alert_before_its_first_amount(batch):
+    """#851: a budget effective next month raises no 90%/100% alert this month."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    txn = make_transaction(owner, checking, amount_minor=-12_000, transaction_date=date(2026, 12, 2))
+    assign_category(owner, txn.pk, groceries.pk)
+    budget = add_budget(owner, category=groceries, amount_minor=30_000, month=date(2027, 1, 1))
+    if batch:
+        evaluate_active_budget_alerts(today=date(2026, 12, 3))
+    else:
+        evaluate_budget_alert(budget, today=date(2026, 12, 3))
+
+    assert not Alert.objects.filter(kind=Alert.Kind.BUDGET).exists()
