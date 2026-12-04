@@ -171,7 +171,7 @@
             {% csrf_token %}
             <input type="hidden" name="series_id" value="{{ item.series.pk }}">
             <input type="hidden" name="action" value="cancel">
-            <button type="submit" class="btn btn-sm" aria-label="Mark {{ item.series.display_name }} cancelled">Mark cancelled</button>
+            <button type="submit" class="btn btn-sm" aria-label="Mark cancelled: {{ item.series.display_name }}">Mark cancelled</button>
           </form>
           {% endif %}
         </li>

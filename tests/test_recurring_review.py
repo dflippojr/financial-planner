@@ -1612,7 +1612,7 @@ def _needs_attention(page):
 
 
 def _cancel_button(series):
-    return f'aria-label="Mark {series.display_name} cancelled"'
+    return f'aria-label="Mark cancelled: {series.display_name}"'
 
 
 def _post_cancel(person, series):
