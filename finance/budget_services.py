@@ -1,3 +1,4 @@
+import re
 from datetime import date, timedelta
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -53,6 +54,26 @@ def parse_month(raw, *, today=None):
         return month_start(today)
     return min(max(month_start(parsed), BUDGET_MONTH_FLOOR),
                add_months(month_start(today), BUDGET_FUTURE_MONTHS))
+
+
+BUDGET_MONTH_FORMAT_ERROR = "Enter the effective month as YYYY-MM."
+_TYPED_MONTH = re.compile(r"[0-9]{4}-[0-9]{2}(?:-[0-9]{2})?")
+
+
+def parse_budget_month(raw):
+    """Parse a typed YYYY-MM or YYYY-MM-DD month into its first day, or raise.
+
+    Unlike parse_month, which serves lenient URL parameters, this never swaps in
+    another month: anything that is not a real month is a ValidationError.
+    """
+    text = str(raw or "").strip()
+    if not _TYPED_MONTH.fullmatch(text):
+        raise ValidationError(BUDGET_MONTH_FORMAT_ERROR)
+    parts = [int(part) for part in text.split("-")]
+    try:
+        return date(parts[0], parts[1], parts[2] if len(parts) == 3 else 1)
+    except ValueError as exc:
+        raise ValidationError(BUDGET_MONTH_FORMAT_ERROR) from exc
 
 
 def report_scope_for(budget):
