@@ -5,6 +5,8 @@
   </h3>
   {% if summary.return_display %}
   <p class="text-2xl font-semibold tabular-nums">{{ summary.return_display }}</p>
+  {% elif not summary.has_data %}
+  <p class="text-2xl font-semibold">—</p>
   {% else %}
   <p class="text-2xl font-semibold">{% include "finance/_amount.html" with value=summary.growth_display tone="" %}</p>
   {% endif %}
