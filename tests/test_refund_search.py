@@ -184,3 +184,35 @@ def test_split_parts_and_amount_history_use_the_shared_money_format():
     assert 'Amount: −$15.00 → −$20.00' in body
     for raw in ('12.50 USD', '7.50 USD', '15.00 USD', '20.00 USD'):
         assert raw not in body
+
+
+def test_split_part_choices_and_refund_part_labels_use_the_shared_money_format():
+    # #857 review: split choices printed "Groceries -10.00 USD", refund labels "(12.34 USD)".
+    from finance.refund_links import link_refund
+    owner, household, account, refund, client = setup_refund()
+    category = household.categories.get(name='Groceries')
+    purchase = make_transaction(owner, account, amount_minor=-2000, description='Synthetic split choice')
+    split_transaction(owner, purchase.pk, [{'category_id': category.pk, 'amount_minor': -1250}, {'category_id': category.pk, 'amount_minor': -750}])
+    choices = client.get(reverse('transaction-edit', args=(refund.pk,)), {'original': purchase.pk}).content.decode()
+    assert '>Groceries −$12.50</option>' in choices
+    assert '12.50 USD' not in choices
+    other = make_transaction(owner, account, amount_minor=-5000, description='Synthetic refunded purchase')
+    link_refund(owner, refund.pk, other.pk)
+    labels = client.get(reverse('transaction-edit', args=(other.pk,))).content.decode()
+    assert f'Refund on {refund.transaction_date} (+$12.34)' in labels
+    assert '12.34 USD' not in labels
+
+
+def test_history_formats_only_amount_entries():
+    # #857 review: a description that looks like money stays as recorded.
+    from django.utils import timezone
+    from finance.models import TransactionCorrectionHistory
+    owner, _, account, _, client = setup_refund()
+    purchase = make_transaction(owner, account, amount_minor=-2000, description='56.78 USD')
+    TransactionCorrectionHistory.objects.create(
+        transaction=purchase, actor=owner, recorded_at=timezone.now(),
+        field_name=TransactionCorrectionHistory.Field.DESCRIPTION,
+        previous_description='12.34 USD', new_description='56.78 USD',
+    )
+    body = client.get(reverse('transaction-edit', args=(purchase.pk,))).content.decode()
+    assert 'Description: 12.34 USD → 56.78 USD' in body
