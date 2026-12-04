@@ -14,7 +14,7 @@ from .access import DENIED
 from .alert_email import notify_after_alert_run
 from .audit_services import append_event
 from .audit_operations import journal_run, outcome, scheduled_operation
-from .budget_services import progress_snapshot, progress_snapshots
+from .budget_services import budget_started, progress_snapshot, progress_snapshots
 from .cash_flow import format_minor
 from .input_limits import MAX_LARGE_ALERTS
 from .models import person_for
@@ -252,6 +252,9 @@ def evaluate_budget_alert(budget, *, today=None, recipient_cards=None):
         return []
     today = today or timezone.localdate()
     month = month_start(today)
+    if not budget_started(budget, month):
+        # No amount yet this month, so nothing to measure against (#851).
+        return []
     stamp = month.isoformat()[:7]
     month_label = f"{month_name[month.month]} {month.year}"
     link = f"{reverse('budgets')}?month={stamp}"
