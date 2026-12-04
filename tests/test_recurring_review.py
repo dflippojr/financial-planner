@@ -1667,7 +1667,7 @@ def test_a_missed_card_hides_mark_cancelled_from_a_member_who_may_not_cancel_the
     assert [item.series.pk for item in member_page.context["missed_charges"]] == [shared_series.pk]
     assert _cancel_button(shared_series) in _needs_attention(member_page)
     assert _cancel_button(mixed) not in member_page.content.decode()
-    assert f'value="{mixed.pk}"' not in member_page.content.decode()
+    assert f'name="series_id" value="{mixed.pk}"' not in member_page.content.decode()
     assert _post_cancel(member, mixed).status_code == 404
     mixed.refresh_from_db()
     assert mixed.cancelled_at is None

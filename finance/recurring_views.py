@@ -235,6 +235,13 @@ def recurring_review(request):
     )
     for series in confirmed:
         series.next_charge = next_charge(series, today=today)
+    # The missed card's Mark cancelled runs the row menu's cancel action, so it
+    # shows only where that action's own permission check would pass (#850).
+    cancellable_ids = set(
+        RecurringSeries.objects.actionable_by(request.user)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped
+        .filter(pk__in=[item.series.pk for item in missed])
+        .values_list("pk", flat=True)
+    )
     return render(
         request,
         "finance/recurring_review.html",
@@ -248,6 +255,7 @@ def recurring_review(request):
             "price_changes": price_change_rows,
             "price_change_percent": price_change_percent_for(request.user),
             "missed_charges": missed,
+            "cancellable_ids": cancellable_ids,
             "cancelled_series": cancelled,
             "monthly_display": monthly_display,
             "annual_display": annual_display,
