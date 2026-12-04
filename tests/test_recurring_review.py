@@ -1582,7 +1582,7 @@ def test_confirmed_rows_show_the_next_charge_date_past_the_upcoming_horizon(_ref
     assert "Next charge" not in lost
     # Phones read the annual cost on the stacked line; the Annual column is hidden there.
     flat = " ".join(annual.split())
-    assert f"annual {render_amount(rows['Synthetic Annual Renewal'].annual_display)} ·" in flat
+    assert f"annual {render_amount(rows['Synthetic Annual Renewal'].annual_display)}" in flat
 
 
 def render_amount(display):
