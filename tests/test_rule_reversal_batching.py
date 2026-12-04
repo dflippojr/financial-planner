@@ -1,0 +1,225 @@
+"""Rule reversal over a mixed set of rows (#888).
+
+One household rule's application covers every kind of row reversal treats
+differently: plain rows, rows with earlier rule history (still in effect, or
+reversed while this one was in place), a superseded row, a hand-set row, a
+linked refund original, a marked transfer leg, and rows already reverted by an
+earlier, partial reversal. A second application marks rows as untracked
+transfers. The end state, history rows (in order) and audit events are pinned
+here, so batching the reversal's reads and writes cannot change them.
+"""
+
+import pytest
+
+from finance.category_services import assign_category
+from finance.models import (
+    Account,
+    AuditEvent,
+    CategoryRule,
+    RuleApplication,
+    RuleApplicationEntry,
+    Transaction,
+    TransactionCorrectionHistory,
+    TransferPair,
+)
+from finance.refund_links import link_refund
+from finance.rule_services import apply_rule, reverse_application, save_category_rule, set_rule_enabled
+from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
+from tests.test_category_rules import dining, groceries, make_account, make_household, make_person, make_transaction
+
+
+def _rule(person, contains, category=None, *, priority=0):
+    """A household rule: it sets `category`, or marks untracked transfers when there is none."""
+    action = CategoryRule.Action.CATEGORIZE if category is not None else CategoryRule.Action.UNTRACKED_TRANSFER
+    return save_category_rule(
+        person, owner_kind="household", description_contains=contains, account_id=None,
+        min_amount_minor=None, max_amount_minor=None, category_id=None if category is None else category.pk,
+        priority=priority, action=action,
+    )
+
+
+def _applied(person, rule):
+    application, _skipped = apply_rule(person, rule.pk)
+    set_rule_enabled(person, rule.pk, False)
+    return application
+
+
+def build_mixed_world():
+    owner = make_person("owner-batch")
+    member = make_person("member-batch")
+    household = make_household(owner, member)
+    shared = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    later_private = make_account(
+        owner, name="Synthetic Savings", scope=Account.Scope.HOUSEHOLD, household=household,
+    )
+    elsewhere = make_account(owner, name="Synthetic Elsewhere")
+    rows = {}
+    for name, account, amount, description in (
+        ("plain_1", shared, -1000, "SYNTHETIC KROGER ONE"),
+        ("plain_2", shared, -1100, "SYNTHETIC KROGER TWO"),
+        ("history", shared, -1200, "SYNTHETIC KROGER HIST"),
+        ("chain", shared, -1300, "SYNTHETIC KROGER CHAIN"),
+        ("manual", shared, -1400, "SYNTHETIC KROGER HAND"),
+        ("superseded", shared, -1500, "SYNTHETIC KROGER LATE"),
+        ("original", shared, -5000, "SYNTHETIC KROGER ORIG"),
+        ("refund", shared, 2000, "SYNTHETIC KROGER RETURN"),
+        ("leg", shared, -1600, "SYNTHETIC KROGER LEG"),
+        ("hidden_1", later_private, -1700, "SYNTHETIC KROGER SAVE ONE"),
+        ("hidden_2", later_private, -1800, "SYNTHETIC KROGER SAVE TWO"),
+        ("leg_other", elsewhere, 1600, "SYNTHETIC INFLOW"),
+        ("marked", shared, -2000, "SYNTHETIC BROKERAGE ONE"),
+        ("remarked", shared, -2100, "SYNTHETIC BROKERAGE TWO"),
+    ):
+        rows[name] = make_transaction(owner, account, amount_minor=amount, description=description)
+
+    # Earlier history: one rule still in effect, one reversed while the target was in place.
+    _applied(owner, _rule(owner, "kroger hist", groceries(household)))
+    chain_application = _applied(owner, _rule(owner, "kroger chain", groceries(household)))
+    target = _applied(owner, _rule(owner, "kroger", dining(household), priority=1))
+    reverse_application(owner, chain_application.pk)
+    # Later changes the reversal must leave alone.
+    assign_category(owner, rows["manual"].pk, groceries(household).pk)
+    _applied(owner, _rule(owner, "kroger late", groceries(household), priority=2))
+    link_refund(owner, rows["refund"].pk, rows["original"].pk)
+    first, second = sorted((rows["leg"], rows["leg_other"]), key=lambda item: item.pk)
+    TransferPair.objects.create(
+        leg_a=first, leg_b=second, status=TransferPair.Status.CONFIRMED, kind=TransferPair.Kind.TRANSFER,
+        confidence=TransferPair.Confidence.HIGH, reasons=["synthetic"],
+        leg_a_category_id_at_mark=dining(household).pk if first == rows["leg"] else None,
+        leg_b_category_id_at_mark=dining(household).pk if second == rows["leg"] else None,
+    )
+    marking = _applied(owner, _rule(owner, "brokerage"))
+    unmark_untracked_transfer(owner, rows["remarked"].pk)
+    mark_untracked_transfer(owner, rows["remarked"].pk)
+    # The account goes private after the target ran: its rows wait for their owner.
+    Account.objects.filter(pk=later_private.pk).update(scope=Account.Scope.PRIVATE, household=None, share_mode="")
+    return {"owner": owner, "member": member, "household": household, "rows": rows,
+            "target": target, "marking": marking}
+
+
+def run_reversals(world):
+    """A member reverses what they can see, then the owner the rest and the marks."""
+    owner, member = world["owner"], world["member"]
+    floor = {
+        "history": TransactionCorrectionHistory.objects.order_by("-pk").values_list("pk", flat=True).first(),
+        # Audit events have UUID keys, so remember the ones already there.
+        "audit": set(AuditEvent.objects.values_list("pk", flat=True)),
+    }
+    results = [
+        reverse_application(member, world["target"].pk),
+        reverse_application(owner, world["target"].pk),
+        reverse_application(owner, world["target"].pk),
+        reverse_application(owner, world["marking"].pk),
+    ]
+    return floor, results
+
+
+def outcome(world, floor):
+    """The end state with names in place of primary keys and without timestamps."""
+    names = {txn.pk: name for name, txn in world["rows"].items()}
+    transactions = {
+        names[row["pk"]]: (row["category__name"], row["category_source"], row["untracked_transfer"])
+        for row in Transaction.objects.filter(pk__in=names).values(
+            "pk", "category__name", "category_source", "untracked_transfer",
+        )
+    }
+    history = [
+        (names[row["transaction_id"]], row["actor__display_name"], row["field_name"],
+         row["previous_description"], row["new_description"], names.get(row["refund_original_id"]))
+        for row in TransactionCorrectionHistory.objects.filter(pk__gt=floor["history"] or 0).order_by("pk").values(
+            "transaction_id", "actor__display_name", "field_name", "previous_description", "new_description",
+            "refund_original_id",
+        )
+    ]
+    rules = {world["target"].rule_id: "target", world["marking"].rule_id: "marking"}
+    applications = {world["target"].pk: "target", world["marking"].pk: "marking"}
+    audit = [
+        (row["action"], row["target_type"], rules[row["target_id"]], row["source"], row["actor__display_name"],
+         row["household__name"], row["private_owner__display_name"], row["changed_fields"],
+         applications[row["metadata"]["rule_application_id"]], row["metadata"]["row_count"])
+        for row in AuditEvent.objects.exclude(pk__in=floor["audit"]).order_by("occurred_at", "pk").values(
+            "action", "target_type", "target_id", "source", "actor__display_name", "household__name",
+            "private_owner__display_name", "changed_fields", "metadata",
+        )
+    ]
+    pending = {
+        application_id: sorted(names[pk] for pk in RuleApplicationEntry.objects.filter(
+            application_id=application_id, reversed_at__isnull=True,
+        ).values_list("transaction_id", flat=True))
+        for application_id in (world["target"].pk, world["marking"].pk)
+    }
+    reversed_applications = sorted(
+        pk for pk in RuleApplication.objects.filter(reversed_at__isnull=False).values_list("pk", flat=True)
+        if pk in (world["target"].pk, world["marking"].pk)
+    )
+    leg = world["rows"]["leg"]
+    pair = TransferPair.objects.get()
+    snapshot = pair.leg_a_category_id_at_mark if pair.leg_a_id == leg.pk else pair.leg_b_category_id_at_mark
+    return {
+        "transactions": transactions,
+        "history": history,
+        "audit": audit,
+        "pending": pending,
+        "reversed": [applications[pk] for pk in reversed_applications],
+        "leg_snapshot": snapshot,
+    }
+
+
+OWNER, MEMBER = "Owner-Batch Example", "Member-Batch Example"
+CATEGORY = TransactionCorrectionHistory.Field.CATEGORY
+UNTRACKED = TransactionCorrectionHistory.Field.UNTRACKED
+RULE, UNSET = Transaction.CategorySource.RULE, Transaction.CategorySource.UNSET
+
+
+@pytest.mark.django_db
+def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit():
+    world = build_mixed_world()
+    floor, results = run_reversals(world)
+    result = outcome(world, floor)
+
+    # The member restores plain_1, plain_2, history, chain, original and leg, and skips
+    # manual, superseded and the refund (which already follows its original).
+    assert [(item.restored, item.skipped_manual) for item in results] == [(6, 3), (2, 0), (0, 0), (1, 1)]
+    assert result["transactions"] == {
+        "plain_1": (None, UNSET, False),
+        "plain_2": (None, UNSET, False),
+        # Back to the earlier rule still in effect.
+        "history": ("Groceries", RULE, False),
+        # Past the earlier rule reversed while the target was in place.
+        "chain": (None, UNSET, False),
+        "manual": ("Groceries", Transaction.CategorySource.MANUAL, False),
+        "superseded": ("Groceries", RULE, False),
+        "original": (None, UNSET, False),
+        # The refund follows its original back.
+        "refund": (None, Transaction.CategorySource.INHERITED, False),
+        "leg": (None, UNSET, False),
+        "hidden_1": (None, UNSET, False),
+        "hidden_2": (None, UNSET, False),
+        "leg_other": (None, UNSET, False),
+        "marked": (None, UNSET, False),
+        # Marked again by hand since the rule ran: the mark stays.
+        "remarked": (None, UNSET, True),
+    }
+    assert result["history"] == [
+        ("plain_1", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("plain_2", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("history", MEMBER, CATEGORY, "Dining", "Groceries", None),
+        ("chain", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("original", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("refund", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("leg", MEMBER, CATEGORY, "Dining", "Uncategorized", None),
+        ("hidden_1", OWNER, CATEGORY, "Dining", "Uncategorized", None),
+        ("hidden_2", OWNER, CATEGORY, "Dining", "Uncategorized", None),
+        ("marked", OWNER, UNTRACKED, "Transfer (untracked account)", "Counted in income and spending", None),
+    ]
+    reversed_, rule, ui = AuditEvent.Action.RULE_REVERSED, AuditEvent.TargetType.RULE, AuditEvent.Source.UI
+    # One bounded event per reversal that had rows; no per-row correction events.
+    assert result["audit"] == [
+        (reversed_, rule, "target", ui, MEMBER, "Synthetic Household", None, [], "target", 6),
+        (reversed_, rule, "target", ui, OWNER, "Synthetic Household", None, [], "target", 2),
+        (reversed_, rule, "marking", ui, OWNER, "Synthetic Household", None, [], "marking", 1),
+    ]
+    assert result["pending"] == {world["target"].pk: [], world["marking"].pk: []}
+    assert result["reversed"] == ["target", "marking"]
+    # The marked leg's snapshot follows the reversal, so undoing the transfer cannot bring Dining back.
+    assert result["leg_snapshot"] is None
