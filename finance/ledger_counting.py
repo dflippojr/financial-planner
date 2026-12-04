@@ -139,7 +139,6 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
     """
     person = require_person(principal)
     visible_accounts = visible_rows(Account, person)
-    is_transfer_leg = exclusion_exists_for(person)
     links = RefundLink.objects.filter(refund_id=OuterRef("pk"))
     # A link dropped for this person only (#570) is theirs alone, like the pair that dropped it.
     is_refund = Exists(links.exclude(pk__in=RefundLinkDrop.objects.filter(person=person).values("link_id")))
@@ -148,8 +147,8 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
         accounts = list(accounts)
         visible_accounts = visible_accounts.filter(pk__in=[getattr(item, "pk", item) for item in accounts])
         household_only = _household_only(person, accounts)
+    is_transfer_leg = exclusion_exists_for(person, household_only=household_only is True)
     if household_only:
-        is_transfer_leg = exclusion_exists_for(person, household_only=True)
         is_refund = Exists(links)
     elif household_only is None:
         # Bare ids: decided inside the query so totals cost no extra round trip.
