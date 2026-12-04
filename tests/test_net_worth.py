@@ -492,7 +492,7 @@ def test_single_month_range_compares_with_the_month_end_before_it():
 
     assert len(report.periods) == 1
     assert report.summary.month_change.minor == 30_000
-    assert report.summary.month_change.label == "up 300.00 vs previous month"
+    assert report.summary.month_change.label == "up 300.00 USD vs previous month"
 
 
 @pytest.mark.django_db
