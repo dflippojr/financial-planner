@@ -266,3 +266,31 @@ def test_year_end_shows_and_counts_a_household_bill_once_through_a_copy_inside_i
         page = _page_totals(viewer)
         report = _year_end(viewer)
         assert page == (report.monthly_minor, report.annual_minor)
+
+
+@pytest.mark.django_db
+def test_year_end_prices_a_household_bill_like_the_page_when_its_newest_copy_has_a_loan_charge():
+    # The owner's copy is wholly in joint checking at $60/month. The member's
+    # linked copy is $70/month and its newest charge sits in a joint loan
+    # account. The page prices the bill from the copy with the latest charge,
+    # $70; one copy is wholly eligible, so year-end must agree.
+    owner, member, _outsider, series = _shared_bill()
+    household = series.members.first().transaction.account.household
+    loan = make_account(
+        owner, name="Synthetic Joint Loan", account_type=Account.Type.LOAN, scope=Account.Scope.HOUSEHOLD, household=household
+    )
+    newer = make_series(member, name="Synthetic Internet", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-7000)
+    add_member(newer, series.members.order_by("transaction__transaction_date").last().transaction)
+    add_member(
+        newer,
+        make_transaction(member, loan, transaction_date=date(2026, 10, 1), amount_minor=-7000, description="Synthetic Internet"),
+    )
+
+    for person in (owner, member):
+        before = _year_end(person)
+        page = _page_totals(person)
+        after = _year_end(person)
+        assert page == (7000, 84000)
+        assert (before.monthly_minor, before.annual_minor) == page
+        assert (after.monthly_minor, after.annual_minor) == page
+        assert sum(row.annual_minor for row in after.rows) == 84000
