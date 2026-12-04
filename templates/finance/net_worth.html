@@ -13,7 +13,7 @@
   </span>
 </div>
 {% endif %}
-{% if report %}
+{% if report and report.has_snapshots %}
 {% with latest=report.periods|last %}
 <div class="page-columns">
 <div class="flex flex-col gap-4">
@@ -180,5 +180,5 @@
 {% endif %}
 {% endblock %}
 {% block extra_js %}
-{% if chart_data %}{% include "finance/_chart_scripts.html" %}{% endif %}
+{% if chart_data and report.has_snapshots %}{% include "finance/_chart_scripts.html" %}{% endif %}
 {% endblock %}
