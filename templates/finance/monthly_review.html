@@ -95,7 +95,7 @@
     {% if facts.budgets_over %}
     <ul class="report-rows">
       {% for item in facts.budgets_over %}
-      <li><a class="link min-w-0" href="{{ item.url }}">{{ item.name }}</a><span class="report-figure">over by {{ item.over_by_display }}</span></li>
+      <li><a class="link min-w-0" href="{{ item.url }}">{{ item.name }}</a><span class="report-figure">over by {{ item.over_by_display|amount_text|cut:"+" }}</span></li>
       {% endfor %}
     </ul>
     {% else %}
@@ -104,7 +104,7 @@
     {% if facts.largest_remaining %}
     <h3 class="report-subhead">Largest remaining</h3>
     <ul class="report-rows">
-      <li><a class="link" href="{{ facts.largest_remaining.url }}">{{ facts.largest_remaining.name }}</a><span class="report-figure">{{ facts.largest_remaining.remaining_display }}</span></li>
+      <li><a class="link" href="{{ facts.largest_remaining.url }}">{{ facts.largest_remaining.name }}</a><span class="report-figure">{{ facts.largest_remaining.remaining_display|amount_text|cut:"+" }}</span></li>
     </ul>
     {% endif %}
   </div>
@@ -201,7 +201,7 @@
     {% if facts.savings_goals %}
     <ul class="report-rows">
       {% for item in facts.savings_goals %}
-      <li><a class="link" href="{{ item.url }}">{{ item.name }}</a><span class="report-figure">{% if item.percent is not None %}{{ item.percent }}% <span class="font-normal opacity-80">({{ item.current_display }} of {{ item.target_display }}, {{ item.remaining_display }} remaining)</span>{% else %}{{ item.target_display }} target{% endif %}</span></li>
+      <li><a class="link" href="{{ item.url }}">{{ item.name }}</a><span class="report-figure">{% if item.percent is not None %}{{ item.percent }}% <span class="font-normal opacity-80">({{ item.current_display|amount_text|cut:"+" }} of {{ item.target_display|amount_text|cut:"+" }}, {{ item.remaining_display|amount_text|cut:"+" }} remaining)</span>{% else %}{{ item.target_display|amount_text|cut:"+" }} target{% endif %}</span></li>
       {% endfor %}
     </ul>
     {% else %}

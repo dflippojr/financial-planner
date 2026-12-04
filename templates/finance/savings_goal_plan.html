@@ -1,4 +1,5 @@
 {% extends "finance/base.html" %}
+{% load ui %}
 {% block title %}Funding plan · Financial Planner{% endblock %}
 {% block content %}
 <h1 class="mb-2 text-2xl font-bold">Funding plan</h1>
@@ -59,7 +60,7 @@
             {% if row.goal.time_sensitive %}<span class="badge badge-warning badge-sm">Time-sensitive</span>{% endif %}
             {% if row.depends_on_name %}<span class="block text-sm font-normal opacity-70">Buy after {{ row.depends_on_name }}</span>{% endif %}
           </td>
-          <td class="tabular-nums">{{ row.remaining_display }} <span class="block text-sm opacity-70">of {{ row.target_display }}</span></td>
+          <td class="tabular-nums">{{ row.remaining_display|amount_text|cut:"+" }} <span class="block text-sm opacity-70">of {{ row.target_display|amount_text|cut:"+" }}</span></td>
           <td>
             {% if row.already_funded %}Already funded
             {% elif row.within_horizon %}{{ row.funded_month|date:"F Y" }}
@@ -87,7 +88,7 @@
   <ul class="list-disc space-y-1 pl-6">
     <li>Horizon: the next {{ plan.horizon }} months, starting next month.</li>
     <li>Monthly surplus is projected income minus projected expenses. A month with a negative surplus funds nothing and never undoes progress.</li>
-    <li>Safety buffer: {{ plan.buffer_display }}, {% if plan.buffer_source == "household" %}set for your household{% else %}one month of average actual spending over the last 3 complete months{% endif %}. It is set aside once, from the first positive surplus, before any goal is funded.</li>
+    <li>Safety buffer: {{ plan.buffer_display|amount_text|cut:"+" }}, {% if plan.buffer_source == "household" %}set for your household{% else %}one month of average actual spending over the last 3 complete months{% endif %}. It is set aside once, from the first positive surplus, before any goal is funded.</li>
     <li>Fill order: priority first (goals without a priority last), a goal never before the goal it depends on, then the order the goals were added. The whole surplus goes to the first unfunded goal before the next.</li>
     <li>A goal counts as on time when it is fully funded in or before its target month. Current progress comes from the linked account or the manual amount.</li>
   </ul>
@@ -111,9 +112,9 @@
         {% for month in plan.months %}
         <tr>
           <td>{{ month.start|date:"M Y" }}</td>
-          <td class="tabular-nums">{{ month.surplus_display }}</td>
-          <td class="tabular-nums">{{ month.held_display }}</td>
-          <td class="tabular-nums">{{ month.available_display }}</td>
+          <td class="tabular-nums">{{ month.surplus_display|amount_text }}</td>
+          <td class="tabular-nums">{{ month.held_display|amount_text|cut:"+" }}</td>
+          <td class="tabular-nums">{{ month.available_display|amount_text|cut:"+" }}</td>
         </tr>
         {% endfor %}
       </tbody>
