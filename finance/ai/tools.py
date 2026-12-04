@@ -650,7 +650,9 @@ def net_worth_series(person, args):
     payload = {"page_url": url, "net_minor": report.summary.net_minor, "net_display": report.summary.net_display,
                "month_change_minor": report.summary.month_change.minor,
                "range_change_minor": report.summary.range_change.minor, "periods": periods}
-    return ToolResult(text=json.dumps(payload), figures=tuple(figures), account_ids=_account_ids(None, report.accounts))
+    # The changes can draw on an account archived inside the range (#854).
+    account_ids = _account_ids(None, report.summary_accounts)
+    return ToolResult(text=json.dumps(payload), figures=tuple(figures), account_ids=account_ids)
 
 
 def list_budgets(person, args):
