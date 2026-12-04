@@ -13,6 +13,8 @@ to date; the pace line says the same in words, so the tick is hidden from screen
     </div>
     {% if meter.fallback %}
     <p class="text-xs opacity-80">{{ meter.caption }} · <a class="link" href="{% url 'budgets' %}">Add an overall budget</a></p>
+    {% elif meter.carry_minor %}
+    <p class="text-xs opacity-80">Includes {{ meter.carry_display|amount_text|cut:"+" }} {% if meter.carry_minor > 0 %}carried over{% else %}overspend carried in{% endif %}</p>
     {% endif %}
     <div class="relative my-1.5">
       <progress class="progress {% if meter.over_budget %}progress-warning{% else %}progress-primary{% endif %} block w-full" value="{{ meter.percent }}" max="100" aria-label="{{ meter.label }}: {{ meter.percent }} percent of budget spent{% if meter.over_budget %}, over by {{ meter.over_by_display|amount_text|cut:'+' }}{% endif %}"></progress>

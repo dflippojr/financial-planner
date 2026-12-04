@@ -208,6 +208,7 @@ def progress_for(budget, month, reports, visible_category_ids):
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
         available_minor=available_minor,
+        available_display=format_minor(available_minor),
         remaining_minor=remaining_minor,
         remaining_display=format_minor(remaining_minor),
         over_budget=over_by_minor > 0,
@@ -380,31 +381,47 @@ def budget_coverage(principal, month, *, scope=""):
 NEAR_LIMIT_PERCENT = 85
 
 
+def _fallback_cards(cards):
+    """Category cards for the no-overall meter, each category counted once.
+
+    A private budget measures every account its owner sees, household ones
+    included, so where a category has both a private and a household budget the
+    private one already covers it; adding the household one would count that
+    spending twice. Budget coverage (#725) settles the same overlap the same way.
+    """
+    private_categories = {card.budget.category_id for card in cards if card.budget.scope == Budget.Scope.PRIVATE}
+    return [card for card in cards
+            if card.budget.scope == Budget.Scope.PRIVATE or card.budget.category_id not in private_categories]
+
+
+def _over_ratio(card):
+    if card.available_minor > 0:
+        return card.spent_minor / card.available_minor
+    return float("inf") if card.spent_minor > 0 else 0.0
+
+
 def dashboard_budget_summary(principal, *, today=None):
     today = today or timezone.localdate()
     month = month_start(today)
     cards = month_budget_cards(principal, month)
     over_count = sum(1 for card in cards if card.over_budget)
     remaining_count = len(cards) - over_count
-    spent_minor = sum(card.spent_minor for card in cards if card.budget.category_id is None)
-    amount_minor = sum(card.amount_minor for card in cards if card.budget.category_id is None)
-    overall = next((card for card in cards if card.budget.category_id is None), None)
-    if overall is None and cards:
-        spent_minor = sum(card.spent_minor for card in cards)
-        amount_minor = sum(card.available_minor for card in cards)
-    if overall is not None:
-        meters = [
-            _budget_meter(card.spent_minor, card.available_minor, card.amount_minor, today,
-                          label=f"{card.budget.get_scope_display()} overall", scope=card.budget.scope)
-            for card in cards if card.budget.category_id is None
-        ]
-    elif cards:
-        meters = [_budget_meter(spent_minor, amount_minor, amount_minor, today,
+    overall_cards = [card for card in cards if card.budget.category_id is None]
+    # One meter per overall budget, never a sum: a private budget already counts
+    # household accounts, so adding a household one would count them twice.
+    meters = [
+        _budget_meter(card.spent_minor, card.available_minor, today, carry_minor=card.carry_minor,
+                      label=f"{card.budget.get_scope_display()} overall", scope=card.budget.scope)
+        for card in overall_cards
+    ]
+    if not meters and cards:
+        counted = _fallback_cards(cards)
+        meters = [_budget_meter(sum(card.spent_minor for card in counted),
+                                sum(card.available_minor for card in counted), today,
                                 label="This month", caption="Sum of category budgets", fallback=True)]
-    else:
-        meters = []
-    # Phone home shows the few budgets that need a look first: over, then closest to the limit.
-    top_cards = sorted(cards, key=lambda card: (not card.over_budget, -card.percent, card.name.lower()))
+    # Phone home shows the few budgets that need a look first: furthest over, then closest to
+    # the limit. The uncapped ratio orders over-budget cards, whose percent all stops at 100.
+    top_cards = sorted(cards, key=lambda card: (not card.over_budget, -_over_ratio(card), card.name.lower()))
     return SimpleNamespace(
         month=month,
         cards=cards,
@@ -413,23 +430,18 @@ def dashboard_budget_summary(principal, *, today=None):
         count=len(cards),
         over_count=over_count,
         remaining_count=remaining_count,
-        overall=overall,
-        spent_minor=spent_minor,
-        spent_display=format_minor(spent_minor),
-        amount_minor=amount_minor,
-        amount_display=format_minor(amount_minor),
         meters=meters,
     )
 
 
-def _budget_meter(spent_minor, available_minor, amount_minor, today, *, label, scope="", caption="",
+def _budget_meter(spent_minor, available_minor, today, *, label, carry_minor=0, scope="", caption="",
                   fallback=False):
     """One home "this month" meter (#847): spent of the month's total, with the pace to date.
 
-    available_minor is what the month allows (the amount plus any rollover carry), the
-    base the Budgets page measures percent, left and over by against. Pace uses it too,
-    so the marker sits on the bar's scale: expected spend to date is
-    total x day of month / days in month, in whole minor units.
+    The total is available_minor, what the month allows (the amount plus any rollover
+    carry): the base the Budgets page measures percent, left and over by against, so
+    "of", the bar, the percent and "over by" always agree. Pace uses it too: expected
+    spend to date is total x day of month / days in month, in whole minor units.
     """
     days = month_end(today).day
     remaining_minor = available_minor - spent_minor
@@ -453,9 +465,10 @@ def _budget_meter(spent_minor, available_minor, amount_minor, today, *, label, s
         fallback=fallback,
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
-        amount_minor=amount_minor,
-        amount_display=format_minor(amount_minor),
-        available_minor=available_minor,
+        amount_minor=available_minor,
+        amount_display=format_minor(available_minor),
+        carry_minor=carry_minor,
+        carry_display=format_minor(abs(carry_minor)),
         remaining_minor=remaining_minor,
         remaining_display=format_minor(remaining_minor),
         over_budget=over_by_minor > 0,

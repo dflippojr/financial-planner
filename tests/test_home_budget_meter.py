@@ -215,3 +215,78 @@ def test_pace_on_the_last_day_of_february():
     [meter] = dashboard_budget_summary(owner.user, today=date(2026, 2, 28)).meters
 
     assert (meter.days_in_month, meter.pace_minor, meter.pace_percent) == (28, 28_000, 100.0)
+
+
+# Notes from the #848 analysis pass, section 5.
+
+
+def test_rollover_meter_shows_the_available_total_its_percent_and_left_use():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    tx = make_transaction(owner, checking, amount_minor=-30_000, transaction_date=date(2026, 9, 10),
+                          fingerprint="f" * 64)
+    assign_category(owner, tx.pk, groceries.pk)
+    _spend(owner, checking, -45_000, groceries)
+    add_budget(owner, category=None, amount_minor=40_000, month=date(2026, 9, 1), rollover=True)
+
+    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
+
+    # $100 unspent in September carries in: $450 of $500 is under, never "$450 of $400" with no over flag.
+    assert (meter.amount_minor, meter.carry_minor, meter.over_budget, meter.percent) == (50_000, 10_000, False, 90)
+    body = _home(owner, MID_OCTOBER)
+    assert "$450.00</span> of $500.00 · 90%" in body
+    assert "Includes $100.00 carried over" in body
+    assert "$50.00 left" in body
+
+
+def test_fallback_counts_a_category_with_private_and_household_budgets_once():
+    owner = make_person("owner")
+    household = make_household(owner)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    groceries = household.categories.get(name="Groceries")
+    _spend(owner, shared, -10_000, groceries)
+    add_budget(owner, category=groceries, amount_minor=40_000, month=OCTOBER)
+    add_budget(owner, category=groceries, amount_minor=30_000, month=OCTOBER,
+               scope=Budget.Scope.HOUSEHOLD, household=household)
+
+    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
+
+    # The private budget already measures the shared account (as budget coverage, #725, decides).
+    assert (meter.spent_minor, meter.amount_minor) == (10_000, 40_000)
+
+
+def test_top_cards_put_the_furthest_over_first():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    dining = household.categories.get(name="Dining")
+    utilities = household.categories.get(name="Utilities")
+    _spend(owner, checking, -11_000, dining)
+    _spend(owner, checking, -15_000, utilities, tag="u")
+    add_budget(owner, category=dining, amount_minor=10_000, month=OCTOBER)
+    add_budget(owner, category=utilities, amount_minor=10_000, month=OCTOBER)
+
+    summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
+
+    assert [card.name for card in summary.top_cards] == ["Utilities", "Dining"]
+
+
+def test_phone_category_rows_and_attention_rows_show_formatted_money_against_the_available_total():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    dining = household.categories.get(name="Dining")
+    tx = make_transaction(owner, checking, amount_minor=-5_000, transaction_date=date(2026, 9, 10),
+                          fingerprint="9" * 64)
+    assign_category(owner, tx.pk, dining.pk)
+    _spend(owner, checking, -14_000, dining)
+    add_budget(owner, category=dining, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
+
+    body = _home(owner, MID_OCTOBER)
+
+    # $50 carried in makes October's limit $150: $140 is near the limit, not over $100.
+    assert "$140.00 of $150.00" in body
+    assert "Dining is close to its limit" in body
+    assert "140.00 USD of 150.00 USD" in body  # the Needs attention row keeps its own format

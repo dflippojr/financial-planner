@@ -135,10 +135,12 @@ def _home_attention_items(principal, budget_summary, *, today):
             )
         )
     for card in budget_summary.attention_cards:
+        # Against what the month allows (rollover carry included), the base of the over flag.
+        detail = f"{card.spent_display} of {card.available_display}"
         if card.over_budget:
-            title, detail = f"{card.name} is over budget", f"{card.spent_display} of {card.amount_display}"
+            title = f"{card.name} is over budget"
         else:
-            title, detail = f"{card.name} is close to its limit", f"{card.spent_display} of {card.amount_display}"
+            title = f"{card.name} is close to its limit"
         items.append(SimpleNamespace(title=title, detail=detail, url=reverse("budgets"), icon="warning"))
     for account in due_import_accounts(visible_rows(Account, principal), today=today):
         items.append(

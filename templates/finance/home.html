@@ -56,7 +56,6 @@
     </ul>
   </section>
   {% endif %}
-  {% if budget_summary %}
   <article class="card bg-base-100 shadow">
     <div class="card-body max-md:p-4">
       <div class="flex items-center justify-between gap-3">
@@ -74,7 +73,7 @@
         <li>
           <div class="flex flex-wrap justify-between gap-2 text-sm">
             <span>{{ card.name }}</span>
-            <span class="tabular-nums{% if card.over_budget %} font-semibold{% endif %}">{{ card.spent_display }} of {{ card.amount_display }}{% if card.over_budget %} · Over by {{ card.over_by_display }}{% endif %}</span>
+            <span class="tabular-nums{% if card.over_budget %} font-semibold{% endif %}">{{ card.spent_display|amount_text|cut:"+" }} of {{ card.available_display|amount_text|cut:"+" }}{% if card.over_budget %} · Over by {{ card.over_by_display|amount_text|cut:"+" }}{% endif %}</span>
           </div>
           <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.name }}: {{ card.percent }} percent of budget spent"></progress>
         </li>
@@ -87,7 +86,6 @@
       {% endif %}
     </div>
   </article>
-  {% endif %}
   {% include "finance/_weekly_digest.html" %}
   <section class="md:hidden" aria-labelledby="accounts-heading-mobile">
     <h2 id="accounts-heading-mobile" class="mb-2 px-1 font-semibold">Accounts</h2>
