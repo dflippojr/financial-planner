@@ -29,6 +29,7 @@ from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit
 from finance.cash_flow import (
     cash_flow_report,
     selected_accounts,
+    spending_by_category_key_by_window,
     spending_by_category_report,
     spending_chart_data,
 )
@@ -1076,6 +1077,12 @@ def test_rows_marked_as_untracked_transfers_leave_every_view_in_every_scope(data
                 assert by_month[first] == _month_totals(viewer, scope, first, last) == _period_sums(counted, first, last)
             spending = spending_by_category_report(viewer, date_from=FIRST_MONTH, date_to=LAST_DAY, scope=scope)
             assert spending.total_spending_minor == _period_sums(counted, FIRST_MONTH, LAST_DAY).spending
+            # The unusual-spending baseline reads months by key in one query (#884): its months add up to
+            # the report's rows for the whole range, key by key.
+            by_key = Counter()
+            for month in spending_by_category_key_by_window(viewer, list(_months()), accounts=spending.accounts):
+                by_key.update(month)
+            assert dict(by_key) == {row.key: row.spending_minor for row in spending.rows}
         assert _report_by_month(people["other"], HOUSEHOLD) == _report_by_month(viewer, HOUSEHOLD)
         review = review_for_viewer(viewer, case.review_month, today=TODAY)
         assert _review_totals(review) == _report_by_month(viewer, "")[case.review_month]

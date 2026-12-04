@@ -7,7 +7,12 @@ from urllib.parse import urlencode
 from django.urls import reverse
 from django.utils import timezone
 
-from .ledger_counting import income_and_spending_by_window, income_and_spending_totals
+from .access import visible_rows
+from .ledger_counting import (
+    income_and_spending_by_window,
+    income_and_spending_totals,
+    spending_by_category_by_window,
+)
 from .models import Account, Category, ImportBatch, Transaction
 from .money_display import format_minor
 from .months import add_months
@@ -469,6 +474,28 @@ def spending_by_category_report(
         includes_investment=any(item.account_type == Account.Type.INVESTMENT for item in accounts),
         investment_notice=INVESTMENT_NOTICE,
     )
+
+
+def spending_by_category_key_by_window(principal, windows, *, accounts, tag=None):
+    """Per window, `{row key: spending_minor}` as `spending_by_category_report` keys its rows.
+
+    For callers that need only the amounts of several non-overlapping windows
+    (the unusual-spending baseline): the batched reads of
+    `spending_by_category_by_window` (plain rows and split parts) and one
+    category lookup for all of them, instead of one report per window (#884). `accounts` is the report's own selection
+    (`selected_accounts(..., cash_flow_only=True)`). Every window has the
+    Uncategorized key, as every report has its row.
+    """
+    named = {item.pk: item for item in visible_rows(Category, principal)}
+    return [
+        {
+            item["filter_value"]: item["spending_minor"]
+            for item in _combine_category_spending(by_category_id, named).values()
+        }
+        for _total, by_category_id in spending_by_category_by_window(
+            principal, windows, accounts=accounts, tag=tag
+        )
+    ]
 
 
 def income_by_category_report(
