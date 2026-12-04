@@ -85,7 +85,7 @@
           {% if card.goal.depends_on %}· Buy after {{ card.goal.depends_on.name }}{% endif %}
           · {{ card.percent }}% complete
         </p>
-        {% if not card.reached and not card.past_due %}
+        {% if not card.reached and not card.past_due or not card.reached and not card.completed %}
         <p class="text-sm tabular-nums opacity-80">{{ card.remaining_display|amount_text|cut:"+" }} remaining{% if card.monthly_needed_display %} · {{ card.monthly_needed_display|amount_text|cut:"+" }}/month {% if card.share_of_account %}set-aside{% else %}needed{% endif %}{% endif %}</p>
         {% endif %}
         <p class="text-xs opacity-80">
