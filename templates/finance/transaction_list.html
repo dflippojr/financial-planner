@@ -41,7 +41,7 @@ the bulk-edit panel stay visible from md up, as they were before Select mode (is
         <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
         More filters{% if more_filter_count %} <span class="badge badge-primary badge-sm">{{ more_filter_count }}<span class="sr-only"> on</span></span>{% endif %}
       </summary>
-      <div class="mt-3 flex flex-wrap items-end gap-3 md:rounded-box md:border md:border-base-300 md:bg-base-100 md:px-4 md:pt-3">
+      <div class="mt-3 flex flex-wrap items-end gap-3 md:app-card md:px-4 md:pt-3">
         {% include "finance/_form_fields.html" with form=filter_form.more_fields %}
       </div>
     </details>
@@ -94,7 +94,7 @@ the bulk-edit panel stay visible from md up, as they were before Select mode (is
 <div class="page-columns">
 <aside class="page-side xl:col-start-2 xl:row-start-1{% if not list_totals %} max-md:hidden max-md:group-data-[select=on]:flex md:group-data-[select=off]:hidden{% endif %}" aria-label="Totals and bulk edit">
   {% if list_totals %}
-  <section aria-labelledby="totals-heading" aria-describedby="totals-scope" class="xl:rounded-box xl:border xl:border-base-300 xl:bg-base-100 xl:p-4">
+  <section aria-labelledby="totals-heading" aria-describedby="totals-scope" class="xl:app-card xl:p-4">
     <h2 id="totals-heading" class="sr-only font-semibold xl:not-sr-only">Cash flow totals</h2>
       {% ai_tile "transaction-totals" has_data=matching_count  %}
     {% comment %}income_and_spending_totals uses only the dates, account, scope and tag; say so.{% endcomment %}
@@ -186,7 +186,7 @@ the bulk-edit panel stay visible from md up, as they were before Select mode (is
   <button type="submit" class="btn btn-primary">Accept all shown</button>
 </form>
 {% endif %}
-<section aria-label="Transactions" class="md:rounded-box md:border md:border-base-300 md:bg-base-100">
+<section aria-label="Transactions" class="md:app-card">
   <h2 class="sr-only">Transaction history</h2>
   {% ai_tile "transactions" has_data=matching_count  %}
   <div class="md:overflow-x-auto">
