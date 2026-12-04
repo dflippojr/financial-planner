@@ -33,7 +33,12 @@ from .recurring_services import (
     household_review,
     undo_cancel_recurring_series,
 )
-from .recurring_review import build_recurring_review, next_charge, price_change_percent_for
+from .recurring_review import (
+    build_recurring_review,
+    cancellable_series_ids,
+    next_charge,
+    price_change_percent_for,
+)
 from .cash_flow import (
     format_minor,
 )
@@ -235,13 +240,7 @@ def recurring_review(request):
     )
     for series in confirmed:
         series.next_charge = next_charge(series, today=today)
-    # The missed card's Mark cancelled runs the row menu's cancel action, so it
-    # shows only where that action's own permission check would pass (#850).
-    cancellable_ids = set(
-        RecurringSeries.objects.actionable_by(request.user)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped
-        .filter(pk__in=[item.series.pk for item in missed])
-        .values_list("pk", flat=True)
-    )
+    cancellable_ids = cancellable_series_ids(request.user, [item.series for item in missed])
     return render(
         request,
         "finance/recurring_review.html",

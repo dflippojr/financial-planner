@@ -1692,3 +1692,38 @@ def test_a_monthly_series_two_periods_overdue_may_have_ended(days_overdue, ended
     card = _needs_attention(_page(owner, today=today))
     assert "Expected Sept. 15, 2026, not seen" in card
     assert ("May have ended" in card) is ended
+
+
+@pytest.mark.django_db
+def test_a_missed_card_for_a_series_the_viewer_may_not_cancel_renders_without_the_cancel_form():
+    from django.template.loader import render_to_string
+    from django.test import RequestFactory
+
+    from finance.recurring_review import cancellable_series_ids
+
+    owner, member, _outsider, shared_series = _shared_bill()
+    # The Recurring page never lists a series its viewer may not cancel, so
+    # render the card itself for one: a series holding a private charge (#335).
+    private = make_account(owner, name="Owner Private")
+    mixed = make_series(owner, name="Synthetic Mixed", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-3000)
+    add_member(mixed, make_transaction(owner, private, transaction_date=date(2026, 8, 20), amount_minor=-3000, description="Synthetic Mixed"))
+    item = missed_charge(mixed, owner, today=date(2026, 11, 25))
+    assert item is not None and item.may_have_ended
+
+    def card(viewer):
+        request = RequestFactory().get("/recurring/")
+        request.user = viewer.user
+        context = {"item": item, "cancellable_ids": cancellable_series_ids(viewer, [mixed, shared_series])}
+        return render_to_string("finance/_recurring_missed_card.html", context, request=request)
+
+    for_owner = card(owner)
+    assert "Synthetic Mixed" in for_owner
+    assert _cancel_button(mixed) in for_owner
+    assert 'name="action" value="cancel"' in for_owner
+
+    for_member = card(member)
+    assert "Synthetic Mixed" in for_member
+    assert "May have ended" in for_member
+    assert "<form" not in for_member
+    assert _cancel_button(mixed) not in for_member
+    assert cancellable_series_ids(member, [mixed, shared_series]) == {shared_series.pk}

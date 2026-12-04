@@ -383,6 +383,18 @@ def price_changes(series_list, percent=DEFAULT_PRICE_CHANGE_PERCENT, acknowledge
     return rows
 
 
+def cancellable_series_ids(principal, series_list):
+    """The ids among `series_list` the viewer may cancel: the cancel action's own `actionable_by` check.
+
+    A missed card offers Mark cancelled only for these (#850).
+    """
+    return set(
+        RecurringSeries.objects.actionable_by(principal)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped
+        .filter(pk__in=[series.pk for series in series_list])
+        .values_list("pk", flat=True)
+    )
+
+
 def missed_charges(series_list, principal, *, today):
     rows = [item for series in series_list if (item := missed_charge(series, principal, today=today))]
     rows.sort(key=lambda item: (item.expected_on, item.series.display_name, item.series.pk))
