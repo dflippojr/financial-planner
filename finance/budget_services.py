@@ -210,7 +210,6 @@ def progress_for(budget, month, reports, visible_category_ids):
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
         available_minor=available_minor,
-        available_display=format_minor(available_minor),
         remaining_minor=remaining_minor,
         remaining_display=format_minor(remaining_minor),
         over_budget=over_by_minor > 0,
@@ -383,19 +382,6 @@ def budget_coverage(principal, month, *, scope=""):
 NEAR_LIMIT_PERCENT = 85
 
 
-def _fallback_cards(cards):
-    """Category cards for the no-overall meter, each category counted once.
-
-    A private budget measures every account its owner sees, household ones
-    included, so where a category has both a private and a household budget the
-    private one already covers it; adding the household one would count that
-    spending twice. Budget coverage (#725) settles the same overlap the same way.
-    """
-    private_categories = {card.budget.category_id for card in cards if card.budget.scope == Budget.Scope.PRIVATE}
-    return [card for card in cards
-            if card.budget.scope == Budget.Scope.PRIVATE or card.budget.category_id not in private_categories]
-
-
 def dashboard_budget_summary(principal, *, today=None):
     today = today or timezone.localdate()
     month = month_start(today)
@@ -411,9 +397,9 @@ def dashboard_budget_summary(principal, *, today=None):
         for card in overall_cards
     ]
     if not meters and cards:
-        counted = _fallback_cards(cards)
-        meters = [_budget_meter(sum(card.spent_minor for card in counted),
-                                sum(card.available_minor for card in counted), today,
+        # The existing fallback (#847): spending within category budgets against their sum.
+        meters = [_budget_meter(sum(card.spent_minor for card in cards),
+                                sum(card.available_minor for card in cards), today,
                                 label="This month", caption="Sum of category budgets", fallback=True)]
     # Phone home shows the few budgets that need a look first: over, then closest to the limit.
     top_cards = sorted(cards, key=lambda card: (not card.over_budget, -card.percent, card.name.lower()))

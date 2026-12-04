@@ -241,41 +241,6 @@ def test_rollover_meter_shows_the_available_total_its_percent_and_left_use():
     assert "$50.00 left" in body
 
 
-def test_fallback_counts_a_category_with_private_and_household_budgets_once():
-    owner = make_person("owner")
-    household = make_household(owner)
-    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
-    groceries = household.categories.get(name="Groceries")
-    _spend(owner, shared, -10_000, groceries)
-    add_budget(owner, category=groceries, amount_minor=40_000, month=OCTOBER)
-    add_budget(owner, category=groceries, amount_minor=30_000, month=OCTOBER,
-               scope=Budget.Scope.HOUSEHOLD, household=household)
-
-    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
-
-    # The private budget already measures the shared account (as budget coverage, #725, decides).
-    assert (meter.spent_minor, meter.amount_minor) == (10_000, 40_000)
-
-
-def test_phone_category_rows_and_attention_rows_show_formatted_money_against_the_available_total():
-    owner = make_person("owner")
-    household = make_household(owner)
-    checking = make_account(owner)
-    dining = household.categories.get(name="Dining")
-    tx = make_transaction(owner, checking, amount_minor=-5_000, transaction_date=date(2026, 9, 10),
-                          fingerprint="9" * 64)
-    assign_category(owner, tx.pk, dining.pk)
-    _spend(owner, checking, -14_000, dining)
-    add_budget(owner, category=dining, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
-
-    body = _home(owner, MID_OCTOBER)
-
-    # $50 carried in makes October's limit $150: $140 is near the limit, not over $100.
-    assert "$140.00 of $150.00" in body
-    assert "Dining is close to its limit" in body
-    assert "140.00 USD of 150.00 USD" in body  # the Needs attention row keeps its own format
-
-
 def test_meter_percent_is_the_budgets_page_percent():
     """$109 of $200 is 55% on the Budgets page; the meter must not round it to 54% (review r1)."""
     owner = make_person("owner")
@@ -304,3 +269,24 @@ def test_pace_follows_the_formula_when_carried_overspend_makes_the_total_negativ
 
     assert (meter.amount_minor, meter.over_by_minor) == (-10_000, 10_000)
     assert (meter.pace_minor, meter.pace_state, meter.pace_delta_minor) == (-10_000, "ahead", 10_000)
+
+
+def test_phone_category_rows_and_attention_rows_render_as_before():
+    """Criterion 5: the per-category rows keep main's text; the #848 list notes are a follow-up."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    dining = household.categories.get(name="Dining")
+    tx = make_transaction(owner, checking, amount_minor=-5_000, transaction_date=date(2026, 9, 10),
+                          fingerprint="9" * 64)
+    assign_category(owner, tx.pk, dining.pk)
+    _spend(owner, checking, -14_000, dining)
+    add_budget(owner, category=dining, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
+
+    body = _home(owner, MID_OCTOBER)
+
+    # The phone row and the Needs attention rows, all as on main: the plain amount, raw money.
+    assert '<span class="tabular-nums">140.00 USD of 100.00 USD</span>' in body
+    assert "140.00 USD of 100.00 USD" in body.split("Needs attention", 1)[1]
+    assert "$140.00 of" not in body
+    assert "Dining is close to its limit" in body
