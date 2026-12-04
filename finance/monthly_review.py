@@ -380,7 +380,10 @@ def _net_worth_facts(principal, start, end):
     current_period = next((period for period in report.periods if period.start == start), None)
     prior_period = next((period for period in report.periods if period.start == prior_start), None)
     current_minor = current_period.net_minor if current_period is not None else 0
-    prior_minor = prior_period.net_minor if prior_period is not None else None
+    # A prior month in which no account had a balance is unknown, not 0.00 (#854).
+    prior_minor = None
+    if prior_period is not None and prior_period.has_balances:
+        prior_minor = prior_period.net_minor
     change_minor = None if prior_minor is None else current_minor - prior_minor
     return {
         "net_worth_minor": current_minor,
