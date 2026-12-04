@@ -493,6 +493,10 @@ def test_single_month_range_compares_with_the_month_end_before_it():
     assert len(report.periods) == 1
     assert report.summary.month_change.minor == 30_000
     assert report.summary.month_change.label == "up 300.00 USD vs previous month"
+    page = signed_in(owner).get(reverse("net-worth"), {"date_from": "2026-11-01", "date_to": "2026-11-30"})
+    html = page.content.decode()
+    assert "up 300.00 USD vs previous month" in html
+    assert "up 300.00 USD vs selected range" in html
 
 
 @pytest.mark.django_db
