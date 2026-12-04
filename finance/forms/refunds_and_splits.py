@@ -7,6 +7,7 @@ from django import forms
 from django.core.exceptions import ValidationError
 
 from ..money_input import MoneyField
+from ..templatetags.ui import amount_text
 
 from ..models import (
     Category,
@@ -56,6 +57,11 @@ def refund_candidates(principal, refund):
 
 
 
+def _split_part_label(part):
+    # The shared money format, as on the rest of the page (#857); __str__ keeps the raw display.
+    return f"{part.category.name} {amount_text(part.amount_display)}"
+
+
 class RefundLinkForm(forms.Form):
     original = forms.ModelChoiceField(
         queryset=Transaction.objects.none(), required=True, label="Original purchase", widget=forms.HiddenInput
@@ -84,6 +90,7 @@ class RefundLinkForm(forms.Form):
             .order_by("position")
         )
         self.fields["original_part"].error_messages["invalid_choice"] = SPLIT_PART_MISMATCH
+        self.fields["original_part"].label_from_instance = _split_part_label  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
 
     def clean(self):
         cleaned = super().clean()
@@ -169,7 +176,7 @@ class SplitTransactionForm(forms.Form):
                         break
             self.fields[name] = forms.ChoiceField(
                 choices=choices,
-                label=f"Refund on {refund.transaction_date} ({refund.amount_display})",
+                label=f"Refund on {refund.transaction_date} ({amount_text(refund.amount_display)})",
                 initial=initial,
             )
             self.refund_fields.append(name)

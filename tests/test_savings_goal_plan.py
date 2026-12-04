@@ -1,4 +1,5 @@
 from datetime import date
+import re
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1147,3 +1148,21 @@ def test_fill_goals_treats_a_negative_buffer_as_none():
     funded, months = fill_goals([(1, 1_100)], [1_000, 1_000], -100)
     assert months[0].held_minor == 0 and months[0].available_minor == 1_000
     assert funded == {1: 1}
+
+
+@pytest.mark.django_db
+def test_plan_page_shows_amounts_in_the_shared_money_format():
+    # #857: remaining, target, buffer, surplus, held and available used to print "2,000.00 USD".
+    owner = make_person("owner")
+    make_household(owner)
+    monthly_surplus(owner, 300_000, 200_000)
+    make_goal(owner, "Laptop", 200_000, priority=1)
+
+    with patch("finance.savings_goal_plan_views.timezone.localdate", return_value=TODAY):
+        body = signed_in(owner).get(reverse("savings-goal-plan")).content.decode()
+
+    assert "$2,000.00 <span" in body
+    assert "of $2,000.00</span>" in body
+    assert "Safety buffer: $" in body
+    assert '<td class="tabular-nums">$1,000.00</td>' in body
+    assert re.search(r"\d USD", body) is None

@@ -1,4 +1,5 @@
 from datetime import date
+import re
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -373,8 +374,10 @@ def test_budgets_page_and_dashboard_card():
     assert page.status_code == 200
     assert "Groceries" in body
     assert "Over by" in body
-    assert "Over by 20.00 USD" in body
-    assert "120.00 USD of 100.00 USD" in body
+    # The phone cards use the shared money format, like the table beside them (#857).
+    assert '<span class="font-semibold">Over by $20.00</span>' in body
+    assert '<span class="opacity-80">\u2212$120.00 of $100.00</span>' in body
+    assert re.search(r"\d USD", body) is None
     home = client.get(reverse("home"))
     assert "Open budgets" in home.content.decode()
     assert reverse("budgets") in home.content.decode()
@@ -609,3 +612,23 @@ def test_carry_ignores_months_before_the_first_amount_for_an_existing_early_star
     )
     cards = {card.budget.pk: card for card in month_budget_cards(owner.user, date(2026, 4, 1))}
     assert cards[budget.pk].carry_minor == 10_000
+
+
+@pytest.mark.django_db
+def test_budgets_phone_cards_show_left_carried_and_overall_in_the_shared_money_format():
+    # #857: the phone branch printed "180.00 USD left" while the table used "$180.00".
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    tx = make_transaction(owner, checking, amount_minor=-2_000, transaction_date=date(2026, 10, 2))
+    assign_category(owner, tx.pk, groceries.pk)
+    add_budget(owner, category=groceries, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
+    add_budget(owner, category=None, amount_minor=50_000, month=date(2026, 10, 1))
+    body = signed_in(owner).get(reverse("budgets") + "?month=2026-10").content.decode()
+    phone = body.split('<div class="md:hidden">', 1)[1].split('<div class="page-columns', 1)[0]
+    assert '<span class="font-semibold">$180.00 left</span>' in phone
+    assert '+$100.00 carried' in phone
+    assert "of $500.00</span>" in phone
+    assert "$480.00 left" in phone
+    assert re.search(r"\d USD", phone) is None

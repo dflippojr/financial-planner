@@ -30,9 +30,9 @@
       <p class="text-sm font-medium opacity-80">{{ card.name }} · {{ card.budget.get_scope_display }}</p>
       {% include "finance/_row_menu.html" with label="Actions for "|add:card.name|add:", "|add:card.budget.get_scope_display items="finance/_budget_row_menu_items.html" %}
     </div>
-    <p class="flex items-baseline justify-between gap-2"><span class="text-3xl font-bold tabular-nums">{{ card.spent_display }}</span><span class="text-sm tabular-nums opacity-80">of {{ card.amount_display }}</span></p>
+    <p class="flex items-baseline justify-between gap-2"><span class="text-3xl font-bold">{% include "finance/_amount.html" with value=card.spent_display tone="out" %}</span><span class="text-sm tabular-nums opacity-80">of {{ card.amount_display|amount_text|cut:"+" }}</span></p>
     <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} my-2 w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.percent }} percent of overall budget spent"></progress>
-    <p class="text-sm font-medium tabular-nums">{% if card.over_budget %}Over by {{ card.over_by_display }}{% else %}{{ card.remaining_display }} left{% endif %}</p>
+    <p class="text-sm font-medium tabular-nums">{% if card.over_budget %}Over by {{ card.over_by_display|amount_text|cut:"+" }}{% else %}{{ card.remaining_display|amount_text|cut:"+" }} left{% endif %}</p>
   </section>
   {% endfor %}
   {% if category_cards %}
@@ -44,13 +44,13 @@
         <a class="flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-x-2" href="{{ card.drilldown_url }}">
           <span class="font-semibold">{{ card.name }}</span>
           {% if card.budget.scope == "household" %}<span class="badge badge-info badge-sm">Household</span>{% else %}<span class="badge badge-sm">Private</span>{% endif %}
-          {% if card.rollover_enabled and card.carry_minor %}<span class="text-xs opacity-80">{{ card.carry_display }} carried</span>{% endif %}
+          {% if card.rollover_enabled and card.carry_minor %}<span class="text-xs tabular-nums opacity-80">{{ card.carry_display|amount_text }} carried</span>{% endif %}
         </a>
         {% include "finance/_row_menu.html" with label="Actions for "|add:card.name items="finance/_budget_row_menu_items.html" %}
       </div>
       <div class="pr-2 pb-2">
-        <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.percent }} percent of budget spent{% if card.over_budget %}, over by {{ card.over_by_display }}{% endif %}"></progress>
-        <p class="mt-1 flex justify-between gap-2 text-sm tabular-nums"><span class="opacity-80">{{ card.spent_display }} of {{ card.amount_display }}</span><span class="font-semibold">{% if card.over_budget %}Over by {{ card.over_by_display }}{% else %}{{ card.remaining_display }} left{% endif %}</span></p>
+        <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.percent }} percent of budget spent{% if card.over_budget %}, over by {{ card.over_by_display|amount_text|cut:'+' }}{% endif %}"></progress>
+        <p class="mt-1 flex justify-between gap-2 text-sm tabular-nums"><span class="opacity-80">{{ card.spent_display|amount_text:"out" }} of {{ card.amount_display|amount_text|cut:"+" }}</span><span class="font-semibold">{% if card.over_budget %}Over by {{ card.over_by_display|amount_text|cut:"+" }}{% else %}{{ card.remaining_display|amount_text|cut:"+" }} left{% endif %}</span></p>
       </div>
     </li>
     {% endfor %}

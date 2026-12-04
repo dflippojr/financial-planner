@@ -1,4 +1,5 @@
 {% extends "finance/base.html" %}
+{% load ui %}
 {% block title %}Import savings goals · Financial Planner{% endblock %}
 {% block content %}
 <h1 class="mb-2 text-2xl font-bold">Import a wishlist</h1>
@@ -28,7 +29,7 @@
         <tr>
           <td>{{ row.number }}</td>
           <td class="font-medium">{{ row.name }}{% if row.scope == "household" %} <span class="badge badge-info badge-sm">Household</span>{% endif %}</td>
-          <td class="tabular-nums">{% if not row.errors %}{{ row.amount_display }}{% endif %}</td>
+          <td class="tabular-nums">{% if not row.errors %}{{ row.amount_display|amount_text|cut:"+" }}{% endif %}</td>
           <td>{% if not row.errors and "priority" in row.columns %}{{ row.priority }}{% endif %}</td>
           <td>
             {% if row.errors %}
