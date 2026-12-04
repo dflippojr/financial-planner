@@ -124,7 +124,7 @@ the bulk-edit panel stay visible from md up, as they were before Select mode (is
   <form method="post" action="{% url 'transaction-bulk-preview' %}" id="bulk-edit-form" class="max-md:hidden max-md:group-data-[select=on]:block md:group-data-[select=off]:hidden">
     {% csrf_token %}
     <input type="hidden" name="filter_query" value="{{ filter_query }}">
-    <section aria-labelledby="bulk-edit-heading" class="flex flex-wrap items-end gap-3 rounded-box bg-base-100 p-4 shadow xl:flex-col xl:items-stretch xl:border xl:border-base-300 xl:shadow-none">
+    <section aria-labelledby="bulk-edit-heading" class="flex flex-wrap items-end gap-3 app-card p-4 xl:flex-col xl:items-stretch">
       <h2 id="bulk-edit-heading" class="w-full font-semibold">Bulk edit</h2>
       <label class="flex flex-col gap-1">
         <span class="label-text">Bulk action</span>

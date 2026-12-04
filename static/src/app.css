@@ -241,6 +241,14 @@
 
 /* Layered so utilities such as hidden and md:block still override these classes. */
 @layer components {
+  /* Shared card surface (issue #863): every card and card-like panel takes its border, radius and
+     background from here. Utilities such as border-warning or hover:bg-base-200 still win. */
+  .app-card {
+    border: 1px solid var(--color-base-300);
+    border-radius: var(--radius-box);
+    background-color: var(--color-base-100);
+  }
+
   /* Page header (issue #328): one h1, one helper line with an optional More, then the actions. */
   .page-header {
     display: flex;

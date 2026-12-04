@@ -25,7 +25,7 @@
 </dialog>
 <div class="md:hidden">
   {% for card in overall_cards %}
-  <section class="mb-3 rounded-box border border-base-300 bg-base-100 p-4" aria-label="{{ card.name }}, {{ card.budget.get_scope_display }}">
+  <section class="mb-3 app-card p-4" aria-label="{{ card.name }}, {{ card.budget.get_scope_display }}">
     <div class="flex items-start justify-between gap-2">
       <p class="text-sm font-medium opacity-80">{{ card.name }} · {{ card.budget.get_scope_display }}</p>
       {% include "finance/_row_menu.html" with label="Actions for "|add:card.name|add:", "|add:card.budget.get_scope_display items="finance/_budget_row_menu_items.html" %}
@@ -39,7 +39,7 @@
   <h2 class="mb-2 mt-4 px-1 font-semibold">By category</h2>
   <ul class="flex flex-col gap-2" aria-label="Category budgets">
     {% for card in category_cards %}
-    <li class="rounded-box border border-base-300 bg-base-100 py-1 pl-4 pr-2">
+    <li class="app-card py-1 pl-4 pr-2">
       <div class="flex items-center gap-2">
         <a class="flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-x-2" href="{{ card.drilldown_url }}">
           <span class="font-semibold">{{ card.name }}</span>
@@ -60,7 +60,7 @@
   {% endif %}
 </div>
 <div class="page-columns max-md:hidden">
-  <section class="rounded-box border border-base-300 bg-base-100" aria-label="Category budgets">
+  <section class="app-card" aria-label="Category budgets">
   <h2 class="sr-only">Category budgets</h2>
   {% ai_tile "budgets" has_data=category_cards month=month %}
     <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Budget amounts and actions" data-budget-table>
@@ -115,7 +115,7 @@
   {# Below xl the summary sits above the table; Needs attention only shows beside it, since the rows say Over too. #}
   <aside class="page-side max-xl:order-first" aria-label="Month summary">
     {% for card in overall_cards %}
-    <section class="rounded-box border border-base-300 bg-base-100 p-4 md:max-xl:grid md:max-xl:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] md:max-xl:items-center md:max-xl:gap-6" aria-label="{{ card.name }}, {{ card.budget.get_scope_display }}">
+    <section class="app-card p-4 md:max-xl:grid md:max-xl:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] md:max-xl:items-center md:max-xl:gap-6" aria-label="{{ card.name }}, {{ card.budget.get_scope_display }}">
       <div class="flex flex-col gap-1">
         <div class="flex items-start justify-between gap-2">
           <p class="text-sm font-semibold opacity-80">{{ card.name }} · {{ card.budget.get_scope_display }}</p>
@@ -142,7 +142,7 @@
       <ul class="flex flex-col gap-2">
         {% for card in attention_cards %}
         <li>
-          <a href="{{ card.drilldown_url }}" class="flex min-h-14 items-center gap-3 rounded-box border border-base-300 bg-base-100 px-4 py-2 hover:bg-base-200">
+          <a href="{{ card.drilldown_url }}" class="flex min-h-14 items-center gap-3 app-card px-4 py-2 hover:bg-base-200">
             <span aria-hidden="true" class="attention-ink grid size-8 flex-none place-items-center rounded-full bg-warning/15"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></span>
             <span class="flex min-w-0 flex-col">
               <span class="font-semibold">{% if card.over_budget %}{{ card.name }} is over budget{% else %}{{ card.name }} is close to its limit{% endif %}</span>
@@ -157,7 +157,7 @@
   </aside>
   {% endif %}
 </div>
-<section class="mt-4 rounded-box border border-base-300 bg-base-100 p-4" aria-label="Spending outside category budgets" data-budget-coverage>
+<section class="mt-4 app-card p-4" aria-label="Spending outside category budgets" data-budget-coverage>
   <div class="flex flex-wrap items-center justify-between gap-2">
     <h2 class="font-semibold">Spending outside category budgets</h2>
     <nav aria-label="Coverage accounts" class="tabs tabs-border">

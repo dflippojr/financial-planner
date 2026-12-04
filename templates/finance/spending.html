@@ -31,14 +31,14 @@
 {% if active_tab == "trends" and trend_report %}
 <div class="flex flex-col gap-4">
   {{ chart_data|json_script:"spending-trend-chart-data" }}
-  <figure class="rounded-box border border-base-300 bg-base-100 p-4">
+  <figure class="app-card p-4">
     <figcaption class="mb-2 font-semibold">Spending by category over time</figcaption>
     <div class="h-72 w-full">
       <canvas id="spending-trend-chart" data-chart="spending-trend" data-chart-payload="spending-trend-chart-data" role="img" aria-label="Stacked bar chart of spending by category for each period. The top eight categories in the range are drawn separately; remaining categories are grouped as Other. The table below lists every category's amount for each period."></canvas>
     </div>
     <p class="mt-2 text-sm opacity-80">The chart shows the top 8 categories by spending in this range, plus Other. The table lists every category, including Uncategorized.</p>
   </figure>
-  <div class="overflow-x-auto rounded-box border border-base-300 bg-base-100">
+  <div class="overflow-x-auto app-card">
     <table class="table">
       <thead>
         <tr>
@@ -67,11 +67,11 @@
 {{ chart_data|json_script:"spending-chart-data" }}
 <div class="page-columns">
 <div class="flex flex-col gap-4">
-  <section aria-labelledby="spending-total" class="flex flex-wrap items-baseline gap-x-4 gap-y-1 rounded-box border border-base-300 bg-base-100 px-5 py-4">
+  <section aria-labelledby="spending-total" class="flex flex-wrap items-baseline gap-x-4 gap-y-1 app-card px-5 py-4">
     <h2 id="spending-total" class="text-sm font-semibold opacity-80">Total spending</h2>
     <p class="text-3xl font-bold">{% include "finance/_amount.html" with value=report.total_spending_display tone="out" %}</p>
   </section>
-  <section aria-labelledby="spending-categories" class="rounded-box border border-base-300 bg-base-100">
+  <section aria-labelledby="spending-categories" class="app-card">
     <h2 id="spending-categories" class="px-4 pt-4 font-semibold">Categories</h2>
       {% ai_tile "spending-categories" has_data=report.rows date_from=range_from date_to=range_to %}
     <div class="overflow-x-auto">
@@ -122,7 +122,7 @@
   </section>
 </div>
 <aside class="page-side" aria-label="Spending summary">
-  <figure class="rounded-box border border-base-300 bg-base-100 p-4">
+  <figure class="app-card p-4">
     <figcaption class="mb-2 font-semibold">Share by category</figcaption>
     <div class="h-72 w-full">
       <canvas id="spending-chart" data-chart="spending" data-chart-payload="spending-chart-data" role="img" aria-label="Donut chart of spending by category, showing categories with positive spending. The Categories table lists every category's amount, percent, and net-refund label."></canvas>
