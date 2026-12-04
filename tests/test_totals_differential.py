@@ -4,7 +4,7 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from django.db import connection
+from django.db import connection, transaction
 from django.test.utils import CaptureQueriesContext
 
 from finance.cash_flow import GROUPING_MONTH, cash_flow_report, iter_period_windows
@@ -101,8 +101,17 @@ def as_tuple(totals):
     )
 
 
-@pytest.fixture(name="ledger")
-def ledger(db):
+@pytest.fixture(name="ledger", scope="module")
+def ledger(django_db_setup, django_db_blocker):
+    # Every test here only reads this ledger, so it is built once per module (#846) in a transaction
+    # that is rolled back after the module's last test. Each test's own transaction is a savepoint
+    # inside it and rolls back to the same rows.
+    with django_db_blocker.unblock(), transaction.atomic():
+        yield _build_ledger()
+        transaction.set_rollback(True)
+
+
+def _build_ledger():
     owner = make_person("owner")
     partner = make_person("partner")
     household = make_household(owner, partner)
