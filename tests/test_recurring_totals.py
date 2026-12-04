@@ -2,6 +2,7 @@
 
 import csv
 import io
+from unittest.mock import patch
 from datetime import date
 from decimal import Decimal
 
@@ -190,7 +191,13 @@ GRID_HOLDERS = {
     "viewer twice": ("viewer", "viewer"),
     "two others": ("other", "third"),
 }
-GRID_POSITIONS = ("all in checking", "newest has a loan charge", "oldest has a loan charge", "bridge has a loan charge")
+GRID_POSITIONS = (
+    "all in checking",
+    "newest has a loan charge",
+    "newest at $70 has a loan charge",
+    "oldest has a loan charge",
+    "bridge has a loan charge",
+)
 MONTHS = (6, 7, 8, 9)
 
 
@@ -203,9 +210,9 @@ def _grid_bill(holders, position):
         scope=Account.Scope.HOUSEHOLD, household=household,
     )
 
-    def charge(account, month, day=12):
+    def charge(account, month, amount_minor=-6000):
         return make_transaction(
-            people["other"], account, transaction_date=date(2026, month, day), amount_minor=-6000,
+            people["other"], account, transaction_date=date(2026, month, 12), amount_minor=amount_minor,
             description="Synthetic Internet",
         )
 
@@ -217,17 +224,21 @@ def _grid_bill(holders, position):
         spans = [MONTHS[:2], MONTHS[2:]]  # disjoint: only the bridge links them
     else:
         spans = [MONTHS[:2], MONTHS[1:]]  # share July
+    repriced = position == "newest at $70 has a loan charge"
     copies = []
     for index, (holder, span) in enumerate(zip(holders, spans, strict=True)):
+        newest = index == len(holders) - 1
         copy = make_series(
-            people[holder], name="Synthetic Internet", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-6000,
-            fingerprint=f"grid-{index}",
+            people[holder], name="Synthetic Internet", cadence=RecurringSeries.Cadence.MONTHLY,
+            typical_minor=-7000 if repriced and newest else -6000, fingerprint=f"grid-{index}",
         )
         for month in span:
             add_member(copy, paid[month])
         copies.append(copy)
     if position == "newest has a loan charge":
         add_member(copies[-1], charge(loan, 10))
+    elif repriced:
+        add_member(copies[-1], charge(loan, 10, amount_minor=-7000))
     elif position == "oldest has a loan charge":
         add_member(copies[0], charge(loan, 5))
     elif bridged:
@@ -238,34 +249,35 @@ def _grid_bill(holders, position):
         for month in (7, 8):
             add_member(bridge, paid[month])
         add_member(bridge, charge(loan, 10))
-    return people["viewer"], len(holders) > 1 or position == "all in checking" or bridged
+    a_copy_in_checking = len(holders) > 1 or position == "all in checking" or bridged
+    # The page prices a bill from the copy with the latest charge (#488).
+    annual = (84000 if repriced else 72000) if a_copy_in_checking else 0
+    return people["viewer"], annual
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("position", GRID_POSITIONS)
 @pytest.mark.parametrize("holders", GRID_HOLDERS)
 def test_year_end_shows_and_counts_a_household_bill_once_through_a_copy_inside_its_accounts(holders, position):
-    viewer, a_copy_in_checking = _grid_bill(GRID_HOLDERS[holders], position)
-    # Independent of how copies group: the bill counts once, at $60 a month,
-    # exactly when one copy sits wholly in joint checking and the report
-    # includes household accounts. Nothing here is private.
-    expected = {
-        "": 72000 if a_copy_in_checking else 0,
-        "household": 72000 if a_copy_in_checking else 0,
-        "private": 0,
-    }
-    for scope, annual in expected.items():
+    viewer, annual = _grid_bill(GRID_HOLDERS[holders], position)
+    # Independent of how copies group: the bill counts once exactly when one
+    # copy sits wholly in joint checking and the report includes household
+    # accounts, at the price of the copy with the latest charge, $70 when the
+    # newest copy was repriced. Nothing here is private.
+    expected = {"": annual, "household": annual, "private": 0}
+    for scope, scope_annual in expected.items():
         report = _year_end(viewer, scope=scope)
-        assert (report.monthly_minor, report.annual_minor) == (annual // 12, annual), scope
-        assert sum(row.annual_minor for row in report.rows) == annual, scope
-        assert len(report.rows) == (1 if annual else 0), scope
-    if position == "all in checking":
-        # Same data on both sides: loading the page refreshes the viewer's own
-        # series (one person's charge belongs to one of their series), so
-        # year-end is read again after it.
-        page = _page_totals(viewer)
-        report = _year_end(viewer)
-        assert page == (report.monthly_minor, report.annual_minor)
+        assert (report.monthly_minor, report.annual_minor) == (scope_annual // 12, scope_annual), scope
+        assert sum(row.annual_minor for row in report.rows) == scope_annual, scope
+        assert len(report.rows) == (1 if scope_annual else 0), scope
+    if annual:
+        # Whenever an eligible copy exists, year-end matches the page on the
+        # same data. The page's refresh would reshape the viewer's own copies
+        # first (one person's charge belongs to one of their series), so it is
+        # held back here: this compares how each view counts the same copies.
+        with patch("finance.recurring_views.refresh_recurring_series"):
+            page = _page_totals(viewer)
+        assert page == (annual // 12, annual)
 
 
 @pytest.mark.django_db
