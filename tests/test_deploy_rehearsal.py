@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import pwsh_host
+
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "ops" / "deploy-rehearsal.ps1"
 # The script targets PowerShell 7 on Linux, which the CI runners have; without
@@ -40,7 +42,7 @@ _UNWRAP = (
 def _ps(body):
     """Dot-source the script, run body and return its JSON output."""
     command = f". '{SCRIPT}'; {body}"
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
         capture_output=True, text=True, timeout=120, check=False, cwd=ROOT,
     )
@@ -275,7 +277,7 @@ def _run_rehearsal(tmp_path, *arguments, docker_exit=1):
     dump = tmp_path / "synthetic.dump"
     dump.write_bytes(b"synthetic")
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], TMPDIR=str(tmp_path))
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(SCRIPT),
          "-Candidate", "HEAD", "-DumpPath", str(dump), *arguments],
         capture_output=True, text=True, env=env, timeout=120, check=False, cwd=ROOT,
@@ -306,7 +308,7 @@ def test_unreachable_docker_fails_without_starting_or_tearing_down_anything(tmp_
 def test_a_candidate_that_is_not_a_commit_fails_before_docker(tmp_path):
     bin_dir, log = _recording_docker(tmp_path, 0)
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(SCRIPT),
          "-Candidate", "fp538-no-such-revision", "-DumpPath", str(SCRIPT)],
         capture_output=True, text=True, env=env, timeout=120, check=False, cwd=ROOT,
@@ -405,7 +407,7 @@ def test_a_planted_work_directory_is_never_mounted_or_emptied(tmp_path):
     dump.write_bytes(b"synthetic")
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], TMPDIR=str(tmp_path))
 
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(SCRIPT),
          "-Candidate", "HEAD", "-DumpPath", str(dump), "-ProjectName", "fp-rehearsal-planted"],
         capture_output=True, text=True, env=env, timeout=300, check=False, cwd=ROOT,
@@ -450,7 +452,7 @@ def test_a_bind_source_that_links_outside_the_work_directory_is_reported(tmp_pat
 def test_each_work_directory_is_new_owner_only_and_not_named_after_the_project(tmp_path):
     (tmp_path / "fp-rehearsal-x").mkdir()
     env = dict(os.environ, TMPDIR=str(tmp_path))
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          f". '{SCRIPT}' -ProjectName fp-rehearsal-x; ConvertTo-Json -Compress @(New-RehearsalWorkDir; New-RehearsalWorkDir)"],
         capture_output=True, text=True, env=env, timeout=120, check=False, cwd=ROOT,
@@ -516,7 +518,7 @@ def test_teardown_leaves_a_backup_directory_that_resolves_outside_the_work_direc
     (work / "backups").symlink_to(outside, target_is_directory=True)
     bin_dir, log = _simulating_docker(tmp_path)
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          f". '{SCRIPT}'; $script:Project = 'fp-rehearsal-t'; $script:WorkDir = {_ps_string(work)}; "
          "$script:WorkDirIdentity = Get-DirectoryIdentity $script:WorkDir; $script:Built = $true; $script:ComposeFile = 'compose.yml'; $script:EnvFile = 'rehearsal.env'; "
@@ -576,7 +578,7 @@ def _run_simulated(tmp_path, bin_dir, *arguments):
     dump = tmp_path / "synthetic.dump"
     dump.write_bytes(b"synthetic")
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], TMPDIR=str(tmp_path))
-    return subprocess.run(
+    return pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(SCRIPT),
          "-Candidate", "HEAD", "-DumpPath", str(dump), "-ProjectName", "fp-rehearsal-t", *arguments],
         capture_output=True, text=True, env=env, timeout=300, check=False, cwd=ROOT,
@@ -773,7 +775,7 @@ def test_a_compose_file_that_pulls_in_another_stops_before_anything_starts(tmp_p
     dump.write_bytes(b"synthetic")
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], TMPDIR=str(tmp_path))
 
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(repo / "ops" / SCRIPT.name),
          "-Candidate", "HEAD", "-DumpPath", str(dump), "-ProjectName", "fp-rehearsal-t"],
         capture_output=True, text=True, env=env, timeout=300, check=False, cwd=repo,
@@ -830,7 +832,7 @@ def test_the_checked_in_compose_file_passes_the_allowlist(tmp_path):
     source = work / "source"
     source.mkdir(parents=True)
     shutil.copy(ROOT / "compose.yml", source / "compose.yml")
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          f". '{SCRIPT}'; $script:Project = 'fp-rehearsal-t'; $work = {_ps_string(work)}; "
          "$script:ComposeFile = Join-Path $work 'source/compose.yml'; $script:EnvFile = Join-Path $work 'rehearsal.env'; "
@@ -906,7 +908,7 @@ def _rehearse_candidate(tmp_path, repo, bin_dir):
     dump = tmp_path / "synthetic.dump"
     dump.write_bytes(b"synthetic")
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], TMPDIR=str(tmp_path))
-    return subprocess.run(
+    return pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(repo / "ops" / SCRIPT.name),
          "-Candidate", "HEAD", "-DumpPath", str(dump), "-ProjectName", "fp-rehearsal-t"],
         capture_output=True, text=True, env=env, timeout=300, check=False, cwd=repo,
@@ -968,7 +970,7 @@ def test_an_env_file_through_the_real_normalizer_is_refused_by_the_model_check(t
                                                  encoding="utf-8")
     version = subprocess.run([_REAL_DOCKER, "compose", "version", "--short"], capture_output=True, text=True,
                              check=True).stdout.strip().lstrip("v")
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          f". '{SCRIPT}'; $script:Project = 'fp-rehearsal-t'; $work = {_ps_string(work)}; "
          "$script:ComposeFile = Join-Path $work 'source/compose.yml'; $script:EnvFile = Join-Path $work 'rehearsal.env'; "
@@ -1238,7 +1240,7 @@ def test_an_isolated_daemon_left_by_another_run_is_refused_not_removed(tmp_path)
 def test_teardown_that_cannot_remove_or_confirm_the_isolated_daemon_fails(tmp_path):
     bin_dir, _ = _recording_docker(tmp_path, 1)
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run(
+    result = pwsh_host.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          f". '{SCRIPT}'; $script:Project = 'fp-rehearsal-t'; $script:IsolatedId = '{_FAKE_ID}'; "
          "$script:IsolatedVolumeOwned = $true; Stop-IsolatedDaemon; ConvertTo-Json -Compress -InputObject @($script:Failures)"],
@@ -1266,7 +1268,7 @@ def test_a_root_only_nightly_directory_is_listed_and_copied_by_a_root_helper(tmp
     bin_dir, log = _simulating_docker(tmp_path, nightly=_nightly_names())
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], TMPDIR=str(tmp_path))
     try:
-        result = subprocess.run(
+        result = pwsh_host.run(
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(SCRIPT),
              "-Candidate", "HEAD", "-ConfigPath", str(config), "-ProjectName", "fp-rehearsal-t"],
             capture_output=True, text=True, env=env, timeout=300, check=False, cwd=ROOT,

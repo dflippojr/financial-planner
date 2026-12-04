@@ -2,7 +2,6 @@ import http.server
 import json
 import os
 import shutil
-import subprocess
 import sys
 import threading
 from contextlib import contextmanager
@@ -11,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import pwsh_host
 from tests.fake_docker import event_line
 
 ROOT = Path(__file__).parents[1]
@@ -139,7 +139,7 @@ def _run_check(tmp_path, *, restart_on_inspect=None, expected_sha=None, image_sh
     env["PATH"] = str(_fake_docker_bin(tmp_path)) + os.pathsep + env["PATH"]
     env["FAKE_DOCKER_STATE"] = str(state)
     with _health_url(health_revision) as health_url:
-        result = subprocess.run(
+        result = pwsh_host.run(
             [
                 POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
                 "-ProjectName", "fp-post-deploy-test",
@@ -397,7 +397,7 @@ def test_event_log_without_event_times_fails_closed(tmp_path):
 
 
 def test_stopped_recorder_fails_closed(tmp_path, monkeypatch):
-    original = subprocess.run
+    original = pwsh_host.run
 
     def run_with_unrecorded_restart(*args, **kwargs):
         path = Path(kwargs["env"]["FAKE_DOCKER_STATE"])
@@ -413,7 +413,7 @@ def test_stopped_recorder_fails_closed(tmp_path, monkeypatch):
         path.write_text(json.dumps(state))
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", run_with_unrecorded_restart)
+    monkeypatch.setattr(pwsh_host, "run", run_with_unrecorded_restart)
     output = _run_check(
         tmp_path, history_aged_out=True, event_log="recorded"
     )
@@ -421,7 +421,7 @@ def test_stopped_recorder_fails_closed(tmp_path, monkeypatch):
 
 
 def test_unrecorded_restart_one_second_later_fails_closed(tmp_path, monkeypatch):
-    original = subprocess.run
+    original = pwsh_host.run
 
     def restart(*args, **kwargs):
         path = Path(kwargs["env"]["FAKE_DOCKER_STATE"])
@@ -435,6 +435,6 @@ def test_unrecorded_restart_one_second_later_fails_closed(tmp_path, monkeypatch)
         path.write_text(json.dumps(state))
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", restart)
+    monkeypatch.setattr(pwsh_host, "run", restart)
     output = _run_check(tmp_path, history_aged_out=True, event_log="recorded")
     assert "FAIL containers:" in output, output
