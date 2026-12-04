@@ -61,7 +61,11 @@ _TYPED_MONTH = re.compile(r"[0-9]{4}-[0-9]{2}(?:-[0-9]{2})?")
 
 
 def parse_budget_month(raw):
-    """Parse a typed YYYY-MM or YYYY-MM-DD month into its first day, or raise.
+    """Parse a typed YYYY-MM or YYYY-MM-DD month into a date, or raise.
+
+    A bare YYYY-MM gives day 1; a full date keeps its typed day. Callers that
+    store a budget month pass the result through validate_budget_month, which
+    normalizes it to the first of the month.
 
     Unlike parse_month, which serves lenient URL parameters, this never swaps in
     another month: anything that is not a real month is a ValidationError.
