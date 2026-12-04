@@ -10,6 +10,8 @@ from pathlib import Path
 import secrets
 import signal
 import shutil
+import sqlite3
+import stat
 from socketserver import ThreadingMixIn
 import subprocess
 import sys
@@ -269,7 +271,62 @@ def preload_thread_imports():
     return get_resolver().url_patterns
 
 
-def serve(directory):
+def copy_template(template, database):
+    """Copy a schema-only database another launch published; False when there is none yet.
+
+    The template is only a migrated schema, never seeded data: the copy must be
+    a regular file owned by this user (not a link) with no login in it.
+    """
+    try:
+        source = os.open(template, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise RuntimeError("Refusing the template database: it is not a regular file.") from error
+    info = os.fstat(source)
+    if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+        os.close(source)
+        raise RuntimeError("Refusing the template database: it is not a regular file this user owns.")
+    with os.fdopen(source, "rb") as handle:
+        with open(database, "xb") as copy:
+            shutil.copyfileobj(handle, copy)
+    check = sqlite3.connect(database)
+    try:
+        logins = check.execute("SELECT COUNT(*) FROM auth_user").fetchone()[0]
+    except sqlite3.DatabaseError as error:
+        raise RuntimeError("Refusing the template database: it is not a migrated schema.") from error
+    finally:
+        check.close()
+    if logins:
+        raise RuntimeError("Refusing the template database: it is not an empty migrated schema.")
+    return True
+
+
+def publish_template(database, template):
+    """Publish the freshly migrated, still unseeded database for later launches.
+
+    The copy is written inside the disposable directory and moved into place in
+    one step, so a reader never sees a partial file and an interrupted publish
+    leaves its partial copy in storage that teardown removes.
+    """
+    pending = Path(database).with_name("template.sqlite3.pending")
+    source = sqlite3.connect(database)
+    try:
+        target = sqlite3.connect(pending)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    finally:
+        source.close()
+    try:
+        os.replace(pending, template)
+    except OSError:
+        # A template on another file system is only an optimization.
+        logger.warning("Could not publish the template database; later launches migrate again")
+
+
+def serve(directory, template=None):
     env = isolated_environment(directory)
     os.environ.clear()
     os.environ.update(env)
@@ -287,7 +344,13 @@ def serve(directory):
 
     preload_thread_imports()
 
+    # A template skips rendering the migration history again; migrate then only
+    # confirms the copy is current (and applies anything it lacks).
+    reused = template is not None and copy_template(template, directory / "db.sqlite3")
     call_command("migrate", interactive=False, verbosity=0)
+    if template is not None and not reused:
+        connections.close_all()
+        publish_template(directory / "db.sqlite3", template)
     person = seed_phone_data()
     person.user.set_password(PASSWORD)
     person.user.save(update_fields=["password"])
@@ -360,6 +423,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teardown", metavar="DIRECTORY", help="Stop the instance printed at startup")
     parser.add_argument("--startup-handle", type=Path, help="Publish a token-free cleanup handle before startup")
+    parser.add_argument("--template-db", type=Path, help="Start from this migrated, unseeded SQLite copy, "
+                        "or publish one there after migrating (test harness reuse)")
     args = parser.parse_args()
     if args.teardown:
         teardown(args.teardown)
@@ -374,7 +439,7 @@ def main():
             pending = args.startup_handle.with_suffix(".tmp")
             pending.write_text(json.dumps({"directory": str(directory)}))
             pending.replace(args.startup_handle)
-        run_ui_startup(directory, startup_failures)
+        run_ui_startup(directory, startup_failures, args.template_db)
     except BaseException as error:
         initial_error = startup_failures[0] if startup_failures else error
         if initial_error is not error:
@@ -408,7 +473,7 @@ def finish_ui_storage(directory, initial_error):
         shutil.rmtree(directory)
 
 
-def run_ui_startup(directory, startup_failures):
+def run_ui_startup(directory, startup_failures, template=None):
     stopped = threading.Event()
     watcher = threading.Thread(target=watch_startup_cancellation, args=(directory, stopped),
                                name="synthetic-startup-cancellation")
@@ -416,7 +481,7 @@ def run_ui_startup(directory, startup_failures):
     try:
         watcher.start()
         build_css()
-        serve(directory)
+        serve(directory, template)
     except KeyboardInterrupt as error:
         if getattr(error, "css_cleanup_error", None):
             startup_failures.append(error)

@@ -81,7 +81,7 @@ def test_startup_reader_drains_output_after_readiness():
 
 
 @contextmanager
-def ui_process(tmp_path, command=None, startup_timeout=90, env=None):
+def ui_process(tmp_path, command=None, startup_timeout=90, env=None, template=None):
     # The launcher owns its SQLite storage, independent of the CI database job.
     env = isolated_environment(tmp_path) if env is None else dict(env)
     # pytest-django's settings must not carry over into the standalone process.
@@ -93,7 +93,8 @@ def ui_process(tmp_path, command=None, startup_timeout=90, env=None):
     handle = registry / f"pytest-{uuid.uuid4().hex}.json"
     command = command or [sys.executable, str(ROOT / "scripts/ui_instance.py")]
     with log.open("w") as errors:
-        process = subprocess.Popen([*command, "--startup-handle", str(handle)],
+        options = ["--template-db", str(template)] if template else []
+        process = subprocess.Popen([*command, "--startup-handle", str(handle), *options],
                                    cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=errors, text=True)
 
         reader = threading.Thread(target=read_startup, args=(process.stdout, errors, ready), daemon=True)

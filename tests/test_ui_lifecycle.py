@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import runpy
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -17,6 +18,20 @@ import requests
 from scripts import ui_instance
 from tests.test_ui_instance import ui_process
 from tests.ui_diagnostics import diagnostic_summary
+
+
+@pytest.fixture(scope="session")
+def ui_template(tmp_path_factory):
+    """Where the first real launch publishes its migrated, unseeded database (#887).
+
+    Later launches copy it instead of rendering the whole migration history
+    again. The directory is shared by xdist workers, so each run migrates about
+    once; a worker that starts before the copy exists just migrates itself.
+    """
+    root = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        root = root.parent
+    return root / "ui-template.sqlite3"
 
 
 def test_idle_browser_preconnection_does_not_block_shutdown():
@@ -58,7 +73,7 @@ def test_cancel_before_readiness_removes_partial_storage_and_exits(tmp_path):
 import sys, time
 from scripts import ui_instance
 ui_instance.build_css = lambda: None
-def slow_start(directory):
+def slow_start(directory, template=None):
     (directory / 'db.sqlite3').write_text('synthetic partial startup')
     while True:
         time.sleep(0.1)
@@ -91,7 +106,7 @@ ui_instance.main()
             child.communicate(timeout=10)
 
 
-def test_serve_imports_urlconf_and_chat_runner_before_starting_threads(tmp_path):
+def test_serve_imports_urlconf_and_chat_runner_before_starting_threads(tmp_path, ui_template):
     # #818: the chat worker thread imported finance.chat_runner (which imports
     # finance.forms.planning submodule-first) while the first request thread
     # loaded the URLconf (finance.forms package-first). On Python 3.14, which
@@ -105,7 +120,7 @@ def test_serve_imports_urlconf_and_chat_runner_before_starting_threads(tmp_path)
 import json, sys, threading
 from scripts import ui_instance
 
-report, directory = sys.argv[1], sys.argv[2]
+report, directory, template = sys.argv[1], sys.argv[2], sys.argv[3]
 seen = []
 original_start = threading.Thread.start
 
@@ -124,7 +139,7 @@ def observed_start(thread):
 
 threading.Thread.start = observed_start
 try:
-    ui_instance.serve(__import__("pathlib").Path(directory))
+    ui_instance.serve(__import__("pathlib").Path(directory), __import__("pathlib").Path(template))
 except Stop:
     pass
 finally:
@@ -132,7 +147,7 @@ finally:
     with open(report, "w") as handle:
         json.dump(seen, handle)
 """
-    child = subprocess.run([sys.executable, "-c", code, str(report), str(directory)],
+    child = subprocess.run([sys.executable, "-c", code, str(report), str(directory), str(ui_template)],
                            cwd=ui_instance.ROOT, env=ui_instance.isolated_environment(directory),
                            capture_output=True, text=True, timeout=120)
     assert child.returncode == 0, child.stderr[-2000:]
@@ -153,10 +168,10 @@ def test_preload_thread_imports_loads_the_sign_in_route_and_chat_runner():
         pytest.fail("The preloaded URLconf does not route /sign-in/")
 
 
-def test_http_lifecycle_seeds_sign_in_chat_and_authenticated_teardown(monkeypatch, tmp_path):
+def test_http_lifecycle_seeds_sign_in_chat_and_authenticated_teardown(monkeypatch, tmp_path, ui_template):
     # Run the real launcher in a separate interpreter: pytest's initialized
     # Django settings must never replace its fresh file-backed SQLite database.
-    with ui_process(tmp_path) as instance:
+    with ui_process(tmp_path, template=ui_template) as instance:
         directory = ui_instance.disposable_directory(instance["directory"])
         base = instance["url"]
         assert (directory / "db.sqlite3").is_file()
@@ -275,7 +290,7 @@ def test_main_removes_storage_on_interruption_and_startup_failure(monkeypatch, e
     monkeypatch.setattr(ui_instance, "build_css", lambda: None)
     created = []
 
-    def fail(directory):
+    def fail(directory, template=None):
         created.append(directory)
         (directory / "synthetic.txt").write_text("synthetic")
         raise error()
@@ -405,9 +420,9 @@ django.db.utils.OperationalError: database is locked
         assert value not in summary
 
 
-def test_http_instance_cleanup_on_assertion_failure(tmp_path):
+def test_http_instance_cleanup_on_assertion_failure(tmp_path, ui_template):
     with pytest.raises(AssertionError, match="Synthetic journey failure"):
-        with ui_process(tmp_path) as instance:
+        with ui_process(tmp_path, template=ui_template) as instance:
             directory = ui_instance.disposable_directory(instance["directory"])
             port = json.loads((directory / "instance.json").read_text())["port"]
             raise AssertionError("Synthetic journey failure")
@@ -425,7 +440,7 @@ from scripts import ui_instance
 ui_instance.build_css = lambda: None
 from pathlib import Path
 allocation = Path(sys.argv[1])
-def fail_start(directory):
+def fail_start(directory, template=None):
     allocation.write_text(json.dumps({"directory": str(directory)}))
     (directory / 'db.sqlite3').write_text('synthetic partial startup')
     raise RuntimeError('synthetic-startup-secret')
@@ -439,3 +454,60 @@ ui_instance.main()
     assert "synthetic-startup-secret" not in str(failure.value)
     directory = ui_instance.disposable_directory(json.loads(allocation.read_text())["directory"])
     assert not directory.exists()
+
+
+def _schema(path, logins=0):
+    with sqlite3.connect(path) as database:
+        database.execute("CREATE TABLE auth_user (username TEXT)")
+        database.executemany("INSERT INTO auth_user VALUES (?)", [("synthetic_alex",)] * logins)
+    database.close()
+
+
+def test_template_copy_is_missing_until_a_launch_publishes_one(tmp_path):
+    assert ui_instance.copy_template(tmp_path / "absent.sqlite3", tmp_path / "db.sqlite3") is False
+    assert not (tmp_path / "db.sqlite3").exists()
+
+
+def test_template_publish_then_copy_round_trips_the_migrated_schema(tmp_path):
+    instance = tmp_path / (ui_instance.PREFIX + "publisher")
+    instance.mkdir()
+    _schema(instance / "db.sqlite3")
+    template = tmp_path / "template.sqlite3"
+    ui_instance.publish_template(instance / "db.sqlite3", template)
+    assert not (instance / "template.sqlite3.pending").exists()
+    assert ui_instance.copy_template(template, tmp_path / "db.sqlite3") is True
+    with sqlite3.connect(tmp_path / "db.sqlite3") as copy:
+        assert copy.execute("SELECT COUNT(*) FROM auth_user").fetchone() == (0,)
+    copy.close()
+
+
+def test_template_publish_tolerates_another_file_system(tmp_path, monkeypatch):
+    _schema(tmp_path / "db.sqlite3")
+    warnings = []
+
+    def cross_device(_source, _target):
+        raise OSError("synthetic cross-device move")
+
+    monkeypatch.setattr(ui_instance.os, "replace", cross_device)
+    monkeypatch.setattr(ui_instance.logger, "warning", warnings.append)
+    ui_instance.publish_template(tmp_path / "db.sqlite3", tmp_path / "template.sqlite3")
+    assert not (tmp_path / "template.sqlite3").exists()
+    # The partial copy stays beside the instance database, where teardown removes it.
+    assert (tmp_path / "template.sqlite3.pending").exists()
+    assert warnings == ["Could not publish the template database; later launches migrate again"]
+
+
+@pytest.mark.parametrize("kind", ["seeded", "not-a-database", "symlink", "directory"])
+def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, kind):
+    template = tmp_path / "template.sqlite3"
+    if kind == "seeded":
+        _schema(template, logins=1)
+    elif kind == "not-a-database":
+        template.write_text("synthetic text, not SQLite")
+    elif kind == "symlink":
+        _schema(tmp_path / "elsewhere.sqlite3")
+        template.symlink_to(tmp_path / "elsewhere.sqlite3")
+    else:
+        template.mkdir()
+    with pytest.raises(RuntimeError, match="Refusing the template database"):
+        ui_instance.copy_template(template, tmp_path / "db.sqlite3")
