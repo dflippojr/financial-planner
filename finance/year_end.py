@@ -131,33 +131,28 @@ def _tag_rows(principal, date_from, date_to, accounts):
 
 
 def _recurring_rows(principal, accounts):
-    # Keep only series whose charges all sit in the selected accounts, so a
-    # private subscription never counts toward a household-only report.
-    own = list(
-        confine_recurring_series_to_accounts(RecurringSeries.objects.visible_to(principal), accounts)
-        .prefetch_related("members__transaction__account")
-        .order_by("display_name", "pk")
-    )
-    # Then count like the Recurring page: a household bill another member
-    # confirmed counts too, and each household bill counts once (#862). Every
-    # copy that may stand in for a bill is confined to the accounts as well.
-    review = household_review(principal, own)
-    candidates = {series.pk for series in review.shared_rows}
-    candidates.update(series.pk for bill in review.bills for series in bill.copies)
-    allowed_ids = set(
-        confine_recurring_series_to_accounts(RecurringSeries.objects.filter(pk__in=candidates), accounts).values_list(
-            "pk", flat=True
-        )
-    )
-    allowed_ids.update(series.pk for series in own)
-    shared = [series for series in review.shared_rows if series.pk in allowed_ids]
+    """Confirmed recurring series in `accounts`, each household bill once, as the Recurring page counts (#862).
+
+    Only series whose charges all sit in the selected accounts show or count,
+    so a private subscription never counts toward a household-only report.
+    Copies are confined before a bill's shared row and current copy are
+    chosen; a copy outside the accounts may still link one bill's copies.
+    """
+
+    def confine(series_qs):
+        return confine_recurring_series_to_accounts(series_qs, accounts)
+
+    visible = RecurringSeries.objects.visible_to(principal).prefetch_related("members__transaction__account")
+    own = list(visible.order_by("display_name", "pk"))
+    review = household_review(principal, own, confine=confine)
+    in_accounts = set(confine(visible).values_list("pk", flat=True))
     confirmed = [
         series
-        for series in [*own, *shared]
+        for series in [*(series for series in own if series.pk in in_accounts), *review.shared_rows]
         if series.status == RecurringSeries.Status.CONFIRMED and series.is_active and series.cancelled_at is None
     ]
     # One row per counted series, so the rows (and the CSV) add up to the total.
-    series_list = counted_once_per_bill(confirmed, review, allowed_ids=allowed_ids)
+    series_list = counted_once_per_bill(confirmed, review)
     monthly_minor, annual_minor = confirmed_totals(series_list)
     rows = [
         SimpleNamespace(

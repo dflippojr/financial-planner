@@ -1545,6 +1545,18 @@ class HouseholdBill:
         """The copy whose cadence and amount continue the history, cancelled or not."""
         return self.current or self.copy_in_state(cancelled=True)
 
+    def within(self, allowed_ids):
+        """This bill with only the copies in `allowed_ids` left to show or count it, or None when none is.
+
+        The other copies still linked the bill, so it stays one bill; its
+        charges stay whole, as the plan keeps a bill's schedule.
+        """
+        copies = [series for series in self.copies if series.pk in allowed_ids]
+        if not copies:
+            return None
+        latest = {pk: value for pk, value in self.latest.items() if pk in allowed_ids}
+        return HouseholdBill(copies=copies, latest=latest, charges=self.charges)
+
 
 def resolve_household_bills(copies, eligible):
     """Group confirmed household series into bills, judged by the charges in `eligible`.
@@ -1664,12 +1676,15 @@ class HouseholdReview:
     bills: list
 
 
-def household_bills(principal, own_series):
+def household_bills(principal, own_series, *, confine=None):
     """Every household bill the viewer can see, grouped over their own and other members' confirmed copies.
 
     The Recurring page and the daily review alerts both start from these.
     Active and cancelled copies group together, so a cancelled copy still
-    links the active copies it shares charges with.
+    links the active copies it shares charges with. `confine`, given a
+    queryset of series, keeps those a report may show: the others still link
+    copies into one bill but never show or count it, and a bill with none left
+    is dropped.
     """
     shared = list(
         RecurringSeries.objects.shared_with(principal, linkers=True)
@@ -1679,10 +1694,16 @@ def household_bills(principal, own_series):
     candidates = [series for series in [*own_series, *shared] if series.status == RecurringSeries.Status.CONFIRMED]
     household = household_only_ids(RecurringSeries.objects.filter(pk__in=[series.pk for series in candidates]))
     copies = [series for series in candidates if series.pk in household]
-    return resolve_household_bills(copies, eligible_bill_charges(principal))
+    bills = resolve_household_bills(copies, eligible_bill_charges(principal))
+    if confine is None:
+        return bills
+    allowed_ids = set(
+        confine(RecurringSeries.objects.filter(pk__in=[series.pk for series in copies])).values_list("pk", flat=True)
+    )
+    return [kept for kept in (bill.within(allowed_ids) for bill in bills) if kept is not None]
 
 
-def household_review(principal, own_series):
+def household_review(principal, own_series, *, confine=None):
     """Household bills for the Recurring page, grouped like the plan and the cancel action.
 
     A household bill another member confirmed shows once. The viewer's own
@@ -1691,10 +1712,10 @@ def household_review(principal, own_series):
     separately. Each shared row is marked `shared_by_other`: the viewer may
     cancel or resume it, but grouping edits stay with its owner. Its dates and
     price state come from the bill's current household charges, not its stored
-    members.
+    members. `confine` keeps the copies a report may show (see `household_bills`).
     """
     own_ids = {series.pk for series in own_series}
-    bills = household_bills(principal, own_series)
+    bills = household_bills(principal, own_series, confine=confine)
     rows = []
     for bill in bills:
         for cancelled in (False, True):
@@ -1709,14 +1730,12 @@ def household_review(principal, own_series):
     return HouseholdReview(shared_rows=rows, bills=bills)
 
 
-def counted_once_per_bill(confirmed, review, *, allowed_ids=None):
+def counted_once_per_bill(confirmed, review):
     """The confirmed series that count, with each household bill counted once, at the price the plan uses.
 
     A member may confirm several copies of one bill, and each shows as its own
     row; the bill still costs one amount, so only the copy holding the current
     price counts. A series with a private charge never links, so it counts alone.
-    With `allowed_ids`, a bill's current copy outside that set never stands in
-    for it; the confirmed copy listed first counts instead.
     """
     bill_of = {series.pk: bill for bill in review.bills for series in bill.copies}
     counted, seen = [], set()
@@ -1726,10 +1745,7 @@ def counted_once_per_bill(confirmed, review, *, allowed_ids=None):
             counted.append(series)
         elif id(bill) not in seen:
             seen.add(id(bill))
-            current = bill.current
-            if current is not None and allowed_ids is not None and current.pk not in allowed_ids:
-                current = None
-            counted.append(current or series)
+            counted.append(bill.current or series)
     return counted
 
 
