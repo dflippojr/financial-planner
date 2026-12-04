@@ -595,6 +595,23 @@ def test_edit_goal_service_validation_error_rerenders_the_form(monkeypatch):
 
 
 @pytest.mark.django_db
+def test_edit_goal_service_error_after_save_rolls_back_and_rerenders(monkeypatch):
+    # The real save path: the service writes the goal, then fails inside its transaction.
+    owner = make_person("owner")
+    make_household(owner)
+    goal = make_goal(owner, name="Original name", target_amount_minor=100_000)
+    monkeypatch.setattr("finance.savings_goal_services.record", _raise(ValidationError(SERVICE_ERROR)))
+
+    response = signed_in(owner).post(reverse("savings-goal-edit", args=[goal.pk]), _goal_post("Renamed"))
+
+    assert response.status_code == 200
+    assert SERVICE_ERROR in response.content.decode()
+    goal.refresh_from_db()
+    assert goal.name == "Original name"
+    assert goal.target_amount_minor == 100_000
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("view", ["savings-goals", "savings-goal-edit"])
 def test_service_permission_denied_still_returns_404(monkeypatch, view):
     owner = make_person("owner")
