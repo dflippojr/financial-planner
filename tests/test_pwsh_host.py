@@ -2,8 +2,7 @@
 
 tests/test_deploy_rehearsal.py and tests/test_post_deploy_check.py send their
 pwsh calls through tests/pwsh_host.py. Each case here runs the same call both
-ways and compares exit code and stdout. Error text goes to stderr both ways,
-but pwsh's console colors it, so only whether stderr is empty is compared.
+ways and requires the same exit code, stdout and stderr, byte for byte.
 """
 import os
 import shutil
@@ -28,8 +27,7 @@ def _both(args, **kwargs):
 
 
 def _assert_same(fresh, hosted):
-    assert (hosted.returncode, hosted.stdout) == (fresh.returncode, fresh.stdout)
-    assert bool(hosted.stderr) == bool(fresh.stderr), (fresh.stderr, hosted.stderr)
+    assert (hosted.returncode, hosted.stdout, hosted.stderr) == (fresh.returncode, fresh.stdout, fresh.stderr)
 
 
 @pytest.mark.parametrize("command", [
@@ -120,3 +118,43 @@ def test_a_call_it_cannot_serve_goes_to_a_new_process(monkeypatch):
     assert pwsh_host.run([POWERSHELL, "-Login", "-Command", "1"]) == "fresh"
     assert pwsh_host.run([sys.executable, "-c", "pass"]) == "fresh"
     assert len(calls) == 2
+
+
+# Small scripts run through a fresh pwsh -File and through the host; exit
+# status, stdout and stderr must be identical (#890 verifier, round 2).
+@pytest.mark.parametrize("body", [
+    # A failing native command does not set the exit code of a script that
+    # then ends normally.
+    "& /bin/sh -c 'exit 7'; 'after'\n",
+    "'before'; & /bin/sh -c 'exit 7'\n",
+    "& /bin/sh -c 'exit 7'; exit\n",
+    "'before'; exit 7\n",
+    "'before'; Write-Error 'synthetic'\n",
+    "'before'; throw 'synthetic'\n",
+    # Console writes stay in the output, in order.
+    "'one'; [Console]::WriteLine('two'); Write-Host 'three'; [Console]::Write('four'); 'five'\n",
+    "[Console]::Error.WriteLine('to stderr'); 'after'\n",
+    # Objects are formatted together, as one table, as pwsh formats them.
+    "Write-Output ([pscustomobject]@{A=1;B=2}), ([pscustomobject]@{A=3;B=4})\n",
+    "[pscustomobject]@{Name='synthetic'; Value=1}; 'text'; [pscustomobject]@{Name='other'; Value=2}\n",
+    "Get-Item -LiteralPath $PSCommandPath | Select-Object Name, Length\n",
+    "Write-Warning 'synthetic'; 'after'\n",
+    # A native command's stderr.
+    "& /bin/sh -c 'echo native-err >&2; echo native-out'; 'after'\n",
+])
+def test_a_script_file_writes_and_exits_exactly_as_a_new_process_does(tmp_path, body):
+    script = tmp_path / "probe.ps1"
+    script.write_text(body, encoding="utf-8")
+
+    _assert_same(*_both([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script)], cwd=tmp_path))
+
+
+@pytest.mark.parametrize("command", [
+    "[Console]::WriteLine('synthetic'); 'after'",
+    "Write-Output ([pscustomobject]@{A=1;B=2}),([pscustomobject]@{A=3;B=4})",
+])
+@pytest.mark.parametrize("colour", [{}, {"TERM": "dumb"}, {"NO_COLOR": "1"}])
+def test_a_command_writes_exactly_as_a_new_process_does(command, colour):
+    # pwsh drops colour for TERM=dumb and NO_COLOR; the host follows the call's own environment.
+    env = {**os.environ, **colour}
+    _assert_same(*_both([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command], cwd=ROOT, env=env))

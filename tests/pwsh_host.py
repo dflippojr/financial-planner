@@ -5,7 +5,9 @@ it, which together were most of the ops-script tests' time. `run` takes the
 same argument list and keywords as `subprocess.run([pwsh, ...])` and returns a
 CompletedProcess with the same stdout, stderr and returncode. It hands the call
 to one pwsh per test process (tests/pwsh_host.ps1), which runs it in a new
-runspace with the call's own environment and working directory.
+runspace with the call's own environment and working directory and writes
+its output to its own stdout and stderr as a fresh pwsh would. Windows calls
+go to a new process (the host's request pipe is a FIFO).
 
 FP_PWSH_HOST=0 sends every call to a new pwsh process as before;
 tests/test_pwsh_host.py checks that both ways give the same result.
@@ -13,7 +15,7 @@ tests/test_pwsh_host.py checks that both ways give the same result.
 import atexit
 import json
 import os
-import queue
+import locale
 import re
 import shutil
 import subprocess
@@ -27,7 +29,6 @@ HOST_SCRIPT = Path(__file__).with_name("pwsh_host.ps1")
 # Flags pwsh takes before -Command or -File that change nothing in a runspace:
 # no profile is loaded there, nothing prompts, and Linux has no execution policy.
 _INERT_FLAGS = {"-noprofile", "-noninteractive"}
-_DONE = "fp-pwsh-done "
 # A -Command body that may leave by exit or a top-level return skips the
 # host's check of the last statement, so it goes to a new process instead.
 _LEAVES = re.compile(r"\b(exit|return)\b", re.IGNORECASE)
@@ -51,23 +52,68 @@ def _parse(args):
     return None
 
 
+class _Stream:
+    """One of the host's output pipes, read as it comes and cut at each request's end marker."""
+
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.data = bytearray()
+        self.closed = False
+        self.changed = threading.Condition()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        while chunk := os.read(self.pipe.fileno(), 65536):
+            with self.changed:
+                self.data += chunk
+                self.changed.notify_all()
+        with self.changed:
+            self.closed = True
+            self.changed.notify_all()
+
+    def take(self, marker, deadline):
+        """The bytes before marker, or None when the deadline passes first."""
+        with self.changed:
+            while (end := self.data.find(marker)) < 0:
+                if self.closed:
+                    raise RuntimeError("the PowerShell test host exited")
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return None
+                self.changed.wait(remaining)
+            taken = bytes(self.data[:end])
+            del self.data[:end + len(marker)]
+            return taken
+
+
+def _text(data):
+    # As subprocess.run(text=True) decodes a pipe: the locale's encoding and
+    # universal newlines.
+    return data.decode(locale.getpreferredencoding(False)).replace("\r\n", "\n").replace("\r", "\n")
+
+
 class _Host:
     def __init__(self, executable):
         self.executable = executable
         self.scratch = Path(tempfile.mkdtemp(prefix="fp-pwsh-host-"))
+        pipe = self.scratch / "requests"
+        os.mkfifo(pipe, 0o600)
         self.process = subprocess.Popen(
-            [executable, "-NoProfile", "-NonInteractive", "-File", str(HOST_SCRIPT)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", bufsize=1,
+            [executable, "-NoProfile", "-NonInteractive", "-File", str(HOST_SCRIPT), str(pipe)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        self.lines = queue.Queue()
-        threading.Thread(target=self._read, daemon=True).start()
-
-    def _read(self):
-        assert self.process.stdout is not None
-        for line in self.process.stdout:
-            self.lines.put(line.rstrip("\n"))
-        self.lines.put(None)
+        self.stdout = _Stream(self.process.stdout)
+        self.stderr = _Stream(self.process.stderr)
+        # Opening a FIFO waits for its reader, so a host that fails to start
+        # must not leave this waiting forever.
+        opened = []
+        opener = threading.Thread(target=lambda: opened.append(open(pipe, "w", encoding="utf-8")), daemon=True)
+        opener.start()
+        opener.join(60)
+        if not opened:
+            self.close()
+            raise RuntimeError("the PowerShell test host did not start")
+        self.requests = opened[0]
 
     def alive(self):
         return self.process.poll() is None
@@ -76,23 +122,18 @@ class _Host:
         token = uuid.uuid4().hex
         result_path = self.scratch / f"{token}.json"
         request = {"mode": mode, **payload, "env": dict(env), "cwd": str(cwd), "result": str(result_path), "token": token}
-        assert self.process.stdin is not None
-        self.process.stdin.write(json.dumps(request) + "\n")
-        self.process.stdin.flush()
+        self.requests.write(json.dumps(request) + "\n")
+        self.requests.flush()
         deadline = None if timeout is None else time.monotonic() + timeout
-        while True:
-            try:
-                line = self.lines.get(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
-            except queue.Empty:
-                self.close()
-                raise subprocess.TimeoutExpired(args, timeout) from None
-            if line is None:
-                raise RuntimeError("the PowerShell test host exited")
-            if line == _DONE + token:
-                break
+        marker = b"\0fp-pwsh-done:" + token.encode() + b"\0"
+        stdout = self.stdout.take(marker, deadline)
+        stderr = None if stdout is None else self.stderr.take(marker, deadline)
+        if stderr is None:
+            self.close()
+            raise subprocess.TimeoutExpired(args, timeout)
         result = json.loads(result_path.read_text(encoding="utf-8"))
         result_path.unlink()
-        return subprocess.CompletedProcess(args, result["code"], result["stdout"], result["stderr"])
+        return subprocess.CompletedProcess(args, result["code"], _text(stdout), _text(stderr))
 
     def close(self):
         if self.alive():
@@ -122,7 +163,7 @@ def _close_all():
 def run(args, *, env=None, cwd=None, timeout=None, capture_output=True, text=True, check=False):
     """subprocess.run for a pwsh call, served by the long-lived host when it can be."""
     parsed = _parse(args)
-    if os.environ.get("FP_PWSH_HOST") == "0" or parsed is None or not (capture_output and text):
+    if os.environ.get("FP_PWSH_HOST") == "0" or os.name == "nt" or parsed is None or not (capture_output and text):
         return subprocess.run(args, env=env, cwd=cwd, timeout=timeout, capture_output=capture_output, text=text,
                               check=check)
     mode, payload = parsed
