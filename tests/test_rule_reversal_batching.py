@@ -12,6 +12,8 @@ its own.
 """
 
 import pytest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from finance.category_services import assign_category
 from finance.models import (
@@ -72,6 +74,9 @@ def build_mixed_world():
         ("leg_other", elsewhere, 1600, "SYNTHETIC INFLOW"),
         ("marked", shared, -2000, "SYNTHETIC BROKERAGE ONE"),
         ("remarked", shared, -2100, "SYNTHETIC BROKERAGE TWO"),
+        ("marked_refunded", shared, -2200, "SYNTHETIC BROKERAGE THREE"),
+        ("marked_refund", shared, 700, "SYNTHETIC RETURN THREE"),
+        ("marked_last", shared, -2300, "SYNTHETIC BROKERAGE FOUR"),
     ):
         rows[name] = make_transaction(owner, account, amount_minor=amount, description=description)
 
@@ -91,6 +96,8 @@ def build_mixed_world():
         leg_a_category_id_at_mark=dining(household).pk if first == rows["leg"] else None,
         leg_b_category_id_at_mark=dining(household).pk if second == rows["leg"] else None,
     )
+    # Marking a purchase drops its refund link; unmarking it signals refund counting again.
+    link_refund(owner, rows["marked_refund"].pk, rows["marked_refunded"].pk)
     marking = _applied(owner, _rule(owner, "brokerage"))
     unmark_untracked_transfer(owner, rows["remarked"].pk)
     mark_untracked_transfer(owner, rows["remarked"].pk)
@@ -171,6 +178,7 @@ def outcome(world, floor):
 OWNER, MEMBER = "Owner-Batch Example", "Member-Batch Example"
 CATEGORY = TransactionCorrectionHistory.Field.CATEGORY
 UNTRACKED = TransactionCorrectionHistory.Field.UNTRACKED
+REFUND_LINK = TransactionCorrectionHistory.Field.REFUND_LINK
 RULE, UNSET = Transaction.CategorySource.RULE, Transaction.CategorySource.UNSET
 
 
@@ -178,13 +186,18 @@ RULE, UNSET = Transaction.CategorySource.RULE, Transaction.CategorySource.UNSET
 def writes(request, monkeypatch):
     """Batched writes, or each restored row written (and its history added) before the next."""
     if request.param == "per_row":
-        add = rule_services._PendingRestores.add
+        add, unmark = rule_services._PendingRestores.add, rule_services._PendingRestores.unmark
 
         def add_and_flush(self, txn, previous_label, new_label):
             add(self, txn, previous_label, new_label)
             self.flush()
 
+        def unmark_and_flush(self, txn):
+            unmark(self, txn)
+            self.flush()
+
         monkeypatch.setattr(rule_services._PendingRestores, "add", add_and_flush)
+        monkeypatch.setattr(rule_services._PendingRestores, "unmark", unmark_and_flush)
     return request.param
 
 
@@ -196,7 +209,7 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
 
     # The member restores plain_1, plain_2, history, chain, original and leg, and skips
     # manual, superseded and the refund (which already follows its original).
-    assert [(item.restored, item.skipped_manual) for item in results] == [(6, 3), (2, 0), (0, 0), (1, 1)]
+    assert [(item.restored, item.skipped_manual) for item in results] == [(6, 3), (2, 0), (0, 0), (3, 1)]
     assert result["transactions"] == {
         "plain_1": (None, UNSET, False),
         "plain_2": (None, UNSET, False),
@@ -214,6 +227,9 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
         "hidden_2": (None, UNSET, False),
         "leg_other": (None, UNSET, False),
         "marked": (None, UNSET, False),
+        "marked_refunded": (None, UNSET, False),
+        "marked_refund": (None, Transaction.CategorySource.INHERITED, False),
+        "marked_last": (None, UNSET, False),
         # Marked again by hand since the rule ran: the mark stays.
         "remarked": (None, UNSET, True),
     }
@@ -228,15 +244,40 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
         ("hidden_1", OWNER, CATEGORY, "Dining", "Uncategorized", None),
         ("hidden_2", OWNER, CATEGORY, "Dining", "Uncategorized", None),
         ("marked", OWNER, UNTRACKED, "Transfer (untracked account)", "Counted in income and spending", None),
+        ("marked_refunded", OWNER, UNTRACKED, "Transfer (untracked account)", "Counted in income and spending", None),
+        # Its refund's dropped link counts again, signalled right after the original's unmark.
+        ("marked_refund", OWNER, REFUND_LINK, "linked", "unlinked", "marked_refunded"),
+        ("marked_last", OWNER, UNTRACKED, "Transfer (untracked account)", "Counted in income and spending", None),
     ]
     reversed_, rule, ui = AuditEvent.Action.RULE_REVERSED, AuditEvent.TargetType.RULE, AuditEvent.Source.UI
     # One bounded event per reversal that had rows; no per-row correction events.
     assert result["audit"] == [
         (reversed_, rule, "target", ui, MEMBER, "Synthetic Household", None, [], "target", 6),
         (reversed_, rule, "target", ui, OWNER, "Synthetic Household", None, [], "target", 2),
-        (reversed_, rule, "marking", ui, OWNER, "Synthetic Household", None, [], "marking", 1),
+        (reversed_, rule, "marking", ui, OWNER, "Synthetic Household", None, [], "marking", 3),
     ]
     assert result["pending"] == {world["target"].pk: [], world["marking"].pk: []}
     assert result["reversed"] == ["target", "marking"]
     # The marked leg's snapshot follows the reversal, so undoing the transfer cannot bring Dining back.
     assert result["leg_snapshot"] is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("marks", [False, True])
+def test_reversal_queries_do_not_grow_with_rows(marks):
+    """Ten times the rows, the same queries: for categories and for untracked-transfer marks alike."""
+    owner = make_person("owner-scale")
+    household = make_household(owner)
+    # The rules are household rules, so the rows sit on a household-shared account.
+    account = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    counts = []
+    for size, word in ((3, "SMALL"), (30, "LARGE")):
+        for index in range(size):
+            make_transaction(owner, account, amount_minor=-100 - index, description=f"SYNTHETIC {word} {index}")
+        rule = _rule(owner, f"synthetic {word.lower()}", None if marks else groceries(household))
+        application = _applied(owner, rule)
+        with CaptureQueriesContext(connection) as queries:
+            result = reverse_application(owner, application.pk)
+        assert result.restored == size
+        counts.append(len(queries))
+    assert counts[1] == counts[0]

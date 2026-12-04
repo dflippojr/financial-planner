@@ -33,6 +33,7 @@ from .models import (
     Category,
     CategoryRule,
     CategorySuggestion,
+    DeletedRefundLink,
     Household,
     Membership,
     RefundLink,
@@ -984,7 +985,10 @@ def reverse_application(principal, application_id):
     visible_categories = set(
         visible_rows(Category, person).filter(pk__in=category_ids).values_list("pk", flat=True)
     ) if category_ids else set()
-    hooks = _reversal_hooks([entry.transaction_id for entry in category_entries])
+    hooks = _reversal_hooks(
+        [entry.transaction_id for entry in category_entries],
+        [entry.transaction_id for entry in live if entry.marked_untracked],
+    )
     pending = _PendingRestores(person)
     restored = 0
     skipped_manual = 0
@@ -998,12 +1002,16 @@ def reverse_application(principal, application_id):
                 skipped_manual += 1
                 continue
             if entry.marked_untracked:
-                # Unmarking writes refund-counting history of its own: keep it in row order.
-                pending.flush()
-                if txn.pk not in remarked_ids and _unmark_reversed_entry(person, txn):
+                if txn.pk in remarked_ids or not txn.untracked_transfer:
+                    skipped_manual += 1
+                elif txn.pk in hooks.counting_signals:
+                    # Unmarking may write refund-counting history of its own: keep it in row order.
+                    pending.flush()
+                    set_mark(person, txn, False)
                     restored += 1
                 else:
-                    skipped_manual += 1
+                    pending.unmark(txn)
+                    restored += 1
                 continue
             if txn.category_source in (
                 Transaction.CategorySource.MANUAL,
@@ -1064,14 +1072,6 @@ def _marks_changed_since(application, entries):
     )
 
 
-def _unmark_reversed_entry(person, txn):
-    """Remove the mark an untracked-transfer rule set (#642), unless a member already removed it."""
-    if not txn.untracked_transfer:
-        return False
-    set_mark(person, txn, False)
-    return True
-
-
 def _carry_into_transfer_snapshots(txn, removed, restored):
     """Keep a marked transfer's category snapshot in step with a reversal.
 
@@ -1097,29 +1097,42 @@ def _category_key_field():
 class _ReversalHooks:
     transfer_legs: set
     refund_originals: set
+    counting_signals: set
 
 
-def _reversal_hooks(transaction_ids):
-    """Rows whose reversal reaches past the row itself, found in two queries.
-
-    A transfer leg's category snapshot follows the reversal, and an original's
-    linked refunds follow its category. Each set may hold more rows than need
-    the work (a pair that no longer excludes, a refund no longer active): the
-    per-row helpers decide that exactly, as before batching.
-    """
-    if not transaction_ids:
-        return _ReversalHooks(set(), set())
+def _transfer_legs(transaction_ids):
     legs = set()
     for leg_a, leg_b in TransferPair.objects.filter(
         Q(leg_a_id__in=transaction_ids) | Q(leg_b_id__in=transaction_ids)
     ).values_list("leg_a_id", "leg_b_id"):
         legs.update((leg_a, leg_b))
-    originals = set(RefundLink.objects.filter(original_id__in=transaction_ids).values_list("original_id", flat=True))
-    return _ReversalHooks(legs, originals)
+    return legs
+
+
+def _reversal_hooks(category_ids, unmark_ids):
+    """Rows whose reversal reaches past the row itself, found in a few queries.
+
+    A transfer leg's category snapshot follows the reversal, and an original's
+    linked refunds follow its category. Unmarking a row that is a transfer leg,
+    or the original of a deleted refund link, may signal a change in refund
+    counting (track_deleted_refund_counting); any other unmark cannot. Each set
+    may hold more rows than need the work (a pair that no longer excludes, a
+    refund no longer active): the per-row helpers decide that exactly, as
+    before batching.
+    """
+    legs, originals, signals = set(), set(), set()
+    if category_ids:
+        legs = _transfer_legs(category_ids)
+        originals = set(RefundLink.objects.filter(original_id__in=category_ids).values_list("original_id", flat=True))
+    if unmark_ids:
+        signals = _transfer_legs(unmark_ids) | set(
+            DeletedRefundLink.objects.filter(original_id__in=unmark_ids).values_list("original_id", flat=True)
+        )
+    return _ReversalHooks(legs, originals, signals)
 
 
 class _PendingRestores:
-    """Restored categories and their history rows, written in one batch.
+    """Restored categories, removed untracked-transfer marks and their history rows, written in one batch.
 
     The batch is flushed before any per-row step that writes history of its
     own, so history rows keep the order the per-row loop gave them. Callers
@@ -1129,7 +1142,18 @@ class _PendingRestores:
     def __init__(self, person):
         self.person = person
         self.rows = []
+        self.unmarked = []
         self.history = []
+
+    def unmark(self, txn):
+        """Remove a rule's mark, as set_mark does for a row with no refund counting to signal."""
+        txn.untracked_transfer = False
+        self.unmarked.append(txn)
+        self.history.append(TransactionCorrectionHistory(
+            transaction=txn, actor=self.person, recorded_at=timezone.now(),
+            field_name=TransactionCorrectionHistory.Field.UNTRACKED,
+            previous_description=untracked_history_label(True), new_description=untracked_history_label(False),
+        ))
 
     def add(self, txn, previous_label, new_label):
         self.rows.append(txn)
@@ -1141,9 +1165,19 @@ class _PendingRestores:
             ))
 
     def flush(self):
-        if not self.rows:
-            return
         stamp = timezone.now()
+        if self.unmarked:
+            for txn in self.unmarked:
+                txn.updated_at = stamp
+            Transaction.objects.filter(pk__in=[txn.pk for txn in self.unmarked]).update(
+                untracked_transfer=False, updated_at=stamp,
+            )
+        if self.rows:
+            self._write_categories(stamp)
+        TransactionCorrectionHistory.objects.bulk_create(self.history)
+        self.rows, self.unmarked, self.history = [], [], []
+
+    def _write_categories(self, stamp):
         by_category, by_source = {}, {}
         for txn in self.rows:
             txn.updated_at = stamp
@@ -1159,8 +1193,6 @@ class _PendingRestores:
             ], output_field=Transaction._meta.get_field("category_source")),
             updated_at=stamp,
         )
-        TransactionCorrectionHistory.objects.bulk_create(self.history)
-        self.rows, self.history = [], []
 
 
 def _categories_before(entries, application):
