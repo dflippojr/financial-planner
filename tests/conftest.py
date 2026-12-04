@@ -340,4 +340,4 @@ def pytest_configure(config):
 def pytest_sessionstart(session):
     if os.environ.get("GITHUB_ACTIONS") and session.config.getoption("durations", None):
         session.config.option.durations = 0
-        session.config.option.durations_min = 0.05
+        session.config.option.durations_min = 0.5
