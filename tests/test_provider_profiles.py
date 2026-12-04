@@ -426,3 +426,46 @@ def test_imported_card_payment_pairs_with_the_checking_withdrawal(p, income_mino
     # Both 50000 legs stay out of the totals; only the refund and the purchases remain.
     totals = income_and_spending_totals(person)
     assert (totals.income_minor, totals.spending_minor) == (income_minor, spending_minor)
+
+
+@pytest.mark.django_db
+def test_capital_one_upload_check_ignores_per_run_values_that_hold_the_card_digits(staging_settings, monkeypatch):
+    # The page carries values that change every run: the staging token (uuid4 hex, about 1 run in
+    # 1,700 holds "1234"), the CSRF token and the account id in its URLs. Any of them can hold the
+    # fixture card's last four digits without the card number leaking (#878).
+    import uuid
+    from types import SimpleNamespace
+
+    from django.middleware import csrf
+
+    from finance.csv_import import staging
+
+    p = PROVIDERS["capital_one"]
+    user, person = make_person("owner")
+    account = Account.objects.create(pk=1234, name="Synthetic Account", account_type=p.account_type, owner=person)
+    monkeypatch.setattr(staging, "uuid", SimpleNamespace(uuid4=lambda: uuid.UUID("12340000-0000-4000-8000-000000001234")))
+    monkeypatch.setattr(csrf, "_mask_cipher_secret", lambda secret: ("1234" * 16))
+    client = Client()
+    client.force_login(user)
+
+    response = upload(p, client, account)
+
+    assert response.status_code == 200
+    assert response.content.count(b"1234") >= 3  # the forced values do reach the page
+    p.check_upload(response)
+
+
+@pytest.mark.django_db
+def test_capital_one_upload_check_fails_when_the_card_digits_reach_the_preview(staging_settings):
+    p = PROVIDERS["capital_one"]
+    user, person = make_person("owner")
+    account = make_account(p, person)
+    client = Client()
+    client.force_login(user)
+    leaked = capital_one_fixtures.capital_one_csv(("2026-09-15,2026-09-16,1234,SYNTHETIC GROCER CARD 1234,Merchandise,42.15,",))
+
+    response = upload(p, client, account, leaked)
+
+    assert response.status_code == 200
+    with pytest.raises(AssertionError):
+        p.check_upload(response)
