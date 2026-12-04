@@ -1,3 +1,4 @@
+import json
 from datetime import date, datetime
 
 import pytest
@@ -558,3 +559,19 @@ def test_baseline_counts_an_account_archived_inside_the_range():
     assert report.summary.month_change.minor == -500_000
     assert report.summary.range_change.minor == -500_000
     assert [account.name for account in report.accounts] == [checking.name]
+
+
+@pytest.mark.django_db
+def test_chat_tool_tracks_every_account_its_changes_draw_on():
+    """The baseline can count an account archived inside the range, so chat must track it (#854 review)."""
+    from finance.ai.tools import net_worth_series
+
+    owner = make_person("owner")
+    make_household(owner)
+    checking, old_savings = _books_with_old_savings(owner)
+    _archive_on(owner, old_savings, date(2026, 9, 1))
+
+    result = net_worth_series(owner, {"date_from": "2026-09-01", "date_to": "2026-09-30"})
+
+    assert json.loads(result.text)["month_change_minor"] == -500_000
+    assert set(result.account_ids) == {checking.pk, old_savings.pk}

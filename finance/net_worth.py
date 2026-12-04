@@ -227,16 +227,26 @@ def net_worth_report(principal, *, date_from, date_to, scope="", today=None, acc
     windows = list(iter_period_windows(date_from, date_to, GROUPING_MONTH))
     candidates = selected_accounts(principal, scope=scope, accounts=accounts)
     accounts = [account for account in candidates if any(counts_on(account, window.end) for window in windows)]
-    # Load every selected account: the change baselines fall before the range,
-    # where an account archived inside it still counted (as on year-end's
-    # opening balance), and _month_period applies counts_on to each date.
-    indexed = indexed_histories(principal, candidates, date_to)
+    # The change baselines fall before the range, where an account archived
+    # inside it still counted, as on year-end's opening balance.
+    baseline_days = [_day_before(date_from)]
+    if windows:
+        baseline_days.append(_day_before(windows[-1].calendar_start))
+    in_range = {account.pk for account in accounts}
+    summary_accounts = [
+        account
+        for account in candidates
+        if account.pk in in_range or any(day and counts_on(account, day) for day in baseline_days)
+    ]
+    indexed = indexed_histories(principal, summary_accounts, date_to)
     periods = [_month_period(window, accounts, indexed, today) for window in windows]
     return SimpleNamespace(
         accounts=accounts,
         periods=periods,
         has_snapshots=any(indexed[account.pk][0] for account in accounts),
-        summary=_summary(periods, date_from=date_from, accounts=candidates, indexed=indexed, today=today),
+        # Every account the summary's changes may draw on, for access tracking (#854).
+        summary_accounts=summary_accounts,
+        summary=_summary(periods, date_from=date_from, accounts=summary_accounts, indexed=indexed, today=today),
     )
 
 
