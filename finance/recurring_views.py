@@ -33,7 +33,7 @@ from .recurring_services import (
     household_review,
     undo_cancel_recurring_series,
 )
-from .recurring_review import build_recurring_review, price_change_percent_for
+from .recurring_review import build_recurring_review, next_charge, price_change_percent_for
 from .cash_flow import (
     format_minor,
 )
@@ -233,6 +233,8 @@ def recurring_review(request):
     upcoming, price_change_rows, missed, cancelled = build_recurring_review(
         request.user, visible, today=today
     )
+    for series in confirmed:
+        series.next_charge = next_charge(series, today=today)
     return render(
         request,
         "finance/recurring_review.html",
