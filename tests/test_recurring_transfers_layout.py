@@ -239,3 +239,81 @@ def test_phone_confirmed_row_shows_next_charge_and_annual_cost(open_page):
             " || tr.getBoundingClientRect().right > document.documentElement.clientWidth"
         )
         assert overflow is False
+
+
+@pytest.mark.parametrize("width", [390, 1024, 1280])
+def test_missed_card_keeps_mark_cancelled_in_view_and_cancels_the_series(open_page, width):
+    # Seeded before the first page load, so the page's first refresh sees it (#850).
+    person = RecurringSeries.objects.filter(display_name__startswith="Synthetic Streaming Service").get().person
+    account = Account.objects.get(name="Synthetic Checking")
+    name = "Synthetic Gym Membership " + "X" * 120
+    series = make_series(person, name=name, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-4500)
+    today = timezone.localdate()
+    for days_ago in (130, 100):
+        add_member(
+            series,
+            make_transaction(
+                person,
+                account,
+                transaction_date=today - timedelta(days=days_ago),
+                amount_minor=-4500,
+                description=f"Synthetic Gym {days_ago}",
+            ),
+        )
+    page = open_page("/recurring/", width)
+    attention = page.locator("section[aria-labelledby='recurring-attention']")
+    card = attention.locator("li").filter(has_text="Synthetic Gym Membership")
+    expect(card).to_contain_text("May have ended")
+    button = card.get_by_role("button", name="Mark cancelled")
+    expect(button).to_be_visible()
+    box = button.bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= width
+    assert not page.evaluate(LAYOUT_JS)["scroll"]
+    if SCREEN_DIR:
+        Path(SCREEN_DIR).mkdir(parents=True, exist_ok=True)
+        card.screenshot(path=str(Path(SCREEN_DIR) / f"recurring-missed-card-{width}.png"))
+
+    button.click()
+    page.wait_for_load_state("networkidle")
+    expect(attention.locator("li").filter(has_text="Synthetic Gym Membership")).to_have_count(0)
+    cancelled = page.locator("section[aria-labelledby='recurring-cancelled']")
+    expect(cancelled).to_contain_text("Synthetic Gym Membership")
+    series.refresh_from_db()
+    assert series.cancelled_at is not None
+
+
+def test_missed_card_status_tags_wrap_inside_the_card_at_320_with_200_percent_text(open_page):
+    # Reflow at 320 CSS px with the root text doubled (WCAG 1.4.10 / 1.4.4): every
+    # status on a missed card (Missed, May have ended, Missing import) wraps inside
+    # the card instead of running off screen (#850).
+    person = RecurringSeries.objects.filter(display_name__startswith="Synthetic Streaming Service").get().person
+    account = make_account(person, name="Synthetic Gym Card")
+    series = make_series(person, name="Synthetic Gym Membership", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-4500)
+    today = timezone.localdate()
+    for days_ago in (130, 100):
+        posted = today - timedelta(days=days_ago)
+        # Each import covers only its own day, so the expected date has no import: Missing import.
+        add_member(
+            series,
+            make_transaction(
+                person,
+                account,
+                transaction_date=posted,
+                amount_minor=-4500,
+                description=f"Synthetic Gym {days_ago}",
+                range_start=posted,
+                range_end=posted,
+            ),
+        )
+    page = open_page("/recurring/", 320)
+    page.set_viewport_size({"width": 320, "height": 667})
+    page.evaluate("document.documentElement.style.fontSize = '32px'")
+    card = page.locator("section[aria-labelledby='recurring-attention'] li").filter(has_text="Synthetic Gym Membership")
+    tags = card.locator(".status-tag")
+    expect(tags).to_have_text(["Missed", "May have ended", "Missing import"])
+    width = page.evaluate("document.documentElement.clientWidth")
+    for index in range(tags.count()):
+        box = tags.nth(index).bounding_box()
+        assert box["x"] + box["width"] <= width, (tags.nth(index).inner_text(), box, width)
+    card_box = card.bounding_box()
+    assert card_box["x"] + card_box["width"] <= width, (card_box, width)
