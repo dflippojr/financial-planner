@@ -310,6 +310,71 @@ def test_documented_settings_reach_the_container_that_reads_them(services, sourc
     assert sorted((read & documented) - passed) == []
 
 
+# The sign-in, session and re-authentication limits that docs/authentication.md says
+# an operator can change. Each one reaches the app service through compose.yml.
+AUTH_TUNING_VARIABLES = (
+    "DJANGO_SESSION_COOKIE_AGE",
+    "INVITATION_TTL_HOURS",
+    "LOGIN_FAILURE_LIMIT",
+    "LOGIN_FAILURE_WINDOW_SECONDS",
+    "LOGIN_BLOCK_SECONDS",
+    "LOGIN_USERNAME_FAILURE_LIMIT",
+    "LOGIN_USERNAME_FAILURE_WINDOW_SECONDS",
+    "REAUTH_WINDOW_SECONDS",
+    "GOOGLE_REAUTH_MAX_AGE_SECONDS",
+)
+# Settings read this attribute for the variable; the others share the variable's name.
+SETTINGS_ATTRIBUTE = {"DJANGO_SESSION_COOKIE_AGE": "SESSION_COOKIE_AGE"}
+
+
+def compose_app_default(name):
+    """The default in the app service's `NAME: ${NAME:-default}` line, or None if there is none."""
+    line = r"^      " + re.escape(name) + r": \$\{" + re.escape(name) + r":-([^}\n]*)\}$"
+    match = re.search(line, compose_service("app"), re.M)
+    return match.group(1) if match else None
+
+
+@pytest.fixture(scope="module")
+def settings_auth_defaults():
+    # A fresh interpreter whose environment lacks these variables, so a value
+    # exported in the shell cannot change the defaults this test compares with.
+    root = Path(__file__).resolve().parent.parent
+    env = {key: value for key, value in os.environ.items() if key not in AUTH_TUNING_VARIABLES}
+    attributes = {name: SETTINGS_ATTRIBUTE.get(name, name) for name in AUTH_TUNING_VARIABLES}
+    script = (
+        "import json\n"
+        "from financial_planner import test_settings as settings\n"
+        f"print(json.dumps({{name: getattr(settings, attr) for name, attr in {attributes!r}.items()}}))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        cwd=root,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    return {name: int(value) for name, value in json.loads(result.stdout).items()}
+
+
+@pytest.mark.parametrize("name", AUTH_TUNING_VARIABLES)
+def test_documented_auth_tuning_variable_is_passed_to_the_app_service(name):
+    documented = (Path(__file__).resolve().parent.parent / "docs" / "authentication.md").read_text(encoding="utf-8")
+
+    assert f"`{name}`" in documented
+    assert compose_app_default(name) is not None
+
+
+@pytest.mark.parametrize("name", AUTH_TUNING_VARIABLES)
+def test_compose_default_for_auth_tuning_variable_matches_settings(name, settings_auth_defaults):
+    compose_default = compose_app_default(name)
+
+    assert compose_default is not None
+    assert int(compose_default) == settings_auth_defaults[name]
+
+
 def test_backup_container_mounts_only_the_rclone_config_file():
     root = Path(__file__).resolve().parent.parent
     compose = (root / "compose.yml").read_text()
