@@ -22,7 +22,7 @@ from .export import money_decimal
 from .models import RecurringSeries, Tag
 from .net_worth import net_worth_report
 from .planning_services import confine_recurring_series_to_accounts
-from .recurring_services import confirmed_totals
+from .recurring_services import confirmed_totals_once_per_bill, household_review
 from .spreadsheet import spreadsheet_text
 
 CSV_SECTIONS = (
@@ -133,16 +133,25 @@ def _tag_rows(principal, date_from, date_to, accounts):
 def _recurring_rows(principal, accounts):
     # Keep only series whose charges all sit in the selected accounts, so a
     # private subscription never counts toward a household-only report.
-    visible = confine_recurring_series_to_accounts(
-        RecurringSeries.objects.visible_to(principal).filter(
-            status=RecurringSeries.Status.CONFIRMED,
-            is_active=True,
-            cancelled_at__isnull=True,
-        ),
-        accounts,
+    own = list(
+        confine_recurring_series_to_accounts(RecurringSeries.objects.visible_to(principal), accounts)
+        .prefetch_related("members__transaction__account")
+        .order_by("display_name", "pk")
     )
-    series_list = list(visible)
-    monthly_minor, annual_minor = confirmed_totals(series_list)
+    # Then count like the Recurring page: a household bill another member
+    # confirmed counts too, and each household bill counts once (#862).
+    review = household_review(principal, own)
+    shared_ids = confine_recurring_series_to_accounts(
+        RecurringSeries.objects.filter(pk__in=[series.pk for series in review.shared_rows]), accounts
+    ).values_list("pk", flat=True)
+    allowed_shared = set(shared_ids)
+    shared = [series for series in review.shared_rows if series.pk in allowed_shared]
+    series_list = [
+        series
+        for series in [*own, *shared]
+        if series.status == RecurringSeries.Status.CONFIRMED and series.is_active and series.cancelled_at is None
+    ]
+    monthly_minor, annual_minor = confirmed_totals_once_per_bill(series_list, review)
     rows = [
         SimpleNamespace(
             series_id=series.pk,
