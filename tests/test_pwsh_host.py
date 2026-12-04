@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,7 @@ def _assert_same(fresh, hosted):
 
 
 @pytest.mark.parametrize("command", [
-    "@{ a = 1; b = 'two' } | ConvertTo-Json -Compress",
+    "[ordered]@{ a = 1; b = 'two' } | ConvertTo-Json -Compress",
     # Write-Host and output keep their order; an error that is not the last
     # statement leaves the exit code 0 and goes to stderr only.
     "Write-Host -NoNewline 'one '; Write-Host two; Write-Error 'synthetic'; 'three'",
@@ -41,6 +42,10 @@ def _assert_same(fresh, hosted):
     # A terminating error stops the command with exit code 1.
     "'before'; throw 'synthetic'; 'after'",
     f". '{REHEARSAL}'; Test-RehearsalProjectName 'financial-planner' | ConvertTo-Json",
+    # exit and a top-level return keep their own exit codes (they go to a new process).
+    "'before'; exit 0",
+    "exit 3",
+    "'before'; Write-Error 'synthetic'; return",
 ])
 def test_a_command_answers_as_a_new_process_does(command):
     _assert_same(*_both([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command], cwd=ROOT))
@@ -87,6 +92,16 @@ def test_a_script_that_exits_zero_or_throws(tmp_path):
                       "Write-Output \"mode $Mode\"\n", encoding="utf-8")
     for extra in (["-Mode", "plain"], ["-Mode", "throw", "-Loud"], ["-Loud", "-Mode", "three"], ["-Mode", "-x y"]):
         _assert_same(*_both([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script), *extra], cwd=tmp_path))
+
+
+def test_a_timeout_counts_from_the_call_not_from_the_last_line_of_stray_output():
+    # Native output written straight to the host's own stdout must not keep
+    # extending the wait.
+    command = "while ($true) { [Console]::Out.WriteLine('stray'); Start-Sleep -Milliseconds 20 }"
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        pwsh_host.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command], cwd=ROOT, timeout=2)
+    assert time.monotonic() - started < 10
 
 
 def test_the_host_can_be_turned_off(monkeypatch):

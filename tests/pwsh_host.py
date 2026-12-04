@@ -14,10 +14,12 @@ import atexit
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -26,6 +28,9 @@ HOST_SCRIPT = Path(__file__).with_name("pwsh_host.ps1")
 # no profile is loaded there, nothing prompts, and Linux has no execution policy.
 _INERT_FLAGS = {"-noprofile", "-noninteractive"}
 _DONE = "fp-pwsh-done "
+# A -Command body that may leave by exit or a top-level return skips the
+# host's check of the last statement, so it goes to a new process instead.
+_LEAVES = re.compile(r"\b(exit|return)\b", re.IGNORECASE)
 
 
 def _parse(args):
@@ -38,7 +43,7 @@ def _parse(args):
         elif flag == "-executionpolicy" and len(rest) > 1 and rest[1].lower() == "bypass" and os.name != "nt":
             rest = rest[2:]
         elif flag == "-command" and len(rest) == 2:
-            return "command", {"command": rest[1]}
+            return None if _LEAVES.search(rest[1]) else ("command", {"command": rest[1]})
         elif flag == "-file" and len(rest) > 1:
             return "file", {"script": rest[1], "args": rest[2:]}
         else:
@@ -74,9 +79,10 @@ class _Host:
         assert self.process.stdin is not None
         self.process.stdin.write(json.dumps(request) + "\n")
         self.process.stdin.flush()
+        deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             try:
-                line = self.lines.get(timeout=timeout)
+                line = self.lines.get(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
             except queue.Empty:
                 self.close()
                 raise subprocess.TimeoutExpired(args, timeout) from None
