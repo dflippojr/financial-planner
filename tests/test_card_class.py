@@ -23,9 +23,10 @@ NOT_CARD_TAGS = {
     "dialog": "overlay dialogs float above the page and keep their own shadow",
 }
 # Small outlined pieces that are not card surfaces, by template and element.
-NOT_CARD_ELEMENTS = {("_chat_messages.html", "li"): "attachment chips inside a chat turn"}
-# Inset panels: a card on base-200 with no border or shadow, so there is nothing to unify.
-INSET_CARDS = {"invite.html", "_recovery_codes.html"}
+NOT_CARD_ELEMENTS = {
+    ("_chat_messages.html", "article"): "chat message bubbles, tinted by who wrote them",
+    ("_chat_messages.html", "li"): "attachment chips inside a chat turn",
+}
 # Chrome that app-card now supplies; on an app-card element these tokens are ad hoc styling.
 CARD_CHROME = {"border", "border-base-300", "rounded-box", "bg-base-100"}
 
@@ -40,7 +41,7 @@ def card_violations(tag: str, raw_class: str, filename: str) -> list[str]:
     outlined_panel = {"rounded-box", "border", "bg-base-100"} <= tokens
     shadow_panel = "rounded-box" in tokens and bool(shadows)
     problems = []
-    if is_card and "app-card" not in tokens and filename not in INSET_CARDS:
+    if is_card and "app-card" not in tokens:
         problems.append("card without app-card")
     if (outlined_panel or shadow_panel) and "app-card" not in tokens:
         problems.append("card-like panel styled with border or shadow utilities instead of app-card")
@@ -51,16 +52,31 @@ def card_violations(tag: str, raw_class: str, filename: str) -> list[str]:
     return problems
 
 
+def mask_template_tags(text: str) -> str:
+    """Blank out Django tags, keeping newlines, so quotes or > inside a tag cannot cut a class attribute short."""
+    return TEMPLATE_TAG.sub(lambda tag: re.sub(r"[^\n]", " ", tag.group()), text)
+
+
+def scan_text(text: str, filename: str) -> tuple[int, list[str]]:
+    """Return how many class attributes one template has and each card rule it breaks, by line."""
+    masked = mask_template_tags(text)
+    seen = 0
+    failures = []
+    for match in ELEMENT.finditer(masked):
+        seen += 1
+        line = masked.count("\n", 0, match.start()) + 1
+        for problem in card_violations(match.group(1), match.group(2), filename):
+            failures.append(f"{line}: {problem}: {text[match.start(2):match.end(2)]!r}")
+    return seen, failures
+
+
 def scan() -> tuple[int, list[str]]:
     seen = 0
     failures = []
     for path in sorted(TEMPLATES.rglob("*.html")):
-        text = path.read_text(encoding="utf-8")
-        for match in ELEMENT.finditer(text):
-            seen += 1
-            line = text.count("\n", 0, match.start()) + 1
-            for problem in card_violations(match.group(1), match.group(2), path.name):
-                failures.append(f"{path.relative_to(TEMPLATES)}:{line}: {problem}: {match.group(2)!r}")
+        count, problems = scan_text(path.read_text(encoding="utf-8"), path.name)
+        seen += count
+        failures += [f"{path.relative_to(TEMPLATES)}:{problem}" for problem in problems]
     return seen, failures
 
 
@@ -88,6 +104,7 @@ def test_shared_class_is_defined_once_in_the_stylesheet():
         ("li", "flex rounded-box border border-warning bg-base-100 px-4", "x.html", ["card-like panel"]),
         ("section", "app-card border border-base-300", "x.html", ["app-card repeats"]),
         ("div", "card w-full {% if wide %}max-w-3xl{% endif %} bg-base-100 shadow-xl", "x.html", ["card without app-card"]),
+        ("div", "card bg-base-200 mb-6", "invite.html", ["card without app-card"]),
     ],
 )
 def test_scanner_rejects_ad_hoc_card_styles(tag, classes, filename, expected):
@@ -104,12 +121,33 @@ def test_scanner_rejects_ad_hoc_card_styles(tag, classes, filename, expected):
         ("section", "app-card px-4 md:px-5", "x.html"),
         ("li", "flex app-card border-warning px-4 py-3", "x.html"),
         ("nav", "flex rounded-box border border-base-300 bg-base-100 p-1", "x.html"),
-        ("div", "card bg-base-200 mb-6", "invite.html"),
         ("section", "mb-6 rounded-box border border-base-300 p-4", "x.html"),
         ("section", "md:rounded-box md:border md:border-base-300 md:bg-base-100", "x.html"),
         ("article", "stats bg-base-100 shadow", "x.html"),
         ("li", "flex rounded-box border border-base-300 bg-base-100 pl-2", "_chat_messages.html"),
+        ("div", "card app-card bg-base-200 mb-6", "invite.html"),
     ],
 )
 def test_scanner_accepts_the_shared_class_and_documented_exceptions(tag, classes, filename):
     assert card_violations(tag, classes, filename) == []
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        '<div class="{% if show == "yes" %}card bg-base-100 shadow-sm{% endif %}">x</div>',
+        '<section data-x="{{ a|default:">" }}" class="rounded-box border border-base-300 bg-base-100">x</section>',
+        '<div class="card {% if wide %}max-w-3xl{% else %}max-w-md{% endif %}\n  bg-base-100 shadow-xl">x</div>',
+    ],
+)
+def test_full_scan_sees_through_template_tags(template):
+    seen, failures = scan_text(template, "x.html")
+    assert seen == 1
+    assert failures, template
+
+
+def test_full_scan_keeps_line_numbers_and_accepts_conditional_status_borders():
+    template = '{% if a == "b" %}\n{% endif %}\n<li class="card app-card {% if low == "y" %}border-warning{% endif %}">x</li>\n<p class="card">y</p>'
+    seen, failures = scan_text(template, "x.html")
+    assert seen == 2
+    assert len(failures) == 1 and failures[0].startswith("4: card without app-card")
