@@ -207,6 +207,29 @@ def test_facts_reconcile_with_cash_flow_spending_budgets_and_net_worth():
 
 
 @pytest.mark.django_db
+def test_net_worth_change_is_unknown_without_prior_month_balances():
+    """Issue #854: a first balance in September is not a change from $0 in August."""
+    owner = make_person("owner")
+    make_household(owner)
+    checking = make_account(owner)
+    BalanceSnapshot.objects.create(
+        account=checking,
+        snapshot_date=date(2026, 9, 12),
+        amount_minor=4_800_000,
+        currency="USD",
+        source=BalanceSnapshot.Source.MANUAL,
+    )
+
+    facts = compute_monthly_review_facts(owner, SEP, today=TODAY)
+
+    assert facts["net_worth_minor"] == 4_800_000
+    assert facts["net_worth_prior_minor"] is None
+    assert facts["net_worth_prior_display"] == "—"
+    assert facts["net_worth_change_minor"] is None
+    assert facts["net_worth_change_display"] == "—"
+
+
+@pytest.mark.django_db
 def test_private_facts_never_appear_for_another_member():
     owner = make_person("owner")
     member = make_person("member")
