@@ -716,7 +716,10 @@ def test_year_end_recurring_totals_equal_the_recurring_page_with_each_household_
         client.force_login(viewer.user)
         page = client.get(reverse("recurring-review"))
         assert (page.context["monthly_minor"], page.context["annual_minor"]) == expected()
-        assert totals(year_end_report(viewer, year=2026, scope="", today=TODAY).recurring) == expected()
+        after = year_end_report(viewer, year=2026, scope="", today=TODAY).recurring
+        assert totals(after) == expected()
+        # One row per counted bill: the rows, as the CSV exports them, add up to the total.
+        assert sum(row.annual_minor for row in after.rows) == annual()
         assert totals(year_end_report(viewer, year=2026, scope="household", today=TODAY).recurring) == expected(True)
         assert totals(year_end_report(viewer, year=2026, scope="private", today=TODAY).recurring) == expected(False)
 

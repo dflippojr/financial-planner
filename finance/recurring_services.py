@@ -1709,12 +1709,14 @@ def household_review(principal, own_series):
     return HouseholdReview(shared_rows=rows, bills=bills)
 
 
-def confirmed_totals_once_per_bill(confirmed, review):
-    """Monthly and annual totals with each household bill counted once, at the price the plan uses.
+def counted_once_per_bill(confirmed, review, *, allowed_ids=None):
+    """The confirmed series that count, with each household bill counted once, at the price the plan uses.
 
     A member may confirm several copies of one bill, and each shows as its own
     row; the bill still costs one amount, so only the copy holding the current
     price counts. A series with a private charge never links, so it counts alone.
+    With `allowed_ids`, a bill's current copy outside that set never stands in
+    for it; the confirmed copy listed first counts instead.
     """
     bill_of = {series.pk: bill for bill in review.bills for series in bill.copies}
     counted, seen = [], set()
@@ -1724,8 +1726,16 @@ def confirmed_totals_once_per_bill(confirmed, review):
             counted.append(series)
         elif id(bill) not in seen:
             seen.add(id(bill))
-            counted.append(bill.current or series)
-    return confirmed_totals(counted)
+            current = bill.current
+            if current is not None and allowed_ids is not None and current.pk not in allowed_ids:
+                current = None
+            counted.append(current or series)
+    return counted
+
+
+def confirmed_totals_once_per_bill(confirmed, review):
+    """Monthly and annual totals with each household bill counted once (see `counted_once_per_bill`)."""
+    return confirmed_totals(counted_once_per_bill(confirmed, review))
 
 
 def _bill_candidates(person, series):

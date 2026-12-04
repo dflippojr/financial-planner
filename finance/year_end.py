@@ -22,7 +22,7 @@ from .export import money_decimal
 from .models import RecurringSeries, Tag
 from .net_worth import net_worth_report
 from .planning_services import confine_recurring_series_to_accounts
-from .recurring_services import confirmed_totals_once_per_bill, household_review
+from .recurring_services import confirmed_totals, counted_once_per_bill, household_review
 from .spreadsheet import spreadsheet_text
 
 CSV_SECTIONS = (
@@ -139,19 +139,26 @@ def _recurring_rows(principal, accounts):
         .order_by("display_name", "pk")
     )
     # Then count like the Recurring page: a household bill another member
-    # confirmed counts too, and each household bill counts once (#862).
+    # confirmed counts too, and each household bill counts once (#862). Every
+    # copy that may stand in for a bill is confined to the accounts as well.
     review = household_review(principal, own)
-    shared_ids = confine_recurring_series_to_accounts(
-        RecurringSeries.objects.filter(pk__in=[series.pk for series in review.shared_rows]), accounts
-    ).values_list("pk", flat=True)
-    allowed_shared = set(shared_ids)
-    shared = [series for series in review.shared_rows if series.pk in allowed_shared]
-    series_list = [
+    candidates = {series.pk for series in review.shared_rows}
+    candidates.update(series.pk for bill in review.bills for series in bill.copies)
+    allowed_ids = set(
+        confine_recurring_series_to_accounts(RecurringSeries.objects.filter(pk__in=candidates), accounts).values_list(
+            "pk", flat=True
+        )
+    )
+    allowed_ids.update(series.pk for series in own)
+    shared = [series for series in review.shared_rows if series.pk in allowed_ids]
+    confirmed = [
         series
         for series in [*own, *shared]
         if series.status == RecurringSeries.Status.CONFIRMED and series.is_active and series.cancelled_at is None
     ]
-    monthly_minor, annual_minor = confirmed_totals_once_per_bill(series_list, review)
+    # One row per counted series, so the rows (and the CSV) add up to the total.
+    series_list = counted_once_per_bill(confirmed, review, allowed_ids=allowed_ids)
+    monthly_minor, annual_minor = confirmed_totals(series_list)
     rows = [
         SimpleNamespace(
             series_id=series.pk,

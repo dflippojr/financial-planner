@@ -1,14 +1,17 @@
 """The recurring monthly total is the annual total / 12, rounded half-even (#507). Synthetic data only."""
 
+import csv
+import io
 from datetime import date
+from decimal import Decimal
 
 import pytest
 from django.test import Client
 from django.urls import reverse
 
-from finance.models import RecurringSeries, monthly_from_annual_minor
+from finance.models import Account, RecurringSeries, monthly_from_annual_minor
 from finance.recurring_services import confirmed_totals
-from finance.year_end import year_end_report
+from finance.year_end import iter_csv_bytes, year_end_report
 from tests.page_payload import json_script_payload
 from tests.test_recurring_review import (
     TODAY,
@@ -102,7 +105,12 @@ def test_two_copies_of_one_household_bill_count_once_on_year_end_and_the_page_fo
         assert _page_totals(person) == (6000, 72000)
         year_end = _year_end(person)
         assert (year_end.monthly_minor, year_end.annual_minor) == (6000, 72000)
-    assert {row.series_id for row in _year_end(member).rows} == {first.pk, last.pk}
+    # One row per counted bill, so the rows and the CSV add up to the total.
+    rows = _year_end(member).rows
+    assert len(rows) == 1
+    assert sum(row.annual_minor for row in rows) == 72000
+    exported = list(csv.DictReader(io.StringIO(b"".join(iter_csv_bytes(year_end_report(member, year=2026, today=TODAY), "recurring")).decode())))
+    assert sum(Decimal(row["annual_cost"]) for row in exported) == Decimal("720.00")
 
 
 @pytest.mark.django_db
@@ -144,3 +152,27 @@ def test_a_household_only_year_end_still_excludes_a_private_subscription():
     assert (private_only.monthly_minor, private_only.annual_minor) == (1500, 18000)
     # The owner never sees the member's private subscription.
     assert _year_end(owner).annual_minor == 72000
+
+
+@pytest.mark.django_db
+def test_year_end_never_lets_a_copy_outside_its_accounts_stand_in_for_a_household_bill():
+    # The owner's copy also holds a later charge in a joint loan account, which
+    # year-end's cash-flow accounts leave out, so it never prices the bill there;
+    # the member's own copy, wholly in the joint checking account, counts instead.
+    owner, member, _outsider, series = _shared_bill()
+    household = series.members.first().transaction.account.household
+    loan = make_account(
+        owner, name="Synthetic Joint Loan", account_type=Account.Type.LOAN, scope=Account.Scope.HOUSEHOLD, household=household
+    )
+    RecurringSeries.objects.filter(pk=series.pk).update(typical_amount_minor=-7000)
+    add_member(
+        series,
+        make_transaction(owner, loan, transaction_date=date(2026, 10, 1), amount_minor=-7000, description="Synthetic Internet"),
+    )
+    copy = make_series(member, name="Synthetic Internet", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-6000)
+    for row in series.members.exclude(transaction__account=loan):
+        add_member(copy, row.transaction)
+
+    year_end = _year_end(member)
+    assert (year_end.monthly_minor, year_end.annual_minor) == (6000, 72000)
+    assert [row.series_id for row in year_end.rows] == [copy.pk]
