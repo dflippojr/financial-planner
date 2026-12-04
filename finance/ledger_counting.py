@@ -113,6 +113,22 @@ def with_transfer_state(principal, financial_transaction):
     return financial_transaction
 
 
+def _household_only(person, accounts):
+    """Whether no account in `accounts` that `person` can see is outside household scope.
+
+    Read from the Account objects when every item is one: a private account is
+    visible only to its owner (`visible_to`), and an invisible one is dropped
+    from the totals. None when an item is a bare id. Deciding this in Python
+    lets the totals query carry one form of the exclusion rule rather than a
+    CASE over both, whose SQL took most of each call's time to compile (#884).
+    """
+    if not all(isinstance(item, Account) for item in accounts):
+        return None
+    return not any(
+        item.scope == Account.Scope.PRIVATE and item.owner_id == person.pk for item in accounts
+    )
+
+
 def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=None, q=None):
     """Visible, countable cash-flow rows: no transfer legs, with a refund flag.
 
@@ -127,9 +143,16 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
     links = RefundLink.objects.filter(refund_id=OuterRef("pk"))
     # A link dropped for this person only (#570) is theirs alone, like the pair that dropped it.
     is_refund = Exists(links.exclude(pk__in=RefundLinkDrop.objects.filter(person=person).values("link_id")))
+    household_only = False
     if accounts is not None:
+        accounts = list(accounts)
         visible_accounts = visible_accounts.filter(pk__in=[getattr(item, "pk", item) for item in accounts])
-        # Decided inside the query so totals cost no extra round trip.
+        household_only = _household_only(person, accounts)
+    if household_only:
+        is_transfer_leg = exclusion_exists_for(person, household_only=True)
+        is_refund = Exists(links)
+    elif household_only is None:
+        # Bare ids: decided inside the query so totals cost no extra round trip.
         not_household_only = Exists(visible_accounts.exclude(scope=Account.Scope.HOUSEHOLD))
         is_transfer_leg = Case(
             When(not_household_only, then=is_transfer_leg),
