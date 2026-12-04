@@ -480,8 +480,9 @@ def spending_by_category_key_by_window(principal, windows, *, accounts, tag=None
     """Per window, `{row key: spending_minor}` as `spending_by_category_report` keys its rows.
 
     For callers that need only the amounts of several non-overlapping windows
-    (the unusual-spending baseline): one grouped query for all of them instead
-    of one report per window (#884). `accounts` is the report's own selection
+    (the unusual-spending baseline): the batched reads of
+    `spending_by_category_by_window` (plain rows and split parts) and one
+    category lookup for all of them, instead of one report per window (#884). `accounts` is the report's own selection
     (`selected_accounts(..., cash_flow_only=True)`). Every window has the
     Uncategorized key, as every report has its row.
     """
