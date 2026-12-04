@@ -17,9 +17,12 @@ from finance.budget_services import (
 from finance.cash_flow import spending_by_category_report
 from finance.category_services import assign_category
 from finance.export import collect_export_tables
+from finance.input_limits import BUDGET_FUTURE_MONTHS
+from finance.months import add_months, month_start
 from finance.models import (
     Account,
     Budget,
+    BudgetAmount,
     BudgetRolloverReset,
     Household,
     ImportBatch,
@@ -469,3 +472,81 @@ def test_resetting_the_same_month_again_counts_in_the_new_rollover_period(same_c
     # The June reset is part of the current period again: only June's leftover carries.
     assert cards[budget.pk].carry_minor == 10_000
     assert BudgetRolloverReset.objects.filter(budget=budget, month=date(2026, 6, 1)).count() == 1
+
+
+MONTH_WINDOW_ERROR = "Budget month must be from January 2000 through the next 24 months."
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("mistyped", ["abc", "2026-13", "2026-00", "2026-02-30", "2026-1"])
+def test_add_budget_rejects_a_mistyped_effective_month_and_saves_nothing(mistyped):
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    response = signed_in(owner).post(
+        reverse("budgets") + "?month=2026-10",
+        {"scope": "private", "category": str(groceries.pk), "amount": "40.00",
+         "effective_month": mistyped, "month": "2026-10"},
+    )
+    assert response.status_code == 200
+    assert response.context["add_form"].errors["effective_month"]
+    assert not Budget.objects.exists()
+    assert not BudgetAmount.objects.exists()
+
+
+@pytest.mark.django_db
+def test_add_budget_rejects_a_month_outside_the_window_as_a_field_error():
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    too_late = add_months(month_start(timezone.localdate()), BUDGET_FUTURE_MONTHS + 1)
+    client = signed_in(owner)
+    for month in ("1999-12", too_late.isoformat()[:7]):
+        response = client.post(
+            reverse("budgets") + "?month=2026-10",
+            {"scope": "private", "category": str(groceries.pk), "amount": "40.00",
+             "effective_month": month, "month": "2026-10"},
+        )
+        assert response.status_code == 200
+        assert response.context["add_form"].errors["effective_month"] == [MONTH_WINDOW_ERROR]
+    assert not BudgetAmount.objects.exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("accepted", ["2026-10", "2026-10-15"])
+def test_add_budget_saves_a_valid_effective_month_to_that_month(accepted):
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    response = signed_in(owner).post(
+        reverse("budgets") + "?month=2026-10",
+        {"scope": "private", "category": str(groceries.pk), "amount": "40.00",
+         "effective_month": accepted, "month": "2026-10"},
+    )
+    assert response.status_code == 302
+    budget = Budget.objects.get(owner=owner, category=groceries)
+    assert list(budget.amounts.values_list("effective_month", "amount_minor")) == [(date(2026, 10, 1), 4000)]
+
+
+@pytest.mark.django_db
+def test_edit_budget_rejects_a_mistyped_effective_month_and_keeps_the_amount():
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    budget = add_budget(owner, category=groceries, amount_minor=4000, month=date(2026, 10, 1))
+    response = signed_in(owner).post(
+        reverse("budget-edit", args=[budget.pk]) + "?month=2026-10",
+        {"amount": "50.00", "effective_month": "2026-1x", "month": "2026-10"},
+    )
+    assert response.status_code == 200
+    assert response.context["form"].errors["effective_month"]
+    assert list(budget.amounts.values_list("effective_month", "amount_minor")) == [(date(2026, 10, 1), 4000)]
+
+
+@pytest.mark.django_db
+def test_budgets_page_url_month_stays_lenient_and_shows_the_current_month():
+    owner = make_person("owner")
+    make_household(owner)
+    response = signed_in(owner).get(reverse("budgets") + "?month=garbage")
+    assert response.status_code == 200
+    assert response.context["month"] == month_start(timezone.localdate())
