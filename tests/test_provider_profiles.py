@@ -4,6 +4,7 @@ Synthetic fixtures only. Provider-specific behavior stays in each provider's own
 """
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import date
 from collections.abc import Callable
@@ -87,8 +88,19 @@ def _huntington_check_upload(response):
     assert response.context["preview"].rows[0].description == "SYNTHETIC GROCER - WEEKLY FOOD"
 
 
+CARD_LAST_FOUR = "1234"  # the Card No. in tests/capital_one_fixtures.py
+CSRF_INPUT = re.compile(rb'name="csrfmiddlewaretoken" value="[^"]*"')
+
+
 def _capital_one_check_upload(response):
-    assert b"1234" not in response.content
+    for row in response.context["preview"].rows:
+        assert CARD_LAST_FOUR not in f"{row.description} {row.source_transaction_id}"
+    # Blank the values that change every run before searching the page: the staging token, the
+    # CSRF token and the account id in the page's URLs can hold the digits by chance (#878).
+    page = CSRF_INPUT.sub(b"", response.content)
+    page = page.replace(response.context["mapping_form"].data["token"].encode(), b"")
+    page = page.replace(f"/accounts/{response.context['account'].pk}/".encode(), b"")
+    assert CARD_LAST_FOUR.encode() not in page
 
 
 def _apple_check_upload(response):
