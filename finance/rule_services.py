@@ -916,7 +916,7 @@ def _apply_automatic_rule_groups(person, by_rule):
                 When(pk__in=[txn.pk for txn in payload["rows"]], then=Value(payload["rule"].category_id))
                 for payload in by_rule.values()
                 if not payload["rule"].marks_untracked_transfer
-            ], output_field=Transaction._meta.get_field("category").target_field),
+            ], output_field=_category_key_field()),
             category_source=Transaction.CategorySource.RULE, updated_at=now,
         )
     if marked:
@@ -978,8 +978,9 @@ def reverse_application(principal, application_id):
     RuleApplicationEntry.objects.filter(pk__in=[entry.pk for entry in live]).update(reversed_at=now)
     category_entries = [entry for entry in live if not entry.marked_untracked]
     before = _categories_before(category_entries, application)
-    category_ids = {by_id[entry.transaction_id].category_id for entry in category_entries}
-    category_ids.update(category.pk for category, _source in before.values() if category is not None)
+    categories = [by_id[entry.transaction_id].category for entry in category_entries]
+    categories.extend(category for category, _source in before.values())
+    category_ids = {category.pk for category in categories if category is not None}
     visible_categories = set(
         visible_rows(Category, person).filter(pk__in=category_ids).values_list("pk", flat=True)
     ) if category_ids else set()
@@ -1087,6 +1088,11 @@ def _carry_into_transfer_snapshots(txn, removed, restored):
         ).update(**{snapshot_field: restored_id})
 
 
+def _category_key_field():
+    """The field a CASE expression over Transaction.category_id produces."""
+    return Transaction._meta.get_field("category").target_field
+
+
 @dataclass(frozen=True)
 class _ReversalHooks:
     transfer_legs: set
@@ -1147,7 +1153,7 @@ class _PendingRestores:
         Transaction.objects.filter(pk__in=[txn.pk for txn in self.rows]).update(
             category_id=Case(*[
                 When(pk__in=pks, then=Value(category_id)) for category_id, pks in by_category.items()
-            ], output_field=Transaction._meta.get_field("category").target_field),
+            ], output_field=_category_key_field()),
             category_source=Case(*[
                 When(pk__in=pks, then=Value(source)) for source, pks in by_source.items()
             ], output_field=Transaction._meta.get_field("category_source")),
@@ -1177,7 +1183,7 @@ def _categories_before(entries, application):
         .select_related("application", "previous_category")
         .order_by("transaction_id", "-application_id")
     ):
-        earlier.setdefault(older.transaction_id, []).append(older)
+        earlier.setdefault(older.transaction_id, []).append(older)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     result = {}
     for entry in entries:
         category = entry.previous_category
