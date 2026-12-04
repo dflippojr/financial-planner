@@ -149,7 +149,8 @@ def test_hand_checked_monthly_series_carry_forward_and_credit_cards():
     assert mar_by_name[SECRET_CHECKING].liabilities_minor == 50_000
     assert report.summary.net_minor == 530_000
     assert report.summary.month_change.minor == -50_000
-    assert report.summary.range_change.minor == 450_000
+    # No balance the owner can see existed on 2025-12-31, so the range has no baseline (#854).
+    assert report.summary.range_change.minor is None
 
     chart = net_worth_chart_data(report)
     for period, payload in zip(report.periods, chart["periods"], strict=True):
@@ -474,3 +475,82 @@ def test_net_worth_page_shows_only_the_empty_state_without_balances():
     assert 'id="net-worth-chart"' in recorded_html
     assert 'id="net-worth-months"' in recorded_html
     assert "123.45" in recorded_html
+
+
+@pytest.mark.django_db
+def test_single_month_range_compares_with_the_month_end_before_it():
+    """Issue #854: "This month" still compares with last month's balances outside the range."""
+    owner = make_person("owner")
+    make_household(owner)
+    checking = make_account(owner)
+    add_snapshot(checking, date(2026, 10, 31), 400_000, BalanceSnapshot.Source.MANUAL)
+    add_snapshot(checking, date(2026, 11, 20), 430_000, BalanceSnapshot.Source.MANUAL)
+
+    report = net_worth_report(
+        owner.user, date_from=date(2026, 11, 1), date_to=date(2026, 11, 30), today=date(2026, 12, 1)
+    )
+
+    assert len(report.periods) == 1
+    assert report.summary.month_change.minor == 30_000
+    assert report.summary.month_change.label == "up 300.00 vs previous month"
+
+
+@pytest.mark.django_db
+def test_range_change_measures_from_the_day_before_the_range():
+    """Issue #854: the first month's own change belongs in the range change."""
+    owner = make_person("owner")
+    make_household(owner)
+    checking = make_account(owner)
+    add_snapshot(checking, date(2025, 12, 31), 10_000, BalanceSnapshot.Source.MANUAL)
+    add_snapshot(checking, date(2026, 1, 31), 15_000, BalanceSnapshot.Source.MANUAL)
+    add_snapshot(checking, date(2026, 3, 31), 20_000, BalanceSnapshot.Source.MANUAL)
+
+    report = net_worth_report(
+        owner.user, date_from=date(2026, 1, 1), date_to=date(2026, 3, 31), today=date(2026, 4, 1)
+    )
+
+    assert report.summary.range_change.minor == 20_000 - 10_000
+    assert report.summary.month_change.minor == 20_000 - 15_000
+
+
+@pytest.mark.django_db
+def test_a_baseline_with_no_balances_is_unknown_not_zero():
+    """Issue #854: first balances in October never read as "up" the whole net worth."""
+    owner = make_person("owner")
+    make_household(owner)
+    checking = make_account(owner)
+    add_snapshot(checking, date(2026, 10, 15), 4_800_000, BalanceSnapshot.Source.MANUAL)
+
+    report = net_worth_report(
+        owner.user, date_from=date(2025, 12, 1), date_to=date(2026, 12, 31), today=date(2026, 12, 4)
+    )
+    october_only = net_worth_report(
+        owner.user, date_from=date(2026, 10, 1), date_to=date(2026, 10, 31), today=date(2026, 12, 4)
+    )
+
+    assert report.summary.net_minor == 4_800_000
+    assert report.summary.range_change.minor is None
+    assert report.summary.range_change.label == "No earlier selected range to compare"
+    assert report.summary.month_change.minor == 0
+    assert october_only.summary.month_change.minor is None
+    assert october_only.summary.month_change.label == "No earlier previous month to compare"
+    chart = net_worth_chart_data(report)
+    assert chart["summary"]["range_change"]["minor"] is None
+
+
+@pytest.mark.django_db
+def test_baseline_counts_an_account_archived_inside_the_range():
+    """The day-before-range balance includes an account that still counted on that day, as year-end does."""
+    owner = make_person("owner")
+    make_household(owner)
+    checking, old_savings = _books_with_old_savings(owner)
+    _archive_on(owner, old_savings, date(2026, 9, 1))
+
+    report = net_worth_report(
+        owner.user, date_from=date(2026, 9, 1), date_to=date(2026, 9, 30), today=date(2026, 10, 1)
+    )
+
+    assert report.periods[-1].net_minor == 200_000
+    assert report.summary.month_change.minor == -500_000
+    assert report.summary.range_change.minor == -500_000
+    assert [account.name for account in report.accounts] == [checking.name]
