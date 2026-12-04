@@ -18,7 +18,7 @@ One command from repo root, venv active:
 python scripts/ui_instance.py
 ```
 
-Keep running. Builds missing CSS, migrates and seeds, binds 127.0.0.1 on a fresh OS-allocated port, then prints JSON readiness containing url and directory plus disposable sign-in details. Directory is the instance handle. Logs go to stderr; keep separate from readiness. The fake provider has its own free loopback port. Never reuse an occupied port. TemporaryDirectory/finally cleanup removes storage and closes connections/server/fake/worker on failure. Install finally cleanup and maintain an owned process/port/directory/browser ledger before launching.
+Keep running. Builds missing CSS, migrates and seeds, binds 127.0.0.1 on a fresh OS-allocated port, then prints JSON readiness containing url and directory plus disposable sign-in details. Directory is the instance handle. Logs go to stderr; keep separate from readiness. The fake provider has its own free loopback port. Never reuse an occupied port. TemporaryDirectory/finally cleanup removes storage and closes connections/server/fake/worker on failure. Install finally cleanup and maintain an owned process/port/directory/browser ledger before launching. Test harnesses may add --template-db <path> to skip re-rendering the migration history: when the file exists the launcher copies it in (a regular file this user owns, not a link, with no login in it; anything else fails startup), then migrate only confirms it is current; when it is missing the launcher publishes its own freshly migrated, unseeded database there before seeding, moving it into place in one step. The pytest UI lifecycle tests share one such file under the pytest base temp (#887); people and the verify skill launch without it.
 
 ## Seed and sign-in
 

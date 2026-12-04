@@ -90,7 +90,7 @@ def upgraded(tmp_path_factory):
         finally:
             MigrationExecutor(connection).migrate(head)
         dump = tmp_path_factory.mktemp("upgraded") / f"{seed.__name__}.json"
-        call_command("dumpdata", "auth.user", "finance", output=str(dump), verbosity=0)
+        call_command("dumpdata", "auth.user", "finance", all=True, output=str(dump), verbosity=0)
         _UPGRADED[seed] = rows, dump
         return rows
 
