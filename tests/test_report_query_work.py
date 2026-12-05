@@ -67,11 +67,17 @@ def test_the_unusual_spending_baseline_is_not_one_report_per_month():
 def test_the_review_computes_full_totals_only_for_its_own_month():
     owner = _world()
     settings_for(owner)
-    with patch.object(monthly_review, "income_and_spending_totals",
-                      wraps=monthly_review.income_and_spending_totals) as totals:
+    with patch.object(monthly_review, "income_and_spending_by_window",
+                      wraps=monthly_review.income_and_spending_by_window) as windows:
         facts = compute_monthly_review_facts(owner, SEP, today=date(2026, 10, 15))
-    # The prior month and the year-ago month come from one windowed query.
-    assert totals.call_count == 1
+    # The month, the prior month and the year-ago month come from one windowed query (#893).
+    assert windows.call_count == 1
+    assert len(windows.call_args.args[1]) == 3
+    assert not hasattr(monthly_review, "income_and_spending_totals")
+    totals = income_and_spending_totals(owner, date_from=date(2026, 9, 1), date_to=date(2026, 9, 30),
+                                        accounts=selected_accounts(owner, scope="", cash_flow_only=True))
+    assert (facts["income_minor"], facts["spending_minor"]) == (totals.income_minor, totals.spending_minor) == (
+        9_000, 10_000)
     assert facts["prior"]["spending_minor"] == 0 and facts["year_ago"]["spending_minor"] == 0
 
 
