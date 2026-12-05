@@ -158,3 +158,95 @@ def test_a_command_writes_exactly_as_a_new_process_does(command, colour):
     # pwsh drops colour for TERM=dumb and NO_COLOR; the host follows the call's own environment.
     env = {**os.environ, **colour}
     _assert_same(*_both([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command], cwd=ROOT, env=env))
+
+
+@pytest.mark.parametrize("status", [0, 1, 255, 256, 257, -1])
+def test_an_exit_status_is_the_process_status_linux_would_report(tmp_path, status):
+    # A process's exit status on Linux is the low byte of what pwsh exits with.
+    script = tmp_path / "probe.ps1"
+    script.write_text(f"'before'; exit {status}\n", encoding="utf-8")
+
+    _assert_same(*_both([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script)], cwd=tmp_path))
+
+
+@pytest.mark.parametrize("colour", [{}, {"TERM": "dumb"}])
+def test_a_script_that_does_not_parse_is_reported_as_a_new_process_reports_it(tmp_path, colour):
+    script = tmp_path / "probe.ps1"
+    script.write_text("'never'; if (\n", encoding="utf-8")
+
+    _assert_same(*_both([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script)], cwd=tmp_path,
+                        env={**os.environ, **colour}))
+
+
+def test_a_stop_error_from_write_error_is_reported_without_its_script_position(tmp_path):
+    # The one known difference, documented in tests/pwsh_host.py: pinned so a
+    # change to it is seen. Exit code and stdout match; stderr lacks the position.
+    script = tmp_path / "probe.ps1"
+    script.write_text("$ErrorActionPreference = 'Stop'; 'before'; Write-Error 'synthetic'\n", encoding="utf-8")
+    fresh, hosted = _both([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script)], cwd=tmp_path,
+                          env={**os.environ, "TERM": "dumb"})
+
+    assert (hosted.returncode, hosted.stdout) == (fresh.returncode, fresh.stdout) == (1, "before\n")
+    assert hosted.stderr == "Write-Error: synthetic\n"
+    assert fresh.stderr.startswith(f"Write-Error: {script}:1\nLine |\n")
+
+
+def _served(args, **kwargs):
+    """Run args through the host's run and say whether the host served it."""
+    before = pwsh_host.counts["host"]
+    result = pwsh_host.run(args, capture_output=True, text=True, timeout=120, check=False, **kwargs)
+    return result, pwsh_host.counts["host"] > before
+
+
+_ARGUMENT_SCRIPT = ("param([string]$ProjectName, [string]$Candidate, [switch]$Loud)\n"
+                    "\"project=$ProjectName candidate=$Candidate loud=$Loud\"\n")
+
+
+@pytest.mark.parametrize("arguments", [
+    [],
+    ["-ProjectName", "fp-rehearsal-t"],
+    ["-ProjectName", "fp-rehearsal-t", "-Loud", "-Candidate", "HEAD"],
+    ["-Loud"],
+    ["fp-rehearsal-positional"],
+])
+def test_each_supported_shape_runs_in_the_host_as_a_new_process_would(tmp_path, arguments):
+    # An absolute .ps1 path, then -Name value pairs, switches and plain values.
+    script = tmp_path / "probe.ps1"
+    script.write_text(_ARGUMENT_SCRIPT, encoding="utf-8")
+    args = [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script), *arguments]
+
+    hosted, served = _served(args, cwd=tmp_path)
+    fresh = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False, cwd=tmp_path)
+
+    assert served
+    _assert_same(fresh, hosted)
+
+
+@pytest.mark.parametrize(("script_name", "arguments"), [
+    # A colon-style parameter binds by name on pwsh's command line.
+    ("ABSOLUTE", ["-ProjectName:financial-planner"]),
+    # A bare script name is resolved by pwsh -File against the working directory.
+    ("probe.ps1", ["-ProjectName", "fp-rehearsal-t"]),
+    ("./probe.ps1", []),
+    # A value that starts with "-" but is not a plain parameter name.
+    ("ABSOLUTE", ["-ProjectName", "-x y"]),
+    ("ABSOLUTE", ["-5"]),
+])
+def test_a_shape_the_host_does_not_recognise_goes_to_a_new_process(tmp_path, script_name, arguments):
+    script = tmp_path / "probe.ps1"
+    script.write_text(_ARGUMENT_SCRIPT, encoding="utf-8")
+    name = str(script) if script_name == "ABSOLUTE" else script_name
+    args = [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", name, *arguments]
+
+    hosted, served = _served(args, cwd=tmp_path)
+    fresh = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False, cwd=tmp_path)
+
+    assert not served
+    _assert_same(fresh, hosted)
+
+
+def test_an_unknown_flag_goes_to_a_new_process(tmp_path):
+    hosted, served = _served([POWERSHELL, "-NoLogo", "-NoProfile", "-Command", "'synthetic'"], cwd=tmp_path)
+
+    assert not served
+    assert (hosted.returncode, hosted.stdout) == (0, "synthetic\n")

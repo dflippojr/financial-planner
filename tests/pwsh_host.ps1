@@ -176,7 +176,15 @@ function Invoke-Request($Request) {
         }
         $shell.Commands.Commands[0].MergeMyResults('Error', 'Output')
         [void]$shell.AddCommand('Out-Default')
+        # pwsh -File fails on a script that does not parse before running any
+        # of it, and reports the parse error as the error that ended it; the
+        # wrapper's & would write it as an error it goes on from.
+        $parseErrors = $null
+        if ($Request.mode -eq 'file' -and (Test-Path -LiteralPath $Request.script -PathType Leaf)) {
+            [void][Management.Automation.Language.Parser]::ParseFile($Request.script, [ref]$null, [ref]$parseErrors)
+        }
         try {
+            if ($parseErrors) { throw [Management.Automation.ParseException]::new($parseErrors) }
             [void]$shell.Invoke()
             $ok = $runspace.SessionStateProxy.GetVariable('__FpPwshLastOk')
             $exit = $runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
@@ -197,7 +205,9 @@ function Invoke-Request($Request) {
         Set-ProcessEnvironment $baselineEnv
         [Environment]::CurrentDirectory = $baselineDir
     }
-    return [ordered]@{ code = $code }
+    # A process's exit status on Linux is the low byte of the code it exits
+    # with, so exit 256 reads as 0 and exit -1 as 255.
+    return [ordered]@{ code = $code -band 0xFF }
 }
 
 $requests = [IO.StreamReader]::new($RequestPipe, $utf8)
