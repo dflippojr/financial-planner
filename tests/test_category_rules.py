@@ -1096,6 +1096,36 @@ def test_a_rule_applies_automatically_only_after_its_preview_is_confirmed():
 
 
 @pytest.mark.django_db
+def test_automatic_apply_checks_eligibility_only_when_a_confirmed_rule_could_win(monkeypatch):
+    from finance import rule_services
+
+    owner = make_person("owner-no-rule")
+    household = make_household(owner)
+    account = make_account(owner)
+    checks = []
+    original = rule_services._eligible_by_action
+    monkeypatch.setattr(rule_services, "_eligible_by_action",
+                        lambda person, locked: checks.append(len(locked)) or original(person, locked))
+    rule = save_category_rule(
+        owner, owner_kind="personal", description_contains="kroger", account_id=None,
+        min_amount_minor=None, max_amount_minor=None, category_id=groceries(household).pk, priority=0,
+    )
+    # An unconfirmed rule never applies on its own, so the eligibility query is skipped (#893).
+    first = make_transaction(owner, account, fingerprint="f2".ljust(64, "0"))
+    assert apply_enabled_rules_to_transactions(owner, [first]) == []
+    assert checks == []
+    first.refresh_from_db()
+    assert first.category_id is None
+
+    apply_rule(owner, rule.pk)
+    second = make_transaction(owner, account, fingerprint="f3".ljust(64, "0"))
+    assert len(apply_enabled_rules_to_transactions(owner, [second])) == 1
+    assert checks == [1]
+    second.refresh_from_db()
+    assert second.category_id == groceries(household).pk
+
+
+@pytest.mark.django_db
 def test_apply_locks_the_household_before_writing_the_rule():
     from django.db import connection as db_connection
     from django.test.utils import CaptureQueriesContext

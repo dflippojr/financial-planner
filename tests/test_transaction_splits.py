@@ -111,7 +111,7 @@ def test_split_moves_spending_between_categories_without_changing_cash_flow():
     account = make_account(owner)
     txn = make_transaction(owner, account, amount_minor=-10000)
     assign_category(owner, txn.pk, groceries.pk)
-    before = income_and_spending_totals(owner)
+    before = income_and_spending_totals(owner, by_category=True)
 
     split_transaction(
         owner,
@@ -122,7 +122,7 @@ def test_split_moves_spending_between_categories_without_changing_cash_flow():
         ),
     )
 
-    after = income_and_spending_totals(owner)
+    after = income_and_spending_totals(owner, by_category=True)
     txn.refresh_from_db()
     assert after.income_minor == before.income_minor
     assert after.spending_minor == before.spending_minor
@@ -574,7 +574,7 @@ def test_split_page_assigns_a_visible_refund_to_the_chosen_part():
     assert refund.category_id == housing.pk
     link = RefundLink.objects.get(refund=refund)
     assert link.original_part.category_id == housing.pk
-    totals = income_and_spending_totals(owner)
+    totals = income_and_spending_totals(owner, by_category=True)
     assert totals.spending_by_category_id[groceries.pk] == 5000
     assert totals.spending_by_category_id[housing.pk] == 1000
 
@@ -623,6 +623,6 @@ def test_part_category_page_recategorizes_one_part_and_its_refund():
     refund.refresh_from_db()
     assert groceries_part.category_id == dining.pk
     assert refund.category_id == dining.pk
-    totals = income_and_spending_totals(owner)
+    totals = income_and_spending_totals(owner, by_category=True)
     assert totals.spending_by_category_id[dining.pk] == 3000
     assert totals.spending_by_category_id[housing.pk] == 5000

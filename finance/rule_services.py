@@ -829,12 +829,9 @@ def apply_enabled_rules_to_transactions(principal, transactions):
     # skips investment accounts instead (#642).
     requested_ids = {item.pk for item in transactions}
     all_locked = [item for item in _lock_transactions(person, transactions) if item.pk in requested_ids]
-    categorizable, markable_ids = _eligible_by_action(person, all_locked)
-    locked = [item for item in all_locked if item.pk in categorizable or item.pk in markable_ids]
-    by_rule = {}
     rules_by_account = {}
     owner_accounts = {}
-    for txn in locked:
+    for txn in all_locked:
         # Automatic application only uses rules whose preview was confirmed.
         if txn.account_id not in rules_by_account:
             rules = ordered_rules_for_account(txn.account, confirmed_only=True)
@@ -844,6 +841,14 @@ def apply_enabled_rules_to_transactions(principal, transactions):
                         owner_accounts[rule.owner_person_id] = _personal_account_ids(rule.owner_person)
                     rule._cached_owner_account_ids = owner_accounts[rule.owner_person_id]
             rules_by_account[txn.account_id] = rules
+    if not any(rules_by_account.values()):
+        # No rule can win, so nothing is written: skip the eligibility query,
+        # which carries the whole exclusion rule (#893). Most imports end here.
+        return []
+    categorizable, markable_ids = _eligible_by_action(person, all_locked)
+    locked = [item for item in all_locked if item.pk in categorizable or item.pk in markable_ids]
+    by_rule = {}
+    for txn in locked:
         winner = first_matching_rule(txn, rules_by_account[txn.account_id])
         if winner is None:
             continue

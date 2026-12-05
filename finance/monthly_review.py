@@ -26,7 +26,7 @@ from .cash_flow import (
     spending_category_detail_url,
 )
 from .ledger_counting import excluded_transfer_ids as _excluded_transfer_ids
-from .ledger_counting import income_and_spending_by_window, income_and_spending_totals
+from .ledger_counting import income_and_spending_by_window
 from .models import (
     Account,
     Alert,
@@ -129,14 +129,8 @@ def _cash_flow_accounts(principal):
     return list(Account.objects.visible_to(principal).for_cash_flow())
 
 
-def _totals(principal, start, end):
-    return income_and_spending_totals(
-        principal, date_from=start, date_to=end, accounts=_cash_flow_accounts(principal)
-    )
-
-
 def _window_totals(principal, windows):
-    """`_totals` for several non-overlapping windows, from one grouped query (#884)."""
+    """Income and spending for several non-overlapping windows, from one grouped query (#884)."""
     return [
         SimpleNamespace(income_minor=income, spending_minor=spending, net_minor=income - spending)
         for income, spending in income_and_spending_by_window(
@@ -177,12 +171,15 @@ def _change_block(current, previous):
     }
 
 
-def _cash_flow_facts(principal, start, end, current):
+def _cash_flow_facts(principal, start, end):
     prior_start = add_months(start, -1)
     prior_end = month_end(prior_start)
     year_start = add_months(start, -12)
     year_end = month_end(year_start)
-    prior, year_ago = _window_totals(principal, [(prior_start, prior_end), (year_start, year_end)])
+    # The month, the month before and the month a year before are disjoint: one query (#884, #893).
+    current, prior, year_ago = _window_totals(
+        principal, [(start, end), (prior_start, prior_end), (year_start, year_end)]
+    )
     report = cash_flow_report(
         principal,
         date_from=start,
@@ -449,12 +446,11 @@ def compute_monthly_review_facts(principal, month, *, today=None):
     start = month_start(month)
     end = month_end(start)
     today = today or timezone.localdate()
-    current = _totals(principal, start, end)
     facts = {
         "month": start.isoformat()[:7],
         "month_label": f"{month_name[start.month]} {start.year}",
     }
-    facts.update(_cash_flow_facts(principal, start, end, current))
+    facts.update(_cash_flow_facts(principal, start, end))
     facts.update(_category_facts(principal, start, end))
     facts.update(_recurring_facts(principal, start, end, today))
     facts.update(_budget_facts(principal, start))

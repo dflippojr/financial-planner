@@ -318,7 +318,7 @@ def test_refund_inherits_category_and_reduces_spending_not_income():
     assign_category(owner, original.pk, groceries.pk)
     link_refund(owner, refund.pk, original.pk)
     refund.refresh_from_db()
-    totals = income_and_spending_totals(owner)
+    totals = income_and_spending_totals(owner, by_category=True)
 
     assert refund.category_id == groceries.pk
     assert totals.income_minor == 0
@@ -651,7 +651,7 @@ def test_linked_refund_reduces_spending_from_its_own_fields_when_original_is_hid
     link_refund(member, refund.pk, original.pk)
     unshare_account(owner, purchase_account.pk)
 
-    member_totals = income_and_spending_totals(member)
+    member_totals = income_and_spending_totals(member, by_category=True)
     refund.refresh_from_db()
     client = Client()
     client.force_login(member.user)
@@ -681,7 +681,7 @@ def test_recategorizing_original_propagates_to_linked_refunds():
     assign_category(owner, original.pk, dining.pk)
     refund.refresh_from_db()
     original.refresh_from_db()
-    totals = income_and_spending_totals(owner)
+    totals = income_and_spending_totals(owner, by_category=True)
 
     assert original.category_id == dining.pk
     assert refund.category_id == dining.pk
@@ -896,7 +896,7 @@ def test_undoing_a_transfer_keeps_linked_refunds_with_the_restored_category():
 
     assert purchase.category_id == groceries.pk
     assert refund.category_id == groceries.pk
-    assert dining.pk not in income_and_spending_totals(owner).spending_by_category_id
+    assert dining.pk not in income_and_spending_totals(owner, by_category=True).spending_by_category_id
 
 
 @pytest.mark.django_db

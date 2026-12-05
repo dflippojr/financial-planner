@@ -176,10 +176,12 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
         transactions = transactions.filter(transaction_date__gte=date_from)
     if date_to:
         transactions = transactions.filter(transaction_date__lte=date_to)
-    return transactions.annotate(
-        _is_transfer_leg=is_transfer_leg,
+    # The exclusion rule is only filtered on, never read, so it is an alias: an
+    # annotation would also select it, and an aggregate over these rows would
+    # then carry the whole rule twice (#893).
+    return transactions.alias(_is_transfer_leg=is_transfer_leg).filter(_is_transfer_leg=False).annotate(
         _is_refund=is_refund,
-    ).filter(_is_transfer_leg=False)
+    )
 
 
 def spending_account_ids(principal, *, date_from, date_to, accounts=None):
@@ -205,7 +207,7 @@ def _income_spending_sums():
     }
 
 
-def income_and_spending_totals(principal, *, date_from=None, date_to=None, accounts=None, tag=None):
+def income_and_spending_totals(principal, *, date_from=None, date_to=None, accounts=None, tag=None, by_category=False):
     """Access-filtered income and spending for later cash-flow views.
 
     Transfers are excluded only when both legs are visible, and, when every
@@ -217,6 +219,12 @@ def income_and_spending_totals(principal, *, date_from=None, date_to=None, accou
     ids the viewer cannot see are dropped rather than queried. Optional `tag`
     narrows the already-visible set and never widens it.
 
+    `spending_by_category_id` and `income_by_category_id` are filled only with
+    `by_category=True`; otherwise they are None, so a caller that forgot to ask
+    fails loudly rather than reading an empty map. Most callers read only the
+    totals, and the category sums cost two more queries, each carrying the whole
+    exclusion rule (#893).
+
     Computed with grouped SQL aggregates; no transaction is built as an object.
     """
     base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts, tag=tag)
@@ -224,9 +232,13 @@ def income_and_spending_totals(principal, *, date_from=None, date_to=None, accou
     income = sums["income"]
     spending = sums["spending"]
 
-    by_category = _category_sums(base)
-    spending_by_category = {cat: spend for (_, cat), (_, spend, _, spend_rows) in by_category.items() if spend_rows}
-    income_by_category = {cat: inc for (_, cat), (inc, _, inc_rows, _) in by_category.items() if inc_rows}
+    spending_by_category = income_by_category = None
+    if by_category:
+        category_sums = _category_sums(base)
+        spending_by_category = {
+            cat: spend for (_, cat), (_, spend, _, spend_rows) in category_sums.items() if spend_rows
+        }
+        income_by_category = {cat: inc for (_, cat), (inc, _, inc_rows, _) in category_sums.items() if inc_rows}
     return SimpleNamespace(
         income_minor=income,
         spending_minor=spending,
@@ -255,15 +267,27 @@ def _category_sums(base, windows=None):
         entry[2] += income_rows
         entry[3] += spending_rows
 
-    plain = whole.exclude(split_rows).annotate(bucket=_bucket(windows, "transaction_date"))
-    for row in plain.values("bucket", "category_id").annotate(
+    # Split rows with parts are grouped apart rather than excluded, so this one
+    # query also says whether the parts query below has anything to read. Most
+    # ranges hold no split row, and then it is skipped (#893).
+    plain = whole.annotate(
+        bucket=_bucket(windows, "transaction_date"),
+        _split=ExpressionWrapper(split_rows, output_field=BooleanField()),
+    )
+    any_split = False
+    for row in plain.values("bucket", "category_id", "_split").annotate(
         income=Coalesce(Sum("amount_minor", filter=Q(_is_refund=False, amount_minor__gt=0)), 0),
         spending=Coalesce(Sum(-F("amount_minor"), filter=Q(_is_refund=False, amount_minor__lt=0)), 0)
         + Coalesce(Sum(-F("amount_minor"), filter=Q(_is_refund=True)), 0),
         income_rows=Count("pk", filter=Q(_is_refund=False, amount_minor__gt=0)),
         spending_rows=Count("pk", filter=Q(_is_refund=True) | Q(amount_minor__lt=0)),
     ):
+        if row["_split"]:
+            any_split = True
+            continue
         add(row["bucket"], row["category_id"], row["income"], row["spending"], row["income_rows"], row["spending_rows"])
+    if not any_split:
+        return {key: tuple(value) for key, value in sums.items() if key[0] >= 0}
     parts = TransactionSplit.objects.filter(transaction_id__in=whole.filter(split_rows).values("pk"))
     for row in (
         parts.annotate(bucket=_bucket(windows, "transaction__transaction_date"))
