@@ -86,6 +86,10 @@ def _parse(args):
     return None
 
 
+class _Expired(Exception):
+    """The call's deadline passed; run turns it into subprocess.TimeoutExpired."""
+
+
 class _Stream:
     """One of the host's output pipes, read as it comes and cut at each request's end marker."""
 
@@ -127,7 +131,7 @@ def _text(data):
 
 
 class _Host:
-    def __init__(self, executable):
+    def __init__(self, executable, deadline):
         self.executable = executable
         self.scratch = Path(tempfile.mkdtemp(prefix="fp-pwsh-host-"))
         pipe = self.scratch / "requests"
@@ -138,36 +142,38 @@ class _Host:
         )
         self.stdout = _Stream(self.process.stdout)
         self.stderr = _Stream(self.process.stderr)
-        # Opening a FIFO waits for its reader, so a host that fails to start
-        # must not leave this waiting forever.
+        # Opening a FIFO waits for its reader, which the host opens once it
+        # has started; the wait ends at the call's deadline, or after 60 s for
+        # a call without one, so a host that fails to start never hangs a test.
         opened = []
         opener = threading.Thread(target=lambda: opened.append(open(pipe, "w", encoding="utf-8")), daemon=True)
         opener.start()
-        opener.join(60)
+        opener.join(60 if deadline is None else max(0, deadline - time.monotonic()))
         if not opened:
             self.close()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _Expired
             raise RuntimeError("the PowerShell test host did not start")
         self.requests = opened[0]
 
     def alive(self):
         return self.process.poll() is None
 
-    def call(self, args, mode, payload, env, cwd, timeout):
+    def call(self, mode, payload, env, cwd, deadline):
         token = uuid.uuid4().hex
         result_path = self.scratch / f"{token}.json"
         request = {"mode": mode, **payload, "env": dict(env), "cwd": str(cwd), "result": str(result_path), "token": token}
         self.requests.write(json.dumps(request) + "\n")
         self.requests.flush()
-        deadline = None if timeout is None else time.monotonic() + timeout
         marker = b"\0fp-pwsh-done:" + token.encode() + b"\0"
         stdout = self.stdout.take(marker, deadline)
         stderr = None if stdout is None else self.stderr.take(marker, deadline)
         if stderr is None:
             self.close()
-            raise subprocess.TimeoutExpired(args, timeout)
+            raise _Expired
         result = json.loads(result_path.read_text(encoding="utf-8"))
         result_path.unlink()
-        return subprocess.CompletedProcess(args, result["code"], _text(stdout), _text(stderr))
+        return result["code"], _text(stdout), _text(stderr)
 
     def close(self):
         if self.alive():
@@ -180,11 +186,11 @@ _hosts = {}
 _lock = threading.Lock()
 
 
-def _host(executable):
+def _host(executable, deadline):
     with _lock:
         host = _hosts.get(executable)
         if host is None or not host.alive():
-            host = _hosts[executable] = _Host(executable)
+            host = _hosts[executable] = _Host(executable, deadline)
         return host
 
 
@@ -216,8 +222,19 @@ def run(args, *, env=None, cwd=None, timeout=None, capture_output=True, text=Tru
                               check=check)
     mode, payload = parsed
     counts["host"] += 1
-    result = _host(str(args[0])).call(args, mode, payload, os.environ if env is None else env,
-                                      os.getcwd() if cwd is None else cwd, timeout)
+    # One deadline for the whole call: starting a cold host, sending the
+    # request and collecting its output, as a new process's timeout covers
+    # its start-up too.
+    deadline = None if timeout is None else time.monotonic() + timeout
+    # A relative cwd is relative to this process's directory, as for a new
+    # process, so it is resolved here and not again inside the host.
+    directory = os.path.abspath(os.getcwd() if cwd is None else cwd)
+    try:
+        code, stdout, stderr = _host(str(args[0]), deadline).call(
+            mode, payload, os.environ if env is None else env, directory, deadline)
+    except _Expired:
+        raise subprocess.TimeoutExpired(args, timeout) from None
+    result = subprocess.CompletedProcess(args, code, stdout, stderr)
     if check:
         result.check_returncode()
     return result

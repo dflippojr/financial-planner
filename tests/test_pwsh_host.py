@@ -250,3 +250,29 @@ def test_an_unknown_flag_goes_to_a_new_process(tmp_path):
 
     assert not served
     assert (hosted.returncode, hosted.stdout) == (0, "synthetic\n")
+
+
+def test_a_relative_working_directory_is_taken_from_the_callers_directory(monkeypatch):
+    # cwd="ops" means ROOT/ops when the test process runs from ROOT, as for a new process.
+    monkeypatch.chdir(ROOT)
+    command = "(Get-Location).Path; Test-Path -LiteralPath 'deploy-rehearsal.ps1'"
+
+    fresh, hosted = _both([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command], cwd="ops")
+
+    _assert_same(fresh, hosted)
+    assert hosted.stdout == f"{ROOT / 'ops'}\nTrue\n"
+
+
+def test_a_timeout_covers_starting_the_host(tmp_path):
+    # A cold host still has to start pwsh and compile its runspace host; the
+    # call's timeout counts that time too, as it counts a new process's start.
+    pwsh_host._close_all()
+    pwsh_host._hosts.clear()
+    args = [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 5; 'late'"]
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess.run(args, capture_output=True, text=True, timeout=1, check=False, cwd=tmp_path)
+
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        pwsh_host.run(args, timeout=1, cwd=tmp_path)
+    assert time.monotonic() - started < 1.9
