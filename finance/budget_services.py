@@ -487,9 +487,9 @@ def _budget_meter(spent_minor, available_minor, today, *, label, carry_minor=0, 
     pace_minor = available_minor * today.day // days
     pace_delta_minor = spent_minor - pace_minor
     if pace_delta_minor > 0:
-        pace_state = "ahead"
+        pace_state = "over"
     elif pace_delta_minor < 0:
-        pace_state = "behind"
+        pace_state = "under"
     else:
         pace_state = "on"
     return SimpleNamespace(
