@@ -178,9 +178,9 @@ def test_meter_sits_above_the_category_list():
     ("today", "pace_minor", "pace_percent", "state", "delta"),
     [
         # Day 1 expects one day's share, not zero: 93,000 x 1 / 31.
-        (date(2026, 10, 1), 3_000, 3.2, "ahead", 27_000),
+        (date(2026, 10, 1), 3_000, 3.2, "over", 27_000),
         # The last day expects the whole month.
-        (date(2026, 10, 31), 93_000, 100.0, "behind", 63_000),
+        (date(2026, 10, 31), 93_000, 100.0, "under", 63_000),
         # 30,000 spent by day 10 of 31 is exactly on pace.
         (date(2026, 10, 10), 30_000, 32.3, "on", 0),
     ],
@@ -202,19 +202,53 @@ def test_pace_is_total_times_day_over_days_in_month(today, pace_minor, pace_perc
     if state == "on":
         assert "On pace · $300.00 expected by day 10 of 31" in body
     else:
-        assert f"${delta / 100:,.2f} {state} {'of ' if state == 'ahead' else ''}pace" in body
+        assert f"${delta / 100:,.2f} {state} pace · ${pace_minor / 100:,.2f} expected by day {today.day} of 31" in body
 
 
-def test_pace_on_the_last_day_of_february():
+def _pace_line(body):
+    return body.split("data-pace-line>", 1)[1].split("</span>", 1)[0]
+
+
+# #894: day 1 and the last day of 31-, 30-, 28- and 29-day months, each in both directions.
+# A $300.00 budget; spending over or under what is expected by that day. The marker and the
+# amounts are pinned beside the words, so only the words differ from #864.
+@pytest.mark.parametrize(
+    ("today", "days", "pace_minor", "pace_percent"),
+    [
+        (date(2026, 10, 1), 31, 967, 3.2),
+        (date(2026, 10, 31), 31, 30_000, 100.0),
+        (date(2026, 11, 1), 30, 1_000, 3.3),
+        (date(2026, 11, 30), 30, 30_000, 100.0),
+        (date(2026, 2, 1), 28, 1_071, 3.6),
+        (date(2026, 2, 28), 28, 30_000, 100.0),
+        (date(2028, 2, 1), 29, 1_034, 3.4),
+        (date(2028, 2, 29), 29, 30_000, 100.0),
+    ],
+)
+@pytest.mark.parametrize(("direction", "offset"), [("over", 500), ("under", -500)])
+def test_pace_line_says_over_or_under_pace_with_unchanged_amounts_and_marker(
+    today, days, pace_minor, pace_percent, direction, offset,
+):
     owner = make_person("owner")
     household = make_household(owner)
-    make_account(owner)
-    add_budget(owner, category=household.categories.get(name="Groceries"), amount_minor=28_000,
-               month=date(2026, 2, 1))
+    checking = make_account(owner)
+    spent = pace_minor + offset
+    tx = make_transaction(owner, checking, amount_minor=-spent, transaction_date=today,
+                          fingerprint=f"p{today:%Y%m%d}{spent}".encode().hex().ljust(64, "d")[:64])
+    assign_category(owner, tx.pk, household.categories.get(name="Groceries").pk)
+    add_budget(owner, category=None, amount_minor=30_000, month=today.replace(day=1))
 
-    [meter] = dashboard_budget_summary(owner.user, today=date(2026, 2, 28)).meters
+    [meter] = dashboard_budget_summary(owner.user, today=today).meters
 
-    assert (meter.days_in_month, meter.pace_minor, meter.pace_percent) == (28, 28_000, 100.0)
+    assert (meter.day, meter.days_in_month, meter.spent_minor) == (today.day, days, spent)
+    assert (meter.pace_minor, meter.pace_percent, meter.pace_state, meter.pace_delta_minor) == (
+        pace_minor, pace_percent, direction, 500)
+    body = _home(owner, today)
+    assert f'style="left: {pace_percent:.1f}%" aria-hidden="true" data-pace-marker' in body
+    assert _pace_line(body) == (
+        f"$5.00 {direction} pace · ${pace_minor / 100:,.2f} expected by day {today.day} of {days}")
+    assert "ahead" not in _pace_line(body)
+    assert "behind" not in _pace_line(body)
 
 
 # Notes from the #848 analysis pass, section 5.
@@ -268,7 +302,7 @@ def test_pace_follows_the_formula_when_carried_overspend_makes_the_total_negativ
     [meter] = dashboard_budget_summary(owner.user, today=date(2026, 10, 31)).meters
 
     assert (meter.amount_minor, meter.over_by_minor) == (-10_000, 10_000)
-    assert (meter.pace_minor, meter.pace_state, meter.pace_delta_minor) == (-10_000, "ahead", 10_000)
+    assert (meter.pace_minor, meter.pace_state, meter.pace_delta_minor) == (-10_000, "over", 10_000)
 
 
 def test_phone_category_rows_and_attention_rows_render_as_before():
