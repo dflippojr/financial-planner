@@ -236,6 +236,13 @@ def budget_label(budget, visible_category_ids):
     return budget.category.name
 
 
+def spent_percent(spent_minor, available_minor):
+    """Whole percent of the month's allowance spent, 0 to 100: one rule for every budget view."""
+    if available_minor > 0:
+        return min(100, max(0, round((spent_minor / available_minor) * 100)))
+    return 100 if spent_minor > 0 else 0
+
+
 def progress_for(budget, month, reports, visible_category_ids):
     amount_minor = amount_for(budget, month)
     spent_minor = _spent_from_report(budget, reports[month_start(month)])
@@ -243,12 +250,7 @@ def progress_for(budget, month, reports, visible_category_ids):
     available_minor = amount_minor + carry_minor if budget.rollover_enabled else amount_minor
     remaining_minor = available_minor - spent_minor
     over_by_minor = max(-remaining_minor, 0)
-    if available_minor > 0:
-        percent = min(100, max(0, round((spent_minor / available_minor) * 100)))
-    elif spent_minor > 0:
-        percent = 100
-    else:
-        percent = 0
+    percent = spent_percent(spent_minor, available_minor)
     name = budget_label(budget, visible_category_ids)
     return SimpleNamespace(
         budget=budget,
@@ -442,12 +444,19 @@ def dashboard_budget_summary(principal, *, today=None):
     cards = month_budget_cards(principal, month)
     over_count = sum(1 for card in cards if card.over_budget)
     remaining_count = len(cards) - over_count
-    spent_minor = sum(card.spent_minor for card in cards if card.budget.category_id is None)
-    amount_minor = sum(card.amount_minor for card in cards if card.budget.category_id is None)
-    overall = next((card for card in cards if card.budget.category_id is None), None)
-    if overall is None and cards:
-        spent_minor = sum(card.spent_minor for card in cards)
-        amount_minor = sum(card.available_minor for card in cards)
+    overall_cards = [card for card in cards if card.budget.category_id is None]
+    # One meter per overall budget, never a sum: a private budget already counts
+    # household accounts, so adding a household one would count them twice.
+    meters = [
+        _budget_meter(card.spent_minor, card.available_minor, today, carry_minor=card.carry_minor,
+                      label=f"{card.budget.get_scope_display()} overall", scope=card.budget.scope)
+        for card in overall_cards
+    ]
+    if not meters and cards:
+        # The existing fallback (#847): spending within category budgets against their sum.
+        meters = [_budget_meter(sum(card.spent_minor for card in cards),
+                                sum(card.available_minor for card in cards), today,
+                                label="This month", caption="Sum of category budgets", fallback=True)]
     # Phone home shows the few budgets that need a look first: over, then closest to the limit.
     top_cards = sorted(cards, key=lambda card: (not card.over_budget, -card.percent, card.name.lower()))
     return SimpleNamespace(
@@ -458,11 +467,56 @@ def dashboard_budget_summary(principal, *, today=None):
         count=len(cards),
         over_count=over_count,
         remaining_count=remaining_count,
-        overall=overall,
+        meters=meters,
+    )
+
+
+def _budget_meter(spent_minor, available_minor, today, *, label, carry_minor=0, scope="", caption="",
+                  fallback=False):
+    """One home "this month" meter (#847): spent of the month's total, with the pace to date.
+
+    The total is available_minor, what the month allows (the amount plus any rollover
+    carry): the base the Budgets page measures percent, left and over by against, so
+    "of", the bar, the percent and "over by" always agree. Pace uses it too: expected
+    spend to date is total x day of month / days in month, in whole minor units.
+    """
+    days = month_end(today).day
+    remaining_minor = available_minor - spent_minor
+    over_by_minor = max(-remaining_minor, 0)
+    percent = spent_percent(spent_minor, available_minor)
+    pace_minor = available_minor * today.day // days
+    pace_delta_minor = spent_minor - pace_minor
+    if pace_delta_minor > 0:
+        pace_state = "ahead"
+    elif pace_delta_minor < 0:
+        pace_state = "behind"
+    else:
+        pace_state = "on"
+    return SimpleNamespace(
+        label=label,
+        scope=scope,
+        caption=caption,
+        fallback=fallback,
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
-        amount_minor=amount_minor,
-        amount_display=format_minor(amount_minor),
+        amount_minor=available_minor,
+        amount_display=format_minor(available_minor),
+        carry_minor=carry_minor,
+        carry_display=format_minor(abs(carry_minor)),
+        remaining_minor=remaining_minor,
+        remaining_display=format_minor(remaining_minor),
+        over_budget=over_by_minor > 0,
+        over_by_minor=over_by_minor,
+        over_by_display=format_minor(over_by_minor),
+        percent=percent,
+        day=today.day,
+        days_in_month=days,
+        pace_minor=pace_minor,
+        pace_display=format_minor(pace_minor),
+        pace_percent=round(today.day * 100 / days, 1),
+        pace_state=pace_state,
+        pace_delta_minor=abs(pace_delta_minor),
+        pace_delta_display=format_minor(abs(pace_delta_minor)),
     )
 
 
