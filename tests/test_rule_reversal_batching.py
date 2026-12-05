@@ -18,6 +18,7 @@ from django.test.utils import CaptureQueriesContext
 from finance.category_services import assign_category
 from finance.models import (
     Account,
+    Category,
     AuditEvent,
     CategoryRule,
     RuleApplication,
@@ -311,6 +312,11 @@ def test_reversal_queries_do_not_grow_with_rows(kind):
     for size, word in ((3, "SMALL"), (30, "LARGE")):
         rows = [make_transaction(owner, account, amount_minor=-100 - index, description=f"SYNTHETIC {word} {index}")
                 for index in range(size)]
+        if kind == "transfer_legs":
+            # Each leg goes back to its own prior category, so no two snapshots change alike.
+            for index, row in enumerate(rows):
+                prior = Category.objects.create(household=household, name=f"Synthetic prior {size} {index}")
+                Transaction.objects.filter(pk=row.pk).update(category=prior, category_source=Transaction.CategorySource.RULE)
         rule = _rule(owner, f"synthetic {word.lower()}", None if marks else dining(household))
         if kind == "counting_signals":
             for index, row in enumerate(rows):
@@ -337,8 +343,51 @@ def test_reversal_queries_do_not_grow_with_rows(kind):
     if kind == "refunds":
         assert not Transaction.objects.filter(description__startswith="RETURN", category__isnull=False).exists()
     if kind == "transfer_legs":
-        assert not TransferPair.objects.filter(leg_a_category_id_at_mark__isnull=False).exists()
+        # Each snapshot now holds its own leg's prior category.
+        assert all(
+            pair.leg_a_category_id_at_mark == Transaction.objects.get(pk=pair.leg_a_id).category_id is not None
+            for pair in TransferPair.objects.all()
+        )
     if kind == "counting_signals":
         assert TransactionCorrectionHistory.objects.filter(
             field_name=REFUND_LINK, transaction__description__startswith="RETURN", new_description="unlinked",
         ).count() == 2 * 33  # the mark dropped each link, and each unmark signals it again
+
+
+@pytest.mark.django_db
+def test_a_refund_counting_signal_reads_before_the_refunds_own_unmark():
+    """A purchase and its formerly linked refund, recategorized by hand after the link was
+    dropped, are both marked by one rule. Reversing it unmarks the purchase, which signals
+    the refund counting again, then unmarks the refund: history reads in that order by
+    time, as the transaction page sorts it, and as the per-row reversal recorded it."""
+    owner = make_person("owner-signal")
+    household = make_household(owner)
+    account = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    purchase = make_transaction(owner, account, amount_minor=-4000, description="SYNTHETIC BROKERAGE BUY")
+    refund = make_transaction(owner, account, amount_minor=1500, description="SYNTHETIC BROKERAGE CREDIT")
+    link_refund(owner, refund.pk, purchase.pk)
+    # Marking the purchase drops the link; the refund is then recategorized by hand.
+    mark_untracked_transfer(owner, purchase.pk)
+    unmark_untracked_transfer(owner, purchase.pk)
+    assign_category(owner, refund.pk, dining(household).pk)
+    application = _applied(owner, _rule(owner, "synthetic brokerage"))
+    floor = TransactionCorrectionHistory.objects.order_by("-pk").values_list("pk", flat=True).first()
+
+    reverse_application(owner, application.pk)
+
+    names = {purchase.pk: "purchase", refund.pk: "refund"}
+    by_time = [
+        (names[row["transaction_id"]], row["field_name"], row["new_description"])
+        for row in TransactionCorrectionHistory.objects.filter(pk__gt=floor).order_by("recorded_at", "pk").values(
+            "transaction_id", "field_name", "new_description",
+        )
+    ]
+    assert by_time == [
+        ("purchase", UNTRACKED, "Counted in income and spending"),
+        ("refund", REFUND_LINK, "unlinked"),
+        ("refund", UNTRACKED, "Counted in income and spending"),
+    ]
+    by_key = list(TransactionCorrectionHistory.objects.filter(pk__gt=floor).order_by("pk").values_list("pk", flat=True))
+    assert by_key == list(
+        TransactionCorrectionHistory.objects.filter(pk__gt=floor).order_by("recorded_at", "pk").values_list("pk", flat=True)
+    )
