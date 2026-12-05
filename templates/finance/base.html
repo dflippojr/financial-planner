@@ -69,7 +69,7 @@
       {% endif %}
 {% else %}
 <main id="main-content" tabindex="-1" class="flex min-h-screen items-center justify-center p-4">
-  <div class="card w-full {% if wide_card %}max-w-3xl{% else %}max-w-md{% endif %} bg-base-100 shadow-xl">
+  <div class="card app-card w-full {% if wide_card %}max-w-3xl{% else %}max-w-md{% endif %}">
     <div class="card-body">
 {% endif %}
       {% block content %}{% endblock %}

@@ -302,6 +302,7 @@ Owner decisions:
 - **Look:** bold and visual. Charts and color-coded summary cards come first, with tables as the detail behind them.
 - **Theme:** light or dark following the device setting, plus a manual toggle that the browser remembers.
 - **Devices:** desktop and iPhone matter equally. The layout is responsive, with a sidebar on desktop and a compact menu on the phone. Wide tables stay usable on a narrow screen.
+- **Card surfaces (2026-12-04, #863):** every card and card-like panel takes its border, radius and background from the shared `app-card` class in `static/src/app.css`: a 1px base-300 border on base-100, with no shadow. The rule was the style most cards already used. Counting daisyUI `card` elements and unprefixed `rounded-box` panels with a border or shadow, 66 were bordered and 54 used a shadow, so bordered won (counting `card` elements alone, shadow won 51 to 22). Utilities may still layer on top, such as `border-warning` for a status. `app-card` is a Tailwind utility, so a panel that is a card only at some widths uses its variant (`md:app-card`, `lg:app-card` and so on), and AI tiles take `lg:app-card` from ai-bead.js. No other CSS rule declares the card outline. The three segmented navs (month, date range, digest week), dialogs, daisyUI `stats`, the filters dropdown, outlined boxes without a background, chat message bubbles and chat attachment chips are not cards. The two base-200 inset panels (invite link, recovery codes) use `app-card` with `bg-base-200` on top. `tests/test_card_class.py` enforces the rule.
 
 ## Installable home-screen app (2026-10-02, #103)
 
@@ -563,6 +564,7 @@ Owner decisions:
   - The balance starts in the month rollover is turned on.
   - A member who can edit the budget may reset it to zero. Each reset records who reset it and when.
 - **Projection.** Budgets do not feed the projected cash flow (#21) in v1.
+- **Home meter (#847).** At every width, the home Budgets card opens with a "this month" meter for each active overall budget the viewer can see, private and household labelled apart. Each meter shows spent of total, a bar, the percent and left or over by, from the Budgets page's own cards. With no overall budget but some category budgets, one meter shows spending within category budgets against their sum, captioned "Sum of category budgets", with a link to add an overall budget. Each meter's total, including its "of" figure, is what the month allows (the amount plus any rollover carry, noted under the meter), so it agrees with the bar and with "left" or "over by". A tick on the bar and a line mark the pace: expected spend to date is the month's available amount (the budget plus any rollover carry, the base for percent and left) times the day of the month over the days in the month, in whole cents. The empty state and the category list below are unchanged.
 
 ## Split transactions (2026-10-02, #97)
 

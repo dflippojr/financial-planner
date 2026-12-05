@@ -1,0 +1,33 @@
+{% comment %}
+Home "this month" budget meters (#847), at every breakpoint: one per active overall budget,
+or one for the sum of category budgets when there is none. The tick marks the expected spend
+to date; the pace line says the same in words, so the tick is hidden from screen readers.
+{% endcomment %}
+{% load ui %}
+<ul class="flex min-w-0 flex-col gap-4" aria-label="This month">
+  {% for meter in meters %}
+  <li class="min-w-0" data-budget-meter="{% if meter.fallback %}fallback{% else %}{{ meter.scope }}{% endif %}">
+    <div class="flex flex-wrap items-baseline justify-between gap-x-2">
+      <p class="text-sm font-semibold">{{ meter.label }}</p>
+      <p class="text-sm tabular-nums"><span class="font-semibold">{{ meter.spent_display|amount_text|cut:"+" }}</span> of {{ meter.amount_display|amount_text|cut:"+" }} · {{ meter.percent }}%</p>
+    </div>
+    {% if meter.fallback %}
+    <p class="text-xs opacity-80">{{ meter.caption }} · <a class="link" href="{% url 'budgets' %}">Add an overall budget</a></p>
+    {% elif meter.carry_minor %}
+    <p class="text-xs opacity-80">Includes {{ meter.carry_display|amount_text|cut:"+" }} {% if meter.carry_minor > 0 %}carried over{% else %}overspend carried in{% endif %}</p>
+    {% endif %}
+    <div class="relative my-1.5">
+      <progress class="progress {% if meter.over_budget %}progress-warning{% else %}progress-primary{% endif %} block w-full" value="{{ meter.percent }}" max="100" aria-label="{{ meter.label }}: {{ meter.percent }} percent of budget spent{% if meter.over_budget %}, over by {{ meter.over_by_display|amount_text|cut:'+' }}{% endif %}"></progress>
+      <span class="absolute -top-1 -bottom-1 w-0.5 -translate-x-1/2 rounded-full bg-base-content" style="left: {{ meter.pace_percent|stringformat:'.1f' }}%" aria-hidden="true" data-pace-marker></span>
+    </div>
+    <p class="flex flex-wrap justify-between gap-x-2 text-sm tabular-nums">
+      {% if meter.over_budget %}
+      <span class="font-semibold attention-ink">Over by {{ meter.over_by_display|amount_text|cut:"+" }}</span>
+      {% else %}
+      <span class="font-semibold">{{ meter.remaining_display|amount_text|cut:"+" }} left</span>
+      {% endif %}
+      <span class="opacity-80" data-pace-line>{% if meter.pace_state == "ahead" %}{{ meter.pace_delta_display|amount_text|cut:"+" }} ahead of pace{% elif meter.pace_state == "behind" %}{{ meter.pace_delta_display|amount_text|cut:"+" }} behind pace{% else %}On pace{% endif %} · {{ meter.pace_display|amount_text|cut:"+" }} expected by day {{ meter.day }} of {{ meter.days_in_month }}</span>
+    </p>
+  </li>
+  {% endfor %}
+</ul>

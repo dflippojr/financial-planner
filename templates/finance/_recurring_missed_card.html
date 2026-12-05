@@ -1,5 +1,5 @@
 {% comment %}One "Needs attention" missed card (#850); item is a MissedCharge. Mark cancelled posts the row menu's cancel action and shows only for a series in cancellable_ids, the viewer's actionable_by set.{% endcomment %}
-<li class="flex items-start gap-3 rounded-box border border-warning bg-base-100 px-4 py-3">
+<li class="flex items-start gap-3 app-card border-warning px-4 py-3">
   <span class="flex min-w-0 flex-1 flex-col gap-1">
     <span class="font-semibold">{% include "finance/_status.html" with word="Missed" wrap=True %} {{ item.series.display_name }}</span>
     <span class="text-sm opacity-80">Expected {{ item.expected_on }}, not seen · {% include "finance/_amount.html" with value=item.amount_display tone="" %}</span>
