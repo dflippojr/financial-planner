@@ -468,12 +468,20 @@ def _schema(path, logins=0):
     database.close()
 
 
+@pytest.fixture
+def owned_by_this_user(tmp_path, monkeypatch):
+    """A simulated owner check, so the reuse cases run the same where os.getuid is missing (Windows)."""
+    owner = os.stat(tmp_path).st_uid
+    monkeypatch.setattr(ui_instance.os, "getuid", lambda: owner, raising=False)
+    return owner
+
+
 def test_template_copy_is_missing_until_a_launch_publishes_one(tmp_path):
     assert ui_instance.copy_template(tmp_path / "absent.sqlite3", tmp_path / "db.sqlite3") is False
     assert not (tmp_path / "db.sqlite3").exists()
 
 
-def test_template_publish_then_copy_round_trips_the_migrated_schema(tmp_path):
+def test_template_publish_then_copy_round_trips_the_migrated_schema(tmp_path, owned_by_this_user):
     instance = tmp_path / (ui_instance.PREFIX + "publisher")
     instance.mkdir()
     _schema(instance / "db.sqlite3")
@@ -486,7 +494,7 @@ def test_template_publish_then_copy_round_trips_the_migrated_schema(tmp_path):
     copy.close()
 
 
-def test_template_publish_tolerates_another_file_system(tmp_path, monkeypatch):
+def test_template_publish_tolerates_another_file_system(tmp_path, monkeypatch, owned_by_this_user):
     _schema(tmp_path / "db.sqlite3")
     warnings = []
 
@@ -515,7 +523,7 @@ def test_template_key_names_a_file_in_the_system_temp_folder():
     assert not template.name.startswith(ui_instance.PREFIX)
 
 
-def test_template_copy_refuses_a_file_swapped_after_the_check(tmp_path, monkeypatch):
+def test_template_copy_refuses_a_file_swapped_after_the_check(tmp_path, monkeypatch, owned_by_this_user):
     template = tmp_path / "template.sqlite3"
     _schema(template)
     _schema(tmp_path / "other.sqlite3")
@@ -531,7 +539,7 @@ REFUSED_TEMPLATES = ["seeded", "not-a-database", "symlink", "directory"] + (["pi
 
 
 @pytest.mark.parametrize("kind", REFUSED_TEMPLATES)
-def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, kind):
+def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, kind, owned_by_this_user):
     template = tmp_path / "template.sqlite3"
     if kind == "seeded":
         _schema(template, logins=1)
@@ -548,7 +556,16 @@ def test_template_copy_refuses_anything_but_an_empty_migrated_schema(tmp_path, k
         ui_instance.copy_template(template, tmp_path / "db.sqlite3")
 
 
-def test_template_is_neither_reused_nor_published_where_ownership_cannot_be_checked(tmp_path, monkeypatch):
+def test_template_copy_refuses_a_file_another_user_owns(tmp_path, monkeypatch, owned_by_this_user):
+    _schema(tmp_path / "template.sqlite3")
+    monkeypatch.setattr(ui_instance.os, "getuid", lambda: owned_by_this_user + 1, raising=False)
+    with pytest.raises(RuntimeError, match="Refusing the template database"):
+        ui_instance.copy_template(tmp_path / "template.sqlite3", tmp_path / "db.sqlite3")
+    assert not (tmp_path / "db.sqlite3").exists()
+
+
+def test_template_is_neither_reused_nor_published_where_ownership_cannot_be_checked(
+        tmp_path, monkeypatch, owned_by_this_user):
     # Windows has no os.getuid: a template another account left in a shared
     # temp folder must not be trusted, so the launch migrates a fresh database.
     instance = tmp_path / (ui_instance.PREFIX + "publisher")
@@ -556,8 +573,52 @@ def test_template_is_neither_reused_nor_published_where_ownership_cannot_be_chec
     _schema(instance / "db.sqlite3")
     template = tmp_path / "template.sqlite3"
     ui_instance.publish_template(instance / "db.sqlite3", template)
-    monkeypatch.delattr(ui_instance.os, "getuid")
+    assert template.is_file()
+    monkeypatch.delattr(ui_instance.os, "getuid", raising=False)
     assert ui_instance.copy_template(template, tmp_path / "db.sqlite3") is False
     assert not (tmp_path / "db.sqlite3").exists()
     ui_instance.publish_template(instance / "db.sqlite3", tmp_path / "unpublished.sqlite3")
     assert not (tmp_path / "unpublished.sqlite3").exists()
+
+
+def test_serve_migrates_a_fresh_database_where_ownership_cannot_be_checked(tmp_path):
+    # The launcher itself, with a valid published template beside it and no
+    # os.getuid: migrate runs on a database the launch created, not on a copy.
+    template = ui_instance.template_path("f" * 32)
+    template.unlink(missing_ok=True)
+    directory = tmp_path / (ui_instance.PREFIX + "no-owner-check")
+    directory.mkdir()
+    _schema(directory / "published.sqlite3")
+    template.write_bytes((directory / "published.sqlite3").read_bytes())
+    report = tmp_path / "migrate.json"
+    code = """
+import json, os, sys
+from pathlib import Path
+from scripts import ui_instance
+
+report, directory = Path(sys.argv[1]), Path(sys.argv[2])
+if hasattr(os, "getuid"):
+    del os.getuid
+
+class Stop(Exception):
+    pass
+
+def migrate(*_args, **_kwargs):
+    report.write_text(json.dumps({"copied": (directory / "db.sqlite3").exists()}))
+    raise Stop()
+
+import django.core.management
+django.core.management.call_command = migrate
+try:
+    ui_instance.serve(directory, ui_instance.template_path("f" * 32))
+except Stop:
+    pass
+"""
+    try:
+        child = subprocess.run([sys.executable, "-c", code, str(report), str(directory)],
+                               cwd=ui_instance.ROOT, env=ui_instance.isolated_environment(directory),
+                               capture_output=True, text=True, timeout=120)
+        assert child.returncode == 0, child.stderr[-2000:]
+        assert json.loads(report.read_text()) == {"copied": False}
+    finally:
+        template.unlink(missing_ok=True)
