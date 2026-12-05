@@ -88,3 +88,23 @@ def test_totals_run_the_category_sums_only_when_asked():
     assert len(full.captured_queries) == 3
     assert (totals.income_minor, totals.spending_minor) == (by_category.income_minor, by_category.spending_minor)
     assert totals.spending_by_category_id is None
+
+
+@pytest.mark.django_db
+def test_cash_flow_reads_its_periods_and_the_previous_range_in_one_grouped_query():
+    from finance import cash_flow
+    from finance.ledger_counting import income_and_spending_by_window
+
+    owner = _world()
+    with patch.object(cash_flow, "income_and_spending_by_window",
+                      wraps=cash_flow.income_and_spending_by_window) as windows:
+        report = cash_flow.cash_flow_report(owner, date_from=date(2026, 10, 1), date_to=date(2026, 11, 30),
+                                            today=date(2026, 12, 1))
+    # The two months and the previous two-month range share one query (#893).
+    assert windows.call_count == 1
+    accounts = selected_accounts(owner, scope="", cash_flow_only=True)
+    ((income, spending),) = income_and_spending_by_window(owner, [(date(2026, 8, 1), date(2026, 9, 30))],
+                                                          accounts=accounts)
+    assert (report.summary.previous_from, report.summary.previous_to) == (date(2026, 8, 1), date(2026, 9, 30))
+    assert (report.summary.previous_income_minor, report.summary.previous_spending_minor) == (income, spending)
+    assert (income, spending) == (9_000, 10_000)

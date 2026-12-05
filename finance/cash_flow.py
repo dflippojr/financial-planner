@@ -585,12 +585,18 @@ def cash_flow_report(
     windows = list(iter_period_windows(date_from, date_to, grouping))
     if actuals_only:
         windows = [window for window in windows if window.start <= today]
-    window_totals = income_and_spending_by_window(
-        principal,
-        [(window.start, window.end) for window in windows],
-        accounts=account_filter,
-        tag=tag,
-    )
+    # Compare against the span the periods cover, which `actuals_only` can shorten.
+    if windows:
+        previous_from, previous_to = previous_equal_range(windows[0].start, windows[-1].end)
+    else:
+        previous_from = previous_to = None
+    # The previous range ends the day before the first period, so it is one more
+    # disjoint window in the same grouped query (#893).
+    ranges = [(window.start, window.end) for window in windows]
+    if previous_from is not None:
+        ranges.append((previous_from, previous_to))
+    all_totals = income_and_spending_by_window(principal, ranges, accounts=account_filter, tag=tag)
+    window_totals = all_totals[:len(windows)]
     for window, (income_minor, spending_minor) in zip(windows, window_totals, strict=True):
         totals = SimpleNamespace(
             income_minor=income_minor,
@@ -631,16 +637,9 @@ def cash_flow_report(
         spending_minor=current_spending,
         net_minor=current_income - current_spending,
     )
-    # Compare against the span the periods cover, which `actuals_only` can shorten.
-    if windows:
-        previous_from, previous_to = previous_equal_range(windows[0].start, windows[-1].end)
-    else:
-        previous_from = previous_to = None
     previous = None
     if previous_from is not None:
-        ((previous_income, previous_spending),) = income_and_spending_by_window(
-            principal, [(previous_from, previous_to)], accounts=account_filter, tag=tag
-        )
+        previous_income, previous_spending = all_totals[len(windows)]
         previous = SimpleNamespace(
             income_minor=previous_income,
             spending_minor=previous_spending,
