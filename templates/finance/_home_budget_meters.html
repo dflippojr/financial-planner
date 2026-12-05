@@ -26,7 +26,7 @@ to date; the pace line says the same in words, so the tick is hidden from screen
       {% else %}
       <span class="font-semibold">{{ meter.remaining_display|amount_text|cut:"+" }} left</span>
       {% endif %}
-      <span class="opacity-80" data-pace-line>{% if meter.pace_state == "ahead" %}{{ meter.pace_delta_display|amount_text|cut:"+" }} ahead of pace{% elif meter.pace_state == "behind" %}{{ meter.pace_delta_display|amount_text|cut:"+" }} behind pace{% else %}On pace{% endif %} · {{ meter.pace_display|amount_text|cut:"+" }} expected by day {{ meter.day }} of {{ meter.days_in_month }}</span>
+      <span class="opacity-80" data-pace-line>{% if meter.pace_state == "over" %}{{ meter.pace_delta_display|amount_text|cut:"+" }} over pace{% elif meter.pace_state == "under" %}{{ meter.pace_delta_display|amount_text|cut:"+" }} under pace{% else %}On pace{% endif %} · {{ meter.pace_display|amount_text|cut:"+" }} expected by day {{ meter.day }} of {{ meter.days_in_month }}</span>
     </p>
   </li>
   {% endfor %}
