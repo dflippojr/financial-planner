@@ -7,6 +7,7 @@ records every one their member could have seen, and the purge fails closed.
 from datetime import date, timedelta
 
 import pytest
+from django.core.management import call_command
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
@@ -63,23 +64,37 @@ class _Seed:
         return conversation.pk
 
 
+# One upgrade per seed and test process (#887): the rows it leaves at head are
+# dumped once, and a later test with the same seed loads them into its empty
+# database instead of rolling the schema back to 0074 and forward again.
+_UPGRADED = {}
+
+
 @pytest.fixture
-def upgraded():
-    """Seed at 0074 with `seed(apps)`, migrate to head, and roll the schema back afterwards."""
-    executor = MigrationExecutor(connection)
-    head = executor.loader.graph.leaf_nodes()
-    state = {}
+def upgraded(tmp_path_factory):
+    """Seed at 0074 with `seed(apps)`, migrate to head, and roll the schema back afterwards.
 
+    Returns what `seed` returned. Its rows are those this seed's upgrade left at
+    head: migrated in this test, or loaded from the dump of an earlier test's.
+    """
     def migrate(seed):
-        executor.migrate(BEFORE)
-        state["rows"] = seed(_Seed(executor.loader.project_state(BEFORE).apps))
-        MigrationExecutor(connection).migrate(head)
-        return state["rows"]
+        if seed in _UPGRADED:
+            rows, dump = _UPGRADED[seed]
+            call_command("loaddata", str(dump), verbosity=0)
+            return rows
+        executor = MigrationExecutor(connection)
+        head = executor.loader.graph.leaf_nodes()
+        try:
+            executor.migrate(BEFORE)
+            rows = seed(_Seed(executor.loader.project_state(BEFORE).apps))
+        finally:
+            MigrationExecutor(connection).migrate(head)
+        dump = tmp_path_factory.mktemp("upgraded") / f"{seed.__name__}.json"
+        call_command("dumpdata", "auth.user", "finance", all=True, output=str(dump), verbosity=0)
+        _UPGRADED[seed] = rows, dump
+        return rows
 
-    try:
-        yield migrate
-    finally:
-        MigrationExecutor(connection).migrate(head)
+    return migrate
 
 
 def _plan_payload(item, scope):
