@@ -58,8 +58,21 @@ def test_import_request_query_ceiling_and_bulk_scaling(tmp_path, profile):
     assert RuleApplicationEntry.objects.count() == 5500
     assert TransactionCorrectionHistory.objects.count() == 5500
     # Automatic bulk applications retain the same undo snapshots as manual ones.
-    reverse_application(person, RuleApplication.objects.order_by("pk").first().pk)
-    assert imported.filter(category_source=Transaction.CategorySource.UNSET, category__isnull=True).count() == 500
+    reversal_counts = []
+    for application in RuleApplication.objects.order_by("pk"):
+        with CaptureQueriesContext(connection) as queries:
+            reverse_application(person, application.pk)
+        if len(reversal_counts) == 0:
+            # Reversing 500 rows takes a bounded number of queries, not several per row (#888).
+            writes = [q["sql"].split(" SET ")[0].split(" (")[0]
+                      for q in queries if q["sql"].startswith(("INSERT", "UPDATE"))]
+            extra_bulk = len(writes) - len(set(writes)) if connection.vendor == "sqlite" else 0
+            assert len(queries) - extra_bulk <= 40, "\n".join(q["sql"][:160] for q in queries)
+            assert imported.filter(category_source=Transaction.CategorySource.UNSET, category__isnull=True).count() == 500
+        reversal_counts.append(len([q for q in queries if not q["sql"].startswith(("INSERT", "UPDATE"))]))
+    # Ten times the rows (5,000) reads with the same number of queries.
+    assert reversal_counts[1] == reversal_counts[0]
+    assert imported.filter(category_source=Transaction.CategorySource.UNSET, category__isnull=True).count() == 5500
 
 
 @pytest.mark.django_db(transaction=True)

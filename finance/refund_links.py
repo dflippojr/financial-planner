@@ -159,13 +159,15 @@ _tracked_refunds = ContextVar("tracked_deleted_refunds", default=frozenset())
 
 
 @contextmanager
-def track_deleted_refund_counting(original_ids, actor):
+def track_deleted_refund_counting(original_ids, actor, record_history=None):
     """Signal every change to an already deleted link's neutral counting state.
 
     Live links/drops already write refund history. Deleted links need the same
     signal when their original's mark or lifecycle changes, including when a
     counterpart leg disappears. Call inside the writer's transaction and locks.
+    A batch writer passes `record_history` to place each signal itself.
     """
+    record_history = record_history or record_text_history
     ids = set(original_ids)
     for left, right in _marked_pairs_touching(ids).values_list("leg_a_id", "leg_b_id"):
         ids.update((left, right))
@@ -196,7 +198,7 @@ def track_deleted_refund_counting(original_ids, actor):
                 # The identity is metadata only, never a private name/ID in display
                 # text. Preserve the older classification rows and use the existing
                 # live-deletion signal; do not fabricate a restored link.
-                record_text_history(
+                record_history(
                     Transaction(pk=refund_id, account_id=previous["account_id"]), actor,
                     TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked",
                     refund_original_id=previous["deleted_refund_link__original_id"],
@@ -625,6 +627,40 @@ def restore_refund_categories(original, actor, record_history=record_text_histor
             continue
         if refund.category != new_category:
             apply_inherited_category(actor, refund, new_category, record_history)
+
+
+def refunds_following_each(original_ids, actor):
+    """What restore_refund_categories reads, for many originals at once.
+
+    `{original id: [(refund, original part or None), ...]}`, each list in refund
+    order. The caller decides each refund's category as restore_refund_categories
+    does: the part's category when the link names a part, else the original's.
+    The caller already holds the refunds' row locks (rule reversal locks every
+    live linked refund of its rows with them), so this read takes none.
+    """
+    original_ids = sorted(set(original_ids))
+    if not original_ids:
+        return {}
+    refunds = (
+        refunds_following_originals(
+            actor,
+            Transaction.objects.filter(refund_link__original_id__in=original_ids, status=Transaction.Status.ACTIVE),
+        )
+        .select_related("account", "category")
+        .order_by("pk")
+    )
+    links = {
+        refund_id: (original_id, part)
+        for refund_id, original_id, part in (
+            (link.refund_id, link.original_id, link.original_part)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attributes
+            for link in RefundLink.objects.filter(original_id__in=original_ids).select_related("original_part__category")
+        )
+    }
+    following = {}
+    for refund in refunds:
+        original_id, part = links[refund.pk]
+        following.setdefault(original_id, []).append((refund, part))
+    return following
 
 
 def refund_rows_touching(transaction_ids):
