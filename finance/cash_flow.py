@@ -438,6 +438,7 @@ def spending_by_category_report(
         date_to=date_to,
         accounts=accounts,
         tag=tag,
+        by_category=True,
     )
     named = {item.pk: item for item in Category.objects.visible_to(principal)}
     combined = _combine_category_spending(totals.spending_by_category_id, named)
@@ -517,6 +518,7 @@ def income_by_category_report(
         date_to=date_to,
         accounts=accounts,
         tag=tag,
+        by_category=True,
     )
     named = {item.pk: item for item in Category.objects.visible_to(principal)}
     combined = _combine_category_spending(totals.income_by_category_id, named)

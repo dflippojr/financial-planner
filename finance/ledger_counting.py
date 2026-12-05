@@ -205,7 +205,7 @@ def _income_spending_sums():
     }
 
 
-def income_and_spending_totals(principal, *, date_from=None, date_to=None, accounts=None, tag=None):
+def income_and_spending_totals(principal, *, date_from=None, date_to=None, accounts=None, tag=None, by_category=False):
     """Access-filtered income and spending for later cash-flow views.
 
     Transfers are excluded only when both legs are visible, and, when every
@@ -217,6 +217,12 @@ def income_and_spending_totals(principal, *, date_from=None, date_to=None, accou
     ids the viewer cannot see are dropped rather than queried. Optional `tag`
     narrows the already-visible set and never widens it.
 
+    `spending_by_category_id` and `income_by_category_id` are filled only with
+    `by_category=True`; otherwise they are None, so a caller that forgot to ask
+    fails loudly rather than reading an empty map. Most callers read only the
+    totals, and the category sums cost two more queries, each carrying the whole
+    exclusion rule (#893).
+
     Computed with grouped SQL aggregates; no transaction is built as an object.
     """
     base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts, tag=tag)
@@ -224,9 +230,13 @@ def income_and_spending_totals(principal, *, date_from=None, date_to=None, accou
     income = sums["income"]
     spending = sums["spending"]
 
-    by_category = _category_sums(base)
-    spending_by_category = {cat: spend for (_, cat), (_, spend, _, spend_rows) in by_category.items() if spend_rows}
-    income_by_category = {cat: inc for (_, cat), (inc, _, inc_rows, _) in by_category.items() if inc_rows}
+    spending_by_category = income_by_category = None
+    if by_category:
+        category_sums = _category_sums(base)
+        spending_by_category = {
+            cat: spend for (_, cat), (_, spend, _, spend_rows) in category_sums.items() if spend_rows
+        }
+        income_by_category = {cat: inc for (_, cat), (inc, _, inc_rows, _) in category_sums.items() if inc_rows}
     return SimpleNamespace(
         income_minor=income,
         spending_minor=spending,

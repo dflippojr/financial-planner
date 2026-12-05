@@ -73,3 +73,18 @@ def test_the_review_computes_full_totals_only_for_its_own_month():
     # The prior month and the year-ago month come from one windowed query.
     assert totals.call_count == 1
     assert facts["prior"]["spending_minor"] == 0 and facts["year_ago"]["spending_minor"] == 0
+
+
+@pytest.mark.django_db
+def test_totals_run_the_category_sums_only_when_asked():
+    owner = _world()
+    accounts = selected_accounts(owner, scope="", cash_flow_only=True)
+    with CaptureQueriesContext(connection) as plain:
+        totals = income_and_spending_totals(owner, accounts=accounts)
+    with CaptureQueriesContext(connection) as full:
+        by_category = income_and_spending_totals(owner, accounts=accounts, by_category=True)
+    # One aggregate; the category sums add their two grouped queries only on request (#893).
+    assert len(plain.captured_queries) == 1
+    assert len(full.captured_queries) == 3
+    assert (totals.income_minor, totals.spending_minor) == (by_category.income_minor, by_category.spending_minor)
+    assert totals.spending_by_category_id is None
