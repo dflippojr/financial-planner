@@ -265,15 +265,27 @@ def _category_sums(base, windows=None):
         entry[2] += income_rows
         entry[3] += spending_rows
 
-    plain = whole.exclude(split_rows).annotate(bucket=_bucket(windows, "transaction_date"))
-    for row in plain.values("bucket", "category_id").annotate(
+    # Split rows with parts are grouped apart rather than excluded, so this one
+    # query also says whether the parts query below has anything to read. Most
+    # ranges hold no split row, and then it is skipped (#893).
+    plain = whole.annotate(
+        bucket=_bucket(windows, "transaction_date"),
+        _split=ExpressionWrapper(split_rows, output_field=BooleanField()),
+    )
+    any_split = False
+    for row in plain.values("bucket", "category_id", "_split").annotate(
         income=Coalesce(Sum("amount_minor", filter=Q(_is_refund=False, amount_minor__gt=0)), 0),
         spending=Coalesce(Sum(-F("amount_minor"), filter=Q(_is_refund=False, amount_minor__lt=0)), 0)
         + Coalesce(Sum(-F("amount_minor"), filter=Q(_is_refund=True)), 0),
         income_rows=Count("pk", filter=Q(_is_refund=False, amount_minor__gt=0)),
         spending_rows=Count("pk", filter=Q(_is_refund=True) | Q(amount_minor__lt=0)),
     ):
+        if row["_split"]:
+            any_split = True
+            continue
         add(row["bucket"], row["category_id"], row["income"], row["spending"], row["income_rows"], row["spending_rows"])
+    if not any_split:
+        return {key: tuple(value) for key, value in sums.items() if key[0] >= 0}
     parts = TransactionSplit.objects.filter(transaction_id__in=whole.filter(split_rows).values("pk"))
     for row in (
         parts.annotate(bucket=_bucket(windows, "transaction__transaction_date"))

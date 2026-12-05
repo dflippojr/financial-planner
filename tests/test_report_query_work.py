@@ -89,9 +89,10 @@ def test_totals_run_the_category_sums_only_when_asked():
         totals = income_and_spending_totals(owner, accounts=accounts)
     with CaptureQueriesContext(connection) as full:
         by_category = income_and_spending_totals(owner, accounts=accounts, by_category=True)
-    # One aggregate; the category sums add their two grouped queries only on request (#893).
+    # One aggregate; the category sums add a grouped query only on request, and no
+    # split-parts query when the range holds no split row (#893).
     assert len(plain.captured_queries) == 1
-    assert len(full.captured_queries) == 3
+    assert len(full.captured_queries) == 2
     assert (totals.income_minor, totals.spending_minor) == (by_category.income_minor, by_category.spending_minor)
     assert totals.spending_by_category_id is None
 
@@ -114,3 +115,29 @@ def test_cash_flow_reads_its_periods_and_the_previous_range_in_one_grouped_query
     assert (report.summary.previous_from, report.summary.previous_to) == (date(2026, 8, 1), date(2026, 9, 30))
     assert (report.summary.previous_income_minor, report.summary.previous_spending_minor) == (income, spending)
     assert (income, spending) == (9_000, 10_000)
+
+
+@pytest.mark.django_db
+def test_category_sums_read_the_parts_of_a_split_row_in_range():
+    from finance.category_services import ensure_household_categories
+    from finance.models import Category, Transaction
+    from finance.splits import split_transaction
+
+    owner = _world()
+    household = owner.memberships.get().household
+    ensure_household_categories(household)
+    groceries, dining = (Category.objects.get(household=household, name=name) for name in ("Groceries", "Dining"))
+    row = Transaction.objects.get(amount_minor=-6_000)
+    split_transaction(owner, row.pk, [(groceries.pk, -2_500), (dining.pk, -3_500)])
+    accounts = selected_accounts(owner, scope="", cash_flow_only=True)
+    with CaptureQueriesContext(connection) as queries:
+        totals = income_and_spending_totals(owner, accounts=accounts, by_category=True)
+    # The grouped query sees the split row, so the parts query runs and the parts count, not the row.
+    assert len(queries.captured_queries) == 3
+    assert totals.spending_by_category_id[groceries.pk] == 2_500
+    assert totals.spending_by_category_id[dining.pk] == 3_500
+    assert totals.spending_minor == 10_000
+    # Outside the split row's range, the parts query is skipped.
+    with CaptureQueriesContext(connection) as queries:
+        income_and_spending_totals(owner, accounts=accounts, by_category=True, date_from=date(2026, 10, 1))
+    assert len(queries.captured_queries) == 2
