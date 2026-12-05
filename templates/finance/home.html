@@ -56,7 +56,6 @@
     </ul>
   </section>
   {% endif %}
-  {% if budget_summary %}
   <article class="card app-card">
     <div class="card-body max-md:p-4">
       <div class="flex items-center justify-between gap-3">
@@ -68,6 +67,7 @@
       {% if budget_summary.count == 0 %}
       <p>No budgets yet. <a class="link" href="{% url 'budgets' %}">Add a monthly budget</a>.</p>
       {% else %}
+      {% include "finance/_home_budget_meters.html" with meters=budget_summary.meters %}
       <ul class="flex flex-col gap-3 md:hidden">
         {% for card in budget_summary.top_cards %}
         <li>
@@ -80,24 +80,12 @@
         {% endfor %}
       </ul>
       <div class="hidden md:block">
-      {% for card in budget_summary.cards %}
-        {% if card.budget.category_id is None %}
-        <p>
-          {{ card.budget.get_scope_display }} overall:
-          {{ card.spent_display }} spent of {{ card.amount_display }}
-          {% if card.over_budget %}
-          · Over by {{ card.over_by_display }}
-          {% endif %}
-        </p>
-        {% endif %}
-      {% endfor %}
       <p>{{ budget_summary.remaining_count }} on track · {{ budget_summary.over_count }} over budget</p>
       <a class="link" href="{% url 'budgets' %}">Open budgets</a>
       </div>
       {% endif %}
     </div>
   </article>
-  {% endif %}
   {% include "finance/_weekly_digest.html" %}
   <section class="md:hidden" aria-labelledby="accounts-heading-mobile">
     <h2 id="accounts-heading-mobile" class="mb-2 px-1 font-semibold">Accounts</h2>
