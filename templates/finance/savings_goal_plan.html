@@ -124,7 +124,7 @@
 {% endif %}
 
 {% if plan.can_set_buffer %}
-<section class="card bg-base-100 shadow-sm max-w-lg" aria-labelledby="plan-buffer-heading">
+<section class="card app-card max-w-lg" aria-labelledby="plan-buffer-heading">
   <div class="card-body">
     <h2 id="plan-buffer-heading" class="card-title">Safety buffer</h2>
     <form method="post" action="{% url 'savings-goal-buffer' %}">
