@@ -176,10 +176,12 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
         transactions = transactions.filter(transaction_date__gte=date_from)
     if date_to:
         transactions = transactions.filter(transaction_date__lte=date_to)
-    return transactions.annotate(
-        _is_transfer_leg=is_transfer_leg,
+    # The exclusion rule is only filtered on, never read, so it is an alias: an
+    # annotation would also select it, and an aggregate over these rows would
+    # then carry the whole rule twice (#893).
+    return transactions.alias(_is_transfer_leg=is_transfer_leg).filter(_is_transfer_leg=False).annotate(
         _is_refund=is_refund,
-    ).filter(_is_transfer_leg=False)
+    )
 
 
 def spending_account_ids(principal, *, date_from, date_to, accounts=None):
