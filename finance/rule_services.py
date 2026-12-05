@@ -3,7 +3,7 @@ from urllib.parse import urlencode
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, OuterRef, Prefetch, Q, Subquery, Value, When
+from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, F, OuterRef, Prefetch, Q, Subquery, Value, When
 from django.db.models.functions import Cast, Coalesce
 from django.urls import reverse
 from django.utils import timezone
@@ -1101,17 +1101,27 @@ def _carry_into_transfer_snapshots(carries):
     put it back. If a rule's category is reversed while the leg is marked,
     that snapshot must not bring the reversed category back later. `carries`
     holds (leg id, removed category id, restored category id); each leg is
-    written once, so one UPDATE per leg field and category change does it.
+    written once. One UPDATE per leg field covers every category change: a
+    snapshot that still holds the removed category takes the restored one,
+    and any other keeps its value.
     """
     by_change = {}
     for leg_id, removed_id, restored_id in carries:
         by_change.setdefault((removed_id, restored_id), []).append(leg_id)
-    for (removed_id, restored_id), leg_ids in by_change.items():
-        for leg_field in ("leg_a", "leg_b"):
-            snapshot_field = f"{leg_field}_category_id_at_mark"
-            TransferPair.objects.excluding_income_and_spending().filter(  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
-                **{f"{leg_field}_id__in": leg_ids, snapshot_field: removed_id}
-            ).update(**{snapshot_field: restored_id})
+    leg_ids = [leg_id for leg_id, _removed, _restored in carries]
+    for leg_field in ("leg_a", "leg_b"):
+        snapshot_field = f"{leg_field}_category_id_at_mark"
+        output_field = TransferPair._meta.get_field(snapshot_field)
+        TransferPair.objects.excluding_income_and_spending().filter(  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
+            **{f"{leg_field}_id__in": leg_ids}
+        ).update(**{snapshot_field: Cast(Case(
+            *[
+                When(Q(**{f"{leg_field}_id__in": ids, snapshot_field: removed_id}), then=Value(restored_id))
+                for (removed_id, restored_id), ids in by_change.items()
+            ],
+            default=F(snapshot_field),
+            output_field=output_field,
+        ), output_field=output_field)})
 
 
 def _category_pk(category):
@@ -1187,10 +1197,18 @@ class _PendingReversal:
         stamp = timezone.now()
         signals = {}
         if self.unmarked:
+            unmarked_at = {
+                item.transaction_id: item.recorded_at  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+                for item in self.history if item.field_name == TransactionCorrectionHistory.Field.UNTRACKED
+            }
+
             def collect(refund, _actor, field_name, previous, new, *, refund_original_id):
-                signals.setdefault(refund_original_id, []).append(
-                    self._history(refund.pk, field_name, previous, new, refund_original_id)
-                )
+                signal = self._history(refund.pk, field_name, previous, new, refund_original_id)
+                # The per-row reversal wrote the signal as its original's unmark finished,
+                # before any later row's change: share the unmark's time, so history read
+                # by time and key keeps that order.
+                signal.recorded_at = unmarked_at.get(refund_original_id, signal.recorded_at)
+                signals.setdefault(refund_original_id, []).append(signal)
 
             unmarked_ids = [txn.pk for txn in self.unmarked]
             # A deleted refund link's refund counts again once its original is unmarked.
