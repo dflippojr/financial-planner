@@ -1052,12 +1052,6 @@
  {
   "file": "finance/rule_services.py",
   "rule": "reportAttributeAccessIssue",
-  "message": "Cannot access attribute \"excluding_income_and_spending\" for class \"BaseManager[TransferPair]\"",
-  "count": 1
- },
- {
-  "file": "finance/rule_services.py",
-  "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"owner_household_id\" for class \"CategoryRule\"",
   "count": 2
  },
