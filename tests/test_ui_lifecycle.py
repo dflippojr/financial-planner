@@ -1,4 +1,5 @@
 """Exercise the UI server lifecycle without requiring Chromium."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+import uuid
 
 import pytest
 import requests
@@ -581,22 +583,59 @@ def test_template_is_neither_reused_nor_published_where_ownership_cannot_be_chec
     assert not (tmp_path / "unpublished.sqlite3").exists()
 
 
+@contextmanager
+def _published_template(source):
+    """Publish `source` under a key no other run shares; yield (key, path) and always remove it."""
+    key = uuid.uuid4().hex
+    template = ui_instance.template_path(key)
+    try:
+        # Written inside the try, so a failed or partial write is removed too.
+        template.write_bytes(source.read_bytes())
+        yield key, template
+    finally:
+        template.unlink(missing_ok=True)
+
+
+def test_published_template_is_removed_when_its_write_fails(tmp_path, monkeypatch):
+    _schema(tmp_path / "published.sqlite3")
+    written = []
+    original = Path.write_bytes
+
+    def partial_write(path, data):
+        original(path, data[:16])
+        written.append(path)
+        raise OSError("synthetic disk full")
+
+    monkeypatch.setattr(Path, "write_bytes", partial_write)
+    with pytest.raises(OSError, match="synthetic disk full"):
+        with _published_template(tmp_path / "published.sqlite3"):
+            pytest.fail("A failed write must not yield a template")
+    assert written and not written[0].exists()
+
+
+def test_published_templates_never_share_a_path(tmp_path):
+    _schema(tmp_path / "published.sqlite3")
+    with _published_template(tmp_path / "published.sqlite3") as (first_key, first):
+        with _published_template(tmp_path / "published.sqlite3") as (second_key, second):
+            assert first_key != second_key and first != second
+        # Finishing the second run leaves the first run's template in place.
+        assert first.is_file()
+    assert not first.exists()
+
+
 def test_serve_migrates_a_fresh_database_where_ownership_cannot_be_checked(tmp_path):
     # The launcher itself, with a valid published template beside it and no
     # os.getuid: migrate runs on a database the launch created, not on a copy.
-    template = ui_instance.template_path("f" * 32)
-    template.unlink(missing_ok=True)
     directory = tmp_path / (ui_instance.PREFIX + "no-owner-check")
     directory.mkdir()
     _schema(directory / "published.sqlite3")
-    template.write_bytes((directory / "published.sqlite3").read_bytes())
     report = tmp_path / "migrate.json"
     code = """
 import json, os, sys
 from pathlib import Path
 from scripts import ui_instance
 
-report, directory = Path(sys.argv[1]), Path(sys.argv[2])
+report, directory, key = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 if hasattr(os, "getuid"):
     del os.getuid
 
@@ -610,15 +649,13 @@ def migrate(*_args, **_kwargs):
 import django.core.management
 django.core.management.call_command = migrate
 try:
-    ui_instance.serve(directory, ui_instance.template_path("f" * 32))
+    ui_instance.serve(directory, ui_instance.template_path(key))
 except Stop:
     pass
 """
-    try:
-        child = subprocess.run([sys.executable, "-c", code, str(report), str(directory)],
+    with _published_template(directory / "published.sqlite3") as (key, _template):
+        child = subprocess.run([sys.executable, "-c", code, str(report), str(directory), key],
                                cwd=ui_instance.ROOT, env=ui_instance.isolated_environment(directory),
                                capture_output=True, text=True, timeout=120)
-        assert child.returncode == 0, child.stderr[-2000:]
-        assert json.loads(report.read_text()) == {"copied": False}
-    finally:
-        template.unlink(missing_ok=True)
+    assert child.returncode == 0, child.stderr[-2000:]
+    assert json.loads(report.read_text()) == {"copied": False}
