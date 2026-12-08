@@ -92,6 +92,19 @@ containment, a 44px touch target, hit testing, pointer and keyboard closing, res
 summary focus, and a retained 32px root font. Home attention rows shrink within their
 grid and budget amounts wrap below their labels when needed.
 
+The second pass (#900, 2026-12-08) added `planning-flows.spec.ts` on the desktop and
+phone projects. It covers a savings goal (validation re-render, create, archive through
+its row menu, audit), a manual transaction (exact outflow in Activity, audit), a recorded
+balance (Net worth empty state replaced, performance dash, audit), account sort within a
+type across reload, and a recurring series created from two charges (audit). Its reflow
+test asserts no root horizontal overflow at 320/375/768/1440 on the pages
+`breakpoints.spec.ts` does not list: Add transaction, Create recurring series, Goals with
+a card, Funding plan, Monthly set-asides, Import a wishlist, Debt payoff, Sheet
+comparison, Record balance with a row, Net worth with a balance and the Settings index.
+`desktop-goals-resize.spec.ts` keeps a partly filled Add savings goal form and a goal row
+menu working through 1440, 768, 375 and back to 1440 without a reload. That pass's 200%
+text and row-menu target defects (#901 to #904) are not asserted here.
+
 ## Teardown
 
 On Windows the CSS builder waits behind a startup gate until it belongs to a private Job Object; descendants inherit that job without breakaway permission. Cleanup bounds `taskkill` to five seconds, falls back to terminating the owned job on timeout, launch failure, nonzero exit or remaining descendants, and checks the job's active-process count for at most five seconds before reaping the parent. Closing the last job handle also terminates members if the launcher exits. Parent exit alone never confirms tree cleanup.
