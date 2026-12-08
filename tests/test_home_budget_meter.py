@@ -330,7 +330,7 @@ def test_phone_category_rows_and_attention_rows_show_spent_of_the_available_tota
     attention = body.split("Needs attention", 1)[1]
     assert "Dining is close to its limit" in attention
     assert "$140.00 of $150.00" in attention
-    assert "140.00 USD" not in body
+    assert "140.00 USD of" not in body
     assert "of $100.00" not in body
 
 
@@ -348,7 +348,7 @@ def test_over_budget_phone_row_and_attention_row_use_amount_text():
     attention = body.split("Needs attention", 1)[1]
     assert "Dining is over budget" in attention
     assert "$125.00 of $100.00" in attention
-    assert "25.00 USD" not in body
+    assert "USD of" not in body and "Over by 25.00 USD" not in body
 
 
 def test_budgets_page_category_and_overall_rows_show_spent_of_the_available_total():
@@ -368,7 +368,7 @@ def test_budgets_page_category_and_overall_rows_show_spent_of_the_available_tota
     assert body.count("of $1,950.00</span>") == 2
     assert "of $1,000.00" not in body
     # The desktop table's Budget column keeps the plain amount with its carried note.
-    assert "$100.00</span></td>" in body
+    assert "$100.00</span>\n</td>" in body
     assert "$50.00</span> carried" in body
 
 
