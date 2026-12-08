@@ -124,6 +124,9 @@ else:
             "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
             "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
             "PORT": os.environ.get("POSTGRES_PORT", "5432"),
+            # libpq fails a connection attempt that cannot complete within this
+            # many seconds, instead of waiting on the OS default (issue #909).
+            "OPTIONS": {"connect_timeout": 5},
         }
     }
 
