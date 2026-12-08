@@ -139,7 +139,7 @@
         <tbody>
         {% for item in cancelled_series %}
           <tr>
-            <td class="sm:pl-5"><span class="font-semibold">{{ item.series.display_name }}</span><span class="block text-sm opacity-80 md:hidden">{{ item.series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</span></td>
+            <td class="sm:pl-5"><span class="font-semibold">{{ item.series.display_name }}</span><span class="block text-sm opacity-80 md:hidden">{{ item.series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</span><span class="block whitespace-nowrap text-xs font-semibold" data-kind>{{ item.series.bill_kind_label }}</span></td>
             <td class="whitespace-nowrap max-md:hidden">{{ item.series.get_cadence_display }}</td>
             <td class="whitespace-nowrap text-right max-md:hidden">{% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</td>
             <td>{% if item.resumed %}{% include "finance/_status.html" with word="May have resumed" %}{% else %}Cancelled{% endif %}</td>

@@ -470,3 +470,58 @@ def test_the_export_carries_the_stored_kind():
 
     series.refresh_from_db()
     assert (row["kind"], row["kind_set_at"]) == ("subscription", series.kind_set_at)
+
+
+# Review round 1 on the PR.
+
+
+@pytest.mark.django_db
+def test_a_merge_that_first_confirms_its_target_defaults_from_the_merged_charges():
+    owner, account = _owner()
+    source = make_series(owner, name="Synthetic Stream Old", cadence=MONTHLY, typical_minor=-1500)
+    for txn in _charges(owner, account, "Synthetic Stream Old", months=(5, 6)):
+        add_member(source, txn)
+    target = _series(
+        owner, account, "Synthetic Stream New", category="Subscriptions", status=RecurringSeries.Status.SUGGESTED
+    )
+    assert (source.kind, source.kind_set_at) == (BILL, None)
+
+    merged = merge_recurring_series(owner, source.pk, target.pk)
+
+    merged.refresh_from_db()
+    assert merged.status == RecurringSeries.Status.CONFIRMED
+    assert (merged.kind, merged.kind_set_at) == (SUBSCRIPTION, None)
+
+
+@pytest.mark.django_db
+def test_a_cancelled_series_still_shows_its_kind():
+    owner, account = _owner()
+    series = _series(owner, account, "Synthetic Old Box")
+    set_recurring_series_kind(owner, series.pk, SUBSCRIPTION)
+    RecurringSeries.objects.filter(pk=series.pk).update(cancelled_at=TODAY_AT)
+
+    page = _page(owner)
+
+    assert page.context["confirmed"] == []
+    assert [item.series.bill_kind_label for item in page.context["cancelled_series"]] == ["Subscription"]
+    cancelled = page.content.decode().split('id="recurring-cancelled"')[1]
+    assert "Synthetic Old Box" in cancelled and ">Subscription</span>" in cancelled
+
+
+@pytest.mark.django_db
+def test_a_choice_stamps_every_copy_even_one_that_already_stores_that_kind():
+    owner, member, _outsider, series = _shared_bill()
+    copy = _second_copy(member, series)
+    old_choice = datetime(2026, 1, 5, tzinfo=UTC)
+    RecurringSeries.objects.filter(pk=series.pk).update(kind=SUBSCRIPTION, kind_set_at=old_choice)
+    events = AuditEvent.objects.filter(target_type=AuditEvent.TargetType.RECURRING)
+    before = events.count()
+
+    set_recurring_series_kind(member, copy.pk, SUBSCRIPTION)
+
+    series.refresh_from_db()
+    copy.refresh_from_db()
+    assert (series.kind, copy.kind) == (SUBSCRIPTION, SUBSCRIPTION)
+    assert series.kind_set_at == copy.kind_set_at > old_choice
+    # Only the copy whose kind or choice changed is recorded as edited.
+    assert list(events.order_by("pk").values_list("target_id", flat=True)[before:]) == [copy.pk]

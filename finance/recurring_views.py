@@ -292,6 +292,9 @@ def recurring_review(request):
     )
     for series in confirmed:
         series.next_charge = next_charge(series, today=today)
+    for item in cancelled:
+        # A cancelled series is still confirmed, so it still shows its kind (#859).
+        item.series.bill_kind_label = RecurringSeries.Kind(review.kind_of(item.series)).label
     cancellable_ids = cancellable_series_ids(request.user, [item.series for item in missed])
     return render(
         request,

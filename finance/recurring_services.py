@@ -1272,14 +1272,15 @@ def merge_recurring_series(principal, source_id, target_id):
         if became_confirmed and target.confirmed_at is None:
             target.confirmed_at = timezone.now()
             fields.append("confirmed_at")
-        if became_confirmed:
-            # The confirmed series merged in already had a kind; it carries over.
+        if source.status == RecurringSeries.Status.CONFIRMED and source.kind_set_at and (
+            became_confirmed or target.kind_set_at is None
+        ):
+            # A member's choice on the confirmed series merged in survives the merge.
             target.kind, target.kind_set_at = source.kind, source.kind_set_at
             fields.extend(("kind", "kind_set_at"))
-        elif source.status == RecurringSeries.Status.CONFIRMED and target.kind_set_at is None and source.kind_set_at:
-            # Both were confirmed: a member's choice on either one survives the merge.
-            target.kind, target.kind_set_at = source.kind, source.kind_set_at
-            fields.extend(("kind", "kind_set_at"))
+        elif became_confirmed:
+            # Newly confirmed with no choice to keep: the default, from the merged charges.
+            fields.extend(_give_default_kind(target))
         target.save(update_fields=fields)
     if not target.note and source.note:
         # The surviving series keeps its own note; one without takes the merged series' note.
@@ -1684,13 +1685,16 @@ class HouseholdReview:
 
     shared_rows: list
     bills: list
+    _bill_kinds: dict | None = None
 
     def kind_of(self, series):
         """The kind `series` shows and counts as: its bill's one kind, or its own when it stands alone (#859)."""
-        for bill in self.bills:
-            if any(copy.pk == series.pk for copy in bill.copies):
-                return bill_kind(bill.copies)
-        return series.kind
+        if self._bill_kinds is None:
+            self._bill_kinds = {}
+            for bill in self.bills:
+                kind = bill_kind(bill.copies)
+                self._bill_kinds.update((copy.pk, kind) for copy in bill.copies)
+        return self._bill_kinds.get(series.pk, series.kind)
 
 
 def household_bills(principal, own_series, *, confine=None):
@@ -1978,9 +1982,12 @@ def set_recurring_series_kind(principal, series_id, kind):
     chosen_at = timezone.now()
     result = series
     for copy in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=wanted).order_by("pk"):
-        if copy.kind != kind or copy.kind_set_at is None:
-            copy.kind, copy.kind_set_at = kind, chosen_at
-            copy.save(update_fields=("kind", "kind_set_at", "updated_at"))
+        # Every copy takes this choice's time, so the copies agree on the latest
+        # choice even if they later stop being one bill.
+        changed = copy.kind != kind or copy.kind_set_at is None
+        copy.kind, copy.kind_set_at = kind, chosen_at
+        copy.save(update_fields=("kind", "kind_set_at", "updated_at"))
+        if changed:
             record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.RECURRING, copy.pk,
                    audience=personal_audience(person), fields=("kind",))
         if copy.pk == series.pk:
