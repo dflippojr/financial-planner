@@ -53,8 +53,9 @@
         {% for series in confirmed %}
           <tr id="series-{{ series.pk }}">
             <td class="sm:pl-5">
-              <span class="font-semibold">{{ series.display_name }}</span> <span class="badge badge-sm{% if series.bill_kind == "bill" %} badge-ghost{% endif %}" data-kind="{{ series.bill_kind }}">{{ series.bill_kind_label }}</span>
+              <span class="font-semibold">{{ series.display_name }}</span>
               <span class="block text-sm opacity-80"><span class="md:hidden">{{ series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=series.amount_display tone="" %} · <span class="whitespace-nowrap">annual {% include "finance/_amount.html" with value=series.annual_display tone="out" %}</span> · </span>{{ series.members.all|length }} charge{{ series.members.all|length|pluralize }} · {{ series.get_confidence_display|lower }} confidence</span>
+              <span class="block whitespace-nowrap text-xs font-semibold" data-kind="{{ series.bill_kind }}">{{ series.bill_kind_label }}</span>
               {% with next=series.next_charge %}<span class="block text-sm" data-next-charge>{% if next.state == "missed" %}{% include "finance/_status.html" with word="Missed" %} expected {{ next.expected_on }}, not seen{% elif next.state == "due" %}Due, expected {{ next.expected_on }}{% elif next.expected_on %}Next charge {{ next.expected_on }}{% else %}Next charge —{% endif %}</span>{% endwith %}
             </td>
             <td class="whitespace-nowrap max-md:hidden">{{ series.get_cadence_display }}</td>
