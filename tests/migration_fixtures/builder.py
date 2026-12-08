@@ -107,6 +107,8 @@ class _Builder:
             for name in ("Groceries", "Dining", "Utilities", "Rent", "Salary", "Shopping", "Travel", "Streaming",
                          "Interest", "Investing"):
                 per[name] = self.create("Category", household=household, name=f"Synthetic {name}")
+            # The starter category 0097 reads for a series' default kind (#859).
+            per["Subscriptions"] = self.create("Category", household=household, name="Subscriptions")
             self.cat[household.pk] = per
         self.tags = [self.create("Tag", household=self.home, name=f"synthetic-tag-{n}") for n in range(4)]
         self.create("Tag", household=self.home, name="synthetic-retired", is_archived=True)
@@ -228,6 +230,10 @@ class _Builder:
                     self.splits.append(purchase)
         streaming = self.txn("alex_card", month, 12, -1_599, "Synthetic Streaming Svc", "Streaming", "rule")
         self.series.setdefault("streaming", []).append(streaming)
+        # Mostly Subscriptions, with one uncategorized charge: 0097 makes it a subscription (#859).
+        software = self.txn("alex_card", month, 20, -899, "Synthetic Software Svc",
+                            "Subscriptions" if index else None, "rule")
+        self.series.setdefault("software", []).append(software)
         gym = self.txn("home_card", month, 5, -4_500 - (500 if index >= len(self.months) - 2 else 0),
                        "Synthetic Gym", "Shopping")
         self.series.setdefault("gym", []).append(gym)
@@ -313,6 +319,7 @@ class _Builder:
         alex, blair = self.person["Alex"], self.person["Blair"]
         for name, person, status, members, typical in (
             ("streaming", alex, "confirmed", self.series["streaming"], -1_599),
+            ("software", alex, "confirmed", self.series["software"], -899),
             ("gym", blair, "suggested", self.series["gym"], -4_500),
         ):
             series = self.create(

@@ -2,7 +2,7 @@
 {% load ui %}
 {% block title %}Recurring charges · Financial Planner{% endblock %}
 {% block content %}
-{% include "finance/_page_header.html" with title="Recurring charges" helper="Weekly to annual charges found in your transactions. Amounts in USD." more="Confirmed series feed the cash flow projection. Use a series' menu to see its charges and reasons, merge it into another series, add charges by hand or mark it cancelled." actions="finance/_recurring_header_actions.html" %}
+{% include "finance/_page_header.html" with title="Recurring charges" helper="Weekly to annual charges found in your transactions. Amounts in USD." more="Confirmed series feed the cash flow projection. Each one is a subscription or a bill: it starts as a subscription when most of its charges are in the Subscriptions category, and its menu changes it. Use a series' menu to see its charges and reasons, merge it into another series, add charges by hand or mark it cancelled." actions="finance/_recurring_header_actions.html" %}
 {{ chart_data|json_script:"recurring-chart-data" }}
 {% if skipped_merchants %}
 <p class="mb-4 text-sm opacity-80" role="note">
@@ -13,17 +13,30 @@
   <div class="flex min-w-0 flex-col gap-1">
     <h2 class="text-sm font-semibold opacity-80">Confirmed monthly total</h2>
     <p class="text-2xl font-bold sm:text-3xl">{% include "finance/_amount.html" with value=monthly_display tone="out" %}</p>
+    <dl class="text-sm" data-kind-totals="monthly">
+      {% for kind in kind_totals %}<div class="flex flex-wrap justify-between gap-x-3"><dt class="opacity-80">{{ kind.label }}</dt><dd class="font-semibold">{% include "finance/_amount.html" with value=kind.monthly_display tone="out" %}</dd></div>{% endfor %}
+    </dl>
   </div>
   <div class="flex min-w-0 flex-col gap-1 border-l border-base-300 pl-4 sm:pl-5">
     <h2 class="text-sm font-semibold opacity-80">Confirmed annual total</h2>
     <p class="text-2xl font-bold sm:text-3xl">{% include "finance/_amount.html" with value=annual_display tone="out" %}</p>
+    <dl class="text-sm" data-kind-totals="annual">
+      {% for kind in kind_totals %}<div class="flex flex-wrap justify-between gap-x-3"><dt class="opacity-80">{{ kind.label }}</dt><dd class="font-semibold">{% include "finance/_amount.html" with value=kind.annual_display tone="out" %}</dd></div>{% endfor %}
+    </dl>
   </div>
 </section>
 <div class="page-columns wrap-anywhere">
   <div class="flex flex-col gap-6">
     <section aria-labelledby="recurring-confirmed" class="app-card">
       <h2 id="recurring-confirmed" class="px-4 pt-4 text-lg font-semibold sm:px-5">Confirmed</h2>
-      {% ai_tile "recurring" has_data=confirmed  %}
+      {% ai_tile "recurring" has_data=has_confirmed  %}
+      {% if has_confirmed %}
+      <nav aria-label="Show subscriptions or bills" class="mx-4 mt-2 flex w-fit flex-wrap gap-1 rounded-box border border-base-300 bg-base-100 p-1 sm:mx-5">
+        {% for option in kind_options %}
+        <a class="btn btn-sm max-md:min-h-11 {% if option.current %}btn-neutral{% else %}btn-ghost{% endif %}" href="{{ option.url }}"{% if option.current %} aria-current="true"{% endif %}>{{ option.label }} ({{ option.count }})</a>
+        {% endfor %}
+      </nav>
+      {% endif %}
       {% if confirmed %}
       <table class="table">
         <thead>
@@ -40,7 +53,7 @@
         {% for series in confirmed %}
           <tr id="series-{{ series.pk }}">
             <td class="sm:pl-5">
-              <span class="font-semibold">{{ series.display_name }}</span>
+              <span class="font-semibold">{{ series.display_name }}</span> <span class="badge badge-sm{% if series.bill_kind == "bill" %} badge-ghost{% endif %}" data-kind="{{ series.bill_kind }}">{{ series.bill_kind_label }}</span>
               <span class="block text-sm opacity-80"><span class="md:hidden">{{ series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=series.amount_display tone="" %} · <span class="whitespace-nowrap">annual {% include "finance/_amount.html" with value=series.annual_display tone="out" %}</span> · </span>{{ series.members.all|length }} charge{{ series.members.all|length|pluralize }} · {{ series.get_confidence_display|lower }} confidence</span>
               {% with next=series.next_charge %}<span class="block text-sm" data-next-charge>{% if next.state == "missed" %}{% include "finance/_status.html" with word="Missed" %} expected {{ next.expected_on }}, not seen{% elif next.state == "due" %}Due, expected {{ next.expected_on }}{% elif next.expected_on %}Next charge {{ next.expected_on }}{% else %}Next charge —{% endif %}</span>{% endwith %}
             </td>
@@ -54,6 +67,8 @@
         {% endfor %}
         </tbody>
       </table>
+      {% elif has_confirmed %}
+      <p class="px-4 pb-4 pt-3 opacity-80 sm:px-5">No confirmed {% if kind_filter == "subscription" %}subscriptions{% else %}bills{% endif %}. The totals above still count every confirmed series.</p>
       {% else %}
       <p class="px-4 pb-4 pt-1 opacity-80 sm:px-5">No confirmed recurring charges.</p>
       {% endif %}

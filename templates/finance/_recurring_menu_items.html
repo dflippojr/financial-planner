@@ -1,4 +1,4 @@
-{% comment %}Row menu entries for an active series (issue #335): every grouping action opens its charges panel; a confirmed series' note has its own page (#684). A household bill another member confirmed (shared_by_other) only offers cancel.{% endcomment %}
+{% comment %}Row menu entries for an active series (issue #335): every grouping action opens its charges panel; a confirmed series' note has its own page (#684). A household bill another member confirmed (shared_by_other) only offers the bill's own actions: its kind (#859) and cancel.{% endcomment %}
 {% if not series.shared_by_other %}
 <li><a href="#series-{{ series.pk }}-charges">Show charges and reasons</a></li>
 {% if can_merge and series.is_active and not series.cancelled_at %}
@@ -10,6 +10,18 @@
 {% endif %}
 {% endif %}
 {% if series.status == "confirmed" %}
+{% if series.bill_kind %}
+<li>
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="series_id" value="{{ series.pk }}">
+    <input type="hidden" name="action" value="set_kind">
+    <input type="hidden" name="kind" value="{% if series.bill_kind == "subscription" %}bill{% else %}subscription{% endif %}">
+    <input type="hidden" name="shown_kind" value="{{ kind_filter }}">
+    <button type="submit">{% if series.bill_kind == "subscription" %}Mark as a bill{% else %}Mark as a subscription{% endif %}</button>
+  </form>
+</li>
+{% endif %}
 <li>
   <form method="post">
     {% csrf_token %}

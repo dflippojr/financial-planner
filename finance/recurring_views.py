@@ -3,6 +3,7 @@
 
 from django.http import Http404
 from django.shortcuts import redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
@@ -22,13 +23,14 @@ from .recurring_services import (
     cancel_recurring_series,
     confirm_resume_recurring_series,
     confirm_recurring_series,
-    confirmed_totals_once_per_bill,
+    kind_totals_once_per_bill,
     dismiss_price_change,
     dismiss_recurring_series,
     keep_cancelled_recurring_series,
     list_addable_transactions,
     merge_recurring_series,
     refresh_recurring_series,
+    set_recurring_series_kind,
     remove_recurring_member,
     household_review,
     undo_cancel_recurring_series,
@@ -107,11 +109,18 @@ def _handle_recurring_post(request):
         service_or_404(lambda: confirm_resume_recurring_series(request.user, series_id))
     elif action == "keep_cancelled":
         service_or_404(lambda: keep_cancelled_recurring_series(request.user, series_id))
+    elif action == "set_kind":
+        kind = request.POST.get("kind", "")
+        service_or_404(lambda: set_recurring_series_kind(request.user, series_id, kind))
     elif action == "dismiss_price":
         service_or_404(lambda: dismiss_price_change(request.user, series_id))
     else:
         raise Http404
     service_or_404(lambda: refresh_recurring_series(request.user))
+    shown = request.POST.get("shown_kind", "")
+    if shown in RecurringSeries.Kind.values:
+        # Keep the kind filter the member was looking at.
+        return redirect(f"{reverse('recurring-review')}?kind={shown}")
     return redirect("recurring-review")
 
 
@@ -169,6 +178,29 @@ def recurring_create(request):
 
 
 
+_KIND_FILTER_LABELS = (
+    ("", "All"),
+    (RecurringSeries.Kind.SUBSCRIPTION, "Subscriptions"),
+    (RecurringSeries.Kind.BILL, "Bills"),
+)
+
+
+def _kind_filter(raw_kind, confirmed):
+    """(the chosen kind or "" for all, the filter links with a count each, the series to list)."""
+    chosen = raw_kind if raw_kind in RecurringSeries.Kind.values else ""
+    base = reverse("recurring-review")
+    options = [
+        {
+            "label": label,
+            "url": f"{base}?kind={kind}" if kind else base,
+            "current": kind == chosen,
+            "count": sum(1 for series in confirmed if not kind or series.bill_kind == kind),
+        }
+        for kind, label in _KIND_FILTER_LABELS
+    ]
+    return chosen, options, [series for series in confirmed if not chosen or series.bill_kind == chosen]
+
+
 def _recurring_merge_selection(raw_merge, grouping_series):
     if raw_merge is None:
         return None, []
@@ -207,11 +239,31 @@ def recurring_review(request):
         for series in visible
         if series.status in (RecurringSeries.Status.POSSIBLE, RecurringSeries.Status.SUGGESTED)
     ]
-    monthly_minor, annual_minor = confirmed_totals_once_per_bill(confirmed, review)
+    totals = kind_totals_once_per_bill(confirmed, review)
+    monthly_minor, annual_minor = totals.monthly_minor, totals.annual_minor
     confirmed.sort(key=lambda series: (-series.monthly_minor, series.display_name, series.pk))
+    for series in confirmed:
+        # One kind per household bill, whichever copy the row shows (#859).
+        series.bill_kind = review.kind_of(series)
+        series.bill_kind_label = RecurringSeries.Kind(series.bill_kind).label
+    # The filter narrows the list only; every total and the chart keep all confirmed series.
+    kind_filter, kind_options, listed = _kind_filter(request.GET.get("kind", ""), confirmed)
     currency = confirmed[0].currency if confirmed else "USD"
     monthly_display = _money_display(monthly_minor, currency)
     annual_display = _money_display(annual_minor, currency)
+    kind_totals = [
+        {
+            "label": label,
+            "monthly_minor": monthly,
+            "annual_minor": annual,
+            "monthly_display": _money_display(monthly, currency),
+            "annual_display": _money_display(annual, currency),
+        }
+        for label, monthly, annual in (
+            ("Subscriptions", totals.subscription_monthly_minor, totals.subscription_annual_minor),
+            ("Bills", totals.bill_monthly_minor, totals.bill_annual_minor),
+        )
+    ]
     grouping_series = [
         series
         for series in own
@@ -249,7 +301,11 @@ def recurring_review(request):
             "skipped_merchants": Person.objects.values_list("recurring_skipped_merchants", flat=True).get(
                 pk=request.user.person.pk
             ),
-            "confirmed": confirmed,
+            "confirmed": listed,
+            "has_confirmed": bool(confirmed),
+            "kind_filter": kind_filter,
+            "kind_options": kind_options,
+            "kind_totals": kind_totals,
             "upcoming": upcoming,
             "price_changes": price_change_rows,
             "price_change_percent": price_change_percent_for(request.user),

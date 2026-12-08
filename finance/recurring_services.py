@@ -50,6 +50,7 @@ from .models import (
     monthly_from_annual_minor,
 )
 from .months import add_months, month_end
+from .recurring_kinds import bill_kind, default_kind
 
 MANUAL_REASON = "grouping edited manually"
 MANUAL_CREATED_REASON = "created manually by the member, not detected"
@@ -1123,13 +1124,25 @@ def _set_open_series_status(principal, series_id, status):
         raise PermissionDenied(DENIED)
     series.status = status
     fields = ["status", "updated_at"]
-    if status == RecurringSeries.Status.CONFIRMED and series.confirmed_at is None:
-        series.confirmed_at = timezone.now()
-        fields.append("confirmed_at")
+    if status == RecurringSeries.Status.CONFIRMED:
+        if series.confirmed_at is None:
+            series.confirmed_at = timezone.now()
+            fields.append("confirmed_at")
+        fields.extend(_give_default_kind(series))
     series.save(update_fields=fields)
     _record_series(person, AuditEvent.Action.RECURRING_CONFIRMED if status == RecurringSeries.Status.CONFIRMED
                    else AuditEvent.Action.RECURRING_DISMISSED, series)
     return series
+
+
+def _give_default_kind(series):
+    """Set a newly confirmed series' default kind from its charges (#859); returns the fields to save.
+
+    This runs only where a series becomes confirmed, never in a refresh, so
+    the stored kind does not move when a charge is recategorized later.
+    """
+    series.kind, series.kind_set_at = default_kind(series), None
+    return ("kind", "kind_set_at")
 
 
 def _record_series(person, action, series, **metadata):
@@ -1259,6 +1272,14 @@ def merge_recurring_series(principal, source_id, target_id):
         if became_confirmed and target.confirmed_at is None:
             target.confirmed_at = timezone.now()
             fields.append("confirmed_at")
+        if became_confirmed:
+            # The confirmed series merged in already had a kind; it carries over.
+            target.kind, target.kind_set_at = source.kind, source.kind_set_at
+            fields.extend(("kind", "kind_set_at"))
+        elif source.status == RecurringSeries.Status.CONFIRMED and target.kind_set_at is None and source.kind_set_at:
+            # Both were confirmed: a member's choice on either one survives the merge.
+            target.kind, target.kind_set_at = source.kind, source.kind_set_at
+            fields.extend(("kind", "kind_set_at"))
         target.save(update_fields=fields)
     if not target.note and source.note:
         # The surviving series keeps its own note; one without takes the merged series' note.
@@ -1494,6 +1515,7 @@ def create_manual_series(principal, name, cadence, transaction_ids):
         for pk in requested
     )
     _record_series(person, AuditEvent.Action.RECURRING_ADDED, series, row_count=len(requested))
+    series.save(update_fields=_give_default_kind(series))
     return _recompute_series_from_members(series)
 
 
@@ -1663,6 +1685,13 @@ class HouseholdReview:
     shared_rows: list
     bills: list
 
+    def kind_of(self, series):
+        """The kind `series` shows and counts as: its bill's one kind, or its own when it stands alone (#859)."""
+        for bill in self.bills:
+            if any(copy.pk == series.pk for copy in bill.copies):
+                return bill_kind(bill.copies)
+        return series.kind
+
 
 def household_bills(principal, own_series, *, confine=None):
     """Every household bill the viewer can see, grouped over their own and other members' confirmed copies.
@@ -1740,6 +1769,47 @@ def counted_once_per_bill(confirmed, review):
 def confirmed_totals_once_per_bill(confirmed, review):
     """Monthly and annual totals with each household bill counted once (see `counted_once_per_bill`)."""
     return confirmed_totals(counted_once_per_bill(confirmed, review))
+
+
+@dataclass(frozen=True)
+class KindTotals:
+    """Confirmed totals split by kind, in minor units; the two kinds add up to the overall totals."""
+
+    monthly_minor: int
+    annual_minor: int
+    subscription_monthly_minor: int
+    subscription_annual_minor: int
+    bill_monthly_minor: int
+    bill_annual_minor: int
+
+
+def kind_totals_once_per_bill(confirmed, review):
+    """Subscription and bill totals over the series `confirmed_totals_once_per_bill` counts (#859).
+
+    Each household bill counts once, under its one kind (`HouseholdReview.kind_of`).
+    The subscription monthly figure is its annual total / 12 rounded half-even,
+    as the overall one is; the bill monthly figure is the overall monthly total
+    less that, so the two always add up to it, and may sit a cent off the
+    bills' own annual total / 12.
+    """
+    counted = [
+        series
+        for series in counted_once_per_bill(confirmed, review)
+        if series.status == RecurringSeries.Status.CONFIRMED and series.is_active and series.cancelled_at is None
+    ]
+    monthly, annual = confirmed_totals(counted)
+    subscription_annual = sum(
+        series.annual_minor for series in counted if review.kind_of(series) == RecurringSeries.Kind.SUBSCRIPTION
+    )
+    subscription_monthly = monthly_from_annual_minor(subscription_annual)
+    return KindTotals(
+        monthly_minor=monthly,
+        annual_minor=annual,
+        subscription_monthly_minor=subscription_monthly,
+        subscription_annual_minor=subscription_annual,
+        bill_monthly_minor=monthly - subscription_monthly,
+        bill_annual_minor=annual - subscription_annual,
+    )
 
 
 def _bill_candidates(person, series):
@@ -1891,3 +1961,28 @@ def dismiss_price_change(principal, series_id):
         )
     _record_series(person, AuditEvent.Action.RECURRING_PRICE_ACKNOWLEDGED, series)
     return series
+
+
+@transaction.atomic
+def set_recurring_series_kind(principal, series_id, kind):
+    """Mark a confirmed series a subscription or a bill, as a member's choice (#859).
+
+    A household bill has one kind, so the choice is written to every copy of
+    the bill, whichever copy it was made through; any member who may act on the
+    bill may make it. A series with a private charge is its owner's alone.
+    """
+    if kind not in RecurringSeries.Kind.values:
+        raise PermissionDenied(DENIED)
+    person, series = _lock_confirmed_series(principal, series_id)
+    wanted = {copy.pk for copy in _bill_copies(person, series)} | {series.pk}
+    chosen_at = timezone.now()
+    result = series
+    for copy in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=wanted).order_by("pk"):
+        if copy.kind != kind or copy.kind_set_at is None:
+            copy.kind, copy.kind_set_at = kind, chosen_at
+            copy.save(update_fields=("kind", "kind_set_at", "updated_at"))
+            record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.RECURRING, copy.pk,
+                   audience=personal_audience(person), fields=("kind",))
+        if copy.pk == series.pk:
+            result = copy
+    return result

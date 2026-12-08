@@ -36,6 +36,10 @@ class RecurringSeries(models.Model):
         MEDIUM = "medium", "Medium"
         LOW = "low", "Low"
 
+    class Kind(models.TextChoices):
+        SUBSCRIPTION = "subscription", "Subscription"
+        BILL = "bill", "Bill"
+
     person = models.ForeignKey(Person, on_delete=models.PROTECT, related_name="recurring_series")
     merchant_key = models.CharField(max_length=200)
     display_name = models.CharField(max_length=200)
@@ -54,6 +58,12 @@ class RecurringSeries(models.Model):
     # line on their own, so setting or editing it never changes past notes.
     note = models.CharField(max_length=AUTO_NOTE_MAX_CHARS, blank=True, default="")
     note_updated_at = models.DateTimeField(null=True, blank=True)
+    # Subscription or bill (#859). The default is written once, when the series
+    # is confirmed, from its charges' dominant category. kind_set_at is when a
+    # member chose the kind; a chosen kind wins over a default across the
+    # copies of one household bill (see recurring_kinds.bill_kind).
+    kind = models.CharField(max_length=12, choices=Kind, default=Kind.BILL)
+    kind_set_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -139,6 +149,10 @@ class RecurringSeries(models.Model):
             models.CheckConstraint(
                 condition=Q(typical_amount_minor__lt=0),
                 name="recurring_series_amount_is_charge",
+            ),
+            models.CheckConstraint(
+                condition=Q(kind__in=("subscription", "bill")),
+                name="recurring_series_kind_valid",
             ),
         ]
 
