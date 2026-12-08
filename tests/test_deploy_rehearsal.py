@@ -105,7 +105,10 @@ class _Outcome:
 # batch's global scope, so every variable and function a case leaves there is
 # removed before the next case, and $Error is cleared. A case fails on a
 # thrown error, on an error record it writes, on a body that does not parse,
-# and on anything it writes to the host instead of returning it.
+# and on anything it writes to the host instead of returning it. Each report
+# starts on a line of its own, so host output without a newline stays with the
+# case that wrote it. A process that does not exit 0 fails every case, as _ps
+# fails its one case (#886 review r1).
 _BATCH_DRIVER = """
 $__bodies = @({bodies})
 $__out = $null; $__body = $null; $__index = 0; $__result = $null; $__errors = $null
@@ -128,7 +131,7 @@ foreach ($__body in $__bodies) {{
             ForEach-Object {{ Remove-Variable -Name $_.Name -Scope Global -Force }}
         Get-ChildItem function: | Where-Object {{ $_.Name -notin $__functions }} | Remove-Item -Force
     }}
-    '{nonce} ' + $__index + ' ' + (ConvertTo-Json -Compress -InputObject $__result)
+    "`n{nonce} " + $__index + ' ' + (ConvertTo-Json -Compress -InputObject $__result)
     $__index++
 }}
 """
@@ -159,7 +162,10 @@ def _ps_batch(bodies):
         else:
             outcomes[int(index)] = _Outcome(reported.get("output"), reported.get("error"))
         stray = []
-    missing = _Outcome(error=f"pwsh exited {result.returncode} before this case reported:\n{result.stderr}")
+    if result.returncode != 0:
+        failed = _Outcome(error=f"pwsh exited {result.returncode}:\n{result.stderr}")
+        return [failed] * len(bodies)
+    missing = _Outcome(error=f"pwsh exited 0 before this case reported:\n{result.stderr}")
     return [outcomes.get(index, missing) for index in range(len(bodies))]
 
 
@@ -188,7 +194,8 @@ def test_batched_cases_share_no_state_and_fail_one_at_a_time():
         "Write-Host 'stray'; 'returned' | ConvertTo-Json",
         "Write-Error 'synthetic error record'; 'after' | ConvertTo-Json",
         "Format-Verdict 1 $null 0 0 | ConvertTo-Json",
-        "exit 3",
+        "Write-Host -NoNewline 'stray'; 'returned' | ConvertTo-Json",
+        "'last' | ConvertTo-Json",
     ])
 
     assert outcomes[0].value() == "first"
@@ -201,9 +208,24 @@ def test_batched_cases_share_no_state_and_fail_one_at_a_time():
     assert "synthetic error record" in outcomes[6].error
     # Failures before it leave the script's functions working for the next case.
     assert outcomes[7].value() == "FAIL deploy rehearsal of unresolved candidate: 1 problem(s); do not deploy"
-    assert outcomes[8].error.startswith("pwsh exited 3 before this case reported")
+    # Host output without a newline fails its own case, not the next one.
+    assert outcomes[8].error.startswith("wrote to the host:")
+    assert outcomes[9].value() == "last"
     with pytest.raises(AssertionError, match="synthetic failure"):
         outcomes[1].value()
+
+
+@pytest.mark.parametrize("body", ["exit 3", "$Host.SetShouldExit(7); 'ok' | ConvertTo-Json"])
+def test_a_batch_whose_process_does_not_exit_0_fails_every_case(body):
+    outcomes = _ps_batch(["'first' | ConvertTo-Json", body])
+
+    assert all(outcome.error.startswith("pwsh exited ") for outcome in outcomes)
+
+
+def test_a_quoted_value_reaches_powershell_unchanged():
+    value = "it's \u2018quoted\u2019 \u201aboth\u201b ways"
+
+    assert _ps_many(f"{_ps_string(value)} | ConvertTo-Json") == [value]
 
 
 def _compare_body(before, after, expected=()):
