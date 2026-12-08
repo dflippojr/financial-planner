@@ -97,17 +97,13 @@ def account_list(request):
             account.last_snapshot_signed_minor = None
             account.last_snapshot_display = ""
         else:
-            # An archived or closed account is not expected to update (#860).
-            account.balance_is_stale = (
-                account.status == Account.Status.ACTIVE
-                and account.archived_at is None
-                and is_stale(
-                    account.last_snapshot_source,
-                    account.last_snapshot_date,
-                    today,
-                    anchor_source=account.anchor_source,
-                    anchor_date=account.anchor_date,
-                )
+            # Every row with a stale latest balance is flagged, archived ones included (#860).
+            account.balance_is_stale = is_stale(
+                account.last_snapshot_source,
+                account.last_snapshot_date,
+                today,
+                anchor_source=account.anchor_source,
+                anchor_date=account.anchor_date,
             )
             account.last_snapshot_signed_minor = signed_balance_minor(
                 account.account_type, account.last_snapshot_source, account.last_snapshot_amount

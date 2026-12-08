@@ -304,7 +304,7 @@ def test_accounts_page_follows_the_anchor_of_a_calculated_latest_balance():
 
 
 @pytest.mark.django_db
-def test_accounts_page_does_not_flag_an_archived_account():
+def test_accounts_page_flags_a_stale_archived_account_too():
     today = timezone.localdate()
     owner = make_person("owner")
     account = make_account(owner, "Archived savings", account_type=Account.Type.SAVINGS)
@@ -313,8 +313,7 @@ def test_accounts_page_does_not_flag_an_archived_account():
 
     html = signed_in(owner).get(reverse("account-list")).content.decode()
 
-    assert "Archived savings" in html
-    assert "data-stale-badge" not in html
+    assert "data-stale-badge" in account_row(html, "Archived savings")
 
 
 @pytest.mark.django_db
