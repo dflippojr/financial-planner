@@ -9,14 +9,14 @@ same views the row's buttons used.
 {% endif %}
 <li>
   {% if item.enabled %}
-  <form method="post" action="{% url 'planned-item-disable' item.pk %}">
+  <form method="post" action="{% url 'planned-item-disable' item.pk %}" class="row-menu-form">
     {% csrf_token %}
-    <button type="submit" class="w-full text-left">Disable</button>
+    <button type="submit">Disable</button>
   </form>
   {% else %}
-  <form method="post" action="{% url 'planned-item-enable' item.pk %}">
+  <form method="post" action="{% url 'planned-item-enable' item.pk %}" class="row-menu-form">
     {% csrf_token %}
-    <button type="submit" class="w-full text-left">Enable</button>
+    <button type="submit">Enable</button>
   </form>
   {% endif %}
 </li>
