@@ -1,4 +1,4 @@
-"""Home "this month" budget meter (#847): overall, fallback, over, scopes, none and pace."""
+"""Home "this month" budget meter (#847) and the category rows under it (#866)."""
 
 from datetime import date
 from unittest.mock import patch
@@ -305,22 +305,189 @@ def test_pace_follows_the_formula_when_carried_overspend_makes_the_total_negativ
     assert (meter.pace_minor, meter.pace_state, meter.pace_delta_minor) == (-10_000, "over", 10_000)
 
 
-def test_phone_category_rows_and_attention_rows_render_as_before():
-    """Criterion 5: the per-category rows keep main's text; the #848 list notes are a follow-up."""
-    owner = make_person("owner")
-    household = make_household(owner)
-    checking = make_account(owner)
+def _rollover_dining(owner, household, checking):
+    """$50 unspent in September carries into a $100 rollover budget; $140 spent in October."""
     dining = household.categories.get(name="Dining")
     tx = make_transaction(owner, checking, amount_minor=-5_000, transaction_date=date(2026, 9, 10),
                           fingerprint="9" * 64)
     assign_category(owner, tx.pk, dining.pk)
     _spend(owner, checking, -14_000, dining)
     add_budget(owner, category=dining, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
+    return dining
+
+
+def test_phone_category_rows_and_attention_rows_show_spent_of_the_available_total():
+    """#866 criteria 1 and 2: "of" is the month's available total, in amount_text format."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    _rollover_dining(owner, household, checking)
 
     body = _home(owner, MID_OCTOBER)
 
-    # The phone row and the Needs attention rows, all as on main: the plain amount, raw money.
-    assert '<span class="tabular-nums">140.00 USD of 100.00 USD</span>' in body
-    assert "140.00 USD of 100.00 USD" in body.split("Needs attention", 1)[1]
-    assert "$140.00 of" not in body
-    assert "Dining is close to its limit" in body
+    # $140 of $150 (a $100 budget with $50 carried in) is 93%: close, not over, as the bar says.
+    assert '<span class="tabular-nums">$140.00 of $150.00</span>' in body
+    attention = body.split("Needs attention", 1)[1]
+    assert "Dining is close to its limit" in attention
+    assert "$140.00 of $150.00" in attention
+    assert "140.00 USD" not in body
+    assert "of $100.00" not in body
+
+
+def test_over_budget_phone_row_and_attention_row_use_amount_text():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    dining = household.categories.get(name="Dining")
+    _spend(owner, checking, -12_500, dining)
+    add_budget(owner, category=dining, amount_minor=10_000, month=OCTOBER)
+
+    body = _home(owner, MID_OCTOBER)
+
+    assert "$125.00 of $100.00 · Over by $25.00</span>" in body
+    attention = body.split("Needs attention", 1)[1]
+    assert "Dining is over budget" in attention
+    assert "$125.00 of $100.00" in attention
+    assert "25.00 USD" not in body
+
+
+def test_budgets_page_category_and_overall_rows_show_spent_of_the_available_total():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    _rollover_dining(owner, household, checking)
+    # Overall: $1,000 a month with rollover from September, where $50 was spent: $950 carries in.
+    add_budget(owner, category=None, amount_minor=100_000, month=date(2026, 9, 1), rollover=True)
+
+    body = signed_in(owner).get(reverse("budgets"), {"month": "2026-10"}).content.decode()
+
+    # Phone category row and desktop Needs attention: $140 of $150, never of the plain $100.
+    assert body.count("\N{MINUS SIGN}$140.00 of $150.00</span>") == 2
+    assert "$140.00 of $100.00" not in body
+    # Overall cards, phone and desktop: $140 of $1,950.
+    assert body.count("of $1,950.00</span>") == 2
+    assert "of $1,000.00" not in body
+    # The desktop table's Budget column keeps the plain amount with its carried note.
+    assert "$100.00</span></td>" in body
+    assert "$50.00</span> carried" in body
+
+
+def test_fallback_counts_a_category_with_private_and_household_budgets_once_private_wins():
+    """#866 criterion 3: a private budget already measures household accounts, so the household one drops out."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    personal = make_account(owner)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    groceries = household.categories.get(name="Groceries")
+    dining = household.categories.get(name="Dining")
+    _spend(owner, personal, -10_000, groceries)
+    _spend(owner, shared, -40_000, groceries, tag="s")
+    _spend(owner, shared, -6_000, dining, tag="d")
+    add_budget(owner, category=groceries, amount_minor=80_000, month=OCTOBER)
+    add_budget(owner, category=groceries, amount_minor=30_000, month=OCTOBER,
+               scope=Budget.Scope.HOUSEHOLD, household=household)
+    # A household-only category still counts.
+    add_budget(owner, category=dining, amount_minor=20_000, month=OCTOBER,
+               scope=Budget.Scope.HOUSEHOLD, household=household)
+
+    summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
+    [meter] = summary.meters
+
+    # Private Groceries ($500 of $800) plus household Dining ($60 of $200); household Groceries drops out.
+    assert (meter.spent_minor, meter.amount_minor) == (56_000, 100_000)
+    # The per-budget list keeps all three budgets.
+    assert summary.count == 3
+    # Household Groceries is over ($400 of $300), but the private budget counts for the category: no note.
+    assert summary.over_count == 1
+    assert meter.over_category_count == 0
+    assert "data-over-note" not in _home(owner, MID_OCTOBER)
+
+
+def test_fallback_meter_notes_how_many_categories_are_over_even_with_money_left():
+    """#866 criterion 5: the sum nets categories against each other; the note does not."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    rows = (("Groceries", 12_000, 10_000), ("Dining", 11_000, 10_000), ("Utilities", 1_000, 100_000))
+    for index, (name, spent, amount) in enumerate(rows):
+        category = household.categories.get(name=name)
+        _spend(owner, checking, -spent, category, tag=str(index))
+        add_budget(owner, category=category, amount_minor=amount, month=OCTOBER)
+
+    [meter] = dashboard_budget_summary(owner.user, today=MID_OCTOBER).meters
+
+    assert (meter.fallback, meter.over_budget, meter.over_category_count) == (True, False, 2)
+    body = _home(owner, MID_OCTOBER)
+    assert "$960.00 left" in body
+    assert ">2 categories over budget</p>" in body
+
+
+def test_fallback_meter_note_says_one_category_and_hides_when_none_is_over():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    dining = household.categories.get(name="Dining")
+    _spend(owner, checking, -5_000, groceries)
+    add_budget(owner, category=groceries, amount_minor=10_000, month=OCTOBER)
+    add_budget(owner, category=dining, amount_minor=10_000, month=OCTOBER)
+
+    body = _home(owner, MID_OCTOBER)
+    assert "data-over-note" not in body
+
+    _spend(owner, checking, -15_000, dining, tag="d")
+    assert ">1 category over budget</p>" in _home(owner, MID_OCTOBER)
+
+
+def test_overall_meter_has_no_over_category_note():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    dining = household.categories.get(name="Dining")
+    _spend(owner, checking, -15_000, dining)
+    add_budget(owner, category=dining, amount_minor=10_000, month=OCTOBER)
+    add_budget(owner, category=None, amount_minor=100_000, month=OCTOBER)
+
+    assert "data-over-note" not in _home(owner, MID_OCTOBER)
+
+
+def test_over_budget_categories_rank_by_over_by_ratio_with_zero_available_first():
+    """#866 criterion 4: not by name, not by over-by amount, but over-by / available, largest first."""
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    dining = household.categories.get(name="Dining")
+    utilities = household.categories.get(name="Utilities")
+    # Utilities: $200 of overspend carried from September leaves -$100 available; any spend ranks first.
+    tx = make_transaction(owner, checking, amount_minor=-30_000, transaction_date=date(2026, 9, 10),
+                          fingerprint="6" * 64)
+    assign_category(owner, tx.pk, utilities.pk)
+    add_budget(owner, category=utilities, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
+    _spend(owner, checking, -100, utilities, tag="u")
+    # Groceries: $20 over on $40 (ratio 1/2). Dining: $50 over on $1,000 (ratio 1/20), the larger amount.
+    _spend(owner, checking, -6_000, groceries, tag="g")
+    add_budget(owner, category=groceries, amount_minor=4_000, month=OCTOBER)
+    _spend(owner, checking, -105_000, dining, tag="d")
+    add_budget(owner, category=dining, amount_minor=100_000, month=OCTOBER)
+
+    summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
+
+    assert [card.name for card in summary.top_cards] == ["Utilities", "Groceries", "Dining"]
+    assert [card.name for card in summary.attention_cards] == ["Utilities", "Groceries", "Dining"]
+
+
+def test_over_budget_ratio_ties_fall_back_to_name_and_rank_above_near_limit():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    rows = (("Utilities", 9_000, 10_000), ("Groceries", 3_000, 2_000), ("Dining", 15_000, 10_000))
+    for index, (name, spent, amount) in enumerate(rows):
+        category = household.categories.get(name=name)
+        _spend(owner, checking, -spent, category, tag=str(index))
+        add_budget(owner, category=category, amount_minor=amount, month=OCTOBER)
+
+    summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
+
+    # Dining and Groceries are both half over, so name order; Utilities at 90% follows.
+    assert [card.name for card in summary.top_cards] == ["Dining", "Groceries", "Utilities"]
