@@ -451,7 +451,8 @@ def test_overall_meter_has_no_over_category_note():
     assert "data-over-note" not in _home(owner, MID_OCTOBER)
 
 
-def test_over_budget_categories_rank_by_over_by_ratio_with_zero_available_first():
+@pytest.mark.parametrize("september_minor, available_minor", [(20_000, 0), (30_000, -10_000)])
+def test_over_budget_categories_rank_by_over_by_ratio_with_zero_available_first(september_minor, available_minor):
     """#866 criterion 4: not by name, not by over-by amount, but over-by / available, largest first."""
     owner = make_person("owner")
     household = make_household(owner)
@@ -459,8 +460,9 @@ def test_over_budget_categories_rank_by_over_by_ratio_with_zero_available_first(
     groceries = household.categories.get(name="Groceries")
     dining = household.categories.get(name="Dining")
     utilities = household.categories.get(name="Utilities")
-    # Utilities: $200 of overspend carried from September leaves -$100 available; any spend ranks first.
-    tx = make_transaction(owner, checking, amount_minor=-30_000, transaction_date=date(2026, 9, 10),
+    # Utilities: $200 or $300 spent on a $100 rollover budget in September carries in $100 or $200 of
+    # overspend, leaving exactly $0 or -$100 available in October; any spend there ranks first.
+    tx = make_transaction(owner, checking, amount_minor=-september_minor, transaction_date=date(2026, 9, 10),
                           fingerprint="6" * 64)
     assign_category(owner, tx.pk, utilities.pk)
     add_budget(owner, category=utilities, amount_minor=10_000, month=date(2026, 9, 1), rollover=True)
@@ -473,6 +475,7 @@ def test_over_budget_categories_rank_by_over_by_ratio_with_zero_available_first(
 
     summary = dashboard_budget_summary(owner.user, today=MID_OCTOBER)
 
+    assert [card.available_minor for card in summary.top_cards if card.name == "Utilities"] == [available_minor]
     assert [card.name for card in summary.top_cards] == ["Utilities", "Groceries", "Dining"]
     assert [card.name for card in summary.attention_cards] == ["Utilities", "Groceries", "Dining"]
 
