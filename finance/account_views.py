@@ -6,6 +6,7 @@ from django.db.models import Count, Max, OuterRef, Q, Subquery
 from django.http import Http404, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
@@ -36,7 +37,9 @@ from .lifecycle_services import (
 from .post_only import post_only
 from .reauth import requires_recent_auth
 from .models import Account, BalanceSnapshot, ImportBatch, Person, Transaction
-from .net_worth import signed_balance_minor, source_rank_expression
+from .balance_history import source_rank_expression
+from .net_worth import signed_balance_minor
+from .staleness import anchor_annotations, is_stale
 
 
 def _active_visible_account(user, account_id):
@@ -68,6 +71,8 @@ def _visible_accounts(user):
             last_snapshot_date=Subquery(latest.values("snapshot_date")[:1]),
             last_snapshot_amount=Subquery(latest.values("amount_minor")[:1]),
             last_snapshot_source=Subquery(latest.values("source")[:1]),
+            # A calculated latest balance follows its anchor (#860); same query.
+            **anchor_annotations(),
         )
         .order_by("name", "pk")
     )
@@ -85,11 +90,25 @@ def account_list(request):
             return redirect("csv-import-preview", account.pk)
         return redirect("account-balances", account.pk)
     accounts = list(_visible_accounts(request.user))
+    today = timezone.localdate()
     for account in accounts:
+        account.balance_is_stale = False
         if account.last_snapshot_date is None:
             account.last_snapshot_signed_minor = None
             account.last_snapshot_display = ""
         else:
+            # An archived or closed account is not expected to update (#860).
+            account.balance_is_stale = (
+                account.status == Account.Status.ACTIVE
+                and account.archived_at is None
+                and is_stale(
+                    account.last_snapshot_source,
+                    account.last_snapshot_date,
+                    today,
+                    anchor_source=account.anchor_source,
+                    anchor_date=account.anchor_date,
+                )
+            )
             account.last_snapshot_signed_minor = signed_balance_minor(
                 account.account_type, account.last_snapshot_source, account.last_snapshot_amount
             )

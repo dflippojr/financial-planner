@@ -47,7 +47,7 @@
             {% endif %}
           </span>
           <span class="mt-1 block text-sm md:hidden">
-            {% if account.last_snapshot_date %}{% include "finance/_amount.html" with value=account.last_snapshot_display tone="" %} on {{ account.last_snapshot_date|date:"Y-m-d" }} · {% endif %}{{ account.transaction_count }} transaction{{ account.transaction_count|pluralize }} · last import {% if account.last_import_at %}{{ account.last_import_at|date:"Y-m-d" }}{% else %}none{% endif %}
+            {% if account.last_snapshot_date %}{% include "finance/_amount.html" with value=account.last_snapshot_display tone="" %} on {{ account.last_snapshot_date|date:"Y-m-d" }}{% if account.balance_is_stale %} {% include "finance/_stale_badge.html" with day=account.last_snapshot_date %}{% endif %} · {% endif %}{{ account.transaction_count }} transaction{{ account.transaction_count|pluralize }} · last import {% if account.last_import_at %}{{ account.last_import_at|date:"Y-m-d" }}{% else %}none{% endif %}
           </span>
         </td>
         <td class="max-md:hidden whitespace-nowrap align-top">{% if account.last_import_at %}{{ account.last_import_at|date:"Y-m-d" }}{% else %}—{% endif %}</td>
@@ -56,6 +56,7 @@
           {% if account.last_snapshot_date %}
           <span class="font-semibold">{% include "finance/_amount.html" with value=account.last_snapshot_display tone="" %}</span>
           <span class="mt-1 block text-xs opacity-80">{{ account.last_snapshot_date|date:"Y-m-d" }} · {{ account.last_snapshot_source }}</span>
+          {% if account.balance_is_stale %}<span class="mt-1 block">{% include "finance/_stale_badge.html" with day=account.last_snapshot_date %}</span>{% endif %}
           {% else %}
           —
           {% endif %}
