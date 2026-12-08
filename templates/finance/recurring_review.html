@@ -31,7 +31,7 @@
       <h2 id="recurring-confirmed" class="px-4 pt-4 text-lg font-semibold sm:px-5">Confirmed</h2>
       {% ai_tile "recurring" has_data=has_confirmed  %}
       {% if has_confirmed %}
-      <nav aria-label="Show subscriptions or bills" class="mx-4 mt-2 flex w-fit flex-wrap gap-1 rounded-box border border-base-300 bg-base-100 p-1 sm:mx-5">
+      <nav aria-label="Show subscriptions or bills" class="mx-4 mt-2 flex flex-wrap gap-1 sm:mx-5">
         {% for option in kind_options %}
         <a class="btn btn-sm max-md:min-h-11 {% if option.current %}btn-neutral{% else %}btn-ghost{% endif %}" href="{{ option.url }}"{% if option.current %} aria-current="true"{% endif %}>{{ option.label }} ({{ option.count }})</a>
         {% endfor %}
