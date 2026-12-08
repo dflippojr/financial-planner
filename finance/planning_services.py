@@ -338,7 +338,7 @@ def projected_months_for(
 
 
 def visible_savings_goal_dates(principal, *, today, scope=""):
-    """Active visible goals with their target dates, for baseline and scenario."""
+    """Active visible goals with a target date, with the remaining amount and percent saved."""
     goals = SavingsGoal.objects.visible_to(principal).filter(
         status=SavingsGoal.Status.ACTIVE,
         completed_at__isnull=True,
@@ -354,6 +354,7 @@ def visible_savings_goal_dates(principal, *, today, scope=""):
                 name=goal.name,
                 target_date=goal.target_date,
                 remaining_display=progress.remaining_display,
+                percent=progress.percent,
             )
         )
     return tuple(rows)
