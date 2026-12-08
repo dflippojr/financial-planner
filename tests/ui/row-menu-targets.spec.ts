@@ -56,7 +56,8 @@ async function expectFormRows(page: Page, toggle: string, formLabels: string[]) 
   const problems = entries.filter(entry => entry.form).flatMap(entry => {
     const found: string[] = [];
     if (!entry.hitInside) found.push(`${entry.label}: a tap 6 px inside the row's right edge misses its button`);
-    if (entry.height < entry.linkHeight) found.push(`${entry.label}: button ${entry.height}px tall, link entry ${entry.linkHeight}px`);
+    // Half a pixel allows sub-pixel layout rounding (a 32.9996px button against a 32.9997px link).
+    if (entry.height < entry.linkHeight - 0.5) found.push(`${entry.label}: button ${entry.height}px tall, link entry ${entry.linkHeight}px`);
     return found;
   });
   expect(problems, 'form rows that do not fill their menu row in ' + toggle).toEqual([]);

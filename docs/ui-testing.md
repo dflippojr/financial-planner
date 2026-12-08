@@ -103,7 +103,11 @@ a card, Funding plan, Monthly set-asides, Import a wishlist, Debt payoff, Sheet
 comparison, Record balance with a row, Net worth with a balance and the Settings index.
 `desktop-goals-resize.spec.ts` keeps a partly filled Add savings goal form and a goal row
 menu working through 1440, 768, 375 and back to 1440 without a reload. That pass's 200%
-text and row-menu target defects (#901 to #904) are not asserted here.
+text and row-menu target defects (#901 to #904) are not asserted here, except #901: `row-menu-targets.spec.ts`
+asserts it on all four projects at 375 CSS px: each form entry (goal Mark complete, Reopen,
+Archive, Unarchive; planned item Disable, Enable; account Make private, Make lent; Budgets
+rollover and Archive) fills its menu row, so a hit test 6 px inside the right edge lands on
+its button, and the button is as tall as a link entry. A tap there then runs the action.
 
 ## Teardown
 
