@@ -1,0 +1,5 @@
+{% comment %}
+A balance older than expected for its source (#860). The word and the date carry
+the meaning, so colour is never the only signal. Pass day: the balance date.
+{% endcomment %}
+<span class="badge badge-warning badge-sm whitespace-nowrap" data-stale-badge>Stale · {{ day|date:"Y-m-d" }}</span>

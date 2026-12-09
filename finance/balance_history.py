@@ -8,6 +8,8 @@ callers treat as an unknown balance, never as zero.
 
 from bisect import bisect_right
 
+from django.db.models import Case, IntegerField, Value, When
+
 from .models import BalanceSnapshot
 
 
@@ -18,6 +20,15 @@ SOURCE_RANK = {
     BalanceSnapshot.Source.MANUAL: 1,
     BalanceSnapshot.Source.CALCULATED: 0,
 }
+
+
+def source_rank_expression():
+    """SOURCE_RANK as a database expression, for ordering a snapshot queryset."""
+    return Case(
+        *(When(source=source, then=Value(rank)) for source, rank in SOURCE_RANK.items()),
+        default=Value(0),
+        output_field=IntegerField(),
+    )
 
 
 def _source_rank(source):
