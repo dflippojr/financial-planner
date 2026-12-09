@@ -245,14 +245,15 @@
     <summary class="flex min-h-12 cursor-pointer items-center font-medium">Savings goal dates</summary>
   <section aria-labelledby="scenario-goals-heading" class="pb-4">
     <h2 id="scenario-goals-heading" class="sr-only">Savings goal dates</h2>
-    <p class="mb-2 opacity-80">Goal dates are shown under the baseline and the scenario. Goals do not change either projection; only sinking-fund set-asides count, as spending.</p>
+    <p class="mb-2 opacity-80">Each goal's target date, the amount still to save and the share saved so far. Goals do not change the baseline or the scenario; only sinking-fund set-asides count, as spending.</p>
     <div class="overflow-x-auto">
     <table class="table table-zebra max-w-3xl">
       <thead class="sticky top-0 z-10 bg-base-200">
         <tr>
           <th scope="col">Goal</th>
-          <th scope="col">Baseline date</th>
-          <th scope="col">Scenario date</th>
+          <th scope="col">Target date</th>
+          <th scope="col" class="text-right">Remaining</th>
+          <th scope="col" class="text-right">Saved</th>
         </tr>
       </thead>
       <tbody>
@@ -260,7 +261,8 @@
         <tr>
           <td>{{ goal.name }}</td>
           <td>{{ goal.target_date|date:"Y-m-d" }}</td>
-          <td>{{ goal.target_date|date:"Y-m-d" }}</td>
+          <td class="text-right tabular-nums">{{ goal.remaining_display|amount_text|cut:"+" }}</td>
+          <td class="text-right tabular-nums">{{ goal.percent }}%</td>
         </tr>
       {% endfor %}
       </tbody>

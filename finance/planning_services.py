@@ -338,7 +338,7 @@ def projected_months_for(
 
 
 def visible_savings_goal_dates(principal, *, today, scope=""):
-    """Active visible goals with their target dates, for baseline and scenario."""
+    """Active visible goals with a target date, with the remaining amount and percent saved."""
     goals = SavingsGoal.objects.visible_to(principal).filter(
         status=SavingsGoal.Status.ACTIVE,
         completed_at__isnull=True,
@@ -346,14 +346,17 @@ def visible_savings_goal_dates(principal, *, today, scope=""):
     )
     if scope:
         goals = goals.filter(scope=scope)
+    # As in the Savings plan, a household view ignores a private balance behind a goal.
+    household_only = scope == SavingsGoal.Scope.HOUSEHOLD
     rows = []
     for goal in goals.order_by("target_date", "name", "pk"):
-        progress = goal_progress(principal, goal, today=today)
+        progress = goal_progress(principal, goal, today=today, household_only=household_only)
         rows.append(
             SimpleNamespace(
                 name=goal.name,
                 target_date=goal.target_date,
                 remaining_display=progress.remaining_display,
+                percent=progress.percent,
             )
         )
     return tuple(rows)
