@@ -12,7 +12,8 @@ from .households import current_household
 from .audit_services import changed_names, owned_audience, record, snapshot
 from .edit_permission_services import check_can_edit
 from .models import Account, AuditEvent, BalanceSnapshot, PlannedItem, SavingsGoal
-from .net_worth import signed_balance_minor, source_rank_expression
+from .balance_history import source_rank_expression
+from .net_worth import signed_balance_minor
 from .account_locks import lock_accounts
 
 SOURCE_SNAPSHOT = "snapshot"
