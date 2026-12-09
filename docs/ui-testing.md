@@ -109,6 +109,8 @@ Archive, Unarchive; planned item Disable, Enable; account Make private, Make len
 rollover and Archive) fills its menu row, so a hit test 6 px inside the right edge lands on
 its button, and the button is as tall as a link entry. A tap there then runs the action.
 
+`stale-balances.spec.ts` (#860) records a manual balance 50 days old and asserts the "Stale" badge with its date on Accounts and on Net worth's By account panel and the "Includes 1 stale balance" note by Current net worth, then records a current balance and asserts both are gone.
+
 ## Teardown
 
 On Windows the CSS builder waits behind a startup gate until it belongs to a private Job Object; descendants inherit that job without breakaway permission. Cleanup bounds `taskkill` to five seconds, falls back to terminating the owned job on timeout, launch failure, nonzero exit or remaining descendants, and checks the job's active-process count for at most five seconds before reaping the parent. Closing the last job handle also terminates members if the launcher exits. Parent exit alone never confirms tree cleanup.

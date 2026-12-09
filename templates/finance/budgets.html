@@ -30,7 +30,7 @@
       <p class="text-sm font-medium opacity-80">{{ card.name }} · {{ card.budget.get_scope_display }}</p>
       {% include "finance/_row_menu.html" with label="Actions for "|add:card.name|add:", "|add:card.budget.get_scope_display items="finance/_budget_row_menu_items.html" %}
     </div>
-    <p class="flex items-baseline justify-between gap-2"><span class="text-3xl font-bold">{% include "finance/_amount.html" with value=card.spent_display tone="out" %}</span><span class="text-sm tabular-nums opacity-80">of {{ card.amount_display|amount_text|cut:"+" }}</span></p>
+    <p class="flex items-baseline justify-between gap-2"><span class="text-3xl font-bold">{% include "finance/_amount.html" with value=card.spent_display tone="out" %}</span><span class="text-sm tabular-nums opacity-80">of {{ card.available_display|amount_text|cut:"+" }}</span></p>
     <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} my-2 w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.percent }} percent of overall budget spent"></progress>
     <p class="text-sm font-medium tabular-nums">{% if card.over_budget %}Over by {{ card.over_by_display|amount_text|cut:"+" }}{% else %}{{ card.remaining_display|amount_text|cut:"+" }} left{% endif %}</p>
   </section>
@@ -50,7 +50,7 @@
       </div>
       <div class="pr-2 pb-2">
         <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.percent }} percent of budget spent{% if card.over_budget %}, over by {{ card.over_by_display|amount_text|cut:'+' }}{% endif %}"></progress>
-        <p class="mt-1 flex justify-between gap-2 text-sm tabular-nums"><span class="opacity-80">{{ card.spent_display|amount_text:"out" }} of {{ card.amount_display|amount_text|cut:"+" }}</span><span class="font-semibold">{% if card.over_budget %}Over by {{ card.over_by_display|amount_text|cut:"+" }}{% else %}{{ card.remaining_display|amount_text|cut:"+" }} left{% endif %}</span></p>
+        <p class="mt-1 flex justify-between gap-2 text-sm tabular-nums"><span class="opacity-80">{{ card.spent_display|amount_text:"out" }} of {{ card.available_display|amount_text|cut:"+" }}</span><span class="font-semibold">{% if card.over_budget %}Over by {{ card.over_by_display|amount_text|cut:"+" }}{% else %}{{ card.remaining_display|amount_text|cut:"+" }} left{% endif %}</span></p>
       </div>
     </li>
     {% endfor %}
@@ -122,7 +122,7 @@
       {% ai_tile "budget-total" has_data=overall_cards month=month scope=card.budget.scope %}
           <span class="-mr-2 -mt-1">{% include "finance/_row_menu.html" with label="Actions for "|add:card.name|add:", "|add:card.budget.get_scope_display items="finance/_budget_row_menu_items.html" %}</span>
         </div>
-        <p class="flex flex-wrap items-baseline justify-between gap-x-2"><span class="text-3xl font-bold">{% include "finance/_amount.html" with value=card.spent_display tone="out" %}</span><span class="text-sm tabular-nums opacity-80">of {{ card.amount_display|amount_text|cut:"+" }}</span></p>
+        <p class="flex flex-wrap items-baseline justify-between gap-x-2"><span class="text-3xl font-bold">{% include "finance/_amount.html" with value=card.spent_display tone="out" %}</span><span class="text-sm tabular-nums opacity-80">of {{ card.available_display|amount_text|cut:"+" }}</span></p>
       </div>
       <div class="mt-2 flex flex-col gap-1.5 md:max-xl:mt-0">
         <progress class="progress {% if card.over_budget %}progress-warning{% else %}progress-primary{% endif %} w-full" value="{{ card.percent }}" max="100" aria-label="{{ card.percent }} percent of overall budget spent"></progress>
@@ -146,7 +146,7 @@
             <span aria-hidden="true" class="attention-ink grid size-8 flex-none place-items-center rounded-full bg-warning/15"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></span>
             <span class="flex min-w-0 flex-col">
               <span class="font-semibold">{% if card.over_budget %}{{ card.name }} is over budget{% else %}{{ card.name }} is close to its limit{% endif %}</span>
-              <span class="text-sm tabular-nums opacity-80">{{ card.spent_display|amount_text:"out" }} of {{ card.amount_display|amount_text|cut:"+" }}</span>
+              <span class="text-sm tabular-nums opacity-80">{{ card.spent_display|amount_text:"out" }} of {{ card.available_display|amount_text|cut:"+" }}</span>
             </span>
           </a>
         </li>

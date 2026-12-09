@@ -1,5 +1,6 @@
 import re
 from datetime import date, timedelta
+from fractions import Fraction
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -262,6 +263,7 @@ def progress_for(budget, month, reports, visible_category_ids):
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
         available_minor=available_minor,
+        available_display=format_minor(available_minor),
         remaining_minor=remaining_minor,
         remaining_display=format_minor(remaining_minor),
         over_budget=over_by_minor > 0,
@@ -453,12 +455,18 @@ def dashboard_budget_summary(principal, *, today=None):
         for card in overall_cards
     ]
     if not meters and cards:
-        # The existing fallback (#847): spending within category budgets against their sum.
-        meters = [_budget_meter(sum(card.spent_minor for card in cards),
-                                sum(card.available_minor for card in cards), today,
-                                label="This month", caption="Sum of category budgets", fallback=True)]
-    # Phone home shows the few budgets that need a look first: over, then closest to the limit.
-    top_cards = sorted(cards, key=lambda card: (not card.over_budget, -card.percent, card.name.lower()))
+        # The fallback (#847): spending within category budgets against their sum, each
+        # category once (#866). A private budget already measures household accounts, so
+        # where both scopes budget a category the private one counts, as coverage does (#725).
+        counted = _one_budget_per_category(cards)
+        over_category_count = sum(1 for card in counted if card.over_budget)
+        meters = [_budget_meter(sum(card.spent_minor for card in counted),
+                                sum(card.available_minor for card in counted), today,
+                                label="This month", caption="Sum of category budgets", fallback=True,
+                                over_category_count=over_category_count)]
+    # Phone home shows the few budgets that need a look first: over, the furthest over
+    # for their size first (#866), then closest to the limit.
+    top_cards = sorted(cards, key=_attention_order)
     return SimpleNamespace(
         month=month,
         cards=cards,
@@ -471,8 +479,29 @@ def dashboard_budget_summary(principal, *, today=None):
     )
 
 
+def _one_budget_per_category(cards):
+    """Category budget cards with one per category: the private budget where both scopes have one."""
+    private_categories = {card.budget.category_id for card in cards if card.budget.scope == Budget.Scope.PRIVATE}
+    return [
+        card for card in cards
+        if card.budget.category_id is not None
+        and (card.budget.scope == Budget.Scope.PRIVATE or card.budget.category_id not in private_categories)
+    ]
+
+
+def _attention_order(card):
+    """Over budget first, by over-by over the available total, largest first; a card with
+    nothing (or less) available and any spending ranks above every finite ratio. Then the
+    rest by percent spent; ties by name."""
+    if card.over_budget:
+        if card.available_minor <= 0:
+            return (0, 0, 0, card.name.lower())
+        return (0, 1, -Fraction(card.over_by_minor, card.available_minor), card.name.lower())
+    return (1, 0, -card.percent, card.name.lower())
+
+
 def _budget_meter(spent_minor, available_minor, today, *, label, carry_minor=0, scope="", caption="",
-                  fallback=False):
+                  fallback=False, over_category_count=0):
     """One home "this month" meter (#847): spent of the month's total, with the pace to date.
 
     The total is available_minor, what the month allows (the amount plus any rollover
@@ -497,6 +526,7 @@ def _budget_meter(spent_minor, available_minor, today, *, label, carry_minor=0, 
         scope=scope,
         caption=caption,
         fallback=fallback,
+        over_category_count=over_category_count,
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
         amount_minor=available_minor,

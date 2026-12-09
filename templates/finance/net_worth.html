@@ -23,6 +23,7 @@
       {% ai_tile "net-worth-totals" has_data=report.has_snapshots date_from=range_from date_to=range_to %}
       <p class="text-3xl font-bold">{% include "finance/_amount.html" with value=report.summary.net_display tone="" %}</p>
       {% if latest %}<p class="text-sm opacity-80">{{ latest.label }}</p>{% endif %}
+      {% if report.summary.stale_note %}<p class="text-sm" data-stale-note>{% include "finance/_status.html" with word=report.summary.stale_note wrap=True %}</p>{% endif %}
     </div>
     <div class="flex min-w-0 flex-col gap-1 sm:border-l sm:border-base-300 sm:pl-6">
       <h2 class="text-sm font-semibold opacity-80">Change vs previous month</h2>
@@ -122,6 +123,7 @@
         <span class="flex min-w-0 flex-col">
           <span>{{ row.account_name }}{% if row.is_estimate %} <span class="badge badge-ghost badge-sm">estimate</span>{% endif %}{% if row.is_calculated %} <span class="badge badge-ghost badge-sm">calculated</span>{% endif %}</span>
           <span class="text-xs opacity-80">{% if row.carried_forward %}Carried forward from {{ row.snapshot_date|date:"M j" }}{% else %}{{ row.snapshot_date|date:"M j" }} · {{ row.source_badge }}{% endif %}</span>
+          {% if row.is_stale %}<span>{% include "finance/_stale_badge.html" with day=row.snapshot_date %}</span>{% endif %}
         </span>
         <span class="whitespace-nowrap font-semibold">{% include "finance/_amount.html" with value=row.amount_display tone="" %}</span>
       </li>
