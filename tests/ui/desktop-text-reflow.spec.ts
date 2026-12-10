@@ -70,3 +70,33 @@ test('Budget rows and settings actions remain accessible with 200 percent text',
     expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
   }
 });
+
+// #902: the Accounts table stays in its column at 1280 px with 200% root text, and the sort
+// select is wide enough for its selected option. Root text approximates zoom; it is not native zoom.
+test('Accounts table and sort select fit at 1280 px with 200 percent text', async ({ page }, info) => {
+  await signIn(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/accounts/');
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+  await expect(page.locator('html')).toHaveAttribute('data-theme', info.project.use.colorScheme as string);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  const list = page.getByRole('region', { name: 'Your accounts' });
+  const side = page.getByRole('complementary', { name: 'Add an account and bank connections' });
+  const aside = await side.elementHandle();
+  await expect.poll(() => list.evaluate((element, aside) => {
+    const box = element.getBoundingClientRect();
+    const table = element.querySelector('table')!.getBoundingClientRect();
+    const other = aside!.getBoundingClientRect();
+    const overlaps = box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom;
+    return { tableInCard: table.left >= box.left - 0.5 && table.right <= box.right + 0.5, overlaps };
+  }, aside)).toEqual({ tableInCard: true, overlaps: false });
+  const select = page.getByLabel('Sort within each type', { exact: true });
+  expect(await select.evaluate((element: HTMLSelectElement) => {
+    const style = getComputedStyle(element);
+    const context = document.createElement('canvas').getContext('2d')!;
+    context.font = style.font;
+    const text = context.measureText(element.selectedOptions[0].text).width;
+    return element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) >= text;
+  }), 'selected sort option is fully visible').toBe(true);
+  expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
+});
