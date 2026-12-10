@@ -317,3 +317,54 @@ def test_missed_card_status_tags_wrap_inside_the_card_at_320_with_200_percent_te
         assert box["x"] + box["width"] <= width, (tags.nth(index).inner_text(), box, width)
     card_box = card.bounding_box()
     assert card_box["x"] + card_box["width"] <= width, (card_box, width)
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_kind_label_filter_and_menu_change_fit_and_work(open_page, width):
+    """Each confirmed row shows its kind, the menu changes it and the filter narrows the list (#859)."""
+    page = open_page("/recurring/", width)
+    streaming = RecurringSeries.objects.filter(display_name__startswith="Synthetic Streaming Service").get()
+    insurance = RecurringSeries.objects.filter(display_name__startswith="Synthetic Car Insurance").get()
+    row = page.locator(f"tr#series-{streaming.pk}")
+    expect(row.locator("[data-kind]")).to_have_text("Bill")
+
+    row.get_by_label(f"Actions for {streaming.display_name}").click()
+    row.get_by_role("button", name="Mark as a subscription").click()
+    page.wait_for_load_state("networkidle")
+
+    row = page.locator(f"tr#series-{streaming.pk}")
+    expect(row.locator("[data-kind]")).to_have_text("Subscription")
+    # The page wraps anywhere; the kind must stay one word on one line.
+    assert row.locator("[data-kind]").evaluate("el => el.getClientRects().length") == 1
+    assert row.locator("[data-kind]").bounding_box()["height"] < 30
+    # The kind line does not push the table past its card.
+    assert page.evaluate(
+        "() => { const card = document.querySelector('section[aria-labelledby=recurring-confirmed]');"
+        " return card.querySelector('table').getBoundingClientRect().right <= card.getBoundingClientRect().right + 1; }"
+    )
+    totals = page.locator("section[aria-label='Confirmed totals']")
+    expect(totals.locator("[data-kind-totals='monthly']")).to_contain_text(amount_text(streaming.monthly_display, "out"))
+    expect(totals.locator("[data-kind-totals='monthly']")).to_contain_text(amount_text(insurance.monthly_display, "out"))
+    assert not page.evaluate(LAYOUT_JS)["scroll"]
+    unfiltered_totals = totals.inner_text()
+    if SCREEN_DIR:
+        Path(SCREEN_DIR).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(SCREEN_DIR) / f"recurring-kind-{width}.png"), full_page=True)
+
+    filters = page.get_by_role("navigation", name="Show subscriptions or bills")
+    expect(filters.get_by_role("link")).to_have_text(["All (2)", "Subscriptions (1)", "Bills (1)"])
+    for link in filters.get_by_role("link").all():
+        box = link.bounding_box()
+        assert box["x"] >= 0 and box["x"] + box["width"] <= width
+        if width < 768:
+            assert box["height"] >= 44
+    filters.get_by_role("link", name="Subscriptions (1)").click()
+    page.wait_for_load_state("networkidle")
+    expect(page.locator(f"tr#series-{streaming.pk}")).to_be_visible()
+    expect(page.locator(f"tr#series-{insurance.pk}")).to_have_count(0)
+    expect(page.get_by_role("navigation", name="Show subscriptions or bills").locator("[aria-current]")).to_have_text(
+        "Subscriptions (1)"
+    )
+    # The totals keep counting the bill the filter hides.
+    assert page.locator("section[aria-label='Confirmed totals']").inner_text() == unfiltered_totals
+    assert not page.evaluate(LAYOUT_JS)["scroll"]

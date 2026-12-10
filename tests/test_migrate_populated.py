@@ -198,6 +198,16 @@ def test_populated_database_migrates_to_head(start):
         Person = new_apps.get_model("finance", "Person")
         assert Person.objects.filter(privacy_policy_dismissed_version__isnull=False).count() == 1
         assert not new_apps.get_model("finance", "Budget").objects.filter(rollover_started_month__year__lt=2000).exists()
+        # 0097 (#859): confirmed series get the default kind from their charges' dominant
+        # category; no series is marked as a member's choice, and others stay bills.
+        Series = new_apps.get_model("finance", "RecurringSeries")
+        assert dict(Series.objects.values_list("display_name", "kind")) == {
+            "Synthetic streaming": "bill",
+            "Synthetic software": "subscription",
+            "Synthetic gym": "bill",
+            "Synthetic box": "bill",
+        }
+        assert not Series.objects.filter(kind_set_at__isnull=False).exists()
         # Conversations from before #569 record every household plan and budget their member could see.
         quoted = {
             row.member.display_name: (row.used_planned_item_ids, row.used_budget_ids)
