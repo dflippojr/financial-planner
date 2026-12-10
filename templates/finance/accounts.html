@@ -67,7 +67,7 @@
         <td class="align-top">
           <div class="flex items-center justify-end gap-1">
           {% if account.status == "active" and account.archived_at is None and account.accepts_csv_import %}
-            <a class="btn btn-sm btn-outline" href="{% url 'csv-import-preview' account.pk %}">Import CSV</a>
+            <a class="btn btn-sm btn-outline whitespace-nowrap" href="{% url 'csv-import-preview' account.pk %}">Import CSV</a>
           {% endif %}
           {% if account.status == "active" and account.archived_at is None or account.owner_id == viewer_id %}
             {% include "finance/_row_menu.html" with label="More actions for "|add:account.name items="finance/_account_row_menu_items.html" %}

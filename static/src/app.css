@@ -21,24 +21,25 @@
     --btn-border: var(--color-base-content);
   }
 
-  /* Enlarged text (#902, #903): a button is never wider than its container. Its label wraps
-     and the button grows from its usual height instead of pushing the page sideways. This sits
-     in daisyUI's own layer to override its fixed height; icon-only squares keep theirs. */
+  /* Enlarged text (#902, #903): a button's label wraps and the button grows taller instead of
+     pushing the page sideways. In a flex row it may shrink to its longest word (rows still wrap
+     whole buttons first). Only what overrides daisyUI's fixed height and no-shrink sits in its
+     layer, so utilities such as min-h-11 keep working; min-height is in the base layer below.
+     Icon-only squares keep their fixed size. A percentage max-width is avoided on purpose: it
+     makes a button's min-content contribution zero, so its row could squeeze it until it clips. */
   .btn:not(.btn-square, .btn-circle) {
-    max-width: 100%;
     height: auto;
-    min-height: var(--size);
-    padding-block: 0.25rem;
-  }
-
-  @media (width < 48rem) {
-    .btn:not(.btn-square, .btn-circle) {
-      min-height: max(2.75rem, var(--size));
-    }
+    flex-shrink: 1;
   }
 }
 
 @layer base {
+  /* A wrapping button (#902, #903) keeps daisyUI's usual height as its floor. */
+  .btn {
+    min-height: var(--size);
+    padding-block: 0.25rem;
+  }
+
   /* Phone tap targets: every button is at least 44x44 CSS px (WCAG 2.5.8, Apple HIG). */
   @media (width < 48rem) {
     .btn {
