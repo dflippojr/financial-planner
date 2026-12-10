@@ -85,11 +85,12 @@ test('Accounts table and sort select fit at 1280 px with 200 percent text', asyn
   const aside = await side.elementHandle();
   await expect.poll(() => list.evaluate((element, aside) => {
     const box = element.getBoundingClientRect();
-    const table = element.querySelector('table')!.getBoundingClientRect();
+    // The table may scroll inside its region; that region stays inside the card.
+    const scroller = element.querySelector('[role="region"]')?.getBoundingClientRect();
     const other = aside!.getBoundingClientRect();
     const overlaps = box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom;
-    return { tableInCard: table.left >= box.left - 0.5 && table.right <= box.right + 0.5, overlaps };
-  }, aside)).toEqual({ tableInCard: true, overlaps: false });
+    return { scrollerInCard: !!scroller && scroller.left >= box.left - 0.5 && scroller.right <= box.right + 0.5, overlaps };
+  }, aside)).toEqual({ scrollerInCard: true, overlaps: false });
   const select = page.getByLabel('Sort within each type', { exact: true });
   expect(await select.evaluate((element: HTMLSelectElement) => {
     const style = getComputedStyle(element);

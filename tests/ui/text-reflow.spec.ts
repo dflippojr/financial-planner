@@ -141,7 +141,7 @@ function pageOverflowers() {
     return false;
   };
   return [...document.body.querySelectorAll('*')]
-    .filter(element => past(element) && !contained(element) && ![...element.children].some(past))
+    .filter(element => past(element) && !contained(element) && (scrolls(element) || ![...element.children].some(past)))
     .slice(0, 5)
     .map(element => element.tagName.toLowerCase() + '.' + [...element.classList].join('.') + ' "' + (element.textContent || '').trim().slice(0, 40) + '" ' + Math.round(element.getBoundingClientRect().width) + 'px');
 }

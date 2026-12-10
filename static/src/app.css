@@ -20,6 +20,22 @@
   )) {
     --btn-border: var(--color-base-content);
   }
+
+  /* Enlarged text (#902, #903): a button is never wider than its container. Its label wraps
+     and the button grows from its usual height instead of pushing the page sideways. This sits
+     in daisyUI's own layer to override its fixed height; icon-only squares keep theirs. */
+  .btn:not(.btn-square, .btn-circle) {
+    max-width: 100%;
+    height: auto;
+    min-height: var(--size);
+    padding-block: 0.25rem;
+  }
+
+  @media (width < 48rem) {
+    .btn:not(.btn-square, .btn-circle) {
+      min-height: max(2.75rem, var(--size));
+    }
+  }
 }
 
 @layer base {
@@ -356,7 +372,8 @@
 
   .row-menu-list {
     z-index: 20;
-    min-width: 12rem;
+    /* 12rem is wider than a 320 px phone at 200% text; min-width would beat any max-width. */
+    min-width: min(12rem, calc(100vw - 1rem));
     border: 1px solid var(--color-base-300);
     background: var(--color-base-100);
     box-shadow: 0 8px 24px color-mix(in oklab, var(--color-base-content) 16%, transparent);
@@ -419,6 +436,26 @@
   }
 }
 
+/* Key money figures (#903): with enlarged text on a phone, the tiles stack and a large amount
+   shrinks to fit its tile instead of pushing the page sideways; a number never wraps mid-figure.
+   Rem in a container query follows the root text size, so 18rem is 576 px at 200% text. */
+.key-figures,
+.key-figures > * {
+  container-type: inline-size;
+}
+
+.key-amount > span {
+  font-size: min(1em, 12cqi);
+}
+
+@container (width < 18rem) {
+  .key-figures > * {
+    grid-column: 1 / -1;
+    border-left: 0;
+    padding-left: 0;
+  }
+}
+
 /* Chart-range fields can exceed a phone's content width with enlarged input text. */
 .page-header-actions:has(> #cash-flow-filters),
 #cash-flow-filters,
@@ -452,8 +489,8 @@
   min-width: 0;
 }
 
-/* Budget dropdowns escape the table scroller while its rows stay contained. */
-.budget-menu-popover:popover-open {
+/* Row menus in a table scroller (Budgets, Accounts) escape it while its rows stay contained. */
+.scroller-menu-popover:popover-open {
   /* Measure the final box: dropdown scale animation shifts viewport placement. */
   animation: none;
   transition: none;

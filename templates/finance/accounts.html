@@ -1,4 +1,5 @@
 {% extends "finance/base.html" %}
+{% load static %}
 {% block title %}Accounts · Financial Planner{% endblock %}
 {% block content %}
 {% include "finance/_page_header.html" with title="Accounts" helper="Amounts in USD." more="Private accounts stay yours. Household accounts are shared with every member, who can edit them and their transactions." actions="finance/_accounts_header_actions.html" %}
@@ -16,6 +17,8 @@
     {% include "finance/_account_sort_form.html" with sort_id="accounts-sort" sort_label="Sort within each type" %}
   </div>
   {% endif %}
+  {# A focusable scroller (#902): with enlarged text the table scrolls here, never the page. #}
+  <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Accounts table" data-menu-scroller>
   <table class="table">
     <thead>
       <tr>
@@ -64,7 +67,7 @@
         <td class="align-top">
           <div class="flex items-center justify-end gap-1">
           {% if account.status == "active" and account.archived_at is None and account.accepts_csv_import %}
-            <a class="btn btn-sm btn-outline whitespace-nowrap" href="{% url 'csv-import-preview' account.pk %}">Import CSV</a>
+            <a class="btn btn-sm btn-outline" href="{% url 'csv-import-preview' account.pk %}">Import CSV</a>
           {% endif %}
           {% if account.status == "active" and account.archived_at is None or account.owner_id == viewer_id %}
             {% include "finance/_row_menu.html" with label="More actions for "|add:account.name items="finance/_account_row_menu_items.html" %}
@@ -118,6 +121,7 @@
     </tbody>
     {% endfor %}
   </table>
+  </div>
 </section>
 <aside class="page-side" aria-label="Add an account and bank connections">
   <section id="add-account" class="card app-card" aria-labelledby="add-account-heading">
@@ -132,7 +136,7 @@
   </section>
   <a class="card app-card flex flex-row items-center gap-3 p-4 hover:bg-base-200" href="{% url 'simplefin-connections' %}">
     <svg aria-hidden="true" class="size-5 flex-none text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
-    <span class="flex flex-1 flex-col">
+    <span class="flex min-w-0 flex-1 flex-col break-words">
       <span class="font-semibold">Connections</span>
       <span class="text-sm opacity-80">SimpleFIN bank sync</span>
     </span>
@@ -140,4 +144,7 @@
   </a>
 </aside>
 </div>
+{% endblock %}
+{% block extra_js %}
+<script src="{% static 'js/scroller-row-menu.js' %}" defer></script>
 {% endblock %}
