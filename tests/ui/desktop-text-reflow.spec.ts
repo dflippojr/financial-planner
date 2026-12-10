@@ -92,12 +92,15 @@ test('Accounts table and sort select fit at 1280 px with 200 percent text', asyn
     return { scrollerInCard: !!scroller && scroller.left >= box.left - 0.5 && scroller.right <= box.right + 0.5, overlaps };
   }, aside)).toEqual({ scrollerInCard: true, overlaps: false });
   const select = page.getByLabel('Sort within each type', { exact: true });
-  expect(await select.evaluate((element: HTMLSelectElement) => {
+  // Polled after fonts settle; the message carries the measurements if it fails.
+  await expect.poll(() => select.evaluate(async (element: HTMLSelectElement) => {
+    await document.fonts.ready;
     const style = getComputedStyle(element);
     const context = document.createElement('canvas').getContext('2d')!;
-    context.font = style.font;
-    const text = context.measureText(element.selectedOptions[0].text).width;
-    return element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) >= text;
-  }), 'selected sort option is fully visible').toBe(true);
+    context.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+    const text = Math.ceil(context.measureText(element.selectedOptions[0].text).width);
+    const room = Math.floor(element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+    return room >= text ? 'visible' : element.selectedOptions[0].text + ': text ' + text + ' px, room ' + room + ' px, select ' + element.clientWidth + ' px, ' + context.font;
+  }), { message: 'selected sort option is fully visible' }).toBe('visible');
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
 });
