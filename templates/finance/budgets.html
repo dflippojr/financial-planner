@@ -5,9 +5,9 @@
 {% include "finance/_page_header.html" with title="Budgets" helper="Monthly limits by category, with an optional overall total. Amounts in USD." more="Progress uses the same spending totals as the Spending page. Budgets do not change the cash-flow projection." actions="finance/_budgets_actions.html" %}
 {# The month arrows keep a 44 px tap target that does not grow with text size, so the month name fits between them at 320 px with 200% text (#903). #}
 <nav class="mb-4 flex items-center justify-between rounded-box border border-base-300 bg-base-100 p-0.5 md:justify-start md:gap-1 md:border-0 md:bg-transparent md:p-0" aria-label="Month">
-  <a class="btn btn-ghost btn-square size-11 max-md:size-[44px] max-md:min-w-[44px] max-md:min-h-[44px] md:size-10" href="{{ previous_url }}" aria-label="Previous month"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></a>
+  <a class="btn btn-ghost btn-square max-md:size-[44px] max-md:min-w-[44px] max-md:min-h-[44px] md:size-10" href="{{ previous_url }}" aria-label="Previous month"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></a>
   <h2 class="text-base font-semibold md:mx-2 md:min-w-36 md:text-center md:text-lg">{{ month_label }}</h2>
-  <a class="btn btn-ghost btn-square size-11 max-md:size-[44px] max-md:min-w-[44px] max-md:min-h-[44px] md:size-10" href="{{ next_url }}" aria-label="Next month"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></a>
+  <a class="btn btn-ghost btn-square max-md:size-[44px] max-md:min-w-[44px] max-md:min-h-[44px] md:size-10" href="{{ next_url }}" aria-label="Next month"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></a>
 </nav>
 <dialog id="add-budget-dialog" class="modal modal-bottom sm:modal-middle"{% if add_form.errors %} data-show-on-load{% endif %}>
   <div class="modal-box">

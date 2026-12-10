@@ -37,8 +37,8 @@
 
   // Summary activation also covers Enter/Space. Open in the top layer in the
   // same event, before a native details frame can be clipped by the scroller.
-  scrollers.forEach(function (table) {
-    table.addEventListener("click", function (event) {
+  scrollers.forEach(function (scroller) {
+    scroller.addEventListener("click", function (event) {
       var summary = event.target instanceof Element ? event.target.closest("summary") : null;
       var menu = summary && summary.parentElement;
       if (!(menu instanceof HTMLDetailsElement) || !menu.hasAttribute("data-row-menu")) return;
@@ -48,7 +48,7 @@
       update(menu);
     });
 
-    table.addEventListener("toggle", function (event) {
+    scroller.addEventListener("toggle", function (event) {
       var menu = event.target;
       if (menu instanceof HTMLDetailsElement && menu.hasAttribute("data-row-menu")) update(menu);
     }, true);
