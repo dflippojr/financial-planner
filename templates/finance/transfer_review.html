@@ -27,12 +27,14 @@
                 <form method="post">
                   {% csrf_token %}
                   <input type="hidden" name="pair_id" value="{{ pair.pk }}">
+                {% if selected_month %}<input type="hidden" name="month" value="{{ selected_month }}">{% endif %}
                   <input type="hidden" name="action" value="confirm">
                   <button type="submit" class="btn btn-sm btn-primary">Confirm</button>
                 </form>
                 <form method="post">
                   {% csrf_token %}
                   <input type="hidden" name="pair_id" value="{{ pair.pk }}">
+                {% if selected_month %}<input type="hidden" name="month" value="{{ selected_month }}">{% endif %}
                   <input type="hidden" name="action" value="dismiss">
                   <button type="submit" class="btn btn-sm">Not a transfer</button>
                 </form>
@@ -78,6 +80,7 @@
               <form method="post">
                 {% csrf_token %}
                 <input type="hidden" name="pair_id" value="{{ pair.pk }}">
+                {% if selected_month %}<input type="hidden" name="month" value="{{ selected_month }}">{% endif %}
                 {% if pair.is_active_exclusion %}
                 <input type="hidden" name="action" value="undo">
                 <button type="submit" class="btn btn-sm">Undo exclusion</button>
@@ -117,6 +120,7 @@
               <form method="post">
                 {% csrf_token %}
                 <input type="hidden" name="pair_id" value="{{ pair.pk }}">
+                {% if selected_month %}<input type="hidden" name="month" value="{{ selected_month }}">{% endif %}
                 <input type="hidden" name="action" value="restore">
                 <button type="submit" class="btn btn-sm">Restore</button>
               </form>

@@ -139,3 +139,16 @@ def test_month_links_count_only_pairs_the_viewer_can_see(accounts):
     section = _excluded(_client(owner).get(reverse("transfer-review")).content.decode())
     assert "May 2026" not in section
     assert 'aria-label="Mar 2026, 1 pair"' in section
+
+
+def test_an_action_from_the_default_view_pins_the_month_it_showed(accounts):
+    """With no month in the address, the redirect still names the month shown, so a month
+    that reappears after Restore cannot replace the rows under the cursor (#917)."""
+    owner, march, april = _month_world(accounts)
+    client = _client(owner)
+    page = client.get(reverse("transfer-review")).content.decode()
+    assert 'name="month" value="2026-04"' in _excluded(page)
+    response = client.post(reverse("transfer-review"), {"action": "undo", "pair_id": april[0].pk, "month": "2026-04"})
+    assert "month=2026-04" in response["Location"]
+    section = _excluded(client.get(response["Location"]).content.decode())
+    assert _forms(section) == [(april[0].pk, "restore")]

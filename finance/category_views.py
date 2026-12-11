@@ -293,8 +293,11 @@ def _excluded_months(exclusions, requested):
 
 
 def _excluded_month_param(request):
-    raw = request.GET.get("month", "")
-    return raw if _MONTH_PARAM.fullmatch(raw) else None
+    """The month shown when the member acted: the form's, else the address's (#917)."""
+    for raw in (request.POST.get("month", ""), request.GET.get("month", "")):
+        if _MONTH_PARAM.fullmatch(raw):
+            return raw
+    return None
 
 
 @require_http_methods(["GET", "POST"])
