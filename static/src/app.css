@@ -20,9 +20,26 @@
   )) {
     --btn-border: var(--color-base-content);
   }
+
+  /* Enlarged text (#902, #903): a button's label wraps and the button grows taller instead of
+     pushing the page sideways. In a flex row it may shrink to its longest word (rows still wrap
+     whole buttons first). Only what overrides daisyUI's fixed height and no-shrink sits in its
+     layer, so utilities such as min-h-11 keep working; min-height is in the base layer below.
+     Icon-only squares keep their fixed size. A percentage max-width is avoided on purpose: it
+     makes a button's min-content contribution zero, so its row could squeeze it until it clips. */
+  .btn:not(.btn-square, .btn-circle) {
+    height: auto;
+    flex-shrink: 1;
+  }
 }
 
 @layer base {
+  /* A wrapping button (#902, #903) keeps daisyUI's usual height as its floor. */
+  .btn {
+    min-height: var(--size);
+    padding-block: 0.25rem;
+  }
+
   /* Phone tap targets: every button is at least 44x44 CSS px (WCAG 2.5.8, Apple HIG). */
   @media (width < 48rem) {
     .btn {
@@ -356,7 +373,8 @@
 
   .row-menu-list {
     z-index: 20;
-    min-width: 12rem;
+    /* 12rem is wider than a 320 px phone at 200% text; min-width would beat any max-width. */
+    min-width: min(12rem, calc(100vw - 1rem));
     border: 1px solid var(--color-base-300);
     background: var(--color-base-100);
     box-shadow: 0 8px 24px color-mix(in oklab, var(--color-base-content) 16%, transparent);
@@ -419,6 +437,29 @@
   }
 }
 
+/* Key money figures (#903): with enlarged text on a phone, the tiles stack and an amount too long
+   for its tile shrinks to fit instead of pushing the page sideways; a number never wraps mid-figure.
+   Rem in a container query follows the root text size, so 18rem is 576 px at 200% text. */
+.key-figures,
+.key-figures > * {
+  container-type: inline-size;
+}
+
+/* The template sets --key-chars to the figure's length, so a figure shrinks only when it would
+   not fit: about 0.54em per character covers digits, signs and separators in bold. A figure within
+   about 10% of its tile may shrink slightly; CSS cannot measure the text itself. */
+.key-amount > span {
+  font-size: min(1em, calc(100cqi / (var(--key-chars, 12) * 0.54)));
+}
+
+@container (width < 18rem) {
+  .key-figures > * {
+    grid-column: 1 / -1;
+    border-left: 0;
+    padding-left: 0;
+  }
+}
+
 /* Chart-range fields can exceed a phone's content width with enlarged input text. */
 .page-header-actions:has(> #cash-flow-filters),
 #cash-flow-filters,
@@ -452,8 +493,8 @@
   min-width: 0;
 }
 
-/* Budget dropdowns escape the table scroller while its rows stay contained. */
-.budget-menu-popover:popover-open {
+/* Row menus in a table scroller (Budgets, Accounts) escape it while its rows stay contained. */
+.scroller-menu-popover:popover-open {
   /* Measure the final box: dropdown scale animation shifts viewport placement. */
   animation: none;
   transition: none;

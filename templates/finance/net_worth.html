@@ -17,22 +17,22 @@
 {% with latest=report.periods|last %}
 <div class="page-columns">
 <div class="flex flex-col gap-4">
-  <section aria-label="Key numbers" class="grid gap-4 app-card p-5 sm:grid-cols-3 sm:gap-6">
+  <section aria-label="Key numbers" class="key-figures grid gap-4 app-card p-5 sm:grid-cols-3 sm:gap-6">
     <div class="flex min-w-0 flex-col gap-1">
       <h2 class="text-sm font-semibold opacity-80">Current net worth</h2>
       {% ai_tile "net-worth-totals" has_data=report.has_snapshots date_from=range_from date_to=range_to %}
-      <p class="text-3xl font-bold">{% include "finance/_amount.html" with value=report.summary.net_display tone="" %}</p>
+      <p class="key-amount text-3xl font-bold" style="--key-chars: {{ report.summary.net_display|amount_text:""|length }}">{% include "finance/_amount.html" with value=report.summary.net_display tone="" %}</p>
       {% if latest %}<p class="text-sm opacity-80">{{ latest.label }}</p>{% endif %}
       {% if report.summary.stale_note %}<p class="text-sm" data-stale-note>{% include "finance/_status.html" with word=report.summary.stale_note wrap=True %}</p>{% endif %}
     </div>
     <div class="flex min-w-0 flex-col gap-1 sm:border-l sm:border-base-300 sm:pl-6">
       <h2 class="text-sm font-semibold opacity-80">Change vs previous month</h2>
-      <p class="text-2xl font-semibold">{% include "finance/_amount.html" with value=report.summary.month_change.display tone="" %}</p>
+      <p class="key-amount text-2xl font-semibold" style="--key-chars: {{ report.summary.month_change.display|amount_text:""|length }}">{% include "finance/_amount.html" with value=report.summary.month_change.display tone="" %}</p>
       <p class="text-sm opacity-80">{{ report.summary.month_change.label }}</p>
     </div>
     <div class="flex min-w-0 flex-col gap-1 sm:border-l sm:border-base-300 sm:pl-6">
       <h2 class="text-sm font-semibold opacity-80">Change over range</h2>
-      <p class="text-2xl font-semibold">{% include "finance/_amount.html" with value=report.summary.range_change.display tone="" %}</p>
+      <p class="key-amount text-2xl font-semibold" style="--key-chars: {{ report.summary.range_change.display|amount_text:""|length }}">{% include "finance/_amount.html" with value=report.summary.range_change.display tone="" %}</p>
       <p class="text-sm opacity-80">{{ report.summary.range_change.label }}</p>
     </div>
   </section>

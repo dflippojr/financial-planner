@@ -1,4 +1,5 @@
-import { test, expect, signIn } from './fixtures';
+import { test, expect, signIn, submit, settled, checkedSortLabel } from './fixtures';
+import type { Page } from '@playwright/test';
 
 function chartContained() {
   const canvas = document.querySelector<HTMLCanvasElement>('#cash-flow-chart')!;
@@ -128,4 +129,104 @@ test('320px Home filters reflow with 200 percent text and a reachable close acti
   await expect(summary).toBeFocused();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
+});
+
+// Leaf-most elements that run past the viewport outside any horizontal scroller: names the
+// widest offender in a failure message instead of only "expected true".
+function pageOverflowers() {
+  const scrolls = (element: Element) => ['auto', 'scroll', 'hidden', 'clip'].includes(getComputedStyle(element).overflowX);
+  const past = (element: Element) => element.getBoundingClientRect().right > innerWidth + 0.5;
+  const contained = (element: Element) => {
+    for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) if (scrolls(parent)) return true;
+    return false;
+  };
+  return [...document.body.querySelectorAll('*')]
+    .filter(element => past(element) && !contained(element) && (scrolls(element) || ![...element.children].some(past)))
+    .slice(0, 5)
+    .map(element => element.tagName.toLowerCase() + '.' + [...element.classList].join('.') + ' "' + (element.textContent || '').trim().slice(0, 40) + '" ' + Math.round(element.getBoundingClientRect().width) + 'px');
+}
+
+async function reflowState(page: Page) {
+  const excess = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  return excess <= 0 ? 'fits' : excess + ' px over: ' + (await page.evaluate(pageOverflowers)).join('; ');
+}
+
+// #902 and #903: the strict phone-width loop with 200% root text, in each project's browser and
+// theme. A goal and a recorded balance give the Goals and Net worth pages their full layouts.
+test('Accounts, Recurring, Add transaction, Net worth, Funding plan, Goals and Budgets reflow at 320 and 375 px with 200 percent text', async ({ page }, info) => {
+  test.setTimeout(300_000);
+  await signIn(page);
+  await page.goto('/planning/goals/');
+  const goalForm = page.locator('form').filter({ has: page.getByRole('button', { name: 'Add goal', exact: true }) });
+  await goalForm.getByLabel('Name', { exact: true }).fill('Synthetic emergency fund');
+  await goalForm.getByLabel('Target amount').fill('1200.00');
+  await submit(page, goalForm.getByRole('button', { name: 'Add goal', exact: true }));
+  await expect(page.locator('main li.card').filter({ hasText: 'Synthetic emergency fund' })).toBeVisible();
+  await page.goto('/accounts/');
+  const balances = await page.locator('main tr').filter({ hasText: 'Synthetic Investment' }).locator('a[href$="/balances/"]').first().getAttribute('href');
+  await page.goto(balances!);
+  await page.getByLabel('Date', { exact: true }).fill(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()));
+  await page.getByLabel('Amount', { exact: true }).fill('10000.00');
+  await submit(page, page.getByRole('button', { name: 'Record balance', exact: true }));
+  const paths = ['/accounts/', '/recurring/', '/transactions/add/', '/net-worth/', '/planning/goals/plan/', '/planning/goals/', '/planning/budgets/'];
+  for (const width of [375, 320]) {
+    await page.setViewportSize({ width, height: 667 });
+    for (const path of paths) {
+      await page.goto(path);
+      await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+      await expect(page.locator('html')).toHaveAttribute('data-theme', info.project.use.colorScheme as string);
+      expect.soft(await settled(() => reflowState(page), path + ' at ' + width), path + ' at ' + width).toBe('fits');
+      if (path === '/accounts/') {
+        // An open row menu stays on the page too.
+        const menu = page.getByLabel('More actions for Synthetic Investment', { exact: true }).filter({ visible: true });
+        await menu.click();
+        await expect.soft(menu.locator('..').getByRole('link', { name: 'Record balance', exact: true })).toBeInViewport({ ratio: 1 });
+        expect.soft(await settled(() => reflowState(page), path + ' menu at ' + width), path + ' menu at ' + width).toBe('fits');
+      }
+      if (path === '/accounts/' || path === '/net-worth/') {
+        // The checked sort order stays fully visible once layout settles (#902).
+        const form = page.locator('form[data-account-sort="' + (path === '/accounts/' ? 'accounts' : 'net_worth') + '"]');
+        expect.soft(await settled(() => form.evaluate(checkedSortLabel), path + ' sort at ' + width), path + ' sort at ' + width)
+          .toMatchObject({ label: 'Default order', textFits: true, inCard: true, inViewport: true });
+      }
+      expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
+    }
+  }
+});
+
+// Review on a8dbb89: at default text size, key money figures keep their designed size whenever
+// the figure fits its tile with 10% to spare, and never overflow it (#903 reflow must not cost 100% text).
+test('Key money figures keep their size at 100 percent text when they fit', async ({ page }, info) => {
+  await signIn(page);
+  await page.goto('/accounts/');
+  const balances = await page.locator('main tr').filter({ hasText: 'Synthetic Investment' }).locator('a[href$="/balances/"]').first().getAttribute('href');
+  await page.goto(balances!);
+  await page.getByLabel('Date', { exact: true }).fill(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()));
+  await page.getByLabel('Amount', { exact: true }).fill('10000.00');
+  await submit(page, page.getByRole('button', { name: 'Record balance', exact: true }));
+  const sizes = info.project.name.startsWith('phone') ? [375, 320] : [1280, 1440];
+  for (const width of sizes) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const path of ['/recurring/', '/net-worth/']) {
+      await page.goto(path);
+      const figures = await settled(() => page.locator('.key-amount > span').evaluateAll(spans => spans.map(span => {
+        const designed = parseFloat(getComputedStyle(span.parentElement!).fontSize);
+        const actual = parseFloat(getComputedStyle(span).fontSize);
+        const style = getComputedStyle(span);
+        const context = document.createElement('canvas').getContext('2d')!;
+        context.font = style.fontWeight + ' ' + designed + 'px ' + style.fontFamily;
+        const tile = span.parentElement!.parentElement!;
+        const room = tile.clientWidth - parseFloat(getComputedStyle(tile).paddingLeft) - parseFloat(getComputedStyle(tile).paddingRight);
+        const natural = context.measureText(span.textContent!.trim()).width;
+        return { text: span.textContent!.trim(), designed, actual, room: Math.floor(room), natural: Math.ceil(natural), overflow: span.getBoundingClientRect().right > tile.getBoundingClientRect().right + 0.5 };
+      })), path + ' at ' + width);
+      expect(figures.length, path).toBeGreaterThan(0);
+      for (const figure of figures) {
+        const label = path + ' at ' + width + ': ' + JSON.stringify(figure);
+        expect.soft(figure.overflow, label).toBe(false);
+        // CSS sizes by character count, not measured text, so a figure within 10% of its tile may shrink.
+        if (figure.natural * 1.1 <= figure.room) expect.soft(figure.actual, label).toBe(figure.designed);
+      }
+    }
+  }
 });
