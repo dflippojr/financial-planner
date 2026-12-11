@@ -3,7 +3,7 @@
 Action labels never break inside a word, each pair shows its amount and a short
 evidence summary with the full reasons behind a disclosure, a row fits in two
 lines at 1440 px, and the Excluded list shows one month at a time. Needs
-Playwright with Chromium and a compiled static/dist/app.css; skipped otherwise.
+Playwright with Chromium (the shared browser fixture) and a compiled static/dist/app.css.
 """
 
 from datetime import timedelta
@@ -12,16 +12,13 @@ import pytest
 from django.utils import timezone
 
 from finance.models import Account, TransferPair
-from tests.browser_support import CSS, browser, sync_api  # noqa: F401 - browser is a fixture
+from tests.browser_support import browser, sync_api  # noqa: F401 - browser is a fixture
 from tests.mobile_seed import seed_phone_data
 from tests.test_recurring_review import make_account, make_transaction
 
 expect = sync_api.expect
 
-pytestmark = [
-    pytest.mark.django_db(transaction=True),
-    pytest.mark.skipif(not CSS.exists(), reason="static/dist/app.css is not built"),
-]
+pytestmark = pytest.mark.django_db(transaction=True)
 
 # The six reasons refresh_transfer_pairs writes for a high-confidence pair.
 REASONS = [
