@@ -1061,3 +1061,34 @@ form fieldset {
     .ai-bead:hover, .ai-bead:focus-visible { width: 30px; height: 30px; margin-top: 0; border-width: 2px; }
   }
 }
+
+/* Transfers (#917): in a card narrower than 36rem (a phone, or a desktop column at 200% text),
+   each pair stacks over its actions, so the one-line buttons never push the page sideways.
+   Unlayered, to beat daisyUI's table display and padding; the Amount cell stays hidden on phones,
+   where the pair line carries the amount. */
+@container (width < 36rem) {
+  .transfer-table,
+  .transfer-table tbody,
+  .transfer-table tr,
+  .transfer-table td {
+    display: block;
+  }
+
+  .transfer-table thead {
+    display: none;
+  }
+
+  .transfer-table tr {
+    padding-block: 0.5rem;
+  }
+
+  .transfer-table td {
+    padding: 0.25rem 0.5rem;
+  }
+}
+
+@media (width < 48rem) {
+  .transfer-table td.max-md\:hidden {
+    display: none;
+  }
+}

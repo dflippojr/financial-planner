@@ -32,8 +32,8 @@ REASONS = [
     "money moves in the expected direction",
     "payment or transfer wording on a leg",
 ]
-CHECKING = "Synthetic Everyday Joint Checking"
-CARD = "Synthetic Rewards Visa Signature Card"
+CHECKING = "Synthetic Joint Checking"
+CARD = "Synthetic Rewards Card"
 LABELS = ["Undo exclusion", "Restore", "Confirm", "Not a transfer"]
 
 
@@ -70,7 +70,7 @@ def _seed():
 
 
 @pytest.fixture
-def world(live_server, client, browser):
+def world(live_server, client, browser):  # noqa: F811 - pytest fixture value
     person, pairs, months = _seed()
     client.force_login(person.user)
     cookie = client.cookies["sessionid"].value
@@ -137,13 +137,14 @@ def test_action_labels_never_break_inside_a_word(world, width, text_scale):
 def test_each_row_shows_the_amount_moved_beside_the_accounts(world, width):
     go, pairs, _months = world
     page = go("/transfers/?since=0", width)
-    undone = page.locator(f"tr[data-pair='{pairs['undone'].pk}']")
+    excluded = page.locator("section[aria-labelledby='transfer-excluded']")
+    undone = excluded.locator(f"tr[data-pair='{pairs['undone'].pk}']")
     names = undone.locator("[data-pair-accounts]")
     expect(names).to_contain_text(CHECKING)
     expect(names).to_contain_text(CARD)
-    expect(undone.locator("[data-pair-amount]")).to_have_text("$1,234.56")
+    expect(undone.locator("[data-pair-amount]:visible")).to_have_text("$1,234.56")
     suggestion = page.locator("section[aria-labelledby='transfer-suggestions'] tbody tr")
-    expect(suggestion.locator("[data-pair-amount]")).to_have_text("$400.00")
+    expect(suggestion.locator("[data-pair-amount]:visible")).to_have_text("$400.00")
 
 
 def test_evidence_is_a_short_summary_with_the_full_reasons_behind_a_keyboard_disclosure(world):
@@ -208,33 +209,38 @@ def test_excluded_shows_one_month_at_a_time_with_a_count_per_month(world):
 
 
 def test_undo_in_an_older_month_keeps_that_month_and_every_row_in_place(world):
-    go, pairs, (_this_month, older, _oldest) = world
+    go, _pairs, (_this_month, older, _oldest) = world
     page = go(f"/transfers/?month={older:%Y-%m}", 1440)
     rows = page.locator("section[aria-labelledby='transfer-excluded'] tbody tr")
     before = [rows.nth(index).get_attribute("data-pair") for index in range(rows.count())]
     assert len(before) == 5
-    spot = rows.nth(1).get_by_role("button", name="Undo exclusion")
-    box = spot.bounding_box()
-    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    next_top = rows.nth(2).bounding_box()["y"]
+    box = rows.nth(1).get_by_role("button", name="Undo exclusion").bounding_box()
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    with page.expect_navigation():
+        page.mouse.click(x, y)
     page.wait_for_load_state("networkidle")
     assert f"month={older:%Y-%m}" in page.url
     rows = page.locator("section[aria-labelledby='transfer-excluded'] tbody tr")
     after = [rows.nth(index).get_attribute("data-pair") for index in range(rows.count())]
     assert after == before
-    restore = rows.nth(1).get_by_role("button", name="Restore")
-    expect(restore).to_be_visible()
-    moved = restore.bounding_box()
-    assert abs(moved["y"] - box["y"]) <= 1 and abs(moved["x"] + moved["width"] - box["x"] - box["width"]) <= 1
     assert TransferPair.objects.get(pk=int(before[1])).status == TransferPair.Status.UNDONE
+    # The next row has not moved, and the spot clicked now holds Restore for the same pair (#635).
+    assert abs(rows.nth(2).bounding_box()["y"] - next_top) <= 1
+    under = page.evaluate(
+        "([x, y]) => { const el = document.elementFromPoint(x, y).closest('button');"
+        " return el && [el.textContent.trim(), el.form.pair_id.value]; }",
+        [x, y],
+    )
+    assert under == ["Restore", before[1]]
 
 
 def test_phone_line_still_names_the_kind(world):
     go, pairs, _months = world
     page = go("/transfers/", 390)
     row = page.locator(f"tr[data-pair='{pairs['current-1'].pk}']")
-    phone_line = row.locator(".md\\:hidden").first
-    expect(phone_line).to_be_visible()
-    expect(phone_line).to_contain_text("Credit-card payment")
+    expect(row.locator("span.md\\:hidden").filter(has_text="Credit-card payment")).to_be_visible()
+    expect(row.locator("[data-pair-amount]:visible")).to_have_text("$100.01")
     assert not page.evaluate(SCROLLS_JS)
 
 

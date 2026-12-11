@@ -2,28 +2,26 @@
 {% block title %}Transfers · Financial Planner{% endblock %}
 {% block content %}
 {% include "finance/_page_header.html" with title="Transfers and card payments" helper="Pairs moving money between your own accounts. Excluded pairs never count as income or spending." %}
-<div class="page-columns wrap-anywhere">
+<div class="page-columns">
   <div class="flex flex-col gap-6">
-    <section aria-labelledby="transfer-suggestions" class="app-card{% if suggestions %} border-warning{% endif %}">
+    <section aria-labelledby="transfer-suggestions" class="@container app-card{% if suggestions %} border-warning{% endif %}">
       <h2 id="transfer-suggestions" class="flex flex-wrap items-center gap-x-2 px-4 pt-4 text-lg font-semibold sm:px-5">
-        {% if suggestions %}{% include "finance/_status.html" with word="Suggestions to review" %}<span class="font-normal opacity-80">· {{ suggestions|length }}</span>{% else %}Suggestions{% endif %}
+        {% if suggestions %}{% include "finance/_status.html" with word="Suggestions to review" wrap=True %}<span class="font-normal opacity-80">· {{ suggestions|length }}</span>{% else %}Suggestions{% endif %}
       </h2>
       {% if suggestions %}
-      <table class="table">
+      <table class="table transfer-table">
         <thead>
           <tr>
             <th scope="col" class="sm:pl-5">Pair</th>
-            <th scope="col" class="max-md:hidden">Kind</th>
-            <th scope="col" class="max-md:hidden">Confidence</th>
+            <th scope="col" class="text-right max-md:hidden">Amount</th>
             <th scope="col"><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
         {% for pair in suggestions %}
-          <tr>
-            <td class="sm:pl-5">{% include "finance/_transfer_pair.html" %}</td>
-            <td class="whitespace-nowrap max-md:hidden">{{ pair.get_kind_display }}</td>
-            <td class="whitespace-nowrap max-md:hidden">{{ pair.get_confidence_display }}</td>
+          <tr data-pair="{{ pair.pk }}">
+            <td class="w-full sm:pl-5">{% include "finance/_transfer_pair.html" %}</td>
+            {% include "finance/_transfer_amount.html" %}
             <td class="whitespace-nowrap">
               <div class="flex flex-wrap items-center justify-end gap-2">
                 <form method="post">
@@ -49,25 +47,33 @@
       {% endif %}
     </section>
 
-    <section aria-labelledby="transfer-excluded" class="app-card">
+    <section aria-labelledby="transfer-excluded" class="@container app-card">
       <h2 id="transfer-excluded" class="px-4 pt-4 text-lg font-semibold sm:px-5">Excluded <span class="font-normal opacity-80">· review and undo</span></h2>
+      {% if excluded_months %}
+      {% comment %}One month at a time, newest first, each with its count (#917). Actions post to this address, so the month stays shown after one.{% endcomment %}
+      <nav aria-label="Excluded months" class="px-4 pt-2 sm:px-5">
+        <ul class="flex flex-wrap gap-2">
+          {% for month in excluded_months %}
+          <li><a href="{% url 'transfer-review' %}?month={{ month.key }}{% if since != "" %}&amp;since={{ since }}{% endif %}" class="btn btn-sm{% if month.key == selected_month %} btn-active btn-neutral{% else %} btn-ghost{% endif %}"{% if month.key == selected_month %} aria-current="page"{% endif %} aria-label="{{ month.start|date:'M Y' }}, {{ month.count }} pair{{ month.count|pluralize }}">{{ month.start|date:"M Y" }} <span class="opacity-80 tabular-nums">{{ month.count }}</span></a></li>
+          {% endfor %}
+        </ul>
+      </nav>
+      {% endif %}
       {% if exclusions %}
-      <table class="table">
+      <table class="table transfer-table">
         <thead>
           <tr>
             <th scope="col" class="sm:pl-5">Pair</th>
-            <th scope="col" class="max-md:hidden">Kind</th>
-            <th scope="col" class="max-md:hidden">Confidence</th>
+            <th scope="col" class="text-right max-md:hidden">Amount</th>
             <th scope="col"><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
         {% for pair in exclusions %}
           {% comment %}An undone pair keeps its row, with Restore where Undo was, so the next row never moves under the cursor (#635).{% endcomment %}
-          <tr{% if not pair.is_active_exclusion %} class="opacity-80"{% endif %}>
-            <td class="sm:pl-5">{% if not pair.is_active_exclusion %}<span class="text-warning">{% include "finance/_status.html" with word="Undone" %}</span> {% endif %}{% include "finance/_transfer_pair.html" %}</td>
-            <td class="whitespace-nowrap max-md:hidden">{{ pair.get_kind_display }}</td>
-            <td class="whitespace-nowrap max-md:hidden">{% if pair.is_active_exclusion %}{{ pair.get_confidence_display }}{% else %}Counts again{% endif %}</td>
+          <tr data-pair="{{ pair.pk }}"{% if not pair.is_active_exclusion %} class="opacity-80"{% endif %}>
+            <td class="w-full sm:pl-5">{% if pair.is_active_exclusion %}{% include "finance/_transfer_pair.html" %}{% else %}{% include "finance/_transfer_pair.html" with undone=True %}{% endif %}</td>
+            {% include "finance/_transfer_amount.html" %}
             <td class="whitespace-nowrap text-right">
               <form method="post">
                 {% csrf_token %}
@@ -91,22 +97,22 @@
     </section>
 
     {% comment %}Below Excluded, so a new entry here never pushes an Undo button down (#635).{% endcomment %}
-    <section aria-labelledby="transfer-recently-undone" class="app-card">
+    <section aria-labelledby="transfer-recently-undone" class="@container app-card">
       <h2 id="transfer-recently-undone" class="px-4 pt-4 text-lg font-semibold sm:px-5">Recently undone <span class="font-normal opacity-80">· last {{ recently_undone_days }} days</span></h2>
       {% if recently_undone %}
-      <table class="table">
+      <table class="table transfer-table">
         <thead>
           <tr>
             <th scope="col" class="sm:pl-5">Pair</th>
-            <th scope="col" class="max-md:hidden">Undone</th>
+            <th scope="col" class="text-right max-md:hidden">Amount</th>
             <th scope="col"><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
         {% for pair in recently_undone %}
-          <tr>
-            <td class="sm:pl-5">{% include "finance/_transfer_pair.html" %}</td>
-            <td class="whitespace-nowrap max-md:hidden">{{ pair.undone_at|date:"M j, Y" }}</td>
+          <tr data-pair="{{ pair.pk }}">
+            <td class="w-full sm:pl-5">{% include "finance/_transfer_pair.html" with undone_on=pair.undone_at %}</td>
+            {% include "finance/_transfer_amount.html" %}
             <td class="whitespace-nowrap text-right">
               <form method="post">
                 {% csrf_token %}

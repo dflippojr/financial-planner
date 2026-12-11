@@ -474,6 +474,59 @@ class TransferPair(models.Model):
     def is_active_exclusion(self):
         return self.status in (self.Status.AUTO_MARKED, self.Status.CONFIRMED)
 
+    # Presentation for the Transfers page (#917). Both legs are on the pair, so these read no more rows.
+    @property
+    def from_leg(self):
+        """The leg money left: the debit, or leg_a when neither leg is negative."""
+        return self.leg_b if self.leg_b.amount_minor < 0 <= self.leg_a.amount_minor else self.leg_a
+
+    @property
+    def to_leg(self):
+        return self.leg_a if self.from_leg is self.leg_b else self.leg_b
+
+    @property
+    def amount_moved_display(self):
+        """The amount that moved, unsigned, in the debit leg's currency ("1,234.56 USD")."""
+        leg = self.from_leg
+        return format_minor(abs(leg.amount_minor), leg.currency)
+
+    @property
+    def evidence_summary(self):
+        """A short summary from the legs themselves, not the stored reasons: "Exact amount, 2 days apart"."""
+        exact = (
+            abs(self.leg_a.amount_minor) == abs(self.leg_b.amount_minor)
+            and self.leg_a.currency == self.leg_b.currency
+        )
+        days = abs((self.leg_a.transaction_date - self.leg_b.transaction_date).days)
+        when = "same day" if days == 0 else f"{days} day{'' if days == 1 else 's'} apart"
+        return f"{'Exact amount' if exact else 'Amounts differ'}, {when}"
+
+    @property
+    def first_date(self):
+        return min(self.leg_a.transaction_date, self.leg_b.transaction_date)
+
+    @property
+    def last_date(self):
+        return max(self.leg_a.transaction_date, self.leg_b.transaction_date)
+
+    @property
+    def dates_display(self):
+        """Both leg dates, compactly: "Dec 1", "Dec 1\u20134" or "Nov 29 \u2013 Dec 2", with the year unless it is this year."""
+        first, last = self.first_date, self.last_date
+        year = "" if first.year == last.year == timezone.localdate().year else f", {last.year}"
+        if first == last:
+            return f"{first:%b} {first.day}{year}"
+        if (first.year, first.month) == (last.year, last.month):
+            return f"{first:%b} {first.day}\N{EN DASH}{last.day}{year}"
+        if first.year == last.year:
+            return f"{first:%b} {first.day} \N{EN DASH} {last:%b} {last.day}{year}"
+        return f"{first:%b} {first.day}, {first.year} \N{EN DASH} {last:%b} {last.day}, {last.year}"
+
+    @property
+    def month(self):
+        """The month the pair is listed under on the Transfers page: that of its later leg."""
+        return self.last_date.replace(day=1)
+
 
 class TransactionSplit(models.Model):
     transaction = models.ForeignKey(Transaction, on_delete=models.CASCADE, related_name="splits")

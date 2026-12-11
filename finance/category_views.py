@@ -1,6 +1,7 @@
 """Tags, categories and the transfer review."""
 
 
+import re
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
@@ -253,10 +254,47 @@ def _visit_since(request):
     return _EPOCH + micros * _MICROSECOND
 
 
-def _transfer_review_url(since):
+def _transfer_review_url(since, month=None):
     # Exact to the microsecond, as undone_at is stored: rounding down would pull
     # in a pair undone earlier in the same second, before this visit (#820 review r3).
-    return f"{reverse('transfer-review')}?{urlencode({'since': _microseconds(since)})}"
+    query = {"since": _microseconds(since)}
+    if month:
+        # The month shown when the member acted, so the rows stay where they were (#917).
+        query["month"] = month
+    return f"{reverse('transfer-review')}?{urlencode(query)}"
+
+
+# ASCII digits only, and the whole value: "$" would allow a trailing newline.
+_MONTH_PARAM = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
+
+
+def _excluded_months(exclusions, requested):
+    """The Excluded list split by month, newest first, and the key of the month to show (#917).
+
+    Each pair is listed under the month of its later leg. A month counts its
+    active exclusions; a pair undone during the visit keeps its row but not its count.
+    """
+    by_month = {}
+    for pair in exclusions:
+        by_month.setdefault(pair.month, []).append(pair)
+    months = [
+        {
+            "key": f"{month:%Y-%m}",
+            "start": month,
+            "pairs": pairs,
+            "count": sum(1 for pair in pairs if pair.is_active_exclusion),
+        }
+        for month, pairs in sorted(by_month.items(), reverse=True)
+    ]
+    keys = [month["key"] for month in months]
+    raw = requested if isinstance(requested, str) else ""
+    selected = raw if _MONTH_PARAM.fullmatch(raw) and raw in keys else (keys[0] if keys else "")
+    return months, selected
+
+
+def _excluded_month_param(request):
+    raw = request.GET.get("month", "")
+    return raw if _MONTH_PARAM.fullmatch(raw) else None
 
 
 @require_http_methods(["GET", "POST"])
@@ -277,7 +315,7 @@ def transfer_review(request):
         service_or_404(lambda: refresh_transfer_pairs(
             request.user, transaction_ids=[pair.leg_a_id, pair.leg_b_id]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute, as in models.py
         ))
-        return redirect(_transfer_review_url(since))
+        return redirect(_transfer_review_url(since, _excluded_month_param(request)))
     visible = visible_rows(TransferPair, request.user).select_related(
         "leg_a",
         "leg_b",
@@ -299,11 +337,15 @@ def transfer_review(request):
         .exclude(Q(leg_a_id__in=kept_legs) | Q(leg_b_id__in=kept_legs))
         .order_by("-created_at", "-pk")
     )
+    months, selected_month = _excluded_months(exclusions, request.GET.get("month"))
     return render(
         request,
         "finance/transfer_review.html",
         {
-            "exclusions": exclusions,
+            "exclusions": next((month["pairs"] for month in months if month["key"] == selected_month), []),
+            "excluded_months": months,
+            "selected_month": selected_month,
+            "since": "" if since is None else _microseconds(since),
             "excluded_count": sum(1 for pair in exclusions if pair.is_active_exclusion),
             "suggestions": suggestions,
             "recently_undone": list(recently_undone_pairs(request.user)),

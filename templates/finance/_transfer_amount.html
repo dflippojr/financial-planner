@@ -1,0 +1,6 @@
+{% load ui %}
+{% comment %}A transfer pair's Amount cell from md up (#917): the amount moved, unsigned, over the pair's kind.{% endcomment %}
+<td class="whitespace-nowrap text-right max-md:hidden">
+  <span data-pair-amount class="block font-semibold tabular-nums">{{ pair.amount_moved_display|amount_unsigned }}</span>
+  <span class="block text-sm opacity-80">{{ pair.get_kind_display }}</span>
+</td>

@@ -1,3 +1,26 @@
-{% comment %}Both legs of a transfer pair on one line, then dates and reasons (issue #335).{% endcomment %}
-<span class="font-semibold">{{ pair.leg_a.account.name }} <span aria-hidden="true">↔</span><span class="sr-only">and</span> {{ pair.leg_b.account.name }}</span>
-<span class="block text-sm opacity-80"><span class="md:hidden">{{ pair.get_kind_display }} · {{ pair.get_confidence_display|lower }} confidence · </span>{{ pair.leg_a.transaction_date }} and {{ pair.leg_b.transaction_date }}{% if pair.reasons %} · {{ pair.reasons|join:"; " }}{% endif %}</span>
+{% load ui %}
+{% comment %}
+One transfer pair (issues #335, #917): the accounts money moved between on line one, then the dates
+and a short evidence summary, with every reason behind a disclosure. Phones show the amount and kind
+here; wider screens show them in the row's Amount cell (_transfer_amount.html).
+Pass undone=True for a row of the Excluded list that was undone during this visit, or undone_on
+(a date) for a row of Recently undone.
+Only the account names may break anywhere, so a long name never squeezes a word elsewhere into fragments.
+{% endcomment %}
+<div data-pair-text class="flex flex-col gap-0.5">
+  <span class="flex flex-wrap items-baseline gap-x-3">
+    <span data-pair-accounts class="font-semibold wrap-anywhere">{{ pair.from_leg.account.name }} <span aria-hidden="true">→</span><span class="sr-only">to</span> {{ pair.to_leg.account.name }}</span>
+    <span data-pair-amount class="font-semibold tabular-nums whitespace-nowrap md:hidden">{{ pair.amount_moved_display|amount_unsigned }}</span>
+  </span>
+  <span class="flex flex-wrap items-baseline gap-x-2 text-sm">
+    {% if undone %}<span class="self-center leading-none text-warning">{% include "finance/_status.html" with word="Undone" %}</span>{% elif undone_on %}<span class="whitespace-nowrap">Undone {{ undone_on|date:"M j" }}</span>{% endif %}
+    <span class="opacity-80"><span class="md:hidden">{{ pair.get_kind_display }} · </span>{{ pair.dates_display }} · <span data-pair-summary>{{ pair.evidence_summary }}</span></span>
+    {% if pair.confidence != "high" and not undone %}<span class="badge badge-sm badge-warning self-center whitespace-nowrap">{{ pair.get_confidence_display }} confidence</span>{% endif %}
+    {% if pair.reasons %}
+    <details class="open:basis-full">
+      <summary class="link cursor-pointer whitespace-nowrap">Why<span class="sr-only">: every reason for this pair</span></summary>
+      <p class="mt-1 opacity-80">{{ pair.reasons|join:"; " }}</p>
+    </details>
+    {% endif %}
+  </span>
+</div>

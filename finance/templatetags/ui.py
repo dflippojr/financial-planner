@@ -82,6 +82,13 @@ def amount_text(display, tone=""):
 
 
 @register.filter
+def amount_unsigned(display):
+    """A money display string as amount_text shows it, without the sign: "$1,240.00" (#917)."""
+    text = amount_text(display)
+    return text[1:] if text[:1] in ("+", MINUS_SIGN) else text
+
+
+@register.filter
 def amount_tone_class(display, tone=""):
     # Spending is neutral text: the explicit sign, not colour, says which way money moved.
     if tone == "out":
