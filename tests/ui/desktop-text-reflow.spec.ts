@@ -1,4 +1,4 @@
-import { test, expect, signIn, submit } from './fixtures';
+import { test, expect, signIn, submit, settled, checkedSortLabel } from './fixtures';
 
 // #369 and #370: these 200% cases now join the passing assertions, without retries/skips.
 test('Budget rows and settings actions remain accessible with 200 percent text', async ({ page }, info) => {
@@ -71,36 +71,31 @@ test('Budget rows and settings actions remain accessible with 200 percent text',
   }
 });
 
-// #902: the Accounts table stays in its column at 1280 px with 200% root text, and the sort
-// select is wide enough for its selected option. Root text approximates zoom; it is not native zoom.
-test('Accounts table and sort select fit at 1280 px with 200 percent text', async ({ page }, info) => {
+// #902: the Accounts table stays in its column at 1280 px with 200% root text, and the checked sort
+// order is fully visible. Every reading waits for two equal samples, so a transient first layout
+// cannot pass. Root text approximates zoom; it is not native zoom.
+test('Accounts table and sort control fit at 1280 px with 200 percent text', async ({ page }, info) => {
   await signIn(page);
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/accounts/');
   await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
   await expect(page.locator('html')).toHaveAttribute('data-theme', info.project.use.colorScheme as string);
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  expect(await settled(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 'page overflow')).toBeLessThanOrEqual(0);
   const list = page.getByRole('region', { name: 'Your accounts' });
   const side = page.getByRole('complementary', { name: 'Add an account and bank connections' });
-  const aside = await side.elementHandle();
-  await expect.poll(() => list.evaluate((element, aside) => {
-    const box = element.getBoundingClientRect();
-    // The table may scroll inside its region; that region stays inside the card.
-    const scroller = element.querySelector('[role="region"]')?.getBoundingClientRect();
-    const other = aside!.getBoundingClientRect();
-    const overlaps = box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom;
-    return { scrollerInCard: !!scroller && scroller.left >= box.left - 0.5 && scroller.right <= box.right + 0.5, overlaps };
-  }, aside)).toEqual({ scrollerInCard: true, overlaps: false });
-  const select = page.getByLabel('Sort within each type', { exact: true });
-  // Polled after fonts settle; the message carries the measurements if it fails.
-  await expect.poll(() => select.evaluate(async (element: HTMLSelectElement) => {
-    await document.fonts.ready;
-    const style = getComputedStyle(element);
-    const context = document.createElement('canvas').getContext('2d')!;
-    context.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
-    const text = Math.ceil(context.measureText(element.selectedOptions[0].text).width);
-    const room = Math.floor(element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
-    return room >= text ? 'visible' : element.selectedOptions[0].text + ': text ' + text + ' px, room ' + room + ' px, select ' + element.clientWidth + ' px, ' + context.font;
-  }), { message: 'selected sort option is fully visible' }).toBe('visible');
+  const layout = await settled(async () => {
+    const [card, scroller, other] = await Promise.all([list.boundingBox(), list.getByRole('region', { name: 'Accounts table' }).boundingBox(), side.boundingBox()]);
+    return { card, scroller, other };
+  }, 'Accounts layout');
+  const { card, scroller, other } = layout as { card: Box; scroller: Box; other: Box };
+  // The table may scroll inside its region; that region stays inside the card.
+  expect(scroller.x).toBeGreaterThanOrEqual(card.x - 0.5);
+  expect(scroller.x + scroller.width).toBeLessThanOrEqual(card.x + card.width + 0.5);
+  const overlaps = card.x < other.x + other.width && other.x < card.x + card.width && card.y < other.y + other.height && other.y < card.y + card.height;
+  expect(overlaps, 'Accounts card overlaps the Add account column').toBe(false);
+  const sort = await settled(() => page.locator('form[data-account-sort="accounts"]').evaluate(checkedSortLabel), 'sort control');
+  expect(sort).toMatchObject({ label: 'Default order', textFits: true, inCard: true, inViewport: true });
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
 });
+
+type Box = { x: number; y: number; width: number; height: number };

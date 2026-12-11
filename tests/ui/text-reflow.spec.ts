@@ -1,4 +1,4 @@
-import { test, expect, signIn, submit } from './fixtures';
+import { test, expect, signIn, submit, settled, checkedSortLabel } from './fixtures';
 import type { Page } from '@playwright/test';
 
 function chartContained() {
@@ -175,13 +175,19 @@ test('Accounts, Recurring, Add transaction, Net worth, Funding plan, Goals and B
       await page.goto(path);
       await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
       await expect(page.locator('html')).toHaveAttribute('data-theme', info.project.use.colorScheme as string);
-      await expect.soft.poll(() => reflowState(page), { message: path + ' at ' + width }).toBe('fits');
+      expect.soft(await settled(() => reflowState(page), path + ' at ' + width), path + ' at ' + width).toBe('fits');
       if (path === '/accounts/') {
         // An open row menu stays on the page too.
         const menu = page.getByLabel('More actions for Synthetic Investment', { exact: true }).filter({ visible: true });
         await menu.click();
         await expect.soft(menu.locator('..').getByRole('link', { name: 'Record balance', exact: true })).toBeInViewport({ ratio: 1 });
-        await expect.soft.poll(() => reflowState(page), { message: path + ' menu at ' + width }).toBe('fits');
+        expect.soft(await settled(() => reflowState(page), path + ' menu at ' + width), path + ' menu at ' + width).toBe('fits');
+      }
+      if (path === '/accounts/' || path === '/net-worth/') {
+        // The checked sort order stays fully visible once layout settles (#902).
+        const form = page.locator('form[data-account-sort="' + (path === '/accounts/' ? 'accounts' : 'net_worth') + '"]');
+        expect.soft(await settled(() => form.evaluate(checkedSortLabel), path + ' sort at ' + width), path + ' sort at ' + width)
+          .toMatchObject({ label: 'Default order', textFits: true, inCard: true, inViewport: true });
       }
       expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
     }

@@ -2,8 +2,8 @@
 Sort control for a balance-by-account list (#655). A plain POST form, so it works without
 JavaScript: the save view stores the member's choice for this page and reloads it. Pass
 sort_form, sort_id (unique on the page) and sort_label; keep_filters carries the Net worth
-range back. The select keeps room for its longest option (#902): in a narrow row the Sort
-button wraps under it instead of squeezing it.
+range back. The orders are radios, not a select (#902): at 200% text on a 320 px phone a select
+cannot show "Balance high→low", while a radio's label wraps between words.
 {% endcomment %}
 <form method="post" action="{% url 'account-sort' %}" class="flex max-w-md flex-wrap items-end gap-2" data-account-sort="{{ sort_form.initial.page }}">
   {% csrf_token %}
@@ -13,13 +13,16 @@ button wraps under it instead of squeezing it.
   {% if request.GET.date_to %}<input type="hidden" name="date_to" value="{{ request.GET.date_to }}">{% endif %}
   {% if request.GET.scope %}<input type="hidden" name="scope" value="{{ request.GET.scope }}">{% endif %}
   {% endif %}
-  <div class="flex min-w-[min(100%,12rem)] flex-1 flex-col gap-1">
-    <label for="{{ sort_id }}" class="text-sm">{{ sort_label }}</label>
-    <select id="{{ sort_id }}" name="sort" class="select select-bordered min-h-11 w-full">
+  <fieldset id="{{ sort_id }}" class="min-w-0 basis-full">
+    <legend class="mb-1 text-sm">{{ sort_label }}</legend>
+    <div class="flex flex-wrap gap-x-4">
       {% for value, label in sort_form.fields.sort.choices %}
-      <option value="{{ value }}"{% if value == sort_form.initial.sort %} selected{% endif %}>{{ label }}</option>
+      {# Inline radio and text: a second word wraps under the radio, using the full width. #}
+      <label class="flex min-h-11 min-w-0 cursor-pointer items-center">
+        <span class="min-w-0"><input type="radio" name="sort" value="{{ value }}"{% if value == sort_form.initial.sort %} checked{% endif %} class="radio radio-sm me-2 align-middle">{{ label }}</span>
+      </label>
       {% endfor %}
-    </select>
-  </div>
+    </div>
+  </fieldset>
   <button type="submit" class="btn min-h-11">Sort</button>
 </form>

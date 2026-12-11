@@ -123,7 +123,7 @@ def test_accounts_page_defaults_to_todays_order_with_no_saved_choice():
     assert [names for _label, names in groups] == expected
     assert not AccountSortSettings.objects.exists()
     html = client.get(reverse("account-list")).content.decode()
-    assert '<option value="" selected>Default order</option>' in html
+    assert 'name="sort" value="" checked' in html
 
 
 @pytest.mark.django_db
@@ -137,7 +137,8 @@ def test_accounts_page_sorts_inside_each_type_group(order):
     checking, cards = ACCOUNTS_EXPECTED[order]
     assert _account_groups(client) == [("Checking", checking), ("Credit card", cards)]
     html = client.get(reverse("account-list")).content.decode()
-    assert f'<option value="{order}" selected>' in html
+    assert f'name="sort" value="{order}" checked' in html
+    assert len(re.findall(r'name="sort" value="[^"]*" checked', html)) == 1
 
 
 @pytest.mark.django_db
@@ -201,7 +202,7 @@ def test_choosing_default_order_clears_the_saved_choice():
     _save(client, "accounts", "")
     assert AccountSortSettings.objects.get(person=owner).accounts_sort == ""
     html = client.get(reverse("account-list")).content.decode()
-    assert '<option value="" selected>Default order</option>' in html
+    assert 'name="sort" value="" checked' in html
 
 
 @pytest.mark.django_db
