@@ -12,11 +12,11 @@
 <section aria-label="Confirmed totals" class="key-figures mb-6 grid grid-cols-2 gap-4 app-card p-4 sm:p-5">
   <div class="flex min-w-0 flex-col gap-1">
     <h2 class="text-sm font-semibold opacity-80">Confirmed monthly total</h2>
-    <p class="key-amount text-2xl font-bold sm:text-3xl">{% include "finance/_amount.html" with value=monthly_display tone="out" %}</p>
+    <p class="key-amount text-2xl font-bold sm:text-3xl" style="--key-chars: {{ monthly_display|amount_text:"out"|length }}">{% include "finance/_amount.html" with value=monthly_display tone="out" %}</p>
   </div>
   <div class="flex min-w-0 flex-col gap-1 border-l border-base-300 pl-4 sm:pl-5">
     <h2 class="text-sm font-semibold opacity-80">Confirmed annual total</h2>
-    <p class="key-amount text-2xl font-bold sm:text-3xl">{% include "finance/_amount.html" with value=annual_display tone="out" %}</p>
+    <p class="key-amount text-2xl font-bold sm:text-3xl" style="--key-chars: {{ annual_display|amount_text:"out"|length }}">{% include "finance/_amount.html" with value=annual_display tone="out" %}</p>
   </div>
 </section>
 <div class="page-columns wrap-anywhere">

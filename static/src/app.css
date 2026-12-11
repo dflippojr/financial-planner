@@ -437,16 +437,19 @@
   }
 }
 
-/* Key money figures (#903): with enlarged text on a phone, the tiles stack and a large amount
-   shrinks to fit its tile instead of pushing the page sideways; a number never wraps mid-figure.
+/* Key money figures (#903): with enlarged text on a phone, the tiles stack and an amount too long
+   for its tile shrinks to fit instead of pushing the page sideways; a number never wraps mid-figure.
    Rem in a container query follows the root text size, so 18rem is 576 px at 200% text. */
 .key-figures,
 .key-figures > * {
   container-type: inline-size;
 }
 
+/* The template sets --key-chars to the figure's length, so a figure shrinks only when it would
+   not fit: about 0.54em per character covers digits, signs and separators in bold. A figure within
+   about 10% of its tile may shrink slightly; CSS cannot measure the text itself. */
 .key-amount > span {
-  font-size: min(1em, 12cqi);
+  font-size: min(1em, calc(100cqi / (var(--key-chars, 12) * 0.54)));
 }
 
 @container (width < 18rem) {
