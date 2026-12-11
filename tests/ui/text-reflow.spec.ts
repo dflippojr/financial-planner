@@ -193,3 +193,39 @@ test('Accounts, Recurring, Add transaction, Net worth, Funding plan, Goals and B
     }
   }
 });
+
+// Review on a8dbb89: at default text size, key money figures keep their designed size whenever
+// the figure fits its tile, and shrink only when it would not (#903 reflow must not cost 100% text).
+test('Key money figures keep their size at 100 percent text when they fit', async ({ page }, info) => {
+  await signIn(page);
+  await page.goto('/accounts/');
+  const balances = await page.locator('main tr').filter({ hasText: 'Synthetic Investment' }).locator('a[href$="/balances/"]').first().getAttribute('href');
+  await page.goto(balances!);
+  await page.getByLabel('Date', { exact: true }).fill(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()));
+  await page.getByLabel('Amount', { exact: true }).fill('10000.00');
+  await submit(page, page.getByRole('button', { name: 'Record balance', exact: true }));
+  const sizes = info.project.name.startsWith('phone') ? [375, 320] : [1280, 1440];
+  for (const width of sizes) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const path of ['/recurring/', '/net-worth/']) {
+      await page.goto(path);
+      const figures = await settled(() => page.locator('.key-amount > span').evaluateAll(spans => spans.map(span => {
+        const designed = parseFloat(getComputedStyle(span.parentElement!).fontSize);
+        const actual = parseFloat(getComputedStyle(span).fontSize);
+        const style = getComputedStyle(span);
+        const context = document.createElement('canvas').getContext('2d')!;
+        context.font = style.fontWeight + ' ' + designed + 'px ' + style.fontFamily;
+        const tile = span.parentElement!.parentElement!;
+        const room = tile.clientWidth - parseFloat(getComputedStyle(tile).paddingLeft) - parseFloat(getComputedStyle(tile).paddingRight);
+        const natural = context.measureText(span.textContent!.trim()).width;
+        return { text: span.textContent!.trim(), designed, actual, room: Math.floor(room), natural: Math.ceil(natural), overflow: span.getBoundingClientRect().right > tile.getBoundingClientRect().right + 0.5 };
+      })), path + ' at ' + width);
+      expect(figures.length, path).toBeGreaterThan(0);
+      for (const figure of figures) {
+        const label = path + ' at ' + width + ': ' + JSON.stringify(figure);
+        expect.soft(figure.overflow, label).toBe(false);
+        if (figure.natural <= figure.room) expect.soft(figure.actual, label).toBe(figure.designed);
+      }
+    }
+  }
+});
