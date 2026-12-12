@@ -52,11 +52,11 @@
     <section aria-labelledby="transfer-excluded" class="@container app-card">
       <h2 id="transfer-excluded" class="px-4 pt-4 text-lg font-semibold sm:px-5">Excluded <span class="font-normal opacity-80">· review and undo</span></h2>
       {% if excluded_months %}
-      {% comment %}One month at a time, newest first, each with its count (#917). Actions post to this address, so the month stays shown after one.{% endcomment %}
+      {% comment %}One month at a time, newest first, each with its count (#917). Every form posts the month shown, so it stays shown after an action. The count keeps a fixed width (up to 999), so an Undo or Restore never reflows these links and moves the rows below (#635).{% endcomment %}
       <nav aria-label="Excluded months" class="px-4 pt-2 sm:px-5">
         <ul class="flex flex-wrap gap-2">
           {% for month in excluded_months %}
-          <li><a href="{% url 'transfer-review' %}?month={{ month.key }}{% if since != "" %}&amp;since={{ since }}{% endif %}" class="btn btn-sm{% if month.key == selected_month %} btn-active btn-neutral{% else %} btn-ghost{% endif %}"{% if month.key == selected_month %} aria-current="page"{% endif %} aria-label="{{ month.start|date:'M Y' }}, {{ month.count }} pair{{ month.count|pluralize }}">{{ month.start|date:"M Y" }} <span class="opacity-80 tabular-nums">{{ month.count }}</span></a></li>
+          <li><a href="{{ month.url }}" class="btn btn-sm{% if month.key == selected_month %} btn-active btn-neutral{% else %} btn-ghost{% endif %}"{% if month.key == selected_month %} aria-current="page"{% endif %} aria-label="{{ month.start|date:'M Y' }}, {{ month.count }} pair{{ month.count|pluralize }}">{{ month.start|date:"M Y" }} <span class="inline-block min-w-[3ch] text-left opacity-80 tabular-nums">{{ month.count }}</span></a></li>
           {% endfor %}
         </ul>
       </nav>
@@ -74,9 +74,12 @@
         {% for pair in exclusions %}
           {% comment %}An undone pair keeps its row, with Restore where Undo was, so the next row never moves under the cursor (#635).{% endcomment %}
           <tr data-pair="{{ pair.pk }}"{% if not pair.is_active_exclusion %} class="opacity-80"{% endif %}>
-            <td class="w-full sm:pl-5">{% if pair.is_active_exclusion %}{% include "finance/_transfer_pair.html" %}{% else %}{% include "finance/_transfer_pair.html" with undone=True %}{% endif %}</td>
+            <td class="w-full sm:pl-5">{% include "finance/_transfer_pair.html" %}</td>
             {% include "finance/_transfer_amount.html" %}
-            <td class="whitespace-nowrap text-right">
+            <td class="whitespace-nowrap">
+              {% comment %}Wide enough in a table for Undone plus Restore, so the column never changes width on Undo.{% endcomment %}
+              <div class="flex items-center justify-end gap-2 @min-[36rem]:min-w-40">
+              {% if not pair.is_active_exclusion %}<span class="text-warning">{% include "finance/_status.html" with word="Undone" %}</span>{% endif %}
               <form method="post">
                 {% csrf_token %}
                 <input type="hidden" name="pair_id" value="{{ pair.pk }}">
@@ -89,6 +92,7 @@
                 <button type="submit" class="btn btn-sm btn-primary">Restore</button>
                 {% endif %}
               </form>
+              </div>
             </td>
           </tr>
         {% endfor %}

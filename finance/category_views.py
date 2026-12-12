@@ -268,27 +268,30 @@ def _transfer_review_url(since, month=None):
 _MONTH_PARAM = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
 
 
-def _excluded_months(exclusions, requested):
+def _excluded_months(exclusions, requested, since):
     """The Excluded list split by month, newest first, and the key of the month to show (#917).
 
     Each pair is listed under the month of its later leg. A month counts its
     active exclusions; a pair undone during the visit keeps its row but not its count.
+    `requested` is an already validated key or None; an unknown month shows the newest.
+    Each month links to itself, keeping the visit marker.
     """
     by_month = {}
     for pair in exclusions:
         by_month.setdefault(pair.month, []).append(pair)
+    keep = {} if since is None else {"since": _microseconds(since)}
     months = [
         {
             "key": f"{month:%Y-%m}",
             "start": month,
             "pairs": pairs,
             "count": sum(1 for pair in pairs if pair.is_active_exclusion),
+            "url": f"{reverse('transfer-review')}?{urlencode({'month': f'{month:%Y-%m}', **keep})}",
         }
         for month, pairs in sorted(by_month.items(), reverse=True)
     ]
     keys = [month["key"] for month in months]
-    raw = requested if isinstance(requested, str) else ""
-    selected = raw if _MONTH_PARAM.fullmatch(raw) and raw in keys else (keys[0] if keys else "")
+    selected = requested if requested in keys else (keys[0] if keys else "")
     return months, selected
 
 
@@ -340,7 +343,7 @@ def transfer_review(request):
         .exclude(Q(leg_a_id__in=kept_legs) | Q(leg_b_id__in=kept_legs))
         .order_by("-created_at", "-pk")
     )
-    months, selected_month = _excluded_months(exclusions, request.GET.get("month"))
+    months, selected_month = _excluded_months(exclusions, _excluded_month_param(request), since)
     return render(
         request,
         "finance/transfer_review.html",
@@ -348,7 +351,6 @@ def transfer_review(request):
             "exclusions": next((month["pairs"] for month in months if month["key"] == selected_month), []),
             "excluded_months": months,
             "selected_month": selected_month,
-            "since": "" if since is None else _microseconds(since),
             "excluded_count": sum(1 for pair in exclusions if pair.is_active_exclusion),
             "suggestions": suggestions,
             "recently_undone": list(recently_undone_pairs(request.user)),

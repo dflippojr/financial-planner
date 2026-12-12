@@ -1088,7 +1088,7 @@ form fieldset {
 }
 
 @media (width < 48rem) {
-  .transfer-table td.max-md\:hidden {
+  .transfer-table td.transfer-amount {
     display: none;
   }
 }

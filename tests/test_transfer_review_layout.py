@@ -246,3 +246,34 @@ def test_month_default_and_labels_ignore_an_unknown_month(world):
     page = go("/transfers/?month=1999-01&since=0", 1440)
     months = page.get_by_role("navigation", name="Excluded months")
     expect(months.locator("[aria-current='page']")).to_contain_text(f"{this_month:%b %Y}")
+
+
+def test_undo_that_drops_a_month_count_below_ten_moves_no_link_and_no_row(world):
+    """Review r1: a count going from 10 to 9 must not narrow its link, rewrap the month row and move the rows below (#635)."""
+    go, pairs, (_this_month, _older, oldest) = world
+    checking = Account.objects.get(name=CHECKING)
+    card = Account.objects.get(name=CARD)
+    month = oldest
+    for back in range(1, 4):
+        month = (month - timedelta(days=1)).replace(day=1)
+        count = 10 if back == 2 else 1
+        for index in range(count):
+            _pair(checking.owner, checking, card, day=month + timedelta(days=index), minor=40_000 + 100 * back + index,
+                  status=TransferPair.Status.AUTO_MARKED, index=200 + 20 * back + index)
+        if back == 2:
+            ten = month
+    page = go(f"/transfers/?month={ten:%Y-%m}", 390)
+    nav = page.get_by_role("navigation", name="Excluded months")
+    links = nav.get_by_role("link")
+    expect(links).to_have_count(6)
+    expect(nav.get_by_role("link", name=f"{ten:%b %Y}, 10 pairs")).to_be_visible()
+    boxes = [links.nth(index).bounding_box() for index in range(6)]
+    assert len({round(box["y"]) for box in boxes}) > 1, "the month links should wrap at 390 px"
+    rows = page.locator("section[aria-labelledby='transfer-excluded'] tbody tr")
+    next_top = rows.nth(1).bounding_box()["y"]
+    with page.expect_navigation():
+        rows.nth(0).get_by_role("button", name="Undo exclusion").click()
+    page.wait_for_load_state("networkidle")
+    expect(nav.get_by_role("link", name=f"{ten:%b %Y}, 9 pairs")).to_be_visible()
+    assert [links.nth(index).bounding_box() for index in range(6)] == boxes
+    assert abs(rows.nth(1).bounding_box()["y"] - next_top) <= 1
