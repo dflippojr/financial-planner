@@ -185,6 +185,30 @@ def test_a_row_fits_in_two_lines_at_1440(world):
     assert not tall, heights
 
 
+# The app's font stack names Noto Sans before Arial, and Noto Sans or DejaVu Sans is the default
+# sans font on many Linux desktops; both set wider than Arial (verifier, PR #918).
+PAIR_HEIGHTS_JS = """() => [...document.querySelectorAll('main [data-pair-text]')].map((cell) => [
+  cell.getBoundingClientRect().height, parseFloat(getComputedStyle(cell).lineHeight),
+  cell.querySelector('[data-pair-accounts]').textContent.trim(),
+])"""
+
+
+@pytest.mark.parametrize("font", ["Noto Sans", "Liberation Sans", "DejaVu Sans"])
+def test_a_row_fits_in_two_lines_at_1440_in_any_common_font(world, font):
+    go, _pairs, _months = world
+    page = go("/transfers/?since=0", 1440)
+    # An inline style on <html>, because the page's CSP blocks add_style_tag.
+    page.evaluate(
+        "(f) => { document.documentElement.style.setProperty('--font-sans', `'${f}'`);"
+        " document.documentElement.style.fontFamily = `'${f}'`; }",
+        font,
+    )
+    heights = page.evaluate(PAIR_HEIGHTS_JS)
+    assert heights
+    tall = [(height, name) for height, line, name in heights if height > 2.6 * line]
+    assert not tall, heights
+
+
 def test_excluded_shows_one_month_at_a_time_with_a_count_per_month(world):
     go, pairs, (this_month, older, oldest) = world
     page = go("/transfers/", 1440)
