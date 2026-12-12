@@ -2,7 +2,7 @@
 {% comment %}
 One transfer pair (issues #335, #917): the accounts money moved between on line one, then the dates
 and a short evidence summary, with every reason behind a disclosure. Phones show the amount and kind
-here; wider screens show them in the row's Amount cell (_transfer_amount.html).
+here; wider screens show the amount in the row's Amount cell (_transfer_amount.html) and the kind in Why.
 Pass undone_on (a date) for a row of Recently undone. An Excluded row undone during the visit shows
 Undone beside its Restore button instead, so its lines never change and the next row stays put (#635).
 Only the account names may break anywhere, so a long name never squeezes a word elsewhere into fragments.
@@ -19,7 +19,7 @@ Only the account names may break anywhere, so a long name never squeezes a word 
     {% if pair.reasons %}
     <details class="open:basis-full">
       <summary class="link cursor-pointer whitespace-nowrap">Why<span class="sr-only">: every reason for this pair</span></summary>
-      <p class="mt-1 opacity-80">{{ pair.reasons|join:"; " }}</p>
+      <p class="mt-1 opacity-80"><span class="max-md:hidden">{{ pair.get_kind_display }}: </span>{{ pair.reasons|join:"; " }}</p>
     </details>
     {% endif %}
   </span>

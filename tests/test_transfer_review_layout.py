@@ -159,6 +159,8 @@ def test_evidence_is_a_short_summary_with_the_full_reasons_behind_a_keyboard_dis
     expect(reasons).to_be_visible()
     for reason in REASONS:
         expect(two_days).to_contain_text(reason)
+    # On desktop the kind sits in the disclosure, so the Amount column stays narrow.
+    expect(two_days.locator("details p")).to_contain_text("Credit-card payment: exact opposite amounts")
 
 
 def test_confidence_shows_only_where_it_is_not_high(world):
