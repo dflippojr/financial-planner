@@ -9,7 +9,7 @@ from .access import DENIED
 from .access import visible_rows
 from .category_services import apply_manual_category, assignable_categories
 from .ledger_counting import editing_exclusion_exists_for
-from .ledger_edits import history_label, record_text_history, visible_history_label
+from .ledger_edits import record_text_history, visible_history_label
 from .refund_links import (
     apply_inherited_category,
     dropped_refund_links,
@@ -564,7 +564,7 @@ def undo_bulk_edit(principal, undo_id):
                         person,
                         TransactionCorrectionHistory.Field.CATEGORY,
                         previous_label,
-                        history_label(txn.category),
+                        visible_history_label(person, txn.category),
                     )
                     for refund in refunds_by_original.get(txn.pk, []):
                         apply_inherited_category(person, refund, txn.category)

@@ -20,15 +20,13 @@ from .account_locks import refund_dependency_transaction, lock_refund_dependency
 from .ledger_counting import editing_exclusion_exists_for, refund_exclusion_exists_for
 from .ledger_edits import (
     account_viewer_ids,
-    category_visible_to,
+    CategoryBoundary,
     every_viewer_always_sees_legs,
-    history_label,
     legs_seeing_viewers,
     lock_accounts_and_transactions,
     record_member_history,
     record_text_history,
     refund_counterpart_account_ids,
-    visible_history_label,
 )
 from .models import (
     Account,
@@ -127,20 +125,14 @@ def transaction_is_linked_refund(txn):
     return hasattr(txn, "refund_link")
 
 
-def apply_inherited_category(person, refund, category, record_history=record_text_history):
-    previous = refund.category
-    refund.category = category
-    refund.category_source = Transaction.CategorySource.INHERITED
-    refund.save(update_fields=("category", "category_source", "updated_at"))
-    # The labels name only categories the actor can see; operator maintenance has no actor.
-    label = history_label if person is None else (lambda item: visible_history_label(person, item))
-    record_history(
-        refund,
-        person,
-        TransactionCorrectionHistory.Field.CATEGORY,
-        label(previous),
-        label(category),
-    )
+def apply_inherited_category(person, refund, category, record_history=record_text_history, *, boundary=None):
+    """Make a linked refund follow its original's category, through the actor's category boundary.
+
+    A category the actor cannot see is refused: the refund keeps its own. Returns
+    whether the refund now holds `category`.
+    """
+    boundary = boundary or CategoryBoundary(person)
+    return boundary.write(refund, category, Transaction.CategorySource.INHERITED, record_history)
 
 
 def locked_refund_links(original_ids):
@@ -618,15 +610,12 @@ def restore_refund_categories(original, actor, record_history=record_text_histor
     links = RefundLink.objects.filter(original=original).select_related("refund", "original_part__category")
     parts = {link.refund.pk: link.original_part for link in links}
     whole_category = None if original.category_id is None else Category.objects.get(pk=original.category_id)
+    boundary = CategoryBoundary(actor)
     for refund in refunds:
         part = parts.get(refund.pk)
         new_category = whole_category if part is None else part.category
-        if actor is not None and not category_visible_to(actor, new_category):
-            # The actor cannot see the original's category (one from a household
-            # they left), so the refund keeps its own.
-            continue
         if refund.category != new_category:
-            apply_inherited_category(actor, refund, new_category, record_history)
+            apply_inherited_category(actor, refund, new_category, record_history, boundary=boundary)
 
 
 def refunds_following_each(original_ids, actor):
@@ -732,10 +721,6 @@ def link_refund(principal, refund_id, original_id, original_part_id=None):
         inherited = original_part.category
     elif original_part_id is not None:
         raise ValidationError(SPLIT_PART_MISMATCH)
-    previous_category = refund.category
-    refund.category = inherited
-    refund.category_source = Transaction.CategorySource.INHERITED
-    refund.save(update_fields=("category", "category_source", "updated_at"))
     link = RefundLink.objects.create(refund=refund, original=original, original_part=original_part)
     DeletedRefundLink.objects.filter(refund=refund).delete()
     record_text_history(
@@ -750,11 +735,7 @@ def link_refund(principal, refund_id, original_id, original_part_id=None):
     marked = TransferPair.objects.excluding_income_and_spending()  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
     for pair in marked.filter(Q(leg_a=original) | Q(leg_b=original)).select_related("leg_a__account", "leg_b__account"):
         drop_refund_links_for_pair([link], pair, (pair.leg_a, pair.leg_b), person)
-    record_text_history(
-        refund,
-        person,
-        TransactionCorrectionHistory.Field.CATEGORY,
-        history_label(previous_category),
-        history_label(inherited),
-    )
+    # The refund follows its original's category only when this member can see
+    # it; otherwise it keeps its own, and the link still counts.
+    apply_inherited_category(person, refund, inherited)
     return refund
