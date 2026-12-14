@@ -18,7 +18,8 @@ from finance.access import DENIED
 from finance.bulk_edit_services import ACTION_CATEGORY, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category, rename_category
 from finance.lifecycle_services import leave_household
-from finance.models import Account, BulkEditUndo, RefundLink, Transaction, TransactionCorrectionHistory, TransferPair
+from finance.ledger_counting import exclusion_exists_for
+from finance.models import Account, BulkEditUndo, RefundLink, RefundLinkDrop, Transaction, TransactionCorrectionHistory, TransferPair
 from finance.refund_links import link_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule
 from finance.transfer_pairing import confirm_transfer_pair, undo_transfer_pair
@@ -407,6 +408,10 @@ def test_transfer_unmark_to_uncategorized_never_names_a_category_the_actor_canno
 # Linked refunds follow their original only into categories the actor can see
 
 
+def _refund_left_out_for(person, refund):
+    return Transaction.objects.filter(pk=refund.pk).filter(exclusion_exists_for(person)).exists()
+
+
 def _refund_for(owner, account, original):
     refund = make_transaction(owner, account, amount_minor=300, description="SYNTHETIC RETURN")
     link_refund(owner, refund.pk, original.pk)
@@ -503,10 +508,20 @@ def test_transfer_unmark_never_moves_a_refund_into_a_category_the_actor_cannot_s
     rename_category(other, groceries_id, NEW_NAME)
     refund.refresh_from_db()
     assert refund.category_id == groceries_id
+    link = RefundLink.objects.get(refund=refund)
+    assert RefundLinkDrop.objects.filter(link=link, person=owner).exists()
+    assert _refund_left_out_for(owner, refund)
     before = _history(refund)
 
     undo_transfer_pair(owner, pair.pk)
 
+    pair.refresh_from_db()
+    assert pair.status == TransferPair.Status.UNDONE
+    assert pair.undone_at is not None
+    assert pair.undone_by_id == owner.pk
+    assert RefundLink.objects.filter(pk=link.pk, refund=refund, original=out_leg).exists()
+    assert not RefundLinkDrop.objects.filter(link=link).exists()
+    assert not _refund_left_out_for(owner, refund)
     refund.refresh_from_db()
     out_leg.refresh_from_db()
     assert out_leg.category_id == dining(household).pk
