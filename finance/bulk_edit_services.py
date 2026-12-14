@@ -9,7 +9,7 @@ from .access import DENIED
 from .access import visible_rows
 from .category_services import apply_manual_category, assignable_categories
 from .ledger_counting import editing_exclusion_exists_for
-from .ledger_edits import record_text_history, visible_history_label
+from .ledger_edits import CategoryBoundary, record_text_history
 from .refund_links import (
     apply_inherited_category,
     dropped_refund_links,
@@ -316,10 +316,10 @@ def _refunds_by_original(by_id, refunds):
     return grouped
 
 
-def _apply_category(person, txn, category, refunds):
-    apply_manual_category(person, txn, category)
+def _apply_category(person, txn, category, refunds, boundary):
+    apply_manual_category(person, txn, category, boundary=boundary)
     for refund in refunds:
-        apply_inherited_category(person, refund, category)
+        apply_inherited_category(person, refund, category, boundary=boundary)
 
 
 def apply_tags(person, txn, tags, *, add):
@@ -456,6 +456,8 @@ def apply_bulk_edit(
         # Eligibility moved after lock; refuse rather than write a different set.
         raise ValidationError(NO_ELIGIBLE)
     refunds_by_original = _refunds_by_original(by_id, refunds)
+    # Built after the locks: the category is written only if the member still sees it.
+    boundary = CategoryBoundary(person)
     snapshots = []
     operation_id = uuid.uuid4()
     with origin(AuditEvent.Source.BULK, correlation_id=operation_id, per_row=False):
@@ -463,7 +465,7 @@ def apply_bulk_edit(
             related = refunds_by_original.get(txn.pk, [])
             before = _row_snapshot(txn, action)
             if action == ACTION_CATEGORY:
-                _apply_category(person, txn, category, related)
+                _apply_category(person, txn, category, related, boundary)
             elif action == ACTION_ADD_TAGS:
                 apply_tags(person, txn, tags, add=True)
             elif action == ACTION_REMOVE_TAGS:
@@ -538,6 +540,7 @@ def undo_bulk_edit(principal, undo_id):
         if txn.updated_at.isoformat() != item["applied_updated_at"]:
             raise ValidationError(CHANGED_SINCE)
     refunds_by_original = _refunds_by_original(by_id, refunds)
+    boundary = CategoryBoundary(person)
     if action == ACTION_CATEGORY:
         # A refund that still inherits its purchase's category follows it back. One
         # recategorized by hand since the bulk edit is a change undo must not discard.
@@ -554,7 +557,7 @@ def undo_bulk_edit(principal, undo_id):
             for item in rows:
                 txn = by_id[item["id"]]
                 if action == ACTION_CATEGORY:
-                    previous_label = visible_history_label(person, txn.category)
+                    previous_label = boundary.label(txn.category)
                     txn.category_id = item["previous_category_id"]
                     txn.category_source = item["previous_category_source"]
                     txn.save(update_fields=("category", "category_source", "updated_at"))
@@ -564,10 +567,10 @@ def undo_bulk_edit(principal, undo_id):
                         person,
                         TransactionCorrectionHistory.Field.CATEGORY,
                         previous_label,
-                        visible_history_label(person, txn.category),
+                        boundary.label(txn.category),
                     )
                     for refund in refunds_by_original.get(txn.pk, []):
-                        apply_inherited_category(person, refund, txn.category)
+                        apply_inherited_category(person, refund, txn.category, boundary=boundary)
                 elif action in (ACTION_ADD_TAGS, ACTION_REMOVE_TAGS):
                     previous = list(txn.tags.all())
                     restored = list(Tag.objects.visible_to(person).filter(pk__in=item["previous_tag_ids"]))
