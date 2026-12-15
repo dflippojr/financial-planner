@@ -18,7 +18,7 @@ from finance.input_limits import MAX_DESCRIPTION_CHARS
 from finance.csv_import.fingerprint import file_import_fingerprint_description, transaction_fingerprint
 from finance.csv_import.parser import Preview, preview_csv
 from finance.csv_import.profiles import CSV_FILE_SOURCES, OFX_MAPPING
-from finance.access import DENIED, require_person
+from finance.access import DENIED, require_person, visible_rows
 from finance.lifecycle_services import (
     _lock_visible_account_with_pair_and_refund_counterparts,
     _visible_account_for_update,
@@ -311,32 +311,155 @@ def commit_csv_import(
     return ImportCommitResult(preview.new_count, preview.duplicate_count, preview.invalid_count, batch)
 
 
+class _FollowUpFinishedElsewhere(Exception):
+    """Another run finished this batch's follow-up first; this run's work is rolled back."""
+
+
 @refund_dependency_batch
 def categorize_imported_batch(principal, batch):
-    """Match transfers, then apply enabled rules to a just-committed batch.
+    """Match transfers, then apply enabled rules to a committed batch, once.
 
     Runs after the import commits: refreshing transfers locks affected
     accounts in id order, which must not happen while the import still holds
     its own account lock.
-    """
-    from finance.transfer_pairing import refresh_transfer_pairs
-    from finance.rule_services import apply_enabled_rules_to_transactions
 
+    The batch's followup_finished_at is set in this same transaction (#954), so
+    the follow-up either finished with its mark or left the batch for the next
+    import into the account or the daily pass. A batch already marked is
+    skipped. Two runs can start on one unmarked batch; the mark is claimed last,
+    after the account locks (the order archive_batch takes), and the run that
+    loses the claim rolls back its own work, including its on-commit alerts.
+    """
     if batch is None:
         return []
     person = require_person(principal)
-    created = list(Transaction.objects.filter(import_batch=batch, status=Transaction.Status.ACTIVE))
-    if not created:
+    if not ImportBatch.objects.filter(pk=batch.pk, followup_finished_at__isnull=True).exists():
         return []
-    refresh_transfer_pairs(person, transaction_ids=[row.pk for row in created])
-    applied = apply_enabled_rules_to_transactions(person, created)
-    from finance.category_suggestion_services import queue_category_suggestions_for
+    try:
+        with transaction.atomic():
+            return _follow_up(person, batch.pk)
+    except _FollowUpFinishedElsewhere:
+        return []
 
-    queue_category_suggestions_for(person, created)
-    from finance.alert_services import schedule_after_new_transactions
 
-    schedule_after_new_transactions(created)
+def _follow_up(person, batch_id):
+    from finance.transfer_pairing import refresh_transfer_pairs
+    from finance.rule_services import apply_enabled_rules_to_transactions
+
+    created = list(Transaction.objects.filter(import_batch_id=batch_id, status=Transaction.Status.ACTIVE))
+    applied = []
+    if created:
+        refresh_transfer_pairs(person, transaction_ids=[row.pk for row in created])
+        applied = apply_enabled_rules_to_transactions(person, created)
+        from finance.category_suggestion_services import queue_category_suggestions_for
+
+        queue_category_suggestions_for(person, created)
+        from finance.alert_services import schedule_after_new_transactions
+
+        schedule_after_new_transactions(created)
+    claimed = ImportBatch.objects.filter(pk=batch_id, followup_finished_at__isnull=True).update(
+        followup_finished_at=timezone.now()
+    )
+    if not claimed:
+        raise _FollowUpFinishedElsewhere
     return applied
+
+
+# The daily pass leaves a batch this young to the import that is still running its follow-up.
+FOLLOW_UP_GRACE = timedelta(minutes=15)
+
+
+def unfinished_follow_up_batches():
+    """Active file and manual batches whose follow-up has not finished, oldest first (#954).
+
+    SimpleFIN batches are marked when created, and are excluded here as well:
+    their follow-up belongs to the sync.
+    """
+    return (
+        ImportBatch.objects.filter(
+            followup_finished_at__isnull=True, status=ImportBatch.Status.ACTIVE, archived_at__isnull=True
+        )
+        .exclude(source=ImportBatch.Source.SIMPLEFIN)
+        .order_by("pk")
+    )
+
+
+def _follow_up_actor(batch, fallback):
+    """Who the follow-up runs as: the member who imported the batch while they can still see its account.
+
+    Transfer matching, personal rules and suggestions all depend on what that
+    member sees, so another member's run could miss a private leg. When the
+    importer is gone or lost access, the fallback member is used if they can see
+    the account; otherwise None, and the batch waits.
+    """
+    for person in (batch.imported_by, fallback):
+        if person is not None and visible_rows(Account, person).filter(pk=batch.account_id).exists():
+            return person
+    return None
+
+
+def complete_follow_up(batch, *, fallback=None, logger):
+    """Run one unfinished batch's follow-up; log and report a failure instead of raising it.
+
+    Returns True when the batch is finished (by this run or another). Logs
+    name the batch and the error type only: a message could quote amounts.
+    """
+    from finance.pass_isolation import database_unavailable
+
+    actor = _follow_up_actor(batch, fallback)
+    if actor is None:
+        logger.warning("Import follow-up for batch %s has no member who can see its account.", batch.pk)
+        return False
+    try:
+        categorize_imported_batch(actor, batch)
+    except Exception as exc:  # One batch must not stop the others.
+        if database_unavailable(exc):
+            raise
+        logger.error("Import follow-up for batch %s failed (%s).", batch.pk, type(exc).__name__)
+        return False
+    return True
+
+
+def complete_import_follow_ups(principal, batch, *, logger):
+    """Finish the follow-up of a just-committed batch and of its account's earlier unfinished ones (#954).
+
+    An import that found only duplicates still completes an earlier batch the
+    same file left unfinished. Earlier batches run first and each failure is
+    logged and left for the daily pass; a failure of `batch` itself is raised,
+    as before. Runs after the import released its account lock.
+    """
+    person = require_person(principal)
+    earlier = unfinished_follow_up_batches().filter(account_id=batch.account_id, pk__lt=batch.pk).select_related(
+        "imported_by"
+    )
+    for other in earlier:
+        complete_follow_up(other, fallback=person, logger=logger)
+    return categorize_imported_batch(person, batch)
+
+
+def complete_stale_follow_ups(*, now=None, logger):
+    """The daily pass: finish every batch whose follow-up has not finished for FOLLOW_UP_GRACE (#954).
+
+    Raises FollowUpsIncomplete at the end when any batch failed, so the pass
+    records the step as failed; every other batch has still run.
+    """
+    now = now or timezone.now()
+    failed = 0
+    batches = unfinished_follow_up_batches().filter(imported_at__lt=now - FOLLOW_UP_GRACE).select_related(
+        "imported_by", "account__owner"
+    )
+    for batch in batches:
+        if not complete_follow_up(batch, fallback=batch.account.owner, logger=logger):
+            failed += 1
+    if failed:
+        raise FollowUpsIncomplete(failed)
+
+
+class FollowUpsIncomplete(Exception):
+    """Some batches' follow-up still did not finish; they are tried again on the next pass."""
+
+    def __init__(self, count):
+        super().__init__(f"Import follow-up did not finish for {count} batch(es)")
 
 
 @dataclass(frozen=True)

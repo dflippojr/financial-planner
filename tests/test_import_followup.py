@@ -5,19 +5,43 @@ categorize_imported_batch as a separate step. These tests make that step raise
 once and check that the next import into the account, or the daily pass,
 finishes it. All data is synthetic.
 """
+import logging
 from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
-from finance import transfer_pairing
+from finance import rule_services, transfer_pairing
 from finance.alert_services import run_daily_alert_pass
+from finance.csv_import.services import (
+    FOLLOW_UP_GRACE,
+    categorize_imported_batch,
+    complete_follow_up,
+    complete_import_follow_ups,
+    complete_stale_follow_ups,
+    unfinished_follow_up_batches,
+)
 from finance.manual_entry_services import add_manual_transaction
-from finance.models import Category, Transaction, TransferPair
+from finance.models import (
+    AiJob,
+    Alert,
+    AlertSettings,
+    Category,
+    ImportBatch,
+    RuleApplication,
+    RuleApplicationEntry,
+    Transaction,
+    TransactionCorrectionHistory,
+    TransferPair,
+)
 from finance.rule_services import apply_rule, save_category_rule
+from finance.simplefin_services import save_account_links, sync_connection
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
+from tests.test_category_suggestions import connect_ai, harness, make_member  # noqa: F401 - fixture
+from tests.test_simplefin import account_payload, connect_owner, posted_txn
 from tests.test_csv_import_views import commit_data, staging_settings, upload  # noqa: F401 - fixture
 
 CHECKING_CSV = (
@@ -57,14 +81,19 @@ def household_with_rule(person):
 
 
 def savings_leg(person, savings, transaction_date):
-    return make_transaction(
+    """The other leg, already imported and settled: its batch's follow-up finished."""
+    leg = make_transaction(
         person, savings, transaction_date=transaction_date, amount_minor=100000,
         description="Synthetic transfer from checking",
     )
+    ImportBatch.objects.filter(pk=leg.import_batch_id).update(followup_finished_at=timezone.now())
+    return leg
 
 
 def pair_for(row):
-    return TransferPair.objects.filter(leg_a=row).first() or TransferPair.objects.filter(leg_b=row).first()
+    """The marked pair that excludes this row as a transfer, or None."""
+    marked = TransferPair.objects.filter(status__in=(TransferPair.Status.AUTO_MARKED, TransferPair.Status.CONFIRMED))
+    return marked.filter(leg_a=row).first() or marked.filter(leg_b=row).first()
 
 
 @pytest.mark.django_db
@@ -106,7 +135,9 @@ def test_daily_pass_completes_a_manual_entry_whose_follow_up_failed():
     day = date(2026, 9, 27)
     savings_leg(person, savings, day)
 
-    with failing_refresh(2):
+    # Every follow-up fails while both entries are made: the second entry's
+    # attempt to finish the first also fails.
+    with failing_refresh(99):
         with pytest.raises(FollowUpFailed):
             add_manual_transaction(
                 person, checking.pk, transaction_date=day, amount_minor=-100000,
@@ -126,3 +157,241 @@ def test_daily_pass_completes_a_manual_entry_whose_follow_up_failed():
     grocer.refresh_from_db()
     assert (grocer.category_id, grocer.category_source) == (groceries.pk, Transaction.CategorySource.RULE)
     assert pair_for(leg) is not None
+
+
+def batch_with_rows(person, account, rows, *, source=ImportBatch.Source.HUNTINGTON, imported_by=None):
+    """An unfinished batch holding (amount_minor, description) rows on 2026-09-27, as a commit leaves it."""
+    batch = ImportBatch.objects.create(
+        account=account, imported_by=imported_by or person, source=source, source_file_sha256="c" * 64,
+        date_range_start=date(2026, 9, 1), date_range_end=date(2026, 9, 30),
+    )
+    for number, (amount_minor, description) in enumerate(rows, start=2):
+        Transaction.objects.create(
+            account=account, import_batch=batch, transaction_date=date(2026, 9, 27), amount_minor=amount_minor,
+            description=description, kind=Transaction.Kind.CASH_FLOW, source_row_number=number,
+            fingerprint=f"{batch.pk}-{number}".encode().hex().ljust(64, "d")[:64], original_fields={},
+        )
+    return batch
+
+
+def follow_up_counts():
+    return {
+        "pairs": TransferPair.objects.count(),
+        "rule_applications": RuleApplication.objects.count(),
+        "rule_entries": RuleApplicationEntry.objects.count(),
+        "history": TransactionCorrectionHistory.objects.count(),
+        "ai_jobs": AiJob.objects.count(),
+        "suggestion_ids": sorted(
+            pk for job in AiJob.objects.all() for pk in (job.input_refs or {}).get("transaction_ids", [])
+        ),
+        "alerts": Alert.objects.count(),
+    }
+
+
+@pytest.mark.django_db
+def test_running_the_follow_up_twice_adds_no_pairs_rule_history_suggestions_or_alerts(
+    harness, django_capture_on_commit_callbacks  # noqa: F811 - the fixture imported above
+):
+    _state, url = harness
+    _user, person, household = make_member("owner")
+    connect_ai(person, url)
+    groceries = Category.objects.get(household=household, name="Groceries")
+    rule = save_category_rule(
+        person, owner_kind="personal", description_contains="grocer", account_id=None,
+        min_amount_minor=None, max_amount_minor=None, category_id=groceries.pk, priority=0,
+    )
+    apply_rule(person, rule.pk)
+    AlertSettings.objects.update_or_create(person=person, defaults={"large_transaction_minor": 50000})
+    checking = make_account(person, name="Synthetic Checking")
+    savings = make_account(person, name="Synthetic Savings", account_type="savings")
+    savings_leg(person, savings, date(2026, 9, 27))
+    batch = batch_with_rows(person, checking, [
+        (-2500, "Synthetic grocer"), (-100000, "Synthetic transfer to savings"), (-500, "Synthetic cafe"),
+    ])
+
+    with django_capture_on_commit_callbacks(execute=True):
+        categorize_imported_batch(person, batch)
+    first = follow_up_counts()
+    # Each part of the follow-up did something, so a rerun has something to repeat.
+    assert first["pairs"] == 1
+    assert first["rule_applications"] == 1 and first["rule_entries"] == 1
+    assert first["suggestion_ids"]
+    assert first["alerts"] >= 1
+    batch.refresh_from_db()
+    finished_at = batch.followup_finished_at
+    assert finished_at is not None
+
+    with django_capture_on_commit_callbacks(execute=True):
+        assert categorize_imported_batch(person, batch) == []
+        # The completers find nothing left to do either.
+        complete_import_follow_ups(person, batch, logger=logging.getLogger(__name__))
+        complete_stale_follow_ups(now=timezone.now() + timedelta(days=1), logger=logging.getLogger(__name__))
+    assert follow_up_counts() == first
+    batch.refresh_from_db()
+    assert batch.followup_finished_at == finished_at
+
+
+@pytest.mark.django_db
+def test_a_run_that_loses_the_finish_to_another_rolls_back_its_own_work():
+    person = make_person("owner")
+    household_with_rule(person)
+    checking = make_account(person, name="Synthetic Checking")
+    batch = batch_with_rows(person, checking, [(-2500, "Synthetic grocer")])
+    elsewhere = timezone.now() - timedelta(minutes=1)
+    original = rule_services.apply_enabled_rules_to_transactions
+
+    def apply_then_another_run_finishes(*args, **kwargs):
+        applied = original(*args, **kwargs)
+        # Another import's run marks the batch while this one is still working.
+        ImportBatch.objects.filter(pk=batch.pk).update(followup_finished_at=elsewhere)
+        return applied
+
+    with patch.object(rule_services, "apply_enabled_rules_to_transactions", apply_then_another_run_finishes):
+        assert categorize_imported_batch(person, batch) == []
+
+    # One connection cannot hold a second run's commit, so the stand-in mark
+    # rolls back with this run; what matters is that this run kept nothing.
+    # This run's rule application was rolled back with its lost claim.
+    assert not RuleApplication.objects.filter(entries__transaction__import_batch=batch).exists()
+    assert Transaction.objects.get(import_batch=batch).category_id is None
+
+
+@pytest.mark.django_db
+def test_daily_pass_leaves_a_batch_alone_during_the_grace_period():
+    person = make_person("owner")
+    checking = make_account(person, name="Synthetic Checking")
+    batch = batch_with_rows(person, checking, [(-2500, "Synthetic grocer")])
+    log = logging.getLogger(__name__)
+
+    complete_stale_follow_ups(now=batch.imported_at + FOLLOW_UP_GRACE - timedelta(seconds=1), logger=log)
+    batch.refresh_from_db()
+    assert batch.followup_finished_at is None
+
+    complete_stale_follow_ups(now=batch.imported_at + FOLLOW_UP_GRACE + timedelta(seconds=1), logger=log)
+    batch.refresh_from_db()
+    assert batch.followup_finished_at is not None
+
+
+@pytest.mark.django_db
+def test_daily_pass_skips_archived_and_simplefin_batches():
+    person = make_person("owner")
+    checking = make_account(person, name="Synthetic Checking")
+    archived = batch_with_rows(person, checking, [(-2500, "Synthetic grocer")])
+    ImportBatch.objects.filter(pk=archived.pk).update(status=ImportBatch.Status.ARCHIVED, archived_at=timezone.now())
+    simplefin = batch_with_rows(person, checking, [(-700, "Synthetic stream")], source=ImportBatch.Source.SIMPLEFIN)
+
+    assert not unfinished_follow_up_batches().filter(pk__in=[archived.pk, simplefin.pk]).exists()
+
+
+@pytest.mark.django_db
+def test_follow_up_runs_as_the_account_owner_when_the_importer_lost_access(caplog):
+    owner = make_person("owner")
+    former = make_person("former")
+    _household, groceries = household_with_rule(owner)
+    checking = make_account(owner, name="Synthetic Checking")
+    # The importer can no longer see this private account.
+    batch = batch_with_rows(owner, checking, [(-2500, "Synthetic grocer")], imported_by=former)
+
+    complete_stale_follow_ups(now=batch.imported_at + timedelta(days=1), logger=logging.getLogger(__name__))
+
+    batch.refresh_from_db()
+    assert batch.followup_finished_at is not None
+    assert Transaction.objects.get(import_batch=batch).category_id == groceries.pk
+
+
+@pytest.mark.django_db
+def test_a_batch_no_member_can_run_waits_and_is_logged_by_id_only(caplog):
+    owner = make_person("owner")
+    checking = make_account(owner, name="Synthetic Checking")
+    batch = batch_with_rows(owner, checking, [(-2500, "Synthetic grocer")])
+    ImportBatch.objects.filter(pk=batch.pk).update(imported_by=None)
+    batch.refresh_from_db()
+
+    with caplog.at_level(logging.WARNING):
+        assert complete_follow_up(batch, fallback=None, logger=logging.getLogger(__name__)) is False
+    batch.refresh_from_db()
+    assert batch.followup_finished_at is None
+    assert f"batch {batch.pk}" in caplog.text
+    assert "grocer" not in caplog.text.lower()
+
+
+@pytest.mark.django_db
+def test_a_failing_earlier_batch_does_not_stop_the_next_import(staging_settings, caplog):  # noqa: F811
+    person = make_person("owner")
+    checking = make_account(person, name="Synthetic Checking")
+    client = Client()
+    client.force_login(person.user)
+    preview_url = reverse("csv-import-preview", args=(checking.pk,))
+    token = upload(client, checking, CHECKING_CSV).context["mapping_form"].initial["token"]
+    with failing_refresh(1), pytest.raises(FollowUpFailed):
+        client.post(preview_url, commit_data(token))
+    first = ImportBatch.objects.get(account=checking)
+
+    later_csv = b"When,Memo,Amount,Currency\n09/28/2026,SYNTHETIC CAFE,-5.00,USD\n"
+    token = upload(client, checking, later_csv).context["mapping_form"].initial["token"]
+    # The earlier batch fails again; the new one still imports and finishes.
+    with failing_refresh(1), caplog.at_level(logging.ERROR):
+        response = client.post(preview_url, commit_data(token, date_range_start="2026-09-28",
+                                                         date_range_end="2026-09-28"))
+    assert response.status_code == 302
+    later = ImportBatch.objects.exclude(pk=first.pk).get(account=checking)
+    first.refresh_from_db()
+    later.refresh_from_db()
+    assert first.followup_finished_at is None
+    assert later.followup_finished_at is not None
+    assert f"batch {first.pk} failed (FollowUpFailed)" in caplog.text
+
+
+@pytest.mark.django_db
+def test_simplefin_batches_are_finished_when_the_sync_creates_them(monkeypatch):
+    person = make_person("owner")
+    make_household(person)
+    checking = make_account(person, name="Synthetic Checking")
+    payload = account_payload(transactions=[posted_txn(txn_id="new-1", day=16, amount="-3.00")])
+    connection = connect_owner(person, monkeypatch, payload)
+    save_account_links(person, connection.pk, [{
+        "simplefin_account_id": "CON-1:sf-checking", "action": "link", "account_id": checking.pk,
+        "cutover_date": date(2026, 3, 11),
+    }])
+    sync_connection(person, connection.pk, ignore_rate_limit=True)
+
+    batches = ImportBatch.objects.filter(account=checking, source=ImportBatch.Source.SIMPLEFIN)
+    assert batches.exists()
+    assert not batches.filter(followup_finished_at__isnull=True).exists()
+
+
+def edit(client, txn, amount):
+    return client.post(reverse("transaction-edit", args=[txn.pk]), {
+        "transaction_date": txn.transaction_date.isoformat(), "description": txn.description, "amount": amount,
+    })
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("start", "corrected"), [(-99900, "-1000.00"), (-100000, "-999.00")],
+                         ids=["edit-makes-a-pair", "edit-breaks-a-pair"])
+def test_transaction_edit_whose_pair_refresh_failed_is_repaired_by_saving_it_again(start, corrected):
+    """The edit page commits, then refreshes pairs (#954). It has no batch to mark,
+    so a failed refresh is repaired when the row is saved again."""
+    person = make_person("owner")
+    make_household(person)
+    checking = make_account(person, name="Synthetic Checking")
+    savings = make_account(person, name="Synthetic Savings", account_type="savings")
+    savings_leg(person, savings, date(2026, 9, 27))
+    leg = batch_with_rows(person, checking, [(start, "Synthetic transfer to savings")])
+    categorize_imported_batch(person, leg)
+    row = Transaction.objects.get(import_batch=leg)
+    paired_before = pair_for(row) is not None
+    assert paired_before == (start == -100000)
+    client = Client()
+    client.force_login(person.user)
+
+    with patch("finance.transaction_views.refresh_transfer_pairs", side_effect=FollowUpFailed), \
+            pytest.raises(FollowUpFailed):
+        edit(client, row, corrected)
+    row.refresh_from_db()
+    assert row.amount_minor == int(float(corrected) * 100)
+    # The correction committed, but the pairs still describe the old amount.
+    assert (pair_for(row) is not None) == paired_before
+
+    assert edit(client, row, corrected).status_code == 302
+    assert (pair_for(row) is not None) == (not paired_before)

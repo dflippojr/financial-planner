@@ -543,6 +543,7 @@ def run_daily_alert_pass(*, today=None, now=None):
     """
     from .auth_services import purge_expired_login_throttles
     from .backup_health import evaluate_backup_alerts
+    from .csv_import.services import complete_stale_follow_ups
     from .bills_calendar import evaluate_expected_balance_alerts
     from .fund_draw_downs import apply_fund_draw_downs
     from .fund_services import evaluate_fund_alerts
@@ -556,6 +557,9 @@ def run_daily_alert_pass(*, today=None, now=None):
 
     # (name, function, whether it returns new alerts).
     steps = (
+        # First, so transfers and rules are in place before the steps that read
+        # them: imports whose follow-up did not finish (#954).
+        ("import_follow_ups", partial(complete_stale_follow_ups, now=now, logger=logger), False),
         ("sync_alerts", evaluate_sync_alerts, True),
         # A bank can pass the 36-hour stale mark with no new read (#694).
         ("simplefin_health_alerts", evaluate_health_alerts, False),

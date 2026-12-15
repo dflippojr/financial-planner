@@ -1,3 +1,4 @@
+import logging
 from collections import namedtuple
 from functools import partial
 
@@ -55,13 +56,15 @@ from .saved_mappings import (
 from .services import (
     MAPPING_CHANGED,
     SimpleFinWindow,
-    categorize_imported_batch,
+    complete_import_follow_ups,
     classify_overlap,
     commit_csv_import,
     undo_import_batch,
 )
 from .staging import StageUnavailable, create_stage, delete_stage, find_live_stage, load_stage, set_stage_profile, stage_profile
 
+
+logger = logging.getLogger(__name__)
 
 HUB_TEMPLATE = "finance/csv_import/hub.html"
 PREVIEW_TEMPLATE = "finance/csv_import/preview.html"
@@ -498,7 +501,9 @@ def _commit_staged_import(
         context["commit_available"] = True
         return _render_preview(request, account, context)
 
-    categorize_imported_batch(request.user, result.batch)
+    # Also finishes this account's earlier batches whose follow-up failed, even
+    # when this file stored no new rows (#954).
+    complete_import_follow_ups(request.user, result.batch, logger=logger)
 
     delete_stage(request, token)
     _store_result(
