@@ -73,6 +73,8 @@ def seed(*, budgets=12):
             account=account, imported_by=account.owner, source="huntington",
             source_file_sha256="a" * 64, date_range_start=date(2023, 10, 1),
             date_range_end=date(2026, 9, 30),
+            # Settled history: its follow-up finished long ago (#954).
+            followup_finished_at=timezone.now(),
         )
         for i in range(2250):
             category = rng.choice(categories) if rng.random() < .85 else None

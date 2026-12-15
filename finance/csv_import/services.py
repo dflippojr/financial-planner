@@ -35,6 +35,7 @@ from finance.models import (
     Transaction,
     TransactionCorrectionHistory,
 )
+from finance.pass_isolation import database_unavailable
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
 
@@ -311,10 +312,6 @@ def commit_csv_import(
     return ImportCommitResult(preview.new_count, preview.duplicate_count, preview.invalid_count, batch)
 
 
-class _FollowUpFinishedElsewhere(Exception):
-    """Another run finished this batch's follow-up first; this run's work is rolled back."""
-
-
 @refund_dependency_batch
 def categorize_imported_batch(principal, batch):
     """Match transfers, then apply enabled rules to a committed batch, once.
@@ -325,21 +322,28 @@ def categorize_imported_batch(principal, batch):
 
     The batch's followup_finished_at is set in this same transaction (#954), so
     the follow-up either finished with its mark or left the batch for the next
-    import into the account or the daily pass. A batch already marked is
+    import into the account or the daily pass. A batch read as marked is
     skipped. Two runs can start on one unmarked batch; the mark is claimed last,
     after the account locks (the order archive_batch takes), and the run that
     loses the claim rolls back its own work, including its on-commit alerts.
     """
     if batch is None:
         return []
+    if batch.followup_finished_at is not None:
+        return []
     person = require_person(principal)
-    if not ImportBatch.objects.filter(pk=batch.pk, followup_finished_at__isnull=True).exists():
+    applied = _follow_up(person, batch.pk)
+    finished_at = timezone.now()
+    claimed = ImportBatch.objects.filter(pk=batch.pk, followup_finished_at__isnull=True).update(
+        followup_finished_at=finished_at
+    )
+    if not claimed:
+        # Another run finished it first: undo this run's pairs, rules,
+        # suggestions and scheduled alerts with the action's own transaction.
+        transaction.set_rollback(True)
         return []
-    try:
-        with transaction.atomic():
-            return _follow_up(person, batch.pk)
-    except _FollowUpFinishedElsewhere:
-        return []
+    batch.followup_finished_at = finished_at
+    return applied
 
 
 def _follow_up(person, batch_id):
@@ -357,11 +361,6 @@ def _follow_up(person, batch_id):
         from finance.alert_services import schedule_after_new_transactions
 
         schedule_after_new_transactions(created)
-    claimed = ImportBatch.objects.filter(pk=batch_id, followup_finished_at__isnull=True).update(
-        followup_finished_at=timezone.now()
-    )
-    if not claimed:
-        raise _FollowUpFinishedElsewhere
     return applied
 
 
@@ -401,15 +400,14 @@ def _follow_up_actor(batch, fallback):
 def complete_follow_up(batch, *, fallback=None, logger):
     """Run one unfinished batch's follow-up; log and report a failure instead of raising it.
 
-    Returns True when the batch is finished (by this run or another). Logs
-    name the batch and the error type only: a message could quote amounts.
+    Returns True when it ran, False when it failed, and None when no member
+    can run it: the batch waits, logged, without failing the daily pass every
+    day. Logs name the batch and the error type only: a message could quote amounts.
     """
-    from finance.pass_isolation import database_unavailable
-
     actor = _follow_up_actor(batch, fallback)
     if actor is None:
         logger.warning("Import follow-up for batch %s has no member who can see its account.", batch.pk)
-        return False
+        return None
     try:
         categorize_imported_batch(actor, batch)
     except Exception as exc:  # One batch must not stop the others.
@@ -449,7 +447,7 @@ def complete_stale_follow_ups(*, now=None, logger):
         "imported_by", "account__owner"
     )
     for batch in batches:
-        if not complete_follow_up(batch, fallback=batch.account.owner, logger=logger):
+        if complete_follow_up(batch, fallback=batch.account.owner, logger=logger) is False:
             failed += 1
     if failed:
         raise FollowUpsIncomplete(failed)

@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 
 from finance.audit_commands import AuditedCommand
 from finance.audit_operations import journal_run
@@ -6,6 +7,7 @@ from finance.audit_operations import journal_run
 from finance.audit_services import purge_old_events
 from finance.alert_email import notify_after_alert_run
 from finance.alert_services import DailyAlertPassIncomplete, run_daily_alert_pass
+from finance.csv_import.services import complete_stale_follow_ups
 from finance.models import SimpleFinConnection
 from finance.simplefin_services import sync_all_connections
 
@@ -26,7 +28,8 @@ class Command(AuditedCommand):
             logger.error("SimpleFIN sync stage failed (%s); running the alert pass anyway.", type(exc).__name__)
             self.stderr.write("SimpleFIN sync stage failed; alerts are still processed.")
         try:
-            run_daily_alert_pass()
+            # Also finishes imports whose follow-up did not finish (#954).
+            run_daily_alert_pass(import_follow_ups=partial(complete_stale_follow_ups, logger=logger))
         except DailyAlertPassIncomplete as exc:
             # Every other step ran and the journal records the failure; keep
             # the background lanes up rather than restarting them daily.

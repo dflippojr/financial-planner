@@ -6,16 +6,17 @@ once and check that the next import into the account, or the daily pass,
 finishes it. All data is synthetic.
 """
 import logging
+from io import StringIO
 from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
+from django.core.management import call_command
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 
 from finance import rule_services, transfer_pairing
-from finance.alert_services import run_daily_alert_pass
 from finance.csv_import.services import (
     FOLLOW_UP_GRACE,
     categorize_imported_batch,
@@ -152,7 +153,9 @@ def test_daily_pass_completes_a_manual_entry_whose_follow_up_failed():
     assert pair_for(leg) is None
     assert grocer.category_id is None
 
-    run_daily_alert_pass(now=leg.created_at + timedelta(hours=1))
+    # The daily command, as the background process runs it, once the grace period passed.
+    ImportBatch.objects.filter(account=checking).update(imported_at=timezone.now() - FOLLOW_UP_GRACE * 2)
+    call_command("sync_simplefin", stdout=StringIO(), stderr=StringIO())
 
     grocer.refresh_from_db()
     assert (grocer.category_id, grocer.category_source) == (groceries.pk, Transaction.CategorySource.RULE)
@@ -308,7 +311,7 @@ def test_a_batch_no_member_can_run_waits_and_is_logged_by_id_only(caplog):
     batch.refresh_from_db()
 
     with caplog.at_level(logging.WARNING):
-        assert complete_follow_up(batch, fallback=None, logger=logging.getLogger(__name__)) is False
+        assert complete_follow_up(batch, fallback=None, logger=logging.getLogger(__name__)) is None
     batch.refresh_from_db()
     assert batch.followup_finished_at is None
     assert f"batch {batch.pk}" in caplog.text
