@@ -18,6 +18,7 @@ from finance.splits import (
     SPLIT_SUM_ERROR,
     split_transaction,
     SPLIT_TRANSFER_ERROR,
+    unsplit_transaction,
 )
 from finance.transfer_pairing import refresh_transfer_pairs
 from finance.models import (
@@ -695,3 +696,52 @@ def test_postgres_category_save_waiting_on_a_committed_split_is_refused_and_keep
     assert purchase.category_id is None
     assert sorted(purchase.splits.values_list("amount_minor", flat=True)) == [-3000, -2000]
     assert not TransactionCorrectionHistory.objects.filter(transaction=purchase, new_description="Dining").exists()
+
+
+def _split_case_for_unsplit():
+    owner, purchase, parts, dining = _split_race_case()
+    split_transaction(owner, purchase.pk, parts)
+    housing_id = parts[1]["category_id"]
+    return owner, purchase, dining, housing_id
+
+
+@pytest.mark.django_db
+def test_unsplit_that_waited_on_another_unsplit_is_refused(monkeypatch):
+    # #956 audit: unsplit checks the split before its locks, as assign_category did.
+    from finance import splits
+
+    owner, purchase, dining, housing_id = _split_case_for_unsplit()
+    real_lock = splits.lock_actor_household
+
+    def unsplit_before_lock(person):
+        monkeypatch.setattr(splits, "lock_actor_household", real_lock)
+        unsplit_transaction(owner, purchase.pk, dining.pk)
+        return real_lock(person)
+
+    monkeypatch.setattr(splits, "lock_actor_household", unsplit_before_lock)
+
+    with pytest.raises(PermissionDenied):
+        unsplit_transaction(owner, purchase.pk, housing_id)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_postgres_unsplit_waiting_on_a_committed_unsplit_is_refused_and_keeps_its_category():
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
+    from finance import splits
+
+    owner, purchase, dining, housing_id = _split_case_for_unsplit()
+
+    errors = race_two_transactions(
+        lambda: unsplit_transaction(owner, purchase.pk, dining.pk),
+        lambda: unsplit_transaction(owner, purchase.pk, housing_id),
+        splits,
+        "lock_actor_household",
+    )
+
+    assert errors["first"] is None
+    assert isinstance(errors["competing"], PermissionDenied)
+    purchase.refresh_from_db()
+    assert purchase.category_source == Transaction.CategorySource.MANUAL
+    assert purchase.category_id == dining.pk
+    assert not TransactionCorrectionHistory.objects.filter(transaction=purchase, new_description="Housing").exists()
