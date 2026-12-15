@@ -22,7 +22,8 @@ from .tools import (
     _account_ids,
     _ai_scope,
     _figure,
-    _parse_date,
+    parse_tool_date,
+    refuses_bad_input,
     _scope,
     _visible_account,
     ai_nameable_categories,
@@ -635,6 +636,7 @@ def list_rules(person, args):
 # Balance history
 
 
+@refuses_bad_input
 def balance_history(person, args):
     if args.get("account_id") is None and not args.get("account_name"):
         return ToolResult(text="Give account_id or account_name.", ok=False)
@@ -646,8 +648,8 @@ def balance_history(person, args):
             # Only an active account has a Balances page that shows every recorded balance.
             return ToolResult(text=ARCHIVED_HISTORY, ok=False)
         return ToolResult(text=error, ok=False)
-    date_from = _parse_date(args.get("date_from"), None)
-    date_to = _parse_date(args.get("date_to"), None)
+    date_from = parse_tool_date(args, "date_from", None)
+    date_to = parse_tool_date(args, "date_to", None)
     query = BalanceSnapshot.objects.filter(account=account)
     if date_from:
         query = query.filter(snapshot_date__gte=date_from)

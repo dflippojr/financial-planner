@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import json
 from datetime import date, datetime
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
+from django.db.models import Count, Sum
 from django.urls import reverse
 from django.utils import timezone
 
@@ -24,7 +26,7 @@ from ..cash_flow import (
 )
 from ..category_services import STARTER_CUSTOM_NAMES
 from ..households import current_household
-from ..models import Account, Category, PlannedItem, RecurringSeries, RecurringSeriesMember
+from ..models import Account, Category, PlannedItem, RecurringSeries, RecurringSeriesMember, Transaction
 from ..net_worth import net_worth_report
 from ..planning_services import confine_recurring_series_to_accounts, projected_months_for
 from ..policy_services import household_ai_allowed, may_use_ai
@@ -58,6 +60,87 @@ HOUSEHOLD_SCOPE_WITHHELD = (
     "Household figures are available once every household member has accepted the AI policy. "
     "Until then, leave scope out or use scope private for the member's own private accounts."
 )
+# One answer for a missing category and a withheld one, so no tool is an oracle for
+# the household's own category names (#521). The chart tools use it too.
+CATEGORY_NOT_VISIBLE = "That category is not visible."
+# Transaction lists carry the sum of every matched row, not only the rows shown (#955).
+MATCHED_ROWS_SUM_NOTE = (
+    "matched_rows_sum_minor_by_currency is the signed sum of every matched row's amount "
+    "(money out is negative), transfers and refunds included, not only the rows listed. It is not "
+    "cash-flow income or spending: use cash_flow_totals or spending_by_category for those."
+)
+
+
+class ToolInputError(ValueError):
+    """Tool input the model can correct; the message names the field."""
+
+
+def refuses_bad_input(handler):
+    """Answer a ToolInputError as ok false with its message instead of guessing another question."""
+
+    @functools.wraps(handler)
+    def wrapped(person, args):
+        try:
+            return handler(person, args)
+        except ToolInputError as exc:
+            return ToolResult(text=str(exc), ok=False)
+
+    return wrapped
+
+
+def parse_tool_date(args, key, fallback):
+    """args[key] as a date, fallback when it is absent; an impossible date raises ToolInputError."""
+    value = args.get(key)
+    if value in (None, ""):
+        return fallback
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        raise ToolInputError(f"{key} must be a date like 2026-01-31.") from None
+
+
+def nameable_category(person, *, name=None, category_id=None, exclude_transfer=False):
+    """The visible category the AI may name, chosen by id or by name; None when there is none.
+
+    A withheld household category (#521) is None, exactly like a missing one.
+    "Uncategorized" names the built-in Uncategorized category.
+    """
+    nameable = ai_nameable_categories(person)
+    if exclude_transfer:
+        nameable = nameable.exclude(code=Category.Code.TRANSFER)
+    if category_id not in (None, ""):
+        try:
+            return nameable.filter(pk=int(category_id)).first()
+        except (TypeError, ValueError):
+            return None
+    wanted = str(name or "").strip()
+    if not wanted:
+        return None
+    if wanted.lower() == "uncategorized":
+        return nameable.filter(code=Category.Code.UNCATEGORIZED).first()
+    return nameable.filter(name__iexact=wanted).first()
+
+
+def list_extent(match_count, shown_count):
+    """How many rows matched and whether the list shown was cut (#955)."""
+    return {"match_count": match_count, "truncated": match_count > shown_count}
+
+
+def matched_rows_summary(query):
+    """Count and per-currency sum of every row in a filtered transaction queryset, not only those shown.
+
+    It reads the same scoped, filtered queryset as the rows, so it reaches no
+    row the list could not. The pk subquery keeps a distinct() join from counting a row twice.
+    """
+    matched = Transaction.objects.filter(pk__in=query.order_by().values("pk"))
+    count = 0
+    sums = {}
+    for row in matched.values("currency").annotate(n=Count("pk"), total=Sum("amount_minor")).order_by("currency"):
+        count += row["n"]
+        sums[row["currency"]] = int(row["total"] or 0)
+    return count, sums
 
 
 def default_tools():
@@ -284,7 +367,8 @@ def merge_withheld_category_rows(person, rows):
 
 def list_accounts(person, args):
     rows = []
-    for account in visible_accounts(person).order_by("name", "pk")[:MAX_TOOL_ROWS]:
+    accounts = visible_accounts(person)
+    for account in accounts.order_by("name", "pk")[:MAX_TOOL_ROWS]:
         rows.append(
             {
                 "id": account.pk,
@@ -293,8 +377,12 @@ def list_accounts(person, args):
                 "scope": account.scope,
             }
         )
+    extent = list_extent(accounts.count(), len(rows))
+    text = _format_rows(rows)
+    if rows:
+        text += f"\nmatch_count={extent['match_count']}; truncated={str(extent['truncated']).lower()}"
     return ToolResult(
-        text=_format_rows(rows),
+        text=text,
         account_ids=tuple(row["id"] for row in rows),
     )
 
@@ -368,8 +456,19 @@ def list_transactions(person, args):
                 **labels.fields(txn),
             }
         )
+    count, sums = matched_rows_summary(query)
+    payload = {
+        "date_from": None, "date_to": None,  # every date: this tool takes no range
+        **list_extent(count, len(rows)),
+        "matched_rows_sum_minor_by_currency": sums,
+        "matched_rows_sum_note": MATCHED_ROWS_SUM_NOTE,
+        "rows": rows,
+    }
     # JSON, not key=value lines: a note can span several lines.
-    return ToolResult(text=json.dumps({"rows": rows}) if rows else "(none)", account_ids=tuple(sorted(account_ids)))
+    return ToolResult(
+        text=json.dumps(payload), figures=_matched_sum_figures(sums, reverse("transaction-list")),
+        account_ids=tuple(sorted(account_ids)),
+    )
 
 
 def _transaction_scope(person, args):
@@ -380,6 +479,7 @@ def _transaction_scope(person, args):
     return accounts, scope
 
 
+@refuses_bad_input
 def cash_flow_totals(person, args):
     all_dates = args.get("all_dates") is True
     grouping = args.get("grouping") if args.get("grouping") in GROUPINGS else GROUPING_MONTH
@@ -415,12 +515,17 @@ def cash_flow_totals(person, args):
         query["grouping"] = grouping
     page_url = txn_url if all_dates else f"{reverse('home')}?{urlencode(query)}"
     summary = report.summary
+    # Periods run oldest first; a cut keeps the newest, as net_worth_series does.
+    periods = list(report.periods)
+    shown = periods[-MAX_TOOL_ROWS:]
     payload = {
         "date_from": date_from.isoformat() if date_from else None,
         "date_to": date_to.isoformat() if date_to else None,
+        "period_count": len(periods),
+        "truncated": len(periods) > len(shown),
         "periods": [{"label": period.label, "income_minor": period.income_minor,
                      "spending_minor": period.spending_minor, "net_minor": period.net_minor}
-                    for period in report.periods[:MAX_TOOL_ROWS]],
+                    for period in shown],
         "income_minor": summary.income_minor,
         "spending_minor": summary.spending_minor,
         "net_minor": summary.net_minor,
@@ -437,7 +542,7 @@ def cash_flow_totals(person, args):
     )
     figures += tuple(
         _figure(f"{period.label} {label}", getattr(period, field), page_url)
-        for period in report.periods[:MAX_TOOL_ROWS]
+        for period in shown
         for label, field in (("income", "income_minor"), ("spending", "spending_minor"), ("net", "net_minor"))
     )
     if hasattr(summary, "net_change"):
@@ -452,6 +557,7 @@ def cash_flow_totals(person, args):
     )
 
 
+@refuses_bad_input
 def spending_by_category(person, args):
     date_from, date_to = _dates(args)
     account, error = _visible_account(person, args.get("account_id"), args.get("account_name"))
@@ -460,6 +566,20 @@ def spending_by_category(person, args):
     scope = _scope(args.get("scope"))
     if household_scope_refused(person, scope):
         return ToolResult(text=HOUSEHOLD_SCOPE_WITHHELD, ok=False)
+    wanted = str(args.get("category") or "").strip()
+    selector = None
+    if wanted.lower() == WITHHELD_CATEGORIES_NAME.lower():
+        selector = WITHHELD_CATEGORIES_KEY  # the summed row of withheld categories (#828)
+    elif wanted:
+        # The same check as search_transactions and the chart tools: an unknown or
+        # withheld category is refused, not answered with every category's total (#521, #955).
+        if wanted.isdigit():
+            match = nameable_category(person, category_id=wanted)
+        else:
+            match = nameable_category(person, name=wanted)
+        if match is None:
+            return ToolResult(text=CATEGORY_NOT_VISIBLE, ok=False)
+        selector = "uncategorized" if match.code == Category.Code.UNCATEGORIZED else str(match.pk)
     accounts, _include_household = _ai_scope(person)
     report = spending_by_category_report(
         person,
@@ -469,17 +589,13 @@ def spending_by_category(person, args):
         scope=scope,
         accounts=accounts,
     )
-    wanted = (args.get("category") or "").strip()
     page_query = _range_query(date_from, date_to, account=account, scope=scope)
     page_url = f"{reverse('spending-by-category')}?{urlencode(page_query)}"
     rows = []
     figures = []
     for row in merge_withheld_category_rows(person, report.rows):
         merged = row.key == WITHHELD_CATEGORIES_KEY
-        # Neither the name nor the id selects a withheld category, so asking
-        # for one answers like asking for a missing category (#521).
-        selectors = {WITHHELD_CATEGORIES_NAME.lower()} if merged else {row.name.lower(), str(row.key).lower()}
-        if wanted and wanted.lower() not in selectors:
+        if selector is not None and str(row.key) != selector:
             continue
         if merged:
             # One row covers several categories, so no single transaction filter fits it.
@@ -506,8 +622,11 @@ def spending_by_category(person, args):
         "total_spending_minor": report.total_spending_minor,
         "total_spending_display": report.total_spending_display,
         "page_url": page_url,
+        **list_extent(len(rows), min(len(rows), MAX_TOOL_ROWS)),
         "rows": rows[:MAX_TOOL_ROWS],
     }
+    if selector is not None:
+        payload["total_note"] = "total_spending_minor covers every category; rows hold the chosen category only."
     figures.insert(0, _figure("Total spending", report.total_spending_minor, payload["page_url"]))
     return ToolResult(
         text=json.dumps(payload),
@@ -516,6 +635,7 @@ def spending_by_category(person, args):
     )
 
 
+@refuses_bad_input
 def search_transactions(person, args):
     all_dates = args.get("all_dates") is True
     date_from, date_to = _dates(args, all_dates=all_dates)
@@ -532,18 +652,17 @@ def search_transactions(person, args):
     category = (args.get("category") or "").strip()
     # A withheld category answers exactly like a missing one, so the tool is
     # no oracle for the household's own category names (#521).
-    nameable = ai_nameable_categories(person)
     if args.get("category_id") is not None:
-        match = nameable.filter(pk=args["category_id"]).first()
+        match = nameable_category(person, category_id=args["category_id"])
         if match is None:
-            return ToolResult(text="That category is not visible.", ok=False)
+            return ToolResult(text=CATEGORY_NOT_VISIBLE, ok=False)
         category = str(match.pk)
     elif category.lower() == "uncategorized":
         category = "uncategorized"
     elif category:
-        match = nameable.filter(name__iexact=category).first()
+        match = nameable_category(person, name=category)
         if match is None:
-            return ToolResult(text="That category is not visible.", ok=False)
+            return ToolResult(text=CATEGORY_NOT_VISIBLE, ok=False)
         category = str(match.pk)
     query = apply_transaction_filters(query, {
         "date_from": date_from, "date_to": date_to, "account": account,
@@ -574,10 +693,19 @@ def search_transactions(person, args):
     if category:
         list_query["category"] = category
     url = f"{reverse('transaction-list')}?{urlencode(list_query)}"
+    count, sums = matched_rows_summary(query)
     figures = tuple(
         _figure(row["description"][:80], row["amount_minor"], url, row["currency"]) for row in rows
-    )
-    payload = {"url": url, "rows": rows}
+    ) + _matched_sum_figures(sums, url)
+    payload = {
+        "url": url,
+        "date_from": date_from.isoformat() if date_from else None,
+        "date_to": date_to.isoformat() if date_to else None,
+        **list_extent(count, len(rows)),
+        "matched_rows_sum_minor_by_currency": sums,
+        "matched_rows_sum_note": MATCHED_ROWS_SUM_NOTE,
+        "rows": rows,
+    }
     return ToolResult(text=json.dumps(payload), figures=figures, account_ids=tuple(sorted(account_ids)))
 
 
@@ -595,6 +723,7 @@ def recurring_series(person, args):
         accounts,
     ).order_by("display_name", "pk")
     shown = list(series_query[:MAX_TOOL_ROWS])
+    extent = list_extent(series_query.count(), len(shown))
     for series in shown:
         rows.append(
             {
@@ -614,12 +743,13 @@ def recurring_series(person, args):
         .distinct()
     )
     return ToolResult(
-        text=json.dumps({"url": url, "rows": rows}),
+        text=json.dumps({"url": url, **extent, "rows": rows}),
         figures=tuple(figures),
         account_ids=member_ids,
     )
 
 
+@refuses_bad_input
 def net_worth_series(person, args):
     date_from, date_to = _dates(args)
     scope = _scope(args.get("scope"))
@@ -649,7 +779,11 @@ def net_worth_series(person, args):
                         _figure(f"{period.label} net worth", period.net_minor, url)))
     payload = {"page_url": url, "net_minor": report.summary.net_minor, "net_display": report.summary.net_display,
                "month_change_minor": report.summary.month_change.minor,
-               "range_change_minor": report.summary.range_change.minor, "periods": periods}
+               "range_change_minor": report.summary.range_change.minor,
+               "date_from": date_from.isoformat() if date_from else None,
+               "date_to": date_to.isoformat() if date_to else None,
+               "period_count": len(report.periods), "truncated": len(report.periods) > len(periods),
+               "periods": periods}
     # The changes can draw on an account archived inside the range (#854).
     account_ids = _account_ids(None, report.summary_accounts)
     return ToolResult(text=json.dumps(payload), figures=tuple(figures), account_ids=account_ids)
@@ -685,7 +819,8 @@ def list_budgets(person, args):
         )
         figures.append(_figure(f"{name} spent", card.spent_minor, card.drilldown_url))
     return ToolResult(
-        text=json.dumps({"month": month.isoformat()[:7], "page_url": url, "rows": rows}),
+        text=json.dumps({"month": month.isoformat()[:7], "page_url": url,
+                         **list_extent(len(cards), len(rows)), "rows": rows}),
         figures=tuple(figures),
         account_ids=_account_ids(None, accounts),
         budget_ids=tuple(card.budget.pk for card in cards[:MAX_TOOL_ROWS]),
@@ -745,6 +880,7 @@ def projected_cash_flow_tool(person, args):
     if not include_household:
         planned_query = planned_query.filter(scope=PlannedItem.Scope.PRIVATE, owner=person)
     planned = list(planned_query.order_by("start_date", "pk")[:MAX_TOOL_ROWS])
+    planned_count = planned_query.count()
     planned_rows = [
         {
             "id": item.pk,
@@ -755,7 +891,10 @@ def projected_cash_flow_tool(person, args):
         }
         for item in planned
     ]
-    payload = {"horizon": horizon, "page_url": url, "months": rows, "planned_items": planned_rows}
+    payload = {"horizon": horizon, "page_url": url, "months": rows,
+               "months_truncated": len(months) > len(rows),
+               "planned_item_count": planned_count, "planned_items_truncated": planned_count > len(planned_rows),
+               "planned_items": planned_rows}
     return ToolResult(
         text=json.dumps(payload),
         figures=tuple(figures),
@@ -775,7 +914,7 @@ def list_planned_items(person, _args):
              "currency": item.currency, "cadence": item.cadence, "start_date": str(item.start_date),
              "end_date": str(item.end_date) if item.end_date else None, "enabled": item.enabled,
              "scope": item.scope} for item in query.order_by("start_date", "pk")[:MAX_TOOL_ROWS]]
-    return ToolResult(text=json.dumps({"page_url": url, "rows": rows}),
+    return ToolResult(text=json.dumps({"page_url": url, **list_extent(query.count(), len(rows)), "rows": rows}),
                       figures=tuple(_figure(row["name"], row["amount_minor"], url, row["currency"]) for row in rows),
                       planned_item_ids=tuple(row["id"] for row in rows))
 
@@ -800,20 +939,10 @@ def _visible_account(person, account_id, name):
 
 
 def _dates(args, *, all_dates=False):
+    """The tools' date range; an impossible date raises ToolInputError naming its field (#955)."""
     today = timezone.localdate()
     default_from, default_to = (None, None) if all_dates else default_date_range(today)
-    return _parse_date(args.get("date_from"), default_from), _parse_date(args.get("date_to"), default_to)
-
-
-def _parse_date(value, fallback):
-    if not value:
-        return fallback
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value
-    try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return fallback
+    return parse_tool_date(args, "date_from", default_from), parse_tool_date(args, "date_to", default_to)
 
 
 def _scope(value):
@@ -844,6 +973,10 @@ def _figure(label, amount_minor, url, currency="USD"):
         "amount_display": format_minor(int(amount_minor), currency),
         "url": url,
     }
+
+
+def _matched_sum_figures(sums, url):
+    return tuple(_figure(f"Sum of matched rows ({currency})", total, url, currency) for currency, total in sums.items())
 
 
 def _account_ids(account, accounts):

@@ -22,6 +22,8 @@ from ..ai.services import (
     run_conversation,
 )
 from ..ai.tools import INSTRUCTION_CONTEXT, default_tools
+from ..cash_flow import default_date_range
+from ..months import add_months
 from ..ai.types import (
     API_KINDS,
     APP_TOOLS_ONLY_UNSUPPORTED,
@@ -637,8 +639,30 @@ def _api_history(conversation, question):
     return [{"role": row.role, "content": row.content} for row in rows]
 
 
+def _today_context():
+    """Today's date in the app's local time zone, as the tools' default range uses (#955).
+
+    It is its own block after the fixed instructions, so that text stays the same on every request.
+    """
+    today = timezone.localdate()
+    month_start = today.replace(day=1)
+    month_end = add_months(month_start, 1) - timedelta(days=1)
+    last_month_start = add_months(month_start, -1)
+    default_from, default_to = default_date_range(today)
+    return {
+        "title": "Today",
+        "content": (
+            f"Today is {today:%A} {today.isoformat()} in the app's local time zone. "
+            f"This month runs {month_start.isoformat()} to {month_end.isoformat()}; last month ran "
+            f"{last_month_start.isoformat()} to {(month_start - timedelta(days=1)).isoformat()}. "
+            "Turn words like this month or last month into date_from and date_to with these dates. "
+            f"A tool given no dates uses {default_from.isoformat()} to {default_to.isoformat()}."
+        ),
+    }
+
+
 def _harness_context(page_context):
-    blocks = [{"title": "How to answer", "content": INSTRUCTION_CONTEXT}]
+    blocks = [{"title": "How to answer", "content": INSTRUCTION_CONTEXT}, _today_context()]
     if page_context.get("route") or page_context.get("query"):
         parts = []
         if page_context.get("route"):

@@ -10,7 +10,7 @@ the figures the matching report tool would give it.
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import timedelta
 from urllib.parse import urlencode
 
 from django.core.exceptions import ValidationError
@@ -18,6 +18,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from ..ai.tools import (
+    CATEGORY_NOT_VISIBLE,
     HOUSEHOLD_SCOPE_WITHHELD,
     MAX_TOOL_ROWS,
     WITHHELD_CATEGORY_NAME,
@@ -27,10 +28,12 @@ from ..ai.tools import (
     _range_query,
     _transaction_scope,
     _visible_account,
-    ai_nameable_categories,
     household_consent_complete,
     household_scope_refused,
     merge_withheld_category_rows,
+    nameable_category,
+    parse_tool_date,
+    ToolInputError,
     withheld_category_ids,
 )
 from ..ai.types import ToolResult, ToolSpec
@@ -122,7 +125,6 @@ PARAMETERS = {
     "required": ["kind", "report"],
     "additionalProperties": False,
 }
-CATEGORY_NOT_VISIBLE = "That category is not visible."
 
 
 class ChartError(Exception):
@@ -270,13 +272,10 @@ def _validated(person, args):
 
 
 def _date(args, key, fallback):
-    value = args.get(key)
-    if value in (None, ""):
-        return fallback
     try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        raise ChartError(f"{key} must be a date like 2026-01-31.") from None
+        return parse_tool_date(args, key, fallback)
+    except ToolInputError as exc:
+        raise ChartError(str(exc)) from None
 
 
 def _net_worth_scope(person, scope):
@@ -319,20 +318,12 @@ def _scope(value):
 
 def _category(person, args):
     """A category the AI may name, chosen by id or name; a withheld one answers like a missing one (#521)."""
-    nameable = ai_nameable_categories(person).exclude(code=Category.Code.TRANSFER)
-    if args.get("category_id") not in (None, ""):
-        try:
-            match = nameable.filter(pk=int(args["category_id"])).first()
-        except (TypeError, ValueError):
-            match = None
-    elif str(args.get("category") or "").strip():
-        wanted = str(args["category"]).strip()
-        if wanted.lower() == "uncategorized":
-            match = nameable.filter(code=Category.Code.UNCATEGORIZED).first()
-        else:
-            match = nameable.filter(name__iexact=wanted).first()
-    else:
+    if args.get("category_id") in (None, "") and not str(args.get("category") or "").strip():
         raise ChartError("A category chart needs category or category_id.")
+    # The same check as the spending_by_category and search_transactions tools (#955).
+    match = nameable_category(
+        person, name=args.get("category"), category_id=args.get("category_id"), exclude_transfer=True,
+    )
     if match is None:
         raise ChartError(CATEGORY_NOT_VISIBLE)
     if match.code == Category.Code.UNCATEGORIZED:
