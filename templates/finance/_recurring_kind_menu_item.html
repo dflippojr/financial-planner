@@ -1,5 +1,5 @@
-{% comment %}The row menu entry that changes a confirmed series' kind (#859), active or cancelled. Both tables' menus include this; series carries bill_kind from the view, and kind_filter keeps the filter the member was looking at.{% endcomment %}
-{% if series.bill_kind %}
+{% comment %}The row menu entry that changes a confirmed series' kind (#859), active or cancelled. Both tables' menus include this; series carries bill_kind from the view, and kind_filter keeps the filter the member was looking at. A series with no charges left (is_active false) still shows its kind, but the service refuses a change to it, so no entry is offered.{% endcomment %}
+{% if series.bill_kind and series.is_active %}
 <li>
   <form method="post">
     {% csrf_token %}
