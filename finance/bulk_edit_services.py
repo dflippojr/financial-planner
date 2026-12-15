@@ -6,7 +6,6 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
 
 from .access import DENIED
-from .access import visible_rows
 from .category_services import apply_manual_category, assignable_categories
 from .ledger_counting import editing_exclusion_exists_for
 from .ledger_edits import CategoryBoundary, record_text_history
@@ -494,13 +493,17 @@ def apply_bulk_edit(
     return preview, undo
 
 
-def _require_visible_previous_categories(person, rows):
-    """Refuse, before any write, to put back a category the actor can no longer see."""
+def _previous_categories(boundary, rows):
+    """The categories undo puts back, by id, refused as a whole before any write.
+
+    Every one must still exist and pass the boundary, so a category the actor can
+    no longer see stops the whole undo rather than part of it.
+    """
     wanted = {item["previous_category_id"] for item in rows} - {None}
-    if not wanted:
-        return
-    if visible_rows(Category, person).filter(pk__in=wanted).count() != len(wanted):
+    categories = Category.objects.in_bulk(wanted)
+    if len(categories) != len(wanted) or not all(boundary.visible(item) for item in categories.values()):
         raise PermissionDenied(DENIED)
+    return categories
 
 
 @refund_dependency_transaction
@@ -524,10 +527,13 @@ def undo_bulk_edit(principal, undo_id):
     locked, refunds, saved_refunds = _lock_rows(
         person, unlocked, with_refunds=action == ACTION_CATEGORY, optional_ids=_saved_refund_ids(rows)
     )
+    # After the household lock: a membership exit either committed first and is
+    # seen here, or waits for this undo to finish.
+    boundary = CategoryBoundary(person)
+    previous_categories = {}
     if action == ACTION_CATEGORY:
-        # After the household lock: a membership exit either committed first and is
-        # seen here, or waits for this undo to finish. Still before any write.
-        _require_visible_previous_categories(person, rows)
+        # Still before any write.
+        previous_categories = _previous_categories(boundary, rows)
     by_id = {txn.pk: txn for txn in locked}
     # Members and pairs that saved refund link drops name, locked before anything reads them (#797).
     locked_drop_rows = lock_saved_drop_rows(
@@ -540,7 +546,6 @@ def undo_bulk_edit(principal, undo_id):
         if txn.updated_at.isoformat() != item["applied_updated_at"]:
             raise ValidationError(CHANGED_SINCE)
     refunds_by_original = _refunds_by_original(by_id, refunds)
-    boundary = CategoryBoundary(person)
     if action == ACTION_CATEGORY:
         # A refund that still inherits its purchase's category follows it back. One
         # recategorized by hand since the bulk edit is a change undo must not discard.
@@ -557,18 +562,9 @@ def undo_bulk_edit(principal, undo_id):
             for item in rows:
                 txn = by_id[item["id"]]
                 if action == ACTION_CATEGORY:
-                    previous_label = boundary.label(txn.category)
-                    txn.category_id = item["previous_category_id"]
-                    txn.category_source = item["previous_category_source"]
-                    txn.save(update_fields=("category", "category_source", "updated_at"))
-                    txn.refresh_from_db()
-                    record_text_history(
-                        txn,
-                        person,
-                        TransactionCorrectionHistory.Field.CATEGORY,
-                        previous_label,
-                        boundary.label(txn.category),
-                    )
+                    previous = previous_categories.get(item["previous_category_id"])
+                    if not boundary.write(txn, previous, item["previous_category_source"]):
+                        raise PermissionDenied(DENIED)
                     for refund in refunds_by_original.get(txn.pk, []):
                         apply_inherited_category(person, refund, txn.category, boundary=boundary)
                 elif action in (ACTION_ADD_TAGS, ACTION_REMOVE_TAGS):
