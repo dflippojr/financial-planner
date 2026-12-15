@@ -306,3 +306,21 @@ def test_a_known_category_with_no_spending_in_the_range_is_not_refused():
 
     assert result.ok is True
     assert json.loads(result.text)["rows"] == []
+
+
+def test_an_all_digit_category_name_matches_by_name_before_id():
+    _user, person, household = make_member("alpha")
+    ensure_household_categories(household)
+    shared = checking(person, household, "Synthetic Shared")
+    groceries = Category.objects.get(household=household, name="Groceries")
+    # A category named with the other category's id: the name the member typed wins.
+    digits = add_category(person, str(groceries.pk))
+    add_txn(shared, person, date(2026, 3, 4), -2500, "Synthetic groceries", category=groceries)
+    add_txn(shared, person, date(2026, 3, 5), -900, "Synthetic college fund", category=digits)
+
+    by_name = json.loads(spending_by_category(person, {**MARCH, "category": str(groceries.pk)}).text)
+    assert [(row["name"], row["spending_minor"]) for row in by_name["rows"]] == [(str(groceries.pk), 900)]
+
+    # Digits that name no category still select by id.
+    by_id = json.loads(spending_by_category(person, {**MARCH, "category": str(digits.pk)}).text)
+    assert [row["name"] for row in by_id["rows"]] == [str(groceries.pk)]
