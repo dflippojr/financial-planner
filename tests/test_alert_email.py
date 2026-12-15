@@ -290,7 +290,7 @@ def test_scheduler_combines_sync_and_daily_notices(smtp, monkeypatch, django_cap
     connect_owner(person, monkeypatch)
     opt_in(person)
     with patch("finance.management.commands.sync_simplefin.sync_all_connections", side_effect=lambda: new_alert(person)), \
-         patch("finance.management.commands.sync_simplefin.run_daily_alert_pass", side_effect=lambda: new_alert(person, "daily")):
+         patch("finance.management.commands.sync_simplefin.run_daily_alert_pass", side_effect=lambda **_kwargs: new_alert(person, "daily")):
         with django_capture_on_commit_callbacks(execute=True):
             call_command("sync_simplefin")
     assert len(mail.outbox) == 1
