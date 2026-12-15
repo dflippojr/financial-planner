@@ -13,6 +13,7 @@ from finance.ai_services import connect_harness
 from finance.ai.lookup_tools import balance_history
 from finance.ai_tools import (
     MAX_TOOL_ROWS,
+    WITHHELD_CATEGORIES_NAME,
     cash_flow_totals,
     list_accounts,
     list_budgets,
@@ -324,3 +325,34 @@ def test_an_all_digit_category_name_matches_by_name_before_id():
     # Digits that name no category still select by id.
     by_id = json.loads(spending_by_category(person, {**MARCH, "category": str(digits.pk)}).text)
     assert [row["name"] for row in by_id["rows"]] == [str(groceries.pk)]
+
+
+def test_the_withheld_placeholder_is_an_unknown_category_once_nothing_is_withheld():
+    # Alone in a household: nothing is ever withheld, so the placeholder names no row.
+    _user, person, household = make_member("solo", policy=current_policy())
+    ensure_household_categories(household)
+    shared = checking(person, household, "Synthetic Shared")
+    add_txn(shared, person, date(2026, 3, 4), -2500, "Synthetic groceries",
+            category=Category.objects.get(household=household, name="Groceries"))
+
+    placeholder = spending_by_category(person, {**MARCH, "category": WITHHELD_CATEGORIES_NAME})
+    missing = spending_by_category(person, {**MARCH, "category": "Synthetic Missing Name"})
+
+    assert (placeholder.ok, placeholder.text) == (missing.ok, missing.text)
+
+
+def test_the_withheld_placeholder_selects_the_summed_row_only_while_it_exists():
+    alpha, beta, _custom = _household_without_consent()
+
+    before = spending_by_category(alpha, {**MARCH, "category": WITHHELD_CATEGORIES_NAME})
+    assert before.ok is True
+    assert [(row["name"], row["spending_minor"]) for row in json.loads(before.text)["rows"]] == [
+        (WITHHELD_CATEGORIES_NAME, 4200)
+    ]
+
+    accept_policy(beta, current_policy())
+
+    after = spending_by_category(alpha, {**MARCH, "category": WITHHELD_CATEGORIES_NAME})
+    missing = spending_by_category(alpha, {**MARCH, "category": "Synthetic Missing Name"})
+    assert (after.ok, after.text) == (missing.ok, missing.text)
+    assert after.ok is False
