@@ -336,10 +336,16 @@ def categorize_imported_batch(principal, batch):
     pending = batch.followup_pending_ids
     applied = _follow_up(person, batch.pk, pending)
     finished_at = timezone.now()
-    # The claim also requires the owed rows this run read: an undo that moved
-    # more rows in meanwhile leaves the batch for the next run.
+    # The claim is the one check that this run's work still stands (#954): the
+    # batch is still active, so no undo archived it and moved its rows to a
+    # batch that will run them, and it still owes the rows this run read, so
+    # no undo moved more rows in. A run read its rows before any lock, so it
+    # loses the claim and rolls back whenever an undo changed the batch.
     owed = Q(followup_pending_ids__isnull=True) if pending is None else Q(followup_pending_ids=pending)
-    claimed = ImportBatch.objects.filter(owed, pk=batch.pk, followup_finished_at__isnull=True).update(
+    claimed = ImportBatch.objects.filter(
+        owed, pk=batch.pk, followup_finished_at__isnull=True,
+        status=ImportBatch.Status.ACTIVE, archived_at__isnull=True,
+    ).update(
         followup_finished_at=finished_at, followup_pending_ids=None
     )
     if not claimed:
