@@ -18,8 +18,10 @@ class Migration(migrations.Migration):
     rules, suggestions and alerts) runs after the rows commit. A null value
     means it has not finished, so the next import into the account or the
     daily pass runs it. Every existing batch, of every source and state, is
-    marked finished at its own imported_at, so no history is reprocessed. No
-    row is added or deleted. Rolling back drops the column.
+    marked finished at its own imported_at, so no history is reprocessed.
+    followup_pending_ids (null on every existing batch) names the rows a
+    reopened batch still owes the follow-up. No row is added or deleted.
+    Rolling back drops both columns.
     """
 
     dependencies = [
@@ -33,4 +35,9 @@ class Migration(migrations.Migration):
             field=models.DateTimeField(blank=True, null=True),
         ),
         migrations.RunPython(mark_existing_batches_finished, migrations.RunPython.noop),
+        migrations.AddField(
+            model_name='importbatch',
+            name='followup_pending_ids',
+            field=models.JSONField(blank=True, null=True),
+        ),
     ]

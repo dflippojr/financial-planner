@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from finance.audit_services import record
@@ -332,34 +333,37 @@ def categorize_imported_batch(principal, batch):
     if batch.followup_finished_at is not None:
         return []
     person = require_person(principal)
-    applied = _follow_up(person, batch.pk)
+    pending = batch.followup_pending_ids
+    applied = _follow_up(person, batch.pk, pending)
     finished_at = timezone.now()
-    claimed = ImportBatch.objects.filter(pk=batch.pk, followup_finished_at__isnull=True).update(
-        followup_finished_at=finished_at
+    # The claim also requires the owed rows this run read: an undo that moved
+    # more rows in meanwhile leaves the batch for the next run.
+    owed = Q(followup_pending_ids__isnull=True) if pending is None else Q(followup_pending_ids=pending)
+    claimed = ImportBatch.objects.filter(owed, pk=batch.pk, followup_finished_at__isnull=True).update(
+        followup_finished_at=finished_at, followup_pending_ids=None
     )
     if not claimed:
         # Another run finished it first: undo this run's pairs, rules,
         # suggestions and scheduled alerts with the action's own transaction.
         transaction.set_rollback(True)
         return []
-    batch.followup_finished_at = finished_at
+    batch.followup_finished_at, batch.followup_pending_ids = finished_at, None
     return applied
 
 
-def _follow_up(person, batch_id):
+def _follow_up(person, batch_id, pending_ids):
+    """The follow-up over the batch's active rows, or only `pending_ids` when undo reopened it (#954)."""
     from finance.transfer_pairing import refresh_transfer_pairs
     from finance.rule_services import apply_enabled_rules_to_transactions
 
-    created = list(Transaction.objects.filter(import_batch_id=batch_id, status=Transaction.Status.ACTIVE))
+    rows = Transaction.objects.filter(import_batch_id=batch_id, status=Transaction.Status.ACTIVE)
+    if pending_ids is not None:
+        rows = rows.filter(pk__in=pending_ids)
+    created = list(rows)
     applied = []
     if created:
         refresh_transfer_pairs(person, transaction_ids=[row.pk for row in created])
-        # A batch runs its follow-up again when undo moved unprocessed rows into
-        # it; rows a rule already categorized are left as they are, so the rerun
-        # records no second application for them. New rows are never RULE yet.
-        applied = apply_enabled_rules_to_transactions(
-            person, [row for row in created if row.category_source != Transaction.CategorySource.RULE]
-        )
+        applied = apply_enabled_rules_to_transactions(person, created)
         from finance.category_suggestion_services import queue_category_suggestions_for
 
         queue_category_suggestions_for(person, created)
@@ -523,6 +527,28 @@ def _active_counts_by_batch(account_id, fingerprints, *, excluding=None):
     return counts
 
 
+def _owe_follow_up(batch, taker, moved):
+    """Carry the follow-up the moved rows never had over to the batch that takes them (#954).
+
+    Only those rows are owed: a taker that had finished reopens for them alone
+    (followup_pending_ids), so its own rows never see rules or marks again. A
+    taker whose whole follow-up is still owed already covers them. Returns
+    whether the taker changed.
+    """
+    if batch.followup_finished_at is not None:
+        return False
+    owed = moved if batch.followup_pending_ids is None else [pk for pk in moved if pk in set(batch.followup_pending_ids)]
+    if not owed:
+        return False
+    if taker.followup_finished_at is not None:
+        taker.followup_finished_at, taker.followup_pending_ids = None, sorted(owed)
+        return True
+    if taker.followup_pending_ids is not None:
+        taker.followup_pending_ids = sorted(set(taker.followup_pending_ids) | set(owed))
+        return True
+    return False
+
+
 def _rehome_rows_other_batches_skipped(person, batch, others, now):
     """Move the rows of `batch` that another active batch skipped as duplicates to that batch (#796).
 
@@ -576,11 +602,8 @@ def _rehome_rows_other_batches_skipped(person, batch, others, now):
             continue
         Transaction.objects.filter(pk__in=moved).update(import_batch=taker, updated_at=now)
         update_fields = ["skipped_duplicates"]
-        if batch.followup_finished_at is None and taker.followup_finished_at is not None:
-            # The moved rows never had their follow-up (#954). The taker runs it
-            # again, on the next import into the account or in the daily pass.
-            taker.followup_finished_at = None
-            update_fields.append("followup_finished_at")
+        if _owe_follow_up(batch, taker, moved):
+            update_fields += ["followup_finished_at", "followup_pending_ids"]
         taker.save(update_fields=update_fields)
         history.extend(
             TransactionCorrectionHistory(
