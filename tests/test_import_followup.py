@@ -19,6 +19,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from finance import rule_services, transfer_pairing
+from finance.csv_import import services as csv_services
 from finance.csv_import.services import (
     FOLLOW_UP_GRACE,
     categorize_imported_batch,
@@ -695,3 +696,225 @@ def test_race_two_follow_ups_on_one_batch(harness, untracked):  # noqa: F811
          lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=batch.pk)))
 
     assert_processed_once(person, rows[:1], rows[1:], untracked)
+
+
+# Owner decision 2026-12-15 (#954): undo is refused while a follow-up that could
+# take or hold the rows it moves is running, and the same undo works after that
+# follow-up finished. Review rounds r4, r6, r7 and r8 on PR #976 each become a
+# case. The follow-up runs on a second connection and stops inside its run, after
+# reading its rows; undo runs on this connection.
+STILL_FINISHING = "This import is still finishing; try again in a moment."
+
+
+def undo_state(account):
+    """What an undo changes: each row's batch and status, each batch's status and records."""
+    return (
+        sorted(Transaction.objects.filter(account=account).values_list("pk", "import_batch_id", "status")),
+        sorted(
+            ImportBatch.objects.filter(account=account).values_list("pk", "status", "archived_at")
+        ),
+        {batch.pk: batch.skipped_duplicates for batch in ImportBatch.objects.filter(account=account)},
+    )
+
+
+def during_follow_up(follow_up, action, *, fail=False):
+    """Call action() on this connection while follow_up() is inside its run on another; return action's error.
+
+    The follow-up stops after reading its rows and before refreshing transfers.
+    With fail=True it then raises FollowUpFailed, as a follow-up that fails does.
+    """
+    inside, released = threading.Event(), threading.Event()
+    original = transfer_pairing.refresh_transfer_pairs
+    follower = {}
+    errors = []
+
+    def gated(*args, **kwargs):
+        if follower.get("thread") is threading.current_thread() and not inside.is_set():
+            inside.set()
+            released.wait(timeout=20)
+            if fail:
+                raise FollowUpFailed("synthetic")
+        return original(*args, **kwargs)
+
+    def run():
+        follower["thread"] = threading.current_thread()
+        try:
+            follow_up()
+        except FollowUpFailed:
+            pass
+        except Exception as exc:  # noqa: BLE001 - reported to the main thread
+            errors.append(exc)
+        finally:
+            inside.set()
+            connections.close_all()
+
+    refused = None
+    with patch.object(transfer_pairing, "refresh_transfer_pairs", side_effect=gated):
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            reached = inside.wait(timeout=20)
+            try:
+                action()
+            except Exception as exc:  # noqa: BLE001 - the caller checks it
+                refused = exc
+        finally:
+            released.set()
+            thread.join(timeout=60)
+    assert reached
+    assert errors == []
+    assert not thread.is_alive()
+    return refused
+
+
+def assert_refused(refused):
+    assert refused is not None, "undo ran while the follow-up was running"
+    assert STILL_FINISHING in getattr(refused, "messages", [str(refused)])
+
+
+def undo_case_r4(person, checking):
+    """r4: undo moves rows out of a batch whose follow-up failed into a batch that had finished."""
+    unfinished = batch_with_rows(person, checking, [(-2500, "Synthetic grocer"), (-2600, "Synthetic cafe")])
+    taker = batch_with_rows(person, checking, [])
+    ImportBatch.objects.filter(pk=taker.pk).update(followup_finished_at=timezone.now())
+    rows = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
+    skip_into(taker, rows)
+    return unfinished, unfinished, {"fail": True}, rows[:1], rows[1:], []
+
+
+def undo_case_r6(person, checking):
+    """r6: the receiving batch is running its row-scoped repair for rows an earlier undo moved in."""
+    taker = batch_with_rows(person, checking, [(-2500, "Synthetic grocer own")])
+    categorize_imported_batch(person, ImportBatch.objects.get(pk=taker.pk))
+    own = Transaction.objects.get(import_batch=taker)
+    earlier = batch_with_rows(person, checking, [(-2700, "Synthetic grocer earlier")])
+    earlier_rows = list(Transaction.objects.filter(import_batch=earlier))
+    unfinished = batch_with_rows(person, checking, [(-2800, "Synthetic grocer two"), (-2900, "Synthetic cafe two")])
+    moved = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
+    skip_into(ImportBatch.objects.get(pk=taker.pk), [*earlier_rows, *moved])
+    undo_import_batch(person, checking.pk, earlier.pk)
+    assert ImportBatch.objects.get(pk=taker.pk).followup_pending_ids == [earlier_rows[0].pk]
+    return unfinished, taker, {}, [*earlier_rows, moved[0]], moved[1:], [own]
+
+
+def undo_case_r7(person, checking):
+    """r7: undo archives the batch whose own follow-up is running."""
+    unfinished = batch_with_rows(person, checking, [(-2500, "Synthetic grocer"), (-2600, "Synthetic cafe")])
+    taker = batch_with_rows(person, checking, [])
+    ImportBatch.objects.filter(pk=taker.pk).update(followup_finished_at=timezone.now())
+    rows = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
+    skip_into(taker, rows)
+    return unfinished, unfinished, {}, rows[:1], rows[1:], []
+
+
+def undo_case_r8(person, checking):
+    """r8: undo moves owed rows into a batch whose whole follow-up is running (followup_pending_ids null)."""
+    taker = batch_with_rows(person, checking, [(-2500, "Synthetic grocer one"), (-2600, "Synthetic cafe one")])
+    own = list(Transaction.objects.filter(import_batch=taker).order_by("pk"))
+    unfinished = batch_with_rows(person, checking, [(-2700, "Synthetic grocer two"), (-2800, "Synthetic cafe two")])
+    moved = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
+    skip_into(ImportBatch.objects.get(pk=taker.pk), moved)
+    return unfinished, taker, {}, [own[0], moved[0]], [own[1], moved[1]], []
+
+
+@RULE_KINDS
+@pytest.mark.parametrize("case", [undo_case_r4, undo_case_r6, undo_case_r7, undo_case_r8],
+                         ids=["r4", "r6", "r7", "r8"])
+@pytest.mark.django_db(transaction=True)
+def test_undo_is_refused_while_a_follow_up_it_touches_runs_and_works_after(harness, untracked, case):  # noqa: F811
+    if connection.vendor != "postgresql":
+        pytest.skip("needs two PostgreSQL connections")
+    person, checking = race_setup(harness, untracked)
+    undone, running, options, rule_rows, plain_rows, own_rows = case(person, checking)
+    own_entries = {row.pk: RuleApplicationEntry.objects.filter(transaction=row).count() for row in own_rows}
+    before = undo_state(checking)
+
+    refused = during_follow_up(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=running.pk)),
+                               lambda: undo_import_batch(person, checking.pk, undone.pk), **options)
+
+    assert_refused(refused)
+    assert undo_state(checking) == before
+    # The same undo after the follow-up finished (or failed) works.
+    undo_import_batch(person, checking.pk, undone.pk)
+    assert ImportBatch.objects.get(pk=undone.pk).status == ImportBatch.Status.ARCHIVED
+    assert_processed_once(person, rule_rows, plain_rows, untracked)
+    for row in own_rows:
+        assert RuleApplicationEntry.objects.filter(transaction=row).count() == own_entries[row.pk]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_undo_page_says_the_import_is_still_finishing_and_changes_nothing(harness):  # noqa: F811
+    if connection.vendor != "postgresql":
+        pytest.skip("needs two PostgreSQL connections")
+    person, checking = race_setup(harness, False)
+    unfinished, *_rest = undo_case_r7(person, checking)
+    client = Client()
+    client.force_login(person.user)
+    before = undo_state(checking)
+    pages = []
+
+    def undo_through_the_page():
+        pages.append(client.post(reverse("csv-import-undo", args=(checking.pk, unfinished.pk)), follow=True))
+
+    assert during_follow_up(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=unfinished.pk)),
+                            undo_through_the_page) is None
+    assert pages[0].status_code == 200
+    assert STILL_FINISHING in pages[0].content.decode()
+    assert undo_state(checking) == before
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_follow_up_started_during_an_undo_waits_for_it_and_reads_what_it_left(harness):  # noqa: F811
+    """The other order: undo passed its check first, so the follow-up's start waits until the undo commits."""
+    if connection.vendor != "postgresql":
+        pytest.skip("needs two PostgreSQL connections")
+    person, checking = race_setup(harness, False)
+    unfinished, *_rest, rule_rows, plain_rows, _own = undo_case_r7(person, checking)
+    undo_holding, undo_released, follow_up_read = threading.Event(), threading.Event(), threading.Event()
+    errors = []
+    original_balances = csv_services.refresh_calculated_balances
+    original_follow_up = csv_services._follow_up
+
+    def held_balances(*args, **kwargs):
+        if threading.current_thread() is undoer:
+            undo_holding.set()
+            undo_released.wait(timeout=20)
+        return original_balances(*args, **kwargs)
+
+    def watched_follow_up(*args, **kwargs):
+        follow_up_read.set()
+        return original_follow_up(*args, **kwargs)
+
+    def in_thread(function):
+        def run():
+            try:
+                function()
+            except Exception as exc:  # noqa: BLE001 - reported to the main thread
+                errors.append(exc)
+            finally:
+                connections.close_all()
+        return threading.Thread(target=run)
+
+    undoer = in_thread(lambda: undo_import_batch(person, checking.pk, unfinished.pk))
+    follower = in_thread(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=unfinished.pk)))
+    with patch.object(csv_services, "refresh_calculated_balances", side_effect=held_balances), \
+            patch.object(csv_services, "_follow_up", side_effect=watched_follow_up):
+        undoer.start()
+        try:
+            assert undo_holding.wait(timeout=20)
+            follower.start()
+            waited = not follow_up_read.wait(timeout=2)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+                waiting_on_advisory = cursor.fetchone()[0]
+        finally:
+            undo_released.set()
+            undoer.join(timeout=60)
+            follower.join(timeout=60)
+    assert errors == []
+    assert waited, "the follow-up started while the undo held its check"
+    assert waiting_on_advisory == 1
+    # The undo archived the batch before the follow-up read it: the follow-up did
+    # nothing, and the moved rows wait for the receiving batch's run.
+    assert ImportBatch.objects.get(pk=unfinished.pk).status == ImportBatch.Status.ARCHIVED
+    assert_processed_once(person, rule_rows, plain_rows, False)
