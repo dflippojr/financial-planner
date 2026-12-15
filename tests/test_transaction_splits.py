@@ -3,9 +3,11 @@ from datetime import date
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import connection
 from django.test import Client
 from django.urls import reverse
 
+from finance import category_services, splits
 from finance.category_services import assign_category, ensure_household_categories
 from finance.ledger_counting import income_and_spending_totals
 from finance.refund_links import link_refund, SPLIT_PART_REQUIRED
@@ -17,6 +19,7 @@ from finance.splits import (
     SPLIT_SUM_ERROR,
     split_transaction,
     SPLIT_TRANSFER_ERROR,
+    unsplit_transaction,
 )
 from finance.transfer_pairing import refresh_transfer_pairs
 from finance.models import (
@@ -30,6 +33,7 @@ from finance.models import (
     TransactionCorrectionHistory,
     TransferPair,
 )
+from tests.lock_races import race_two_transactions
 
 
 PASSWORD = "Synthetic-passphrase-42!"
@@ -626,3 +630,112 @@ def test_part_category_page_recategorizes_one_part_and_its_refund():
     totals = income_and_spending_totals(owner, by_category=True)
     assert totals.spending_by_category_id[dining.pk] == 3000
     assert totals.spending_by_category_id[housing.pk] == 5000
+
+
+
+def _split_race_case():
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    dining = household.categories.get(name="Dining")
+    purchase = make_transaction(owner, make_account(owner), amount_minor=-5000)
+    parts = (
+        {"category_id": groceries.pk, "amount_minor": -3000},
+        {"category_id": housing.pk, "amount_minor": -2000},
+    )
+    return owner, purchase, parts, dining
+
+
+@pytest.mark.django_db
+def test_category_save_that_waited_on_a_split_is_refused_and_writes_nothing(monkeypatch):
+    # #956: the split lands between the save's first read and its locked re-read.
+    # One connection here, so the refused save's rollback also takes back the
+    # split; the PostgreSQL test below checks that a committed split survives.
+    owner, purchase, parts, dining = _split_race_case()
+    source_before = purchase.category_source
+    real_lock = category_services.lock_actor_household
+
+    def split_before_lock(person):
+        monkeypatch.setattr(category_services, "lock_actor_household", real_lock)
+        split_transaction(owner, purchase.pk, parts)
+        return real_lock(person)
+
+    monkeypatch.setattr(category_services, "lock_actor_household", split_before_lock)
+
+    with pytest.raises(ValidationError, match="Unsplit to assign a single category."):
+        assign_category(owner, purchase.pk, dining.pk)
+
+    purchase.refresh_from_db()
+    assert purchase.category_id is None
+    assert purchase.category_source == source_before
+    assert not TransactionCorrectionHistory.objects.filter(transaction=purchase).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_postgres_category_save_waiting_on_a_committed_split_is_refused_and_keeps_it():
+    # #956: the split holds the household lock and commits while the save waits for it.
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
+    owner, purchase, parts, dining = _split_race_case()
+
+    errors = race_two_transactions(
+        lambda: split_transaction(owner, purchase.pk, parts),
+        lambda: assign_category(owner, purchase.pk, dining.pk),
+        splits,
+        "lock_actor_household",
+    )
+
+    assert errors["first"] is None
+    assert isinstance(errors["competing"], ValidationError)
+    assert errors["competing"].messages == ["Unsplit to assign a single category."]
+    purchase.refresh_from_db()
+    assert purchase.category_source == Transaction.CategorySource.SPLIT
+    assert purchase.category_id is None
+    assert sorted(purchase.splits.values_list("amount_minor", flat=True)) == [-3000, -2000]
+    assert not TransactionCorrectionHistory.objects.filter(transaction=purchase, new_description="Dining").exists()
+
+
+def _split_case_for_unsplit():
+    owner, purchase, parts, dining = _split_race_case()
+    split_transaction(owner, purchase.pk, parts)
+    housing_id = parts[1]["category_id"]
+    return owner, purchase, dining, housing_id
+
+
+@pytest.mark.django_db
+def test_unsplit_that_waited_on_another_unsplit_is_refused(monkeypatch):
+    # #956 audit: unsplit checks the split before its locks, as assign_category did.
+    owner, purchase, dining, housing_id = _split_case_for_unsplit()
+    real_lock = splits.lock_actor_household
+
+    def unsplit_before_lock(person):
+        monkeypatch.setattr(splits, "lock_actor_household", real_lock)
+        unsplit_transaction(owner, purchase.pk, dining.pk)
+        return real_lock(person)
+
+    monkeypatch.setattr(splits, "lock_actor_household", unsplit_before_lock)
+
+    with pytest.raises(PermissionDenied):
+        unsplit_transaction(owner, purchase.pk, housing_id)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_postgres_unsplit_waiting_on_a_committed_unsplit_is_refused_and_keeps_its_category():
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
+    owner, purchase, dining, housing_id = _split_case_for_unsplit()
+
+    errors = race_two_transactions(
+        lambda: unsplit_transaction(owner, purchase.pk, dining.pk),
+        lambda: unsplit_transaction(owner, purchase.pk, housing_id),
+        splits,
+        "lock_actor_household",
+    )
+
+    assert errors["first"] is None
+    assert isinstance(errors["competing"], PermissionDenied)
+    purchase.refresh_from_db()
+    assert purchase.category_source == Transaction.CategorySource.MANUAL
+    assert purchase.category_id == dining.pk
+    assert not TransactionCorrectionHistory.objects.filter(transaction=purchase, new_description="Housing").exists()
