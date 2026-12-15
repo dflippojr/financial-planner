@@ -664,3 +664,22 @@ def test_one_template_piece_holds_the_kind_label_and_one_holds_the_change():
         assert f'{{% include "{label[0]}"' in table
     for menu in ("finance/_recurring_menu_items.html", "finance/_recurring_cancelled_items.html"):
         assert f'{{% include "{change[0]}"' in sources[menu], menu
+
+
+@pytest.mark.django_db
+def test_a_cancelled_series_with_no_charges_left_shows_its_kind_but_offers_no_change_the_service_refuses():
+    owner, account = _owner()
+    series = _series(owner, account, "Synthetic Gone Box")
+    charge_ids = list(series.members.values_list("transaction_id", flat=True))
+    series.members.all().delete()
+    Transaction.objects.filter(pk__in=charge_ids).delete()
+    RecurringSeries.objects.filter(pk=series.pk).update(cancelled_at=TODAY_AT, is_active=False)
+
+    page = _page(owner)
+
+    assert [item.series.pk for item in page.context["cancelled_series"]] == [series.pk]
+    section = _section(page, "cancelled")
+    assert _shows_kind(section, "Bill")
+    # The service refuses a change to an inactive series, so the menu does not offer one.
+    assert _set_kind_forms(section, series.pk) == []
+    assert _post(owner, series_id=series.pk, action="set_kind", kind="subscription").status_code == 404
