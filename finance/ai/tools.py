@@ -571,7 +571,10 @@ def spending_by_category(person, args):
     elif wanted:
         # The same check as search_transactions and the chart tools: an unknown or
         # withheld category is refused, not answered with every category's total (#521, #955).
-        match = nameable_category(person, name=wanted, category_id=wanted if wanted.isdigit() else None)
+        # A name the member typed wins; digits that name no category select by id, as before.
+        match = nameable_category(person, name=wanted)
+        if match is None and wanted.isdigit():
+            match = nameable_category(person, category_id=wanted)
         if match is None:
             return ToolResult(text=CATEGORY_NOT_VISIBLE, ok=False)
         selector = "uncategorized" if match.code == Category.Code.UNCATEGORIZED else str(match.pk)
