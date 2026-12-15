@@ -23,6 +23,7 @@ from finance.csv_import.services import (
     complete_follow_up,
     complete_import_follow_ups,
     complete_stale_follow_ups,
+    undo_import_batch,
     unfinished_follow_up_batches,
 )
 from finance.manual_entry_services import add_manual_transaction
@@ -398,3 +399,39 @@ def test_transaction_edit_whose_pair_refresh_failed_is_repaired_by_saving_it_aga
 
     assert edit(client, row, corrected).status_code == 302
     assert (pair_for(row) is not None) == (not paired_before)
+
+
+@pytest.mark.django_db
+def test_undo_of_an_unfinished_batch_leaves_its_moved_rows_for_the_follow_up(staging_settings):  # noqa: F811
+    """Undo moves rows another batch skipped to that batch (#796). Rows moved out of a
+    batch whose follow-up never finished must still get it, though the receiving
+    batch had finished its own (#954, verifier finding on PR #976)."""
+    person = make_person("owner")
+    _household, groceries = household_with_rule(person)
+    checking = make_account(person, name="Synthetic Checking")
+    savings = make_account(person, name="Synthetic Savings", account_type="savings")
+    savings_leg(person, savings, date(2026, 9, 27))
+    client = Client()
+    client.force_login(person.user)
+    url = reverse("csv-import-preview", args=(checking.pk,))
+    token = upload(client, checking, CHECKING_CSV).context["mapping_form"].initial["token"]
+    with failing_refresh(1), pytest.raises(FollowUpFailed):
+        client.post(url, commit_data(token))
+    first = ImportBatch.objects.get(account=checking)
+    token = upload(client, checking, CHECKING_CSV).context["mapping_form"].initial["token"]
+    # The retry of the first batch fails again and is only logged; the second
+    # batch stores no rows and finishes.
+    with failing_refresh(99):
+        client.post(url, commit_data(token))
+    second = ImportBatch.objects.exclude(pk=first.pk).get(account=checking)
+    assert second.followup_finished_at is not None
+
+    # Undoing the failed import moves its rows to the second batch, which skipped them.
+    undo_import_batch(person, checking.pk, first.pk)
+    assert Transaction.objects.filter(import_batch=second, status="active").count() == 2
+
+    ImportBatch.objects.filter(account=checking).update(imported_at=timezone.now() - FOLLOW_UP_GRACE * 2)
+    call_command("sync_simplefin", stdout=StringIO(), stderr=StringIO())
+    grocer = Transaction.objects.get(account=checking, description="SYNTHETIC GROCER", status="active")
+    leg = Transaction.objects.get(account=checking, amount_minor=-100000, status="active")
+    assert (grocer.category_id, pair_for(leg) is not None) == (groceries.pk, True)
