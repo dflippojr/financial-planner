@@ -13,7 +13,7 @@ from .alert_services import schedule_after_category_change
 from .category_services import assignable_categories, ensure_household_categories
 from .households import current_household
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
-from .ledger_edits import CategoryBoundary, history_label
+from .ledger_edits import CategoryBoundary
 from .refund_links import (
     drop_refund_links_to_originals,
     refunds_following_each,
@@ -639,8 +639,8 @@ def _new_rule_wins(rule, winner):
     return winner.priority > rule.priority
 
 
-def _history_new_label(category, rule):
-    return f"{history_label(category)} (rule: {rule.description_contains})"
+def _history_new_label(boundary, category, rule):
+    return f"{boundary.label(category)} (rule: {rule.description_contains})"
 
 
 def _rule_suffix(rule):
@@ -878,6 +878,9 @@ def _apply_automatic_rule_groups(person, by_rule):
     application, so automatic applications remain fully reversible.
     """
     now = timezone.now()
+    # Built here, after the caller's household and row locks, so its labels
+    # follow the membership held for these writes.
+    boundary = CategoryBoundary(person)
     applications = RuleApplication.objects.bulk_create([
         RuleApplication(rule=payload["rule"], applied_by=person, applied_at=now)
         for payload in by_rule.values()
@@ -901,8 +904,8 @@ def _apply_automatic_rule_groups(person, by_rule):
                 txn.updated_at = now
                 marked.append(txn)
                 continue
-            previous_label = history_label(txn.category)
-            new_label = _history_new_label(rule.category, rule)
+            previous_label = boundary.label(txn.category)
+            new_label = _history_new_label(boundary, rule.category, rule)
             if previous_label != new_label:
                 history.append(TransactionCorrectionHistory(
                     transaction=txn, actor=person, recorded_at=now,
