@@ -4,7 +4,8 @@
 # config-check) on dummy values and a throwaway database, and fail if any of
 # them is not what a deploy needs.
 #
-#   1. app reports healthy and /sign-in/ answers 200;
+#   1. app reports healthy and /sign-in/ answers 200, and the stylesheet it
+#      links has rules for the classes finance/templatetags/ui.py writes (#953);
 #   2. backup and background stay running with RestartCount 0 for SOAK_SECONDS
 #      after app is healthy, checked again once the time is up;
 #   3. no container logs a Python traceback in that window;
@@ -238,6 +239,44 @@ expect_shared_check_image() {
   [ "$check" = "$background" ] || fail "config-check ran '$check', not background's image '$background'"
 }
 
+# Classes finance/templatetags/ui.py writes into pages: the money colours and
+# the invalid-field borders. Tailwind emits a rule only for a class it finds in
+# its sources, so a source the image's css stage leaves out drops these rules
+# without an error (#953).
+stylesheet_classes="amount-in amount-out input-error select-error textarea-error file-input-primary file-input-error"
+
+# Print the path of the stylesheet that the page on stdin links to.
+stylesheet_href() {
+  grep -o 'href="[^"]*/dist/app[^"]*\.css"' | head -n 1 | sed 's/^href="//; s/"$//'
+}
+
+# Fail unless the CSS file $1 holds a rule for each class named after it. A
+# class matches only as a whole name, so .amount-in-x does not count.
+assert_stylesheet_classes() {
+  local css=$1 name missing=()
+  shift
+  for name in "$@"; do
+    grep -Eq "\.${name}([^A-Za-z0-9_-]|\$)" "$css" || missing+=(".$name")
+  done
+  [ "${#missing[@]}" -eq 0 ] || fail "the served stylesheet has no rule for ${missing[*]}"
+}
+
+# Fetch the stylesheet the sign-in page links to, as a browser would, and fail
+# unless it holds a rule for every class in stylesheet_classes.
+expect_served_stylesheet() {
+  local page href css=$work_dir/served-app.css
+  page=$(curl -sfL -H 'Host: smoke.example.test' -H 'X-Forwarded-Proto: https' \
+    "http://127.0.0.1:$app_port/sign-in/") || fail "could not fetch /sign-in/ to find its stylesheet"
+  href=$(stylesheet_href <<< "$page")
+  [ -n "$href" ] || fail "/sign-in/ links no dist/app.css stylesheet"
+  curl -sf -o "$css" -H 'Host: smoke.example.test' -H 'X-Forwarded-Proto: https' \
+    "http://127.0.0.1:$app_port$href" || fail "could not fetch the stylesheet $href"
+  echo "$href: $(wc -c < "$css") bytes"
+  # shellcheck disable=SC2086 # stylesheet_classes is a fixed list of class names, split on purpose
+  assert_stylesheet_classes "$css" $stylesheet_classes
+  echo "rules for .${stylesheet_classes// / .}"
+}
+
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
 fi
@@ -342,6 +381,9 @@ status=$(curl -sL -o /dev/null -w '%{http_code}' \
   "http://127.0.0.1:$app_port/sign-in/")
 echo "GET /sign-in/ -> $status"
 [ "$status" = 200 ] || fail "/sign-in/ returned $status, expected 200"
+
+echo "== The served stylesheet styles the classes the template tags write"
+expect_served_stylesheet
 
 echo "== backup and background stay running with no restarts for ${soak_seconds}s"
 soak app backup background

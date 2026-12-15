@@ -661,3 +661,112 @@ def test_combined_day_model_reproduces_the_verifiers_full_week_counterexamples()
         assert len(modeled) == expected_count
         assert len(standard_dates(expression)) == 366
         assert modeled != standard_dates(expression)
+
+
+# The served stylesheet (#953). A page as the app serves it: the manifest-hashed
+# stylesheet link that base.html's {% static %} tag writes.
+SIGN_IN_PAGE = '<link rel="stylesheet" href="/static/dist/app.4f2a9c1e.css">\n'
+# Minified rules like the image's, with every class ui.py writes.
+FULL_CSS = (
+    ".amount-in{color:var(--amount-in)}.amount-out{color:var(--amount-out)}"
+    ".input-error,.input:focus.input-error{--input-color:var(--color-error)}"
+    ".select-error{--input-color:var(--color-error)}.textarea-error{--input-color:var(--color-error)}"
+    ".file-input-primary{--input-color:var(--color-primary)}.file-input-error{--input-color:var(--color-error)}"
+)
+# What today's image serves: the css stage has no finance/templatetags, so
+# Tailwind emits no money colours and no input-error border. The others
+# still appear because templates name them too.
+IMAGE_CSS = (
+    ".select-error{--input-color:var(--color-error)}.textarea-error{--input-color:var(--color-error)}"
+    ".file-input-primary{--input-color:var(--color-primary)}.file-input-error{--input-color:var(--color-error)}"
+    ".input{border:1px}"
+)
+
+
+def _served_stylesheet(tmp_path, css, page=SIGN_IN_PAGE):
+    """Run expect_served_stylesheet with curl answering the page and the CSS from files."""
+    (tmp_path / "page.html").write_text(page, encoding="utf-8")
+    (tmp_path / "app.css").write_text(css, encoding="utf-8")
+    calls = tmp_path / "curl-calls"
+    body = (
+        "app_port=8000\n"
+        f'curl() {{ echo "$*" >> "{_unix_path(calls)}"; local out="" url=""\n'
+        '  while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; -H) shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done\n'
+        f'  case $url in */sign-in/) cat "{_unix_path(tmp_path / "page.html")}" ;;\n'
+        f'    */static/dist/app.4f2a9c1e.css) cp "{_unix_path(tmp_path / "app.css")}" "$out" ;;\n'
+        "    *) return 22 ;; esac; }\n"
+        "expect_served_stylesheet && echo styled"
+    )
+    result = _run(tmp_path, body)
+    return result, calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+
+def test_a_stylesheet_with_every_template_tag_class_passes(tmp_path):
+    result, calls = _served_stylesheet(tmp_path, FULL_CSS)
+
+    assert result.returncode == 0, result.stderr
+    assert "styled" in result.stdout
+    # The hashed file the page links, fetched through the same Host as the page.
+    assert "http://127.0.0.1:8000/static/dist/app.4f2a9c1e.css" in calls
+    assert all("-H Host: smoke.example.test" in line for line in calls.splitlines())
+
+
+def test_todays_image_stylesheet_without_money_colours_fails_the_smoke(tmp_path):
+    result, _ = _served_stylesheet(tmp_path, IMAGE_CSS)
+
+    assert result.returncode == 1
+    assert "styled" not in result.stdout
+    assert "the served stylesheet has no rule for .amount-in .amount-out .input-error" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["amount-in", "amount-out", "input-error", "select-error", "textarea-error",
+                                  "file-input-primary", "file-input-error"])
+def test_each_missing_template_tag_class_fails_the_smoke(tmp_path, name):
+    css = re.sub(rf"\.{name}(?=[{{,])", ".gone", FULL_CSS)
+
+    result, _ = _served_stylesheet(tmp_path, css)
+
+    assert result.returncode == 1
+    assert f"no rule for .{name}\n" in result.stderr
+
+
+def test_a_longer_class_name_does_not_stand_in_for_the_class(tmp_path):
+    css = FULL_CSS.replace(".amount-in{", ".amount-in-chart{")
+
+    result, _ = _served_stylesheet(tmp_path, css)
+
+    assert result.returncode == 1
+    assert "no rule for .amount-in\n" in result.stderr
+
+
+def test_a_page_with_no_stylesheet_link_fails_the_smoke(tmp_path):
+    result, _ = _served_stylesheet(tmp_path, FULL_CSS, page="<html><head></head></html>\n")
+
+    assert result.returncode == 1
+    assert "/sign-in/ links no dist/app.css stylesheet" in result.stderr
+
+
+def test_a_stylesheet_the_app_does_not_serve_fails_the_smoke(tmp_path):
+    page = SIGN_IN_PAGE.replace("app.4f2a9c1e.css", "app.missing.css")
+
+    result, _ = _served_stylesheet(tmp_path, FULL_CSS, page=page)
+
+    assert result.returncode == 1
+    assert "could not fetch the stylesheet /static/dist/app.missing.css" in result.stderr
+
+
+def test_the_smoke_checks_every_colour_and_error_class_the_template_tags_write():
+    script = SMOKE_SCRIPT.read_text(encoding="utf-8")
+    checked = set(re.search(r'^stylesheet_classes="([^"]*)"$', script, re.M).group(1).split())
+    ui = (Path(__file__).parents[1] / "finance" / "templatetags" / "ui.py").read_text(encoding="utf-8")
+    written = {name for text in re.findall(r'"([^"]*)"', ui) for name in text.split()}
+
+    assert checked <= written
+    assert {name for name in written if re.fullmatch(r"amount-\w+|[\w-]+-error|file-input-primary", name)} <= checked
+
+
+def test_the_smoke_checks_the_stylesheet_once_app_answers():
+    script = SMOKE_SCRIPT.read_text(encoding="utf-8")
+    check = script.index("\nexpect_served_stylesheet\n")
+
+    assert script.index('[ "$status" = 200 ] || fail') < check < script.index("\nsoak app backup background")
