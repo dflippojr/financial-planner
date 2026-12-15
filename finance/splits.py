@@ -239,6 +239,10 @@ def unsplit_transaction(principal, txn_id, category_id):
         raise PermissionDenied(DENIED)
     by_id = {item.pk: item for item in locked}
     financial_transaction = by_id[financial_transaction.pk]
+    # Recheck on the locked row: an unsplit saved while this call waited for
+    # the household lock is seen here, and refused as if it came second (#956).
+    if financial_transaction.category_source != Transaction.CategorySource.SPLIT:
+        raise PermissionDenied(DENIED)
     refunds = [by_id[item.pk] for item in refunds]
     boundary = CategoryBoundary(person)
     previous_label = _split_history_label(_parts_with_categories(financial_transaction), boundary)
