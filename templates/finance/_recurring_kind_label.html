@@ -1,0 +1,2 @@
+{% comment %}A confirmed series' kind, the one its household bill has (#859). Both the Confirmed and the Cancelled table include this; series carries bill_kind and bill_kind_label from the view.{% endcomment %}
+<span class="block whitespace-nowrap text-xs font-semibold" data-kind="{{ series.bill_kind }}">{{ series.bill_kind_label }}</span>
