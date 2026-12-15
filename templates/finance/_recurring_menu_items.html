@@ -10,18 +10,7 @@
 {% endif %}
 {% endif %}
 {% if series.status == "confirmed" %}
-{% if series.bill_kind %}
-<li>
-  <form method="post">
-    {% csrf_token %}
-    <input type="hidden" name="series_id" value="{{ series.pk }}">
-    <input type="hidden" name="action" value="set_kind">
-    <input type="hidden" name="kind" value="{% if series.bill_kind == "subscription" %}bill{% else %}subscription{% endif %}">
-    <input type="hidden" name="shown_kind" value="{{ kind_filter }}">
-    <button type="submit">{% if series.bill_kind == "subscription" %}Mark as a bill{% else %}Mark as a subscription{% endif %}</button>
-  </form>
-</li>
-{% endif %}
+{% include "finance/_recurring_kind_menu_item.html" %}
 <li>
   <form method="post">
     {% csrf_token %}

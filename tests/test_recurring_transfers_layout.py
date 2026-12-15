@@ -368,3 +368,30 @@ def test_kind_label_filter_and_menu_change_fit_and_work(open_page, width):
     # The totals keep counting the bill the filter hides.
     assert page.locator("section[aria-label='Confirmed totals']").inner_text() == unfiltered_totals
     assert not page.evaluate(LAYOUT_JS)["scroll"]
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_a_cancelled_row_shows_its_kind_and_its_menu_changes_it(open_page, width):
+    """A cancelled series is still confirmed: its row shows the kind and its menu changes it (#859)."""
+    insurance = RecurringSeries.objects.filter(display_name__startswith="Synthetic Car Insurance").get()
+    RecurringSeries.objects.filter(pk=insurance.pk).update(cancelled_at=timezone.now())
+    page = open_page("/recurring/", width)
+    section = page.locator("section[aria-labelledby='recurring-cancelled']")
+    row = section.locator("tr").filter(has_text=insurance.display_name)
+    expect(row.locator("[data-kind]")).to_have_text("Bill")
+
+    row.get_by_label(f"Actions for {insurance.display_name}").click()
+    row.get_by_role("button", name="Mark as a subscription").click()
+    page.wait_for_load_state("networkidle")
+
+    row = page.locator("section[aria-labelledby='recurring-cancelled'] tr").filter(has_text=insurance.display_name)
+    expect(row.locator("[data-kind]")).to_have_text("Subscription")
+    assert row.locator("[data-kind]").evaluate("el => el.getClientRects().length") == 1
+    assert page.evaluate(
+        "() => { const card = document.querySelector('section[aria-labelledby=recurring-cancelled]');"
+        " return card.querySelector('table').getBoundingClientRect().right <= card.getBoundingClientRect().right + 1; }"
+    )
+    # A cancelled series stays out of the totals and the filter counts, whatever its kind.
+    filters = page.get_by_role("navigation", name="Show subscriptions or bills")
+    expect(filters.get_by_role("link")).to_have_text(["All (1)", "Subscriptions (0)", "Bills (1)"])
+    assert not page.evaluate(LAYOUT_JS)["scroll"]

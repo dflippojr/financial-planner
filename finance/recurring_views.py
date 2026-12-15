@@ -242,10 +242,12 @@ def recurring_review(request):
     totals = kind_totals_once_per_bill(confirmed, review)
     monthly_minor, annual_minor = totals.monthly_minor, totals.annual_minor
     confirmed.sort(key=lambda series: (-series.monthly_minor, series.display_name, series.pk))
-    for series in confirmed:
-        # One kind per household bill, whichever copy the row shows (#859).
-        series.bill_kind = review.kind_of(series)
-        series.bill_kind_label = RecurringSeries.Kind(series.bill_kind).label
+    for series in visible:
+        # Every confirmed series the page lists, active or cancelled, shows and
+        # changes its household bill's one kind, whichever copy the row is (#859).
+        if series.status == RecurringSeries.Status.CONFIRMED:
+            series.bill_kind = review.kind_of(series)
+            series.bill_kind_label = RecurringSeries.Kind(series.bill_kind).label
     # The filter narrows the list only; every total and the chart keep all confirmed series.
     kind_filter, kind_options, listed = _kind_filter(request.GET.get("kind", ""), confirmed)
     currency = confirmed[0].currency if confirmed else "USD"
@@ -292,9 +294,6 @@ def recurring_review(request):
     )
     for series in confirmed:
         series.next_charge = next_charge(series, today=today)
-    for item in cancelled:
-        # A cancelled series is still confirmed, so it still shows its kind (#859).
-        item.series.bill_kind_label = RecurringSeries.Kind(review.kind_of(item.series)).label
     cancellable_ids = cancellable_series_ids(request.user, [item.series for item in missed])
     return render(
         request,
