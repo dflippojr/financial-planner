@@ -260,7 +260,7 @@ assert_stylesheet_classes() {
   for name in "$@"; do
     grep -Eq "\.${name}([^A-Za-z0-9_-]|\$)" "$css" || missing+=(".$name")
   done
-  [ "${#missing[@]}" -eq 0 ] || fail "the served stylesheet has no rule for ${missing[*]}"
+  [[ "${#missing[@]}" -eq 0 ]] || fail "the served stylesheet has no rule for ${missing[*]}"
 }
 
 # Fetch the stylesheet the sign-in page links to, as a browser would, and fail
@@ -270,7 +270,7 @@ expect_served_stylesheet() {
   page=$(curl -sfL -H 'Host: smoke.example.test' -H 'X-Forwarded-Proto: https' \
     "http://127.0.0.1:$app_port/sign-in/") || fail "could not fetch /sign-in/ to find its stylesheet"
   href=$(stylesheet_href <<< "$page")
-  [ -n "$href" ] || fail "/sign-in/ links no dist/app.css stylesheet"
+  [[ -n "$href" ]] || fail "/sign-in/ links no dist/app.css stylesheet"
   curl -sf -o "$css" -H 'Host: smoke.example.test' -H 'X-Forwarded-Proto: https' \
     "http://127.0.0.1:$app_port$href" || fail "could not fetch the stylesheet $href"
   echo "$href: $(wc -c < "$css") bytes"
