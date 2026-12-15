@@ -111,6 +111,10 @@ def assign_category(principal, transaction_id, category_id):
         raise PermissionDenied(DENIED)
     by_id = {item.pk: item for item in locked}
     financial_transaction = by_id[financial_transaction.pk]
+    # Recheck on the locked row: split_transaction takes the same household
+    # lock, so a split saved while this call waited is seen here (#956).
+    if financial_transaction.category_source == Transaction.CategorySource.SPLIT:
+        raise ValidationError(UNSPLIT_TO_CATEGORIZE)
     boundary = CategoryBoundary(person)
     apply_manual_category(person, financial_transaction, category, boundary=boundary)
     for refund in linked_refunds:
