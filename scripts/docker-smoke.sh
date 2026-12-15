@@ -245,9 +245,11 @@ expect_shared_check_image() {
 # without an error (#953).
 stylesheet_classes="amount-in amount-out input-error select-error textarea-error file-input-primary file-input-error"
 
-# Print the path of the stylesheet that the page on stdin links to.
+# Print the path of the stylesheet that the page on stdin links to, or nothing.
+# It succeeds either way, so the caller's message, not errexit, reports a page
+# without one.
 stylesheet_href() {
-  grep -o 'href="[^"]*/dist/app[^"]*\.css"' | head -n 1 | sed 's/^href="//; s/"$//'
+  sed -n 's|.*href="\([^"]*/dist/app[^"]*\.css\)".*|\1|p' | head -n 1
 }
 
 # Fail unless the CSS file $1 holds a rule for each class named after it. A

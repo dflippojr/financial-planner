@@ -691,7 +691,8 @@ def _served_stylesheet(tmp_path, css, page=SIGN_IN_PAGE):
         f'  case $url in */sign-in/) cat "{_unix_path(tmp_path / "page.html")}" ;;\n'
         f'    */static/dist/app.4f2a9c1e.css) cp "{_unix_path(tmp_path / "app.css")}" "$out" ;;\n'
         "    *) return 22 ;; esac; }\n"
-        "expect_served_stylesheet && echo styled"
+        # Bare, as the smoke calls it: under set -e, `&& echo` would hide an errexit exit.
+        "set -euo pipefail\nexpect_served_stylesheet\necho styled"
     )
     result = _run(tmp_path, body)
     return result, calls.read_text(encoding="utf-8") if calls.exists() else ""
