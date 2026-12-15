@@ -25,7 +25,7 @@ class Migration(migrations.Migration):
     """
 
     dependencies = [
-        ('finance', '0096_deleted_refund_provenance'),
+        ('finance', '0097_recurring_series_kind'),
     ]
 
     operations = [
