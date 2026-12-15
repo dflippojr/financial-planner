@@ -1,0 +1,13 @@
+{% comment %}The row menu entry that changes a confirmed series' kind (#859), active or cancelled. Both tables' menus include this; series carries bill_kind from the view, and kind_filter keeps the filter the member was looking at. A series with no charges left (is_active false) still shows its kind, but the service refuses a change to it, so no entry is offered.{% endcomment %}
+{% if series.bill_kind and series.is_active %}
+<li>
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="series_id" value="{{ series.pk }}">
+    <input type="hidden" name="action" value="set_kind">
+    <input type="hidden" name="kind" value="{% if series.bill_kind == "subscription" %}bill{% else %}subscription{% endif %}">
+    <input type="hidden" name="shown_kind" value="{{ kind_filter }}">
+    <button type="submit">{% if series.bill_kind == "subscription" %}Mark as a bill{% else %}Mark as a subscription{% endif %}</button>
+  </form>
+</li>
+{% endif %}

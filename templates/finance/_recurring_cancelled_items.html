@@ -1,4 +1,4 @@
-{% comment %}Row menu entries for a cancelled series (issue #335); item is a cancelled_series row.{% endcomment %}
+{% comment %}Row menu entries for a cancelled series (issue #335); item is a cancelled_series row. A cancelled series is still confirmed, so its kind can change here too (#859).{% endcomment %}
 {% if item.resumed %}
 <li>
   <form method="post">
@@ -27,3 +27,4 @@
     <button type="submit">Undo cancel</button>
   </form>
 </li>
+{% include "finance/_recurring_kind_menu_item.html" with series=item.series %}
