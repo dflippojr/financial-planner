@@ -6,12 +6,14 @@ once and check that the next import into the account, or the daily pass,
 finishes it. All data is synthetic.
 """
 import logging
+import threading
 from io import StringIO
 from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
 from django.core.management import call_command
+from django.db import connection, connections
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
@@ -550,3 +552,146 @@ def test_running_the_follow_up_twice_adds_no_rule_history_for_either_rule_kind(u
             TransactionCorrectionHistory.objects.count()) == counts
     if untracked:
         assert row.untracked_transfer is False
+
+
+# Two connections race a follow-up against an undo or a second follow-up
+# (review round r7 on PR #976). The follow-up thread stops after reading its
+# rows and before taking any account lock, the window the review named.
+RACE_NOTE = "Synthetic rule note"
+
+
+def race_setup(harness, untracked):  # noqa: F811 - the fixture value, passed on
+    _state, url = harness
+    _user, person, household = make_member("owner")
+    connect_ai(person, url)
+    groceries = Category.objects.get(household=household, name="Groceries")
+    rule = personal_rule(person, "grocer", category=None if untracked else groceries, untracked=untracked)
+    CategoryRule.objects.filter(pk=rule.pk).update(note=RACE_NOTE)
+    AlertSettings.objects.update_or_create(person=person, defaults={"large_transaction_minor": 2000})
+    return person, make_account(person, name="Synthetic Checking")
+
+
+def skip_into(taker, rows):
+    """`taker` skipped these rows as duplicates when its file was imported (#796)."""
+    taker.skipped_duplicates = {row.fingerprint: 1 for row in rows}
+    taker.save(update_fields=("skipped_duplicates",))
+
+
+def race(follow_up, other):
+    """Run follow_up() and other() on two connections; other() runs while follow_up() waits after its row read."""
+    read, released = threading.Event(), threading.Event()
+    racing = threading.current_thread
+    follower = {}
+    original = transfer_pairing.refresh_transfer_pairs
+
+    def gated(*args, **kwargs):
+        if follower.get("thread") is racing() and not read.is_set():
+            read.set()
+            released.wait(timeout=20)
+        return original(*args, **kwargs)
+
+    errors = []
+
+    def first():
+        follower["thread"] = racing()
+        try:
+            follow_up()
+        except Exception as exc:  # noqa: BLE001 - reported to the main thread
+            errors.append(exc)
+        finally:
+            read.set()
+            connections.close_all()
+
+    def second():
+        try:
+            assert read.wait(timeout=20)
+            other()
+        except Exception as exc:  # noqa: BLE001 - reported to the main thread
+            errors.append(exc)
+        finally:
+            released.set()
+            connections.close_all()
+
+    with patch.object(transfer_pairing, "refresh_transfer_pairs", side_effect=gated):
+        threads = [threading.Thread(target=first), threading.Thread(target=second)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    assert errors == []
+    assert not any(thread.is_alive() for thread in threads)
+
+
+def assert_processed_once(person, rule_rows, plain_rows, untracked):
+    complete_stale_follow_ups(now=timezone.now() + timedelta(days=1), logger=logging.getLogger(__name__))
+    for row in rule_rows:
+        row.refresh_from_db()
+        assert RuleApplicationEntry.objects.filter(transaction=row).count() == 1, row.description
+        field = TransactionCorrectionHistory.Field.UNTRACKED if untracked else TransactionCorrectionHistory.Field.CATEGORY
+        assert TransactionCorrectionHistory.objects.filter(transaction=row, field_name=field).count() == 1
+        assert TransactionCorrectionHistory.objects.filter(
+            transaction=row, field_name=TransactionCorrectionHistory.Field.NOTE).count() == 1
+        assert row.note.count(RACE_NOTE) == 1
+    queued = [pk for job in AiJob.objects.filter(member=person) for pk in job.input_refs["transaction_ids"]]
+    for row in plain_rows:
+        assert queued.count(row.pk) == 1, row.description
+    for row in [*rule_rows, *plain_rows]:
+        assert Alert.objects.filter(recipient=person, dedupe_key=f"large:{row.pk}").count() == 1
+    assert RuleApplication.objects.filter(reversed_at__isnull=True).count() == len(
+        {entry.application_id for entry in RuleApplicationEntry.objects.all()})
+
+
+RULE_KINDS = pytest.mark.parametrize("untracked", [False, True], ids=["categorize-rule", "untracked-transfer-rule"])
+
+
+@RULE_KINDS
+@pytest.mark.django_db(transaction=True)
+def test_race_undo_archives_the_batch_whose_follow_up_is_running(harness, untracked):  # noqa: F811
+    if connection.vendor != "postgresql":
+        pytest.skip("needs row locks on two PostgreSQL connections")
+    person, checking = race_setup(harness, untracked)
+    unfinished = batch_with_rows(person, checking, [(-2500, "Synthetic grocer"), (-2600, "Synthetic cafe")])
+    taker = batch_with_rows(person, checking, [])
+    ImportBatch.objects.filter(pk=taker.pk).update(followup_finished_at=timezone.now())
+    rows = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
+    skip_into(taker, rows)
+
+    race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=unfinished.pk)),
+         lambda: undo_import_batch(person, checking.pk, unfinished.pk))
+
+    assert Transaction.objects.filter(import_batch=taker, status="active").count() == 2
+    assert_processed_once(person, rows[:1], rows[1:], untracked)
+
+
+@RULE_KINDS
+@pytest.mark.django_db(transaction=True)
+def test_race_undo_adds_owed_rows_to_the_batch_whose_follow_up_is_running(harness, untracked):  # noqa: F811
+    if connection.vendor != "postgresql":
+        pytest.skip("needs row locks on two PostgreSQL connections")
+    person, checking = race_setup(harness, untracked)
+    taker = batch_with_rows(person, checking, [(-2500, "Synthetic grocer one"), (-2600, "Synthetic cafe one")])
+    owed = list(Transaction.objects.filter(import_batch=taker).order_by("pk"))
+    ImportBatch.objects.filter(pk=taker.pk).update(followup_pending_ids=[row.pk for row in owed])
+    unfinished = batch_with_rows(person, checking, [(-2700, "Synthetic grocer two"), (-2800, "Synthetic cafe two")])
+    moved = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
+    skip_into(ImportBatch.objects.get(pk=taker.pk), moved)
+
+    race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=taker.pk)),
+         lambda: undo_import_batch(person, checking.pk, unfinished.pk))
+
+    assert_processed_once(person, [owed[0], moved[0]], [owed[1], moved[1]], untracked)
+
+
+@RULE_KINDS
+@pytest.mark.django_db(transaction=True)
+def test_race_two_follow_ups_on_one_batch(harness, untracked):  # noqa: F811
+    if connection.vendor != "postgresql":
+        pytest.skip("needs row locks on two PostgreSQL connections")
+    person, checking = race_setup(harness, untracked)
+    batch = batch_with_rows(person, checking, [(-2500, "Synthetic grocer"), (-2600, "Synthetic cafe")])
+    rows = list(Transaction.objects.filter(import_batch=batch).order_by("pk"))
+
+    race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=batch.pk)),
+         lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=batch.pk)))
+
+    assert_processed_once(person, rows[:1], rows[1:], untracked)
