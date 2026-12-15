@@ -13,7 +13,7 @@ xfail(strict=True) with that bug's number and its shrunk counterexample.
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 
 import pytest
@@ -661,16 +661,34 @@ def test_recurring_monthly_total_is_the_annual_total_over_twelve_on_every_view(c
 # twice by the viewer; a private one only by the viewer. Every copy of a bill shares its
 # charge, status and cancellation.
 
+# Each copy also stores a kind (#859), subscription or bill, and whether a member chose it
+# (a rank, later choices higher) or it is the default (no rank). A bill has one kind: the
+# latest choice among its copies, or the oldest copy's default.
+
 BILL_HOLDERS = (("viewer",), ("other",), ("viewer", "other"), ("viewer", "viewer"))
+KINDS = (RecurringSeries.Kind.SUBSCRIPTION, RecurringSeries.Kind.BILL)
+KIND_CHOICE_BASE = datetime(2026, 9, 1, tzinfo=UTC)
 
 
 @st.composite
 def household_bill_cases(draw):
     cases = draw(recurring_cases())
-    return tuple(
-        (case, draw(st.sampled_from(BILL_HOLDERS)) if case.shared else ("viewer",))
-        for case in cases
-    )
+    bills = []
+    for case in cases:
+        holders = draw(st.sampled_from(BILL_HOLDERS)) if case.shared else ("viewer",)
+        ranks = draw(st.permutations(range(len(holders))))
+        kinds = tuple(
+            (draw(st.sampled_from(KINDS)), rank if draw(st.booleans()) else None)
+            for rank in ranks
+        )
+        bills.append((case, holders, kinds))
+    return tuple(bills)
+
+
+def _one_kind(kinds):
+    """The bill's kind from its copies' (kind, choice rank), stated without the app's resolver."""
+    chosen = [(rank, kind) for kind, rank in kinds if rank is not None]
+    return max(chosen)[1] if chosen else kinds[0][0]
 
 
 @given(household_bill_cases())
@@ -683,26 +701,29 @@ def test_year_end_recurring_totals_equal_the_recurring_page_with_each_household_
             False: ledger.make_account(viewer, Account.Type.CHECKING, name="Synthetic Private"),
             True: ledger.make_account(viewer, Account.Type.CHECKING, name="Synthetic Joint", household=household),
         }
-        charges = [(case.shared, _row(i, date(2026, 9, 2), case.typical_minor, "BILL")) for i, (case, _) in enumerate(cases)]
+        charges = [(case.shared, _row(i, date(2026, 9, 2), case.typical_minor, "BILL")) for i, (case, _, _) in enumerate(cases)]
         for shared, account in accounts.items():
             ledger.import_rows(viewer, account, HUNTINGTON, [row for where, row in charges if where == shared])
         pks = _rows_by_description(list(accounts.values()))
         people = {"viewer": viewer, "other": other}
-        for (case, holders), (_shared, row) in zip(cases, charges, strict=True):
+        for (case, holders, kinds), (_shared, row) in zip(cases, charges, strict=True):
             charge = ledger.active_rows(list(accounts.values())).get(pk=pks[row.payee])
-            for copy, holder in enumerate(holders):
+            for copy, (holder, (kind, rank)) in enumerate(zip(holders, kinds, strict=True)):
                 series = make_series(
                     people[holder], name=row.payee, cadence=case.cadence, typical_minor=case.typical_minor,
                     fingerprint=f"{holder}-{copy}-{row.payee}", cancelled_at=timezone.now() if case.cancelled else None,
                 )
-                RecurringSeries.objects.filter(pk=series.pk).update(status=case.status)
+                RecurringSeries.objects.filter(pk=series.pk).update(
+                    status=case.status, kind=kind,
+                    kind_set_at=None if rank is None else KIND_CHOICE_BASE + timedelta(hours=rank),
+                )
                 add_member(series, charge)
 
-        def annual(shared=None):
+        def annual(shared=None, kind=None):
             return sum(
                 abs(case.typical_minor) * PER_YEAR[case.cadence]
-                for case, _ in cases
-                if case.counted and shared in (None, case.shared)
+                for case, _, kinds in cases
+                if case.counted and shared in (None, case.shared) and kind in (None, _one_kind(kinds))
             )
 
         def totals(report):
@@ -717,6 +738,18 @@ def test_year_end_recurring_totals_equal_the_recurring_page_with_each_household_
         client.force_login(viewer.user)
         page = client.get(reverse("recurring-review"))
         assert (page.context["monthly_minor"], page.context["annual_minor"]) == expected()
+        # Subscriptions and bills (#859): each bill counts once under its one kind, and
+        # the two kinds add up to the totals above, monthly and annual.
+        subscriptions, bills = ((row["monthly_minor"], row["annual_minor"]) for row in page.context["kind_totals"])
+        assert subscriptions == (
+            _annual_over_twelve(annual(kind=RecurringSeries.Kind.SUBSCRIPTION)),
+            annual(kind=RecurringSeries.Kind.SUBSCRIPTION),
+        )
+        assert bills[1] == annual(kind=RecurringSeries.Kind.BILL)
+        assert (subscriptions[0] + bills[0], subscriptions[1] + bills[1]) == expected()
+        # Every listed row shows its bill's one kind; a series is named after its charge, N<index>.
+        for series in page.context["confirmed"]:
+            assert series.bill_kind == _one_kind(cases[int(series.display_name.rsplit("N", 1)[-1])][2])
         after = year_end_report(viewer, year=2026, scope="", today=TODAY).recurring
         assert totals(after) == expected()
         # One row per counted bill: the rows, as the CSV exports them, add up to the total.
