@@ -354,7 +354,12 @@ def _follow_up(person, batch_id):
     applied = []
     if created:
         refresh_transfer_pairs(person, transaction_ids=[row.pk for row in created])
-        applied = apply_enabled_rules_to_transactions(person, created)
+        # A batch runs its follow-up again when undo moved unprocessed rows into
+        # it; rows a rule already categorized are left as they are, so the rerun
+        # records no second application for them. New rows are never RULE yet.
+        applied = apply_enabled_rules_to_transactions(
+            person, [row for row in created if row.category_source != Transaction.CategorySource.RULE]
+        )
         from finance.category_suggestion_services import queue_category_suggestions_for
 
         queue_category_suggestions_for(person, created)
@@ -570,7 +575,13 @@ def _rehome_rows_other_batches_skipped(person, batch, others, now):
         if not moved:
             continue
         Transaction.objects.filter(pk__in=moved).update(import_batch=taker, updated_at=now)
-        taker.save(update_fields=("skipped_duplicates",))
+        update_fields = ["skipped_duplicates"]
+        if batch.followup_finished_at is None and taker.followup_finished_at is not None:
+            # The moved rows never had their follow-up (#954). The taker runs it
+            # again, on the next import into the account or in the daily pass.
+            taker.followup_finished_at = None
+            update_fields.append("followup_finished_at")
+        taker.save(update_fields=update_fields)
         history.extend(
             TransactionCorrectionHistory(
                 transaction_id=pk,

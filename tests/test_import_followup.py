@@ -435,3 +435,26 @@ def test_undo_of_an_unfinished_batch_leaves_its_moved_rows_for_the_follow_up(sta
     grocer = Transaction.objects.get(account=checking, description="SYNTHETIC GROCER", status="active")
     leg = Transaction.objects.get(account=checking, amount_minor=-100000, status="active")
     assert (grocer.category_id, pair_for(leg) is not None) == (groceries.pk, True)
+
+
+@pytest.mark.django_db
+def test_a_rerun_after_undo_reopened_a_batch_adds_no_rule_history_for_its_own_rows():
+    person = make_person("owner")
+    _household, groceries = household_with_rule(person)
+    checking = make_account(person, name="Synthetic Checking")
+    batch = batch_with_rows(person, checking, [(-2500, "Synthetic grocer")])
+    categorize_imported_batch(person, batch)
+    before = (RuleApplication.objects.count(), RuleApplicationEntry.objects.count(),
+              TransactionCorrectionHistory.objects.count())
+    assert before[0] == 1
+
+    # Undo reopened the batch because it took rows that never had a follow-up.
+    ImportBatch.objects.filter(pk=batch.pk).update(followup_finished_at=None)
+    batch.refresh_from_db()
+    categorize_imported_batch(person, batch)
+
+    batch.refresh_from_db()
+    assert batch.followup_finished_at is not None
+    assert (RuleApplication.objects.count(), RuleApplicationEntry.objects.count(),
+            TransactionCorrectionHistory.objects.count()) == before
+    assert Transaction.objects.get(import_batch=batch).category_id == groceries.pk
