@@ -32,6 +32,7 @@ from finance.models import (
     Alert,
     AlertSettings,
     Category,
+    CategoryRule,
     ImportBatch,
     RuleApplication,
     RuleApplicationEntry,
@@ -41,6 +42,7 @@ from finance.models import (
 )
 from finance.rule_services import apply_rule, save_category_rule
 from finance.simplefin_services import save_account_links, sync_connection
+from finance.untracked_transfers import unmark_untracked_transfer
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
 from tests.test_category_suggestions import connect_ai, harness, make_member  # noqa: F401 - fixture
 from tests.test_simplefin import account_payload, connect_owner, posted_txn
@@ -437,24 +439,114 @@ def test_undo_of_an_unfinished_batch_leaves_its_moved_rows_for_the_follow_up(sta
     assert (grocer.category_id, pair_for(leg) is not None) == (groceries.pk, True)
 
 
+
+FILE_A = b"When,Memo,Amount,Currency\n09/27/2026,SYNTHETIC GROCER,-25.00,USD\n"
+FILE_B = FILE_A + b"09/28/2026,SYN PAYMENT APP MOVE,-70.00,USD\n"
+
+
+def personal_rule(person, text, *, category=None, untracked=False, confirmed=True):
+    rule = save_category_rule(
+        person, owner_kind="personal", description_contains=text, account_id=None, min_amount_minor=None,
+        max_amount_minor=None, category_id=category.pk if category else None, priority=0,
+        action=CategoryRule.Action.UNTRACKED_TRANSFER if untracked else CategoryRule.Action.CATEGORIZE,
+    )
+    CategoryRule.objects.filter(pk=rule.pk).update(confirmed_at=timezone.now() if confirmed else None)
+    return rule
+
+
+def import_a_then_b_with_a_left_unfinished(client, checking):
+    """File A's follow-up fails twice; file B (A's row plus one new row) finishes."""
+    url = reverse("csv-import-preview", args=(checking.pk,))
+    token = upload(client, checking, FILE_A).context["mapping_form"].initial["token"]
+    with failing_refresh(1), pytest.raises(FollowUpFailed):
+        client.post(url, commit_data(token))
+    first = ImportBatch.objects.get(account=checking)
+    token = upload(client, checking, FILE_B).context["mapping_form"].initial["token"]
+    with failing_refresh(1):  # only the retry of the first batch fails
+        client.post(url, commit_data(token))
+    second = ImportBatch.objects.exclude(pk=first.pk).get(account=checking)
+    assert second.followup_finished_at is not None
+    return first, second
+
+
+def run_daily_pass(checking):
+    ImportBatch.objects.filter(account=checking).update(imported_at=timezone.now() - FOLLOW_UP_GRACE * 2)
+    call_command("sync_simplefin", stdout=StringIO(), stderr=StringIO())
+
+
 @pytest.mark.django_db
-def test_a_rerun_after_undo_reopened_a_batch_adds_no_rule_history_for_its_own_rows():
+def test_undo_repair_does_not_remark_a_row_the_member_unmarked(staging_settings):  # noqa: F811
+    """Verifier finding on PR #976 at a9599df: only the moved rows get the follow-up."""
     person = make_person("owner")
-    _household, groceries = household_with_rule(person)
+    make_household(person)
     checking = make_account(person, name="Synthetic Checking")
-    batch = batch_with_rows(person, checking, [(-2500, "Synthetic grocer")])
+    personal_rule(person, "payment app", untracked=True)
+    client = Client()
+    client.force_login(person.user)
+    first, second = import_a_then_b_with_a_left_unfinished(client, checking)
+    app = Transaction.objects.get(account=checking, description="SYN PAYMENT APP MOVE")
+    assert (app.import_batch_id, app.untracked_transfer) == (second.pk, True)
+    unmark_untracked_transfer(person, app.pk)
+    before = (RuleApplication.objects.count(), RuleApplicationEntry.objects.count())
+
+    undo_import_batch(person, checking.pk, first.pk)
+    run_daily_pass(checking)
+
+    app.refresh_from_db()
+    assert app.untracked_transfer is False
+    assert (RuleApplication.objects.count(), RuleApplicationEntry.objects.count()) == before
+
+
+@pytest.mark.django_db
+def test_undo_repair_runs_a_rule_confirmed_later_only_on_the_moved_rows(staging_settings):  # noqa: F811
+    person = make_person("owner")
+    household = make_household(person)
+    groceries = Category.objects.get(household=household, name="Groceries")
+    checking = make_account(person, name="Synthetic Checking")
+    client = Client()
+    client.force_login(person.user)
+    first, second = import_a_then_b_with_a_left_unfinished(client, checking)
+    # Confirmed after the second batch was processed: automatic application
+    # reaches only rows that never had their follow-up.
+    personal_rule(person, "syn", category=groceries)  # matches both rows
+
+    undo_import_batch(person, checking.pk, first.pk)
+    run_daily_pass(checking)
+
+    moved = Transaction.objects.get(account=checking, description="SYNTHETIC GROCER", status="active")
+    processed = Transaction.objects.get(account=checking, description="SYN PAYMENT APP MOVE")
+    assert moved.import_batch_id == second.pk
+    assert moved.category_id == groceries.pk
+    assert processed.category_id is None
+    assert not RuleApplicationEntry.objects.filter(transaction=processed).exists()
+    second.refresh_from_db()
+    assert second.followup_finished_at is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("untracked", [False, True], ids=["categorize-rule", "untracked-transfer-rule"])
+def test_running_the_follow_up_twice_adds_no_rule_history_for_either_rule_kind(untracked):
+    person = make_person("owner")
+    household = make_household(person)
+    groceries = Category.objects.get(household=household, name="Groceries")
+    checking = make_account(person, name="Synthetic Checking")
+    personal_rule(person, "payment app", category=None if untracked else groceries, untracked=untracked)
+    batch = batch_with_rows(person, checking, [(-7000, "Synthetic payment app move")])
     categorize_imported_batch(person, batch)
-    before = (RuleApplication.objects.count(), RuleApplicationEntry.objects.count(),
+    row = Transaction.objects.get(import_batch=batch)
+    assert (row.untracked_transfer if untracked else row.category_id == groceries.pk) is True
+    if untracked:
+        unmark_untracked_transfer(person, row.pk)
+    counts = (RuleApplication.objects.count(), RuleApplicationEntry.objects.count(),
               TransactionCorrectionHistory.objects.count())
-    assert before[0] == 1
 
-    # Undo reopened the batch because it took rows that never had a follow-up.
-    ImportBatch.objects.filter(pk=batch.pk).update(followup_finished_at=None)
-    batch.refresh_from_db()
-    categorize_imported_batch(person, batch)
+    stale = ImportBatch.objects.get(pk=batch.pk)
+    stale.followup_finished_at = None  # a second run that read the batch before the first finished
+    categorize_imported_batch(person, stale)
+    complete_stale_follow_ups(now=timezone.now() + timedelta(days=1), logger=logging.getLogger(__name__))
 
-    batch.refresh_from_db()
-    assert batch.followup_finished_at is not None
+    row.refresh_from_db()
     assert (RuleApplication.objects.count(), RuleApplicationEntry.objects.count(),
-            TransactionCorrectionHistory.objects.count()) == before
-    assert Transaction.objects.get(import_batch=batch).category_id == groceries.pk
+            TransactionCorrectionHistory.objects.count()) == counts
+    if untracked:
+        assert row.untracked_transfer is False
