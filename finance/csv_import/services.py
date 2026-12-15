@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -313,6 +313,45 @@ def commit_csv_import(
     return ImportCommitResult(preview.new_count, preview.duplicate_count, preview.invalid_count, batch)
 
 
+# Advisory-lock key class for a batch's running follow-up (#954); the batch id is
+# the second key. The two-int4 key form never meets the single-bigint keys used elsewhere.
+FOLLOW_UP_LOCK_CLASS = 954
+STILL_FINISHING = "This import is still finishing; try again in a moment."
+
+
+class ImportStillFinishing(ValidationError):
+    """Undo was refused because a follow-up of a batch it would move rows out of or into is running (#954)."""
+
+    def __init__(self):
+        super().__init__(STILL_FINISHING)
+
+
+def _follow_up_lock(batch_id, *, wait):
+    """Take the batch's follow-up lock until the transaction ends; without `wait`, return whether it was free.
+
+    SQLite has no advisory locks and serializes writers, so there it is always free.
+    """
+    if connection.vendor != "postgresql":
+        return True
+    with connection.cursor() as cursor:
+        if wait:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", [FOLLOW_UP_LOCK_CLASS, batch_id])
+            return True
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s, %s)", [FOLLOW_UP_LOCK_CLASS, batch_id])
+        row = cursor.fetchone()
+        return bool(row and row[0])
+
+
+def refuse_while_follow_up_runs(batch_id):
+    """Raise ImportStillFinishing when the batch's follow-up is running; otherwise hold its lock until commit.
+
+    Undo calls this under the account lock and never waits, so it never waits
+    on a follow-up that waits on that account lock.
+    """
+    if not _follow_up_lock(batch_id, wait=False):
+        raise ImportStillFinishing()
+
+
 @refund_dependency_batch
 def categorize_imported_batch(principal, batch):
     """Match transfers, then apply enabled rules to a committed batch, once.
@@ -327,11 +366,23 @@ def categorize_imported_batch(principal, batch):
     skipped. Two runs can start on one unmarked batch; the mark is claimed last,
     after the account locks (the order archive_batch takes), and the run that
     loses the claim rolls back its own work, including its on-commit alerts.
+
+    Undo and a running follow-up never overlap (owner decision 2026-12-15): the
+    run first takes the batch's follow-up lock, before any other lock in its
+    own transaction, and holds it to the end. Undo only tries that lock, under
+    the account lock, and is refused while it is held. A run that had to wait
+    for an undo re-reads the batch the undo left. The claim stays as the second
+    guard for a batch read before the lock.
     """
     if batch is None:
         return []
     if batch.followup_finished_at is not None:
         return []
+    if not _follow_up_lock(batch.pk, wait=False):
+        _follow_up_lock(batch.pk, wait=True)
+        batch = ImportBatch.objects.filter(pk=batch.pk).first()
+        if batch is None or batch.followup_finished_at is not None:
+            return []
     person = require_person(principal)
     pending = batch.followup_pending_ids
     applied = _follow_up(person, batch.pk, pending)
@@ -606,6 +657,7 @@ def _rehome_rows_other_batches_skipped(person, batch, others, now):
                 del taker.skipped_duplicates[fingerprint]
         if not moved:
             continue
+        refuse_while_follow_up_runs(taker.pk)
         Transaction.objects.filter(pk__in=moved).update(import_batch=taker, updated_at=now)
         update_fields = ["skipped_duplicates"]
         if _owe_follow_up(batch, taker, moved):
@@ -726,6 +778,10 @@ def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResul
     )
     if batch is None or (batch.source == ImportBatch.Source.MANUAL) != manual:
         raise PermissionDenied(DENIED)
+    if not manual:
+        # Its rows move out only after its own follow-up stopped running (#954).
+        # A manual entry moves no rows; the finish claim covers its deletion.
+        refuse_while_follow_up_runs(batch.pk)
     from finance.receipt_services import delete_receipts_for_transactions
 
     now = timezone.now()

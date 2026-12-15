@@ -3,6 +3,7 @@
 {% block content %}
 <h1 class="mb-4 text-2xl font-bold">Preview import for {{ account.name }}</h1>
 <p class="mb-4">This tool previews data only. It does not import transactions until you confirm an import.</p>
+{% include "finance/_messages.html" %}
 {% if import_result %}
 <div role="status" class="alert {% if import_result.undone %}alert-info{% else %}alert-success{% endif %} mb-4">
   {% if import_result.undone %}

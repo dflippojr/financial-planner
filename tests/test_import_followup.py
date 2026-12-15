@@ -557,7 +557,10 @@ def test_running_the_follow_up_twice_adds_no_rule_history_for_either_rule_kind(u
 
 # Two connections race a follow-up against an undo or a second follow-up
 # (review round r7 on PR #976). The follow-up thread stops after reading its
-# rows and before taking any account lock, the window the review named.
+# rows and before taking any account lock, the window the review named. The
+# undo cases bypass the follow-up lock that now refuses such an undo, so they
+# keep proving the second guard, the finish claim (ruling A).
+WITHOUT_FOLLOW_UP_LOCK = patch.object(csv_services, "_follow_up_lock", return_value=True)
 RACE_NOTE = "Synthetic rule note"
 
 
@@ -605,7 +608,8 @@ def race(follow_up, other):
 
     def second():
         try:
-            assert read.wait(timeout=20)
+            if not read.wait(timeout=20):
+                raise TimeoutError("the follow-up never reached its row read")
             other()
         except Exception as exc:  # noqa: BLE001 - reported to the main thread
             errors.append(exc)
@@ -657,8 +661,9 @@ def test_race_undo_archives_the_batch_whose_follow_up_is_running(harness, untrac
     rows = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
     skip_into(taker, rows)
 
-    race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=unfinished.pk)),
-         lambda: undo_import_batch(person, checking.pk, unfinished.pk))
+    with WITHOUT_FOLLOW_UP_LOCK:
+        race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=unfinished.pk)),
+             lambda: undo_import_batch(person, checking.pk, unfinished.pk))
 
     assert Transaction.objects.filter(import_batch=taker, status="active").count() == 2
     assert_processed_once(person, rows[:1], rows[1:], untracked)
@@ -677,8 +682,9 @@ def test_race_undo_adds_owed_rows_to_the_batch_whose_follow_up_is_running(harnes
     moved = list(Transaction.objects.filter(import_batch=unfinished).order_by("pk"))
     skip_into(ImportBatch.objects.get(pk=taker.pk), moved)
 
-    race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=taker.pk)),
-         lambda: undo_import_batch(person, checking.pk, unfinished.pk))
+    with WITHOUT_FOLLOW_UP_LOCK:
+        race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=taker.pk)),
+             lambda: undo_import_batch(person, checking.pk, unfinished.pk))
 
     assert_processed_once(person, [owed[0], moved[0]], [owed[1], moved[1]], untracked)
 
@@ -905,7 +911,12 @@ def test_a_follow_up_started_during_an_undo_waits_for_it_and_reads_what_it_left(
             follower.start()
             waited = not follow_up_read.wait(timeout=2)
             with connection.cursor() as cursor:
-                cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+                cursor.execute(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+                    " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                    " AND classid = %s AND objid = %s AND objsubid = 2",
+                    [954, unfinished.pk],
+                )
                 waiting_on_advisory = cursor.fetchone()[0]
         finally:
             undo_released.set()
