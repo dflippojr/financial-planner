@@ -674,13 +674,9 @@ FULL_CSS = (
     ".file-input-primary{--input-color:var(--color-primary)}.file-input-error{--input-color:var(--color-error)}"
 )
 # What today's image serves: the css stage has no finance/templatetags, so
-# Tailwind emits no money colours and no input-error border. The others
-# still appear because templates name them too.
-IMAGE_CSS = (
-    ".select-error{--input-color:var(--color-error)}.textarea-error{--input-color:var(--color-error)}"
-    ".file-input-primary{--input-color:var(--color-primary)}.file-input-error{--input-color:var(--color-error)}"
-    ".input{border:1px}"
-)
+# Tailwind emits none of the classes ui.py writes (checked on the stage built
+# from main's Dockerfile).
+IMAGE_CSS = ".input{border:1px}.select{border:1px}.amount-cell{text-align:right}"
 
 
 def _served_stylesheet(tmp_path, css, page=SIGN_IN_PAGE):
@@ -716,7 +712,10 @@ def test_todays_image_stylesheet_without_money_colours_fails_the_smoke(tmp_path)
 
     assert result.returncode == 1
     assert "styled" not in result.stdout
-    assert "the served stylesheet has no rule for .amount-in .amount-out .input-error" in result.stderr
+    assert (
+        "the served stylesheet has no rule for .amount-in .amount-out .input-error .select-error "
+        ".textarea-error .file-input-primary .file-input-error\n"
+    ) in result.stderr
 
 
 @pytest.mark.parametrize("name", ["amount-in", "amount-out", "input-error", "select-error", "textarea-error",
