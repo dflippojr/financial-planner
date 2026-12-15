@@ -1,4 +1,7 @@
-@import "tailwindcss";
+/* source(none): Tailwind scans only the @source paths below, never the whole checkout, so CI
+   builds the stylesheet the image builds. The Dockerfile's css stage copies each path
+   (tests/test_css_sources.py), or the classes found only there lose their rules (#953). */
+@import "tailwindcss" source(none);
 
 @source "../../templates";
 @source "../../finance/templatetags";
