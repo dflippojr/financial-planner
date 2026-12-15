@@ -2,11 +2,10 @@ from datetime import date
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
-from django.db.models import Case, IntegerField, Value, When
 from django.urls import reverse
 from django.utils import timezone
 
-from .balance_history import SOURCE_RANK, indexed_histories, last_on_or_before
+from .balance_history import indexed_histories, last_on_or_before
 from .cash_flow import (
     GROUPING_MONTH,
     MAX_REPORT_PERIODS,
@@ -18,19 +17,11 @@ from .cash_flow import (
     selected_accounts,
 )
 from .models import Account, BalanceSnapshot
+from .staleness import anchors_for, is_stale, stale_count_label
 
 CARRIED_FORWARD = "carried forward"
 
 PROTOCOL_SIGN_SOURCES = (BalanceSnapshot.Source.SIMPLEFIN, BalanceSnapshot.Source.CALCULATED)
-
-
-def source_rank_expression():
-    """SOURCE_RANK as a database expression, for ordering a snapshot queryset."""
-    return Case(
-        *(When(source=source, then=Value(rank)) for source, rank in SOURCE_RANK.items()),
-        default=Value(0),
-        output_field=IntegerField(),
-    )
 
 
 def contribution_parts(account_type, source, amount_minor):
@@ -72,6 +63,8 @@ def _account_month_row(account, snapshot, window):
         carried_forward=carried,
         is_calculated=calculated,
         is_estimate=account.is_physical_asset(),
+        # Set on the latest month's rows only, by _mark_stale (#860).
+        is_stale=False,
     )
 
 
@@ -240,14 +233,34 @@ def net_worth_report(principal, *, date_from, date_to, scope="", today=None, acc
     ]
     indexed = indexed_histories(principal, summary_accounts, date_to)
     periods = [_month_period(window, accounts, indexed, today) for window in windows]
+    stale = _mark_stale(periods[-1].accounts, today) if periods else 0
+    summary = _summary(periods, date_from=date_from, accounts=summary_accounts, indexed=indexed, today=today)
+    summary.stale_count = stale
+    summary.stale_note = stale_count_label(stale)
     return SimpleNamespace(
         accounts=accounts,
         periods=periods,
         has_snapshots=any(indexed[account.pk][0] for account in accounts),
         # Every account the summary's changes may draw on, for access tracking (#854).
         summary_accounts=summary_accounts,
-        summary=_summary(periods, date_from=date_from, accounts=summary_accounts, indexed=indexed, today=today),
+        summary=summary,
     )
+
+
+def _mark_stale(rows, today):
+    """Flag each stale balance among the latest month's rows against today; returns how many (#860).
+
+    These rows are the current net worth figure and the By account panel. A
+    calculated row follows its anchor, looked up only when such a row is shown.
+    """
+    calculated_ids = [row.account_id for row in rows if row.is_calculated]
+    anchors = anchors_for(calculated_ids) if calculated_ids else {}
+    for row in rows:
+        anchor_source, anchor_date = anchors.get(row.account_id, (None, None))
+        row.is_stale = is_stale(
+            row.source, row.snapshot_date, today, anchor_source=anchor_source, anchor_date=anchor_date
+        )
+    return sum(1 for row in rows if row.is_stale)
 
 
 def _account_chart_row(row):

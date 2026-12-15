@@ -109,10 +109,10 @@ test('Account sort within a type persists across reload (#655)', async ({ page }
   await page.goto('/accounts/');
   const names = async () => (await main(page).locator('table tbody tr td:first-child').allTextContents()).map(text => text.trim().split(/\s{2,}|\n/)[0]).filter(Boolean);
   for (const [label, order] of [['Name A–Z', ['AAA Synthetic Cash', 'Synthetic Checking']], ['Name Z–A', ['Synthetic Checking', 'AAA Synthetic Cash']]] as const) {
-    await page.getByLabel('Sort within each type').selectOption({ label });
+    await page.getByRole('group', { name: 'Sort within each type' }).getByRole('radio', { name: label, exact: true }).check();
     await submit(page, page.getByRole('button', { name: 'Sort', exact: true }));
     await page.reload();
-    await expect(page.getByLabel('Sort within each type').locator('option:checked')).toHaveText(label);
+    await expect(page.getByRole('group', { name: 'Sort within each type' }).getByRole('radio', { name: label, exact: true })).toBeChecked();
     const listed = await names();
     expect(listed.filter(name => (order as readonly string[]).includes(name)), label).toEqual([...order]);
   }

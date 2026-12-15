@@ -13,6 +13,7 @@ to date; the pace line says the same in words, so the tick is hidden from screen
     </div>
     {% if meter.fallback %}
     <p class="text-xs opacity-80">{{ meter.caption }} · <a class="link" href="{% url 'budgets' %}">Add an overall budget</a></p>
+    {% if meter.over_category_count %}<p class="text-xs font-semibold attention-ink" data-over-note>{{ meter.over_category_count }} categor{{ meter.over_category_count|pluralize:"y,ies" }} over budget</p>{% endif %}
     {% elif meter.carry_minor %}
     <p class="text-xs opacity-80">Includes {{ meter.carry_display|amount_text|cut:"+" }} {% if meter.carry_minor > 0 %}carried over{% else %}overspend carried in{% endif %}</p>
     {% endif %}

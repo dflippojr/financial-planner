@@ -62,3 +62,25 @@ test('Passing primary pages reflow at 320/375/768/1024/1280/1440 CSS pixels', as
     }
   } finally { await publicContext.close(); }
 });
+
+// #904: the icon-only New conversation button in the Chat header is a 44px target below md, and its
+// header row keeps the 8px gap (gap-2) between controls.
+test('#904 Chat New conversation is at least 44x44 below md with an 8px row gap', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/chat/');
+  for (const width of [320, 375, 767]) {
+    await page.setViewportSize({ width, height: 667 });
+    await expect.poll(() => page.evaluate(() => innerWidth), { message: 'effective CSS viewport' }).toBe(width);
+    const button = page.getByRole('button', { name: 'New conversation', exact: true }).filter({ visible: true });
+    await expect(button, 'New conversation visible at ' + width).toBeVisible();
+    const box = await button.boundingBox();
+    expect(box, 'New conversation box at ' + width).not.toBeNull();
+    expect(box!.width, 'New conversation width at ' + width).toBeGreaterThanOrEqual(44);
+    expect(box!.height, 'New conversation height at ' + width).toBeGreaterThanOrEqual(44);
+    const gaps = await button.evaluate(element => {
+      const row = getComputedStyle(element.closest('div.flex')!);
+      return { column: row.columnGap, row: row.rowGap };
+    });
+    expect(gaps, 'header row gap at ' + width).toEqual({ column: '8px', row: '8px' });
+  }
+});

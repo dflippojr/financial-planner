@@ -23,7 +23,7 @@ from .models import (
     Transaction,
 )
 from .months import add_months, month_end
-from .net_worth import source_rank_expression
+from .balance_history import source_rank_expression
 from .pass_isolation import for_each_member
 from .planning_services import visible_projection_inputs
 from .recurring_review import is_overdue

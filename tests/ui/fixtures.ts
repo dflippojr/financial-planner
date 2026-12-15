@@ -98,3 +98,39 @@ export async function submit(page: Page, button: import('@playwright/test').Loca
   await Promise.all([page.waitForEvent('framenavigated', { predicate: frame => frame === page.mainFrame() }), button.click()]);
   await page.waitForLoadState('domcontentloaded');
 }
+
+// Layout keeps moving for a moment after a root font change (#902: a select read 424 px, then
+// settled at 216 px), so a poll that passes on its first good sample can pass on a transient.
+// This samples until two consecutive readings 500 ms apart are equal, and returns that reading.
+export async function settled<T>(sample: () => Promise<T>, message = 'layout settles'): Promise<T> {
+  let previous: string | undefined;
+  let value!: T;
+  await expect.poll(async () => {
+    value = await sample();
+    const key = JSON.stringify(value);
+    const same = key === previous;
+    previous = key;
+    return same;
+  }, { message, intervals: [500], timeout: 15_000 }).toBe(true);
+  return value;
+}
+
+// The checked sort radio's label on Accounts or Net worth (#902): its text must not overflow its
+// own box, and that box must sit inside its card and the viewport. Run it inside settled().
+export const checkedSortLabel = (form: Element) => {
+  const input = form.querySelector('input[type=radio]:checked') as HTMLInputElement | null;
+  const label = input?.closest('label');
+  const text = label?.querySelector('span');
+  const card = form.closest('.app-card, .card');
+  if (!input || !label || !text || !card) return { error: 'no checked sort label' };
+  const box = label.getBoundingClientRect();
+  const outer = card.getBoundingClientRect();
+  return {
+    label: text.textContent!.trim(),
+    textFits: text.scrollWidth <= text.clientWidth,
+    inCard: box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5,
+    inViewport: box.left >= -0.5 && box.right <= innerWidth + 0.5,
+    width: Math.round(box.width),
+    fontSize: getComputedStyle(text).fontSize,
+  };
+};

@@ -7,17 +7,17 @@
 <p class="mb-4"><a class="link" href="{% url 'savings-goals' %}">Back to savings goals</a></p>
 {% include "finance/_messages.html" %}
 <form method="get" class="mb-6 flex flex-wrap items-end gap-3">
-  <div>
+  <div class="min-w-0 max-w-full">
     <label class="label" for="plan-scope"><span class="label-text">Goals</span></label>
-    <select id="plan-scope" name="scope" class="select select-bordered">
+    <select id="plan-scope" name="scope" class="select select-bordered max-w-full">
       {% for value, label in scopes %}
       <option value="{{ value }}"{% if plan.scope == value %} selected{% endif %}>{{ label }}</option>
       {% endfor %}
     </select>
   </div>
-  <div>
+  <div class="min-w-0 max-w-full">
     <label class="label" for="plan-horizon"><span class="label-text">Horizon</span></label>
-    <select id="plan-horizon" name="horizon" class="select select-bordered">
+    <select id="plan-horizon" name="horizon" class="select select-bordered max-w-full">
       {% for months in horizons %}
       <option value="{{ months }}"{% if plan.horizon == months %} selected{% endif %}>{{ months }} months</option>
       {% endfor %}

@@ -34,9 +34,9 @@ Make co-owned open dialogs that sit outside the menu, after it in the same cell.
 {% elif account.scope == "household" %}
 {% if account.share_mode != "lent" or account.owner_id == viewer_id %}
 <li>
-  <form method="post" action="{% url 'account-unshare' account.pk %}">
+  <form method="post" action="{% url 'account-unshare' account.pk %}" class="row-menu-form">
     {% csrf_token %}
-    <button type="submit" class="w-full text-left">Make private</button>
+    <button type="submit">Make private</button>
   </form>
 </li>
 {% endif %}
@@ -45,10 +45,10 @@ Make co-owned open dialogs that sit outside the menu, after it in the same cell.
 <li><button type="button" data-open-dialog="co-own-{{ account.pk }}">Make co-owned</button></li>
 {% else %}
 <li>
-  <form method="post" action="{% url 'account-share-mode' account.pk %}">
+  <form method="post" action="{% url 'account-share-mode' account.pk %}" class="row-menu-form">
     {% csrf_token %}
     <input type="hidden" name="share_mode" value="lent">
-    <button type="submit" class="w-full text-left">Make lent</button>
+    <button type="submit">Make lent</button>
   </form>
 </li>
 {% endif %}

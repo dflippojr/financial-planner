@@ -1,6 +1,8 @@
+// Row menus inside a horizontal table scroller (Budgets #369, Accounts #902) open in the top
+// layer as popovers, so the scroller cannot clip them. Mark the scroller with data-menu-scroller.
 (function () {
-  var table = document.querySelector("[data-budget-table]");
-  if (!table) return;
+  var scrollers = document.querySelectorAll("[data-menu-scroller]");
+  if (!scrollers.length) return;
 
   function position(menu, list) {
     var trigger = menu.querySelector("summary").getBoundingClientRect();
@@ -24,7 +26,7 @@
     var list = menu.querySelector(".row-menu-list");
     if (typeof list.showPopover !== "function") return;
     if (menu.open) {
-      list.classList.add("budget-menu-popover");
+      list.classList.add("scroller-menu-popover");
       list.setAttribute("popover", "manual");
       if (!list.matches(":popover-open")) list.showPopover();
       position(menu, list);
@@ -35,20 +37,22 @@
 
   // Summary activation also covers Enter/Space. Open in the top layer in the
   // same event, before a native details frame can be clipped by the scroller.
-  table.addEventListener("click", function (event) {
-    var summary = event.target instanceof Element ? event.target.closest("summary") : null;
-    var menu = summary && summary.parentElement;
-    if (!(menu instanceof HTMLDetailsElement) || !menu.hasAttribute("data-row-menu")) return;
-    if (typeof menu.querySelector(".row-menu-list").showPopover !== "function") return;
-    event.preventDefault();
-    menu.open = !menu.open;
-    update(menu);
-  });
+  scrollers.forEach(function (scroller) {
+    scroller.addEventListener("click", function (event) {
+      var summary = event.target instanceof Element ? event.target.closest("summary") : null;
+      var menu = summary && summary.parentElement;
+      if (!(menu instanceof HTMLDetailsElement) || !menu.hasAttribute("data-row-menu")) return;
+      if (typeof menu.querySelector(".row-menu-list").showPopover !== "function") return;
+      event.preventDefault();
+      menu.open = !menu.open;
+      update(menu);
+    });
 
-  table.addEventListener("toggle", function (event) {
-    var menu = event.target;
-    if (menu instanceof HTMLDetailsElement && menu.hasAttribute("data-row-menu")) update(menu);
-  }, true);
+    scroller.addEventListener("toggle", function (event) {
+      var menu = event.target;
+      if (menu instanceof HTMLDetailsElement && menu.hasAttribute("data-row-menu")) update(menu);
+    }, true);
+  });
 
   var pending = false;
   function reposition() {
@@ -56,8 +60,8 @@
     pending = true;
     window.requestAnimationFrame(function () {
       pending = false;
-      table.querySelectorAll("details[data-row-menu][open]").forEach(function (menu) {
-        var list = menu.querySelector(".budget-menu-popover:popover-open");
+      document.querySelectorAll("[data-menu-scroller] details[data-row-menu][open]").forEach(function (menu) {
+        var list = menu.querySelector(".scroller-menu-popover:popover-open");
         if (list) position(menu, list);
       });
     });

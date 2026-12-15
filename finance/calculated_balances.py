@@ -38,8 +38,9 @@ from .audit_services import record
 from .access import require_person
 from .models import Account, AuditEvent, BalanceSnapshot, Transaction
 from .months import add_months, month_end
-from .net_worth import signed_balance_minor, source_rank_expression
+from .net_worth import signed_balance_minor
 from .reconciliation import RECONCILED_TYPES, _coverage, _covered, _daily_totals
+from .staleness import anchor_snapshots
 from .snapshot_services import lock_editable_account, _record_snapshot
 from .account_locks import lock_account
 
@@ -85,13 +86,7 @@ def is_calculable(account):
 
 def _anchor(account):
     """The earliest SimpleFIN or manual snapshot; on one date, the one net worth would pick."""
-    return (
-        BalanceSnapshot.objects.filter(account=account)
-        .exclude(source=BalanceSnapshot.Source.CALCULATED)
-        .annotate(_source_rank=source_rank_expression())
-        .order_by("snapshot_date", "-_source_rank", "-pk")
-        .first()
-    )
+    return anchor_snapshots().filter(account=account).first()
 
 
 def _month_ends(first_day, before):

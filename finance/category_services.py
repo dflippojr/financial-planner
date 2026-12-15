@@ -8,9 +8,9 @@ from .access import require_person
 from .access import visible_rows
 from .audit_services import record
 from .households import current_household
-from .ledger_edits import history_label, lock_owned_transactions, record_text_history
+from .ledger_edits import CategoryBoundary, lock_owned_transactions
 from .lifecycle_services import lock_actor_household
-from .models import AuditEvent, Category, Transaction, TransactionCorrectionHistory
+from .models import AuditEvent, Category, Transaction
 from .refund_links import apply_inherited_category, linked_refunds_for_originals
 
 
@@ -71,18 +71,15 @@ def assignable_categories(principal):
     return visible_rows(Category, person).exclude(code=Category.Code.TRANSFER).order_by("name", "pk")
 
 
-def apply_manual_category(person, txn, category):
-    previous = txn.category
-    txn.category = category
-    txn.category_source = Transaction.CategorySource.MANUAL
-    txn.save(update_fields=("category", "category_source", "updated_at"))
-    record_text_history(
-        txn,
-        person,
-        TransactionCorrectionHistory.Field.CATEGORY,
-        history_label(previous),
-        history_label(category),
-    )
+def apply_manual_category(person, txn, category, *, boundary=None):
+    """Set a member's own choice of category, through their category boundary.
+
+    Callers resolve `category` from `assignable_categories` under the household
+    lock; one the member cannot see is refused outright rather than skipped.
+    """
+    boundary = boundary or CategoryBoundary(person)
+    if not boundary.write(txn, category, Transaction.CategorySource.MANUAL):
+        raise PermissionDenied(DENIED)
 
 
 @transaction.atomic
@@ -98,13 +95,14 @@ def assign_category(principal, transaction_id, category_id):
         raise PermissionDenied(DENIED)
     if financial_transaction.category_source == Transaction.CategorySource.SPLIT:
         raise ValidationError(UNSPLIT_TO_CATEGORIZE)
+    # Resolve the category and look up refunds under the household lock, which
+    # link_refund also takes first, so a membership change cannot land in between.
+    lock_actor_household(person)
     category = None
     if category_id:
         category = assignable_categories(person).filter(pk=category_id).first()
         if category is None:
             raise PermissionDenied(DENIED)
-    # Look up refunds under the household lock, which link_refund also takes first.
-    lock_actor_household(person)
     linked_refunds = linked_refunds_for_originals(person, [financial_transaction])
     locked = lock_owned_transactions([financial_transaction, *linked_refunds])
     # Recheck after locking: the account may have been unshared between the
@@ -113,9 +111,14 @@ def assign_category(principal, transaction_id, category_id):
         raise PermissionDenied(DENIED)
     by_id = {item.pk: item for item in locked}
     financial_transaction = by_id[financial_transaction.pk]
-    apply_manual_category(person, financial_transaction, category)
+    # Recheck on the locked row: split_transaction takes the same household
+    # lock, so a split saved while this call waited is seen here (#956).
+    if financial_transaction.category_source == Transaction.CategorySource.SPLIT:
+        raise ValidationError(UNSPLIT_TO_CATEGORIZE)
+    boundary = CategoryBoundary(person)
+    apply_manual_category(person, financial_transaction, category, boundary=boundary)
     for refund in linked_refunds:
-        apply_inherited_category(person, by_id[refund.pk], category)
+        apply_inherited_category(person, by_id[refund.pk], category, boundary=boundary)
     from finance.alert_services import schedule_after_category_change
 
     schedule_after_category_change()
