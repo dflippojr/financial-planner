@@ -564,10 +564,24 @@ def spending_by_category(person, args):
     scope = _scope(args.get("scope"))
     if household_scope_refused(person, scope):
         return ToolResult(text=HOUSEHOLD_SCOPE_WITHHELD, ok=False)
+    accounts, _include_household = _ai_scope(person)
+    report = spending_by_category_report(
+        person,
+        date_from=date_from,
+        date_to=date_to,
+        account=account,
+        scope=scope,
+        accounts=accounts,
+    )
+    report_rows = merge_withheld_category_rows(person, report.rows)
     wanted = str(args.get("category") or "").strip()
     selector = None
-    if wanted.lower() == WITHHELD_CATEGORIES_NAME.lower():
-        selector = WITHHELD_CATEGORIES_KEY  # the summed row of withheld categories (#828)
+    if wanted.lower() == WITHHELD_CATEGORIES_NAME.lower() and any(
+        row.key == WITHHELD_CATEGORIES_KEY for row in report_rows
+    ):
+        # The summed row of withheld categories (#828). Only while that row exists: once
+        # nothing is withheld the placeholder names nothing and is refused like any unknown name.
+        selector = WITHHELD_CATEGORIES_KEY
     elif wanted:
         # The same check as search_transactions and the chart tools: an unknown or
         # withheld category is refused, not answered with every category's total (#521, #955).
@@ -578,20 +592,11 @@ def spending_by_category(person, args):
         if match is None:
             return ToolResult(text=CATEGORY_NOT_VISIBLE, ok=False)
         selector = "uncategorized" if match.code == Category.Code.UNCATEGORIZED else str(match.pk)
-    accounts, _include_household = _ai_scope(person)
-    report = spending_by_category_report(
-        person,
-        date_from=date_from,
-        date_to=date_to,
-        account=account,
-        scope=scope,
-        accounts=accounts,
-    )
     page_query = _range_query(date_from, date_to, account=account, scope=scope)
     page_url = f"{reverse('spending-by-category')}?{urlencode(page_query)}"
     rows = []
     figures = []
-    for row in merge_withheld_category_rows(person, report.rows):
+    for row in report_rows:
         merged = row.key == WITHHELD_CATEGORIES_KEY
         if selector is not None and str(row.key) != selector:
             continue
