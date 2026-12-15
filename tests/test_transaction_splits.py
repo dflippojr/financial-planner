@@ -7,6 +7,7 @@ from django.db import connection
 from django.test import Client
 from django.urls import reverse
 
+from finance import category_services, splits
 from finance.category_services import assign_category, ensure_household_categories
 from finance.ledger_counting import income_and_spending_totals
 from finance.refund_links import link_refund, SPLIT_PART_REQUIRED
@@ -651,9 +652,8 @@ def test_category_save_that_waited_on_a_split_is_refused_and_writes_nothing(monk
     # #956: the split lands between the save's first read and its locked re-read.
     # One connection here, so the refused save's rollback also takes back the
     # split; the PostgreSQL test below checks that a committed split survives.
-    from finance import category_services
-
     owner, purchase, parts, dining = _split_race_case()
+    source_before = purchase.category_source
     real_lock = category_services.lock_actor_household
 
     def split_before_lock(person):
@@ -668,7 +668,7 @@ def test_category_save_that_waited_on_a_split_is_refused_and_writes_nothing(monk
 
     purchase.refresh_from_db()
     assert purchase.category_id is None
-    assert purchase.category_source != Transaction.CategorySource.MANUAL
+    assert purchase.category_source == source_before
     assert not TransactionCorrectionHistory.objects.filter(transaction=purchase).exists()
 
 
@@ -677,8 +677,6 @@ def test_postgres_category_save_waiting_on_a_committed_split_is_refused_and_keep
     # #956: the split holds the household lock and commits while the save waits for it.
     if connection.vendor != "postgresql":
         pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
-    from finance import splits
-
     owner, purchase, parts, dining = _split_race_case()
 
     errors = race_two_transactions(
@@ -708,8 +706,6 @@ def _split_case_for_unsplit():
 @pytest.mark.django_db
 def test_unsplit_that_waited_on_another_unsplit_is_refused(monkeypatch):
     # #956 audit: unsplit checks the split before its locks, as assign_category did.
-    from finance import splits
-
     owner, purchase, dining, housing_id = _split_case_for_unsplit()
     real_lock = splits.lock_actor_household
 
@@ -728,8 +724,6 @@ def test_unsplit_that_waited_on_another_unsplit_is_refused(monkeypatch):
 def test_postgres_unsplit_waiting_on_a_committed_unsplit_is_refused_and_keeps_its_category():
     if connection.vendor != "postgresql":
         pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
-    from finance import splits
-
     owner, purchase, dining, housing_id = _split_case_for_unsplit()
 
     errors = race_two_transactions(
