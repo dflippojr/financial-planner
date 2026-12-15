@@ -74,7 +74,6 @@ PRIVATE_IMPORT_BASELINE = frozenset({
     "ai.lookup_tools -> ai.tools._account_ids",
     "ai.lookup_tools -> ai.tools._ai_scope",
     "ai.lookup_tools -> ai.tools._figure",
-    "ai.lookup_tools -> ai.tools._parse_date",
     "ai.lookup_tools -> ai.tools._scope",
     "ai.lookup_tools -> ai.tools._visible_account",
     "ai.plan -> ai.harness._label",
