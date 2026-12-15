@@ -20,6 +20,7 @@ from django.utils import timezone
 from ..ai.tools import (
     CATEGORY_NOT_VISIBLE,
     HOUSEHOLD_SCOPE_WITHHELD,
+    ToolInputError,
     MAX_TOOL_ROWS,
     WITHHELD_CATEGORY_NAME,
     _account_ids,
@@ -33,7 +34,6 @@ from ..ai.tools import (
     merge_withheld_category_rows,
     nameable_category,
     parse_tool_date,
-    ToolInputError,
     withheld_category_ids,
 )
 from ..ai.types import ToolResult, ToolSpec

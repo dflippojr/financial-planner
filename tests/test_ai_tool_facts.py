@@ -10,17 +10,25 @@ from django.contrib.auth import get_user_model
 from django.utils import timezone
 
 from finance.ai_services import connect_harness
+from finance.ai.lookup_tools import balance_history
 from finance.ai_tools import (
     MAX_TOOL_ROWS,
     cash_flow_totals,
+    list_accounts,
+    list_budgets,
+    list_planned_items,
     list_transactions,
+    net_worth_series,
+    projected_cash_flow_tool,
+    recurring_series,
     search_transactions,
     spending_by_category,
 )
+from finance.budget_services import save_budget
 from finance.category_services import add_category, ensure_household_categories
 from finance.chat_charts import make_chart
 from finance.chat_services import _harness_context
-from finance.models import Membership, Person
+from finance.models import Budget, Category, Membership, Person, PlannedItem, RecurringSeries
 from finance.policy_services import accept_policy, current_policy
 from tests.chat_helpers import ask
 from tests.test_chat import PASSWORD, TOKEN, add_txn, checking, harness as harness_fixture, make_member  # noqa: F401
@@ -174,6 +182,70 @@ def test_an_impossible_date_is_refused_naming_the_field(tool):
     assert result.ok is False
     assert "date_to" in result.text
     assert "date_from" not in result.text
+
+
+def test_net_worth_and_balance_history_refuse_an_impossible_date_too():
+    _user, person, household = make_member("alpha")
+    shared = checking(person, household, "Synthetic Shared")
+
+    for result in (
+        net_worth_series(person, {"date_from": "2026-02-30"}),
+        balance_history(person, {"account_id": shared.pk, "date_from": "2026-02-30"}),
+    ):
+        assert result.ok is False
+        assert result.text == "date_from must be a date like 2026-01-31."
+
+
+# The other list tools say how many rows matched and whether the list was cut.
+
+
+def test_account_and_planned_item_lists_beyond_the_limit_say_they_were_cut():
+    _user, person, household = make_member("alpha")
+    for index in range(MAX_TOOL_ROWS + 2):
+        checking(person, household, f"Synthetic Account {index:02d}")
+        PlannedItem.objects.create(
+            owner=person, scope=PlannedItem.Scope.HOUSEHOLD, household=household,
+            name=f"Synthetic Plan {index:02d}", kind=PlannedItem.Kind.EXPENSE, amount_minor=1000 + index,
+            start_date=date(2026, 11, 1), cadence=PlannedItem.Cadence.MONTHLY,
+        )
+
+    accounts = list_accounts(person, {}).text
+    assert accounts.splitlines()[-1] == f"match_count={MAX_TOOL_ROWS + 2}; truncated=true"
+    assert len(accounts.splitlines()) == MAX_TOOL_ROWS + 1
+    planned = json.loads(list_planned_items(person, {}).text)
+    assert (planned["match_count"], planned["truncated"], len(planned["rows"])) == (MAX_TOOL_ROWS + 2, True, MAX_TOOL_ROWS)
+    projected = json.loads(projected_cash_flow_tool(person, {}).text)
+    assert (projected["planned_item_count"], projected["planned_items_truncated"]) == (MAX_TOOL_ROWS + 2, True)
+    assert projected["months_truncated"] is False
+
+
+def test_short_lists_say_they_are_whole():
+    _user, person, household = make_member("alpha")
+    ensure_household_categories(household)
+    shared = checking(person, household, "Synthetic Shared")
+    add_txn(shared, person, date(2026, 3, 4), -2500, "Synthetic groceries",
+            category=Category.objects.get(household=household, name="Groceries"))
+    RecurringSeries.objects.create(
+        person=person, merchant_key="synthetic gym", display_name="Synthetic Gym",
+        cadence=RecurringSeries.Cadence.MONTHLY, typical_amount_minor=-3000,
+        status=RecurringSeries.Status.CONFIRMED, confidence=RecurringSeries.Confidence.HIGH,
+        reasons=["synthetic"], fingerprint="b" * 64,
+    )
+    save_budget(person, {"scope": Budget.Scope.HOUSEHOLD,
+                         "category": Category.objects.get(household=household, name="Groceries"),
+                         "amount_minor": 40000, "effective_month": date(2026, 3, 1), "rollover_enabled": False})
+
+    assert list_accounts(person, {}).text.splitlines()[-1] == "match_count=1; truncated=false"
+    assert list_accounts(make_member("gamma", policy=current_policy())[1], {}).text == "(none)\nmatch_count=0; truncated=false"
+    for payload in (
+        json.loads(recurring_series(person, {}).text),
+        json.loads(list_budgets(person, {"month": "2026-03"}).text),
+    ):
+        assert (payload["match_count"], payload["truncated"]) == (1, False)
+    spending = json.loads(spending_by_category(person, MARCH).text)
+    assert (spending["match_count"], spending["truncated"]) == (len(spending["rows"]), False)
+    worth = json.loads(net_worth_series(person, {"date_from": "2026-01-01", "date_to": "2026-03-31"}).text)
+    assert worth["truncated"] is False and worth["period_count"] == len(worth["periods"])
 
 
 # (e) An unknown category is refused, the same way for a withheld one (#521).

@@ -378,9 +378,7 @@ def list_accounts(person, args):
             }
         )
     extent = list_extent(accounts.count(), len(rows))
-    text = _format_rows(rows)
-    if rows:
-        text += f"\nmatch_count={extent['match_count']}; truncated={str(extent['truncated']).lower()}"
+    text = _format_rows(rows) + f"\nmatch_count={extent['match_count']}; truncated={str(extent['truncated']).lower()}"
     return ToolResult(
         text=text,
         account_ids=tuple(row["id"] for row in rows),
@@ -573,10 +571,7 @@ def spending_by_category(person, args):
     elif wanted:
         # The same check as search_transactions and the chart tools: an unknown or
         # withheld category is refused, not answered with every category's total (#521, #955).
-        if wanted.isdigit():
-            match = nameable_category(person, category_id=wanted)
-        else:
-            match = nameable_category(person, name=wanted)
+        match = nameable_category(person, name=wanted, category_id=wanted if wanted.isdigit() else None)
         if match is None:
             return ToolResult(text=CATEGORY_NOT_VISIBLE, ok=False)
         selector = "uncategorized" if match.code == Category.Code.UNCATEGORIZED else str(match.pk)
