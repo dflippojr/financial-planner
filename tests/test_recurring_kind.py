@@ -1,6 +1,8 @@
 """Subscriptions and bills on the Recurring page (#859). Synthetic data only."""
 
+import re
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import pytest
 from django.core.exceptions import PermissionDenied
@@ -12,6 +14,7 @@ from finance.models import Account, AuditEvent, Category, RecurringSeries, Trans
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_kinds import bill_kind, default_kind, dominant_category_name, kind_for_category
 from finance.recurring_services import (
+    cancel_recurring_series,
     confirm_recurring_series,
     create_manual_series,
     merge_recurring_series,
@@ -22,6 +25,7 @@ from finance.year_end import year_end_report
 from tests.page_payload import json_script_payload
 from tests.test_recurring_review import (
     TODAY,
+    _add_member,
     _page,
     _shared_bill,
     add_member,
@@ -525,3 +529,138 @@ def test_a_choice_stamps_every_copy_even_one_that_already_stores_that_kind():
     assert series.kind_set_at == copy.kind_set_at > old_choice
     # Only the copy whose kind or choice changed is recorded as edited.
     assert list(events.order_by("pk").values_list("target_id", flat=True)[before:]) == [copy.pk]
+
+
+# The kind on every confirmed row the page lists, active or cancelled (owner decision 2026-12-15).
+# Grid: {active own row, active row another member confirmed, cancelled own row, cancelled row another
+# member confirmed} x {shows the kind, the menu offers the change, the change applies to every copy}.
+
+_SECTION_IDS = {"active": "recurring-confirmed", "cancelled": "recurring-cancelled"}
+_SECTION_ENDS = {"active": 'id="recurring-suggestions"', "cancelled": 'aria-label="Needs attention'}
+_GRID_ROWS = [("active", "own"), ("active", "other"), ("cancelled", "own"), ("cancelled", "other")]
+_GRID_IDS = ["active-own", "active-other", "cancelled-own", "cancelled-other"]
+
+
+def _grid_bill(state):
+    """A household bill with two stored copies (owner's and a third member's), and a member with none."""
+    owner, member, _outsider, series = _shared_bill()
+    third = _add_member("third")
+    copy = _second_copy(third, series)
+    if state == "cancelled":
+        cancel_recurring_series(owner, series.pk)
+    copies = [series, copy]
+    for row in copies:
+        row.refresh_from_db()
+    assert all((row.cancelled_at is not None) == (state == "cancelled") for row in copies)
+    return {"own": owner, "other": member, "third": third}, copies
+
+
+def _section(page, state):
+    html = page.content.decode()
+    return html.split(f'id="{_SECTION_IDS[state]}"', 1)[1].split(_SECTION_ENDS[state], 1)[0]
+
+
+def _listed_rows(page, state):
+    if state == "active":
+        return list(page.context["confirmed"])
+    return [item.series for item in page.context["cancelled_series"]]
+
+
+def _grid_row(people, copies, state, whose):
+    """The one row the viewer sees for the bill, checked to be the case the grid names."""
+    page = _page(people[whose])
+    rows = _listed_rows(page, state)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.pk in {copy.pk for copy in copies}
+    assert bool(getattr(row, "shared_by_other", False)) == (whose == "other")
+    return page, row
+
+
+def _set_kind_forms(section, series_id):
+    forms = re.findall(r"<form\b.*?</form>", section, flags=re.DOTALL)
+    return [
+        form
+        for form in forms
+        if 'name="action" value="set_kind"' in form and f'name="series_id" value="{series_id}"' in form
+    ]
+
+
+def _shows_kind(section, label):
+    return re.search(rf"<span\b[^>]*\bdata-kind\b[^>]*>{label}</span>", section) is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("state", "whose"), _GRID_ROWS, ids=_GRID_IDS)
+def test_grid_every_confirmed_row_shows_the_bill_s_kind(state, whose):
+    people, copies = _grid_bill(state)
+
+    page, _row = _grid_row(people, copies, state, whose)
+
+    assert _shows_kind(_section(page, state), "Bill")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("state", "whose"), _GRID_ROWS, ids=_GRID_IDS)
+def test_grid_every_confirmed_row_s_menu_offers_the_change(state, whose):
+    people, copies = _grid_bill(state)
+
+    page, row = _grid_row(people, copies, state, whose)
+
+    forms = _set_kind_forms(_section(page, state), row.pk)
+    assert len(forms) == 1
+    assert 'name="kind" value="subscription"' in forms[0] and "Mark as a subscription" in forms[0]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("state", "whose"), _GRID_ROWS, ids=_GRID_IDS)
+def test_grid_a_change_through_any_row_applies_to_every_copy_of_the_bill(state, whose):
+    people, copies = _grid_bill(state)
+    _page_before, row = _grid_row(people, copies, state, whose)
+
+    assert _post(people[whose], series_id=row.pk, action="set_kind", kind="subscription").status_code == 302
+
+    for copy in copies:
+        copy.refresh_from_db()
+    assert {copy.kind for copy in copies} == {SUBSCRIPTION}
+    assert len({copy.kind_set_at for copy in copies}) == 1 and copies[0].kind_set_at is not None
+    for person in people.values():
+        assert _shows_kind(_section(_page(person), state), "Subscription")
+
+
+@pytest.mark.django_db
+def test_changing_a_cancelled_row_s_kind_leaves_the_totals_and_the_filter_counts():
+    people, copies = _grid_bill("cancelled")
+    owner = people["own"]
+    _series(owner, make_account(owner, name="Synthetic Own Checking"), "Synthetic Power", amount_minor=-4000)
+
+    def snapshot():
+        page = _page(owner)
+        counts = [(option["label"], option["count"]) for option in page.context["kind_options"]]
+        return _kind_totals(page), counts, (page.context["monthly_minor"], page.context["annual_minor"])
+
+    before = snapshot()
+    assert before[0] == {"Subscriptions": (0, 0), "Bills": (4000, 48000)}
+    assert before[1] == [("All", 1), ("Subscriptions", 0), ("Bills", 1)]
+
+    set_recurring_series_kind(owner, copies[0].pk, SUBSCRIPTION)
+
+    assert snapshot() == before
+
+
+def test_one_template_piece_holds_the_kind_label_and_one_holds_the_change():
+    """Both tables render the kind through the same two partials, not a copy per table."""
+    templates = Path(__file__).resolve().parent.parent / "templates"
+    sources = {path.relative_to(templates).as_posix(): path.read_text() for path in templates.rglob("*.html")}
+    label = [name for name, text in sources.items() if re.search(r"\bdata-kind(?![-\w])", text)]
+    change = [name for name, text in sources.items() if 'value="set_kind"' in text]
+    assert len(label) == 1 and len(change) == 1, (label, change)
+    assert label[0].rsplit("/", 1)[-1].startswith("_") and change[0].rsplit("/", 1)[-1].startswith("_")
+
+    page = sources["finance/recurring_review.html"]
+    confirmed = page.split('id="recurring-confirmed"', 1)[1].split('id="recurring-suggestions"', 1)[0]
+    cancelled = page.split('id="recurring-cancelled"', 1)[1].split('aria-label="Needs attention', 1)[0]
+    for table in (confirmed, cancelled):
+        assert f'{{% include "{label[0]}"' in table
+    for menu in ("finance/_recurring_menu_items.html", "finance/_recurring_cancelled_items.html"):
+        assert f'{{% include "{change[0]}"' in sources[menu], menu
