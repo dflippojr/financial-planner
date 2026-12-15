@@ -16,6 +16,7 @@ from ..models import (
     TransactionSplit,
 )
 from ..ledger_counting import editing_exclusion_exists_for
+from ..ledger_edits import CategoryBoundary
 from ..refund_links import REFUND_LINK_RULE, SPLIT_PART_MISMATCH
 from ..refund_links import SPLIT_PART_REQUIRED
 from ..category_services import assignable_categories
@@ -57,9 +58,12 @@ def refund_candidates(principal, refund):
 
 
 
-def _split_part_label(part):
-    # The shared money format, as on the rest of the page (#857); __str__ keeps the raw display.
-    return f"{part.category.name} {amount_text(part.amount_display)}"
+def _split_part_label(boundary):
+    """Each split part's choice label: its category as the member may read it, then its amount.
+
+    The amount uses the shared money format, as on the rest of the page; __str__ keeps the raw display.
+    """
+    return lambda part: f"{boundary.label(part.category)} {amount_text(part.amount_display)}"
 
 
 class RefundLinkForm(forms.Form):
@@ -90,7 +94,7 @@ class RefundLinkForm(forms.Form):
             .order_by("position")
         )
         self.fields["original_part"].error_messages["invalid_choice"] = SPLIT_PART_MISMATCH
-        self.fields["original_part"].label_from_instance = _split_part_label  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
+        self.fields["original_part"].label_from_instance = _split_part_label(CategoryBoundary(principal))  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
 
     def clean(self):
         cleaned = super().clean()

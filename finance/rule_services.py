@@ -8,12 +8,12 @@ from django.db.models.functions import Cast, Coalesce
 from django.urls import reverse
 from django.utils import timezone
 
-from .access import DENIED, require_person, visible_rows
+from .access import DENIED, require_person
 from .alert_services import schedule_after_category_change
 from .category_services import assignable_categories, ensure_household_categories
 from .households import current_household
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
-from .ledger_edits import history_label
+from .ledger_edits import CategoryBoundary
 from .refund_links import (
     drop_refund_links_to_originals,
     refunds_following_each,
@@ -639,8 +639,8 @@ def _new_rule_wins(rule, winner):
     return winner.priority > rule.priority
 
 
-def _history_new_label(category, rule):
-    return f"{history_label(category)} (rule: {rule.description_contains})"
+def _history_new_label(boundary, category, rule):
+    return f"{boundary.label(category)} (rule: {rule.description_contains})"
 
 
 def _rule_suffix(rule):
@@ -878,6 +878,9 @@ def _apply_automatic_rule_groups(person, by_rule):
     application, so automatic applications remain fully reversible.
     """
     now = timezone.now()
+    # Built here, after the caller's household and row locks, so its labels
+    # follow the membership held for these writes.
+    boundary = CategoryBoundary(person)
     applications = RuleApplication.objects.bulk_create([
         RuleApplication(rule=payload["rule"], applied_by=person, applied_at=now)
         for payload in by_rule.values()
@@ -901,8 +904,8 @@ def _apply_automatic_rule_groups(person, by_rule):
                 txn.updated_at = now
                 marked.append(txn)
                 continue
-            previous_label = history_label(txn.category)
-            new_label = _history_new_label(rule.category, rule)
+            previous_label = boundary.label(txn.category)
+            new_label = _history_new_label(boundary, rule.category, rule)
             if previous_label != new_label:
                 history.append(TransactionCorrectionHistory(
                     transaction=txn, actor=person, recorded_at=now,
@@ -994,17 +997,7 @@ def reverse_application(principal, application_id):
         if category_transaction_ids else [],
         person,
     )
-    categories = [by_id[transaction_id].category for transaction_id in category_transaction_ids]
-    categories.extend(category for category, _source in before.values())
-    for refunds in following.values():
-        for refund, part in refunds:
-            categories.append(refund.category)
-            categories.append(None if part is None else part.category)
-    category_ids = {category.pk for category in categories if category is not None}
-    visible_categories = set(
-        visible_rows(Category, person).filter(pk__in=category_ids).values_list("pk", flat=True)
-    ) if category_ids else set()
-    pending = _PendingReversal(person, visible_categories)
+    pending = _PendingReversal(person, CategoryBoundary(person))
     restored = 0
     skipped_manual = 0
     with origin(per_row=False):
@@ -1044,9 +1037,7 @@ def reverse_application(principal, application_id):
                 pending.carry(txn.pk, previous, restored_category)
             # Linked refunds follow their original, as restore_refund_categories does.
             for refund, part in following.get(txn.pk, ()):
-                new_category = restored_category if part is None else part.category
-                if pending.visible(new_category):
-                    pending.restore_refund(refund, new_category)
+                pending.restore_refund(refund, restored_category if part is None else part.category)
             restored += 1
         pending.flush()
     if not RuleApplicationEntry.objects.filter(application=application, reversed_at__isnull=True).exists():
@@ -1143,9 +1134,9 @@ class _PendingReversal:
     Callers run inside origin(per_row=False), which writes no per-row audit event.
     """
 
-    def __init__(self, person, visible_category_ids):
+    def __init__(self, person, boundary):
         self.person = person
-        self.visible_category_ids = visible_category_ids
+        self.boundary = boundary
         self.writes = []
         self.current = {}
         self.unmarked = []
@@ -1153,12 +1144,11 @@ class _PendingReversal:
         self.history = []
 
     def visible(self, category):
-        """Whether the reverser sees the category: uncategorized always counts as visible."""
-        return category is None or category.pk in self.visible_category_ids
+        """Whether the reverser sees the category, as their category boundary decides."""
+        return self.boundary.visible(category)
 
     def _label(self, category):
-        # A category the reverser cannot see reads as uncategorized, as everywhere else they look.
-        return history_label(category if self.visible(category) else None)
+        return self.boundary.label(category)
 
     def _history(self, transaction_id, field_name, previous, new, refund_original_id=None):
         return TransactionCorrectionHistory(
@@ -1170,7 +1160,7 @@ class _PendingReversal:
         """Write a row's category; `previous` labels its history row."""
         self.writes.append((transaction_id, _category_pk(category), source))
         self.current[transaction_id] = category
-        previous_label, new_label = self._label(previous), history_label(category)
+        previous_label, new_label = self._label(previous), self._label(category)
         if previous_label != new_label:
             self.history.append(self._history(
                 transaction_id, TransactionCorrectionHistory.Field.CATEGORY, previous_label, new_label,
@@ -1182,6 +1172,9 @@ class _PendingReversal:
         The refund holds what this batch last wrote to it (its own entry may come
         first), else what it held when read; an unchanged refund is left alone.
         """
+        if not self.visible(category):
+            # The boundary refuses a category the reverser cannot see: the refund keeps its own.
+            return
         previous = self.current.get(refund.pk, refund.category)
         if _category_pk(previous) != _category_pk(category):
             self.restore(refund.pk, previous, category, Transaction.CategorySource.INHERITED)
