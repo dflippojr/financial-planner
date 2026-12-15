@@ -626,3 +626,45 @@ def test_part_category_page_recategorizes_one_part_and_its_refund():
     totals = income_and_spending_totals(owner, by_category=True)
     assert totals.spending_by_category_id[dining.pk] == 3000
     assert totals.spending_by_category_id[housing.pk] == 5000
+
+
+@pytest.mark.django_db
+def test_category_save_that_waited_on_a_split_is_refused_and_keeps_the_split(monkeypatch):
+    # #956: the split commits while the category save waits for the household lock.
+    from finance import category_services
+
+    owner = make_person("owner")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    dining = household.categories.get(name="Dining")
+    checking = make_account(owner)
+    purchase = make_transaction(owner, checking, amount_minor=-5000)
+    real_lock = category_services.lock_actor_household
+
+    def split_before_lock(person):
+        monkeypatch.setattr(category_services, "lock_actor_household", real_lock)
+        split_transaction(
+            owner,
+            purchase.pk,
+            (
+                {"category_id": groceries.pk, "amount_minor": -3000},
+                {"category_id": housing.pk, "amount_minor": -2000},
+            ),
+        )
+        return real_lock(person)
+
+    monkeypatch.setattr(category_services, "lock_actor_household", split_before_lock)
+
+    with pytest.raises(ValidationError, match="Unsplit to assign a single category."):
+        assign_category(owner, purchase.pk, dining.pk)
+
+    purchase.refresh_from_db()
+    assert purchase.category_source == Transaction.CategorySource.SPLIT
+    assert purchase.category_id is None
+    assert sorted(purchase.splits.values_list("category_id", "amount_minor")) == sorted(
+        [(groceries.pk, -3000), (housing.pk, -2000)]
+    )
+    assert not TransactionCorrectionHistory.objects.filter(
+        transaction=purchase, new_description="Dining"
+    ).exists()
