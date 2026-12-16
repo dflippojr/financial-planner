@@ -1,6 +1,7 @@
 import hashlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from typing import cast
 from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -125,9 +126,10 @@ def classify_overlap(account, preview: Preview) -> Preview:
     """
     remaining = _active_fingerprint_counts(account)
     window = simplefin_window(account)
+    # A valid row always has a date, so its cut-over date is a date.
     after = [
         row for row in preview.rows
-        if row.is_valid and window is not None and row.cutover_date >= window.cutover
+        if row.is_valid and window is not None and cast(date, row.cutover_date) >= window.cutover
     ]
     labels = classify_after_cutover(account, window.link, after) if window is not None and after else {}
     classified = []

@@ -34,7 +34,7 @@ from django.db import transaction
 from django.db.models import Exists, Max, OuterRef, Q
 from django.utils import timezone
 
-from finance.access import DENIED, require_person
+from finance.access import DENIED, require_person, visible_rows
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
 from finance.models import AccountLink, AuditEvent, ImportBatch, Transaction
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES, _row_day
@@ -255,7 +255,7 @@ def confirm_gap_row(principal, transaction_id):
     person = require_person(principal)
     lock_actor_household(person)
     account_id = (
-        Transaction.objects.visible_to(person).filter(pk=transaction_id).values_list("account_id", flat=True).first()
+        visible_rows(Transaction, person).filter(pk=transaction_id).values_list("account_id", flat=True).first()
     )
     if account_id is None:
         raise PermissionDenied(DENIED)
