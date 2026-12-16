@@ -1,13 +1,16 @@
-"""Days a file import supplied after a SimpleFIN cut-over belong to the file (#743).
+"""Days a file import supplied after a SimpleFIN cut-over belong to the file (#743), for batches from before #923.
 
-While a link is failing (#735), a file may fill the days after its last synced
-row. The import stores on its batch the last day it owns
-(`owns_simplefin_through`): the later of the confirmed range end and the latest
-day it compared among the rows it accepted. A sync skips SimpleFIN rows posted
-on or before the latest such day among active batches, as it skips rows before
-the cut-over, so a recovered link never supplies a day the file already did.
-Undoing the gap file clears its boundary. Dates only, never amounts (#671,
-#732). All data is synthetic.
+Before #923, while a link was failing (#735), a file could fill the days after
+its last synced row, and the import stored on its batch the last day it owns
+(`owns_simplefin_through`). A sync skips SimpleFIN rows posted on or before the
+latest such day among active batches, so a recovered link never supplies a day
+the file already did, and undoing the gap file clears its boundary. Batches
+that already own days keep that rule (one exists in production), so these
+tests build such a batch with `_legacy_gap_file`.
+
+A file imported now never owns days: its rows from the cut-over are
+provisional and a matching SimpleFIN row retires them (#923); the tests near
+the end say so. All data is synthetic.
 """
 
 from collections import defaultdict
@@ -59,6 +62,22 @@ def _import_file(owner, account, content, *, end=None):
     )
 
 
+def _legacy_gap_file(owner, account, content, *, end=None):
+    """Import a gap file as a pre-#923 import stored it: owning its days, its rows permanent.
+
+    The boundary is the later of the confirmed range end and the latest row
+    day, which is what the import stored before #923 (owner decision, option A).
+    """
+    imported = _import_file(owner, account, content, end=end)
+    batch = imported.batch
+    rows = Transaction.objects.filter(import_batch=batch)
+    days = [day for day in rows.values_list("provisional_day", flat=True) if day is not None]
+    batch.owns_simplefin_through = max([batch.date_range_end, *days])
+    batch.save(update_fields=("owns_simplefin_through",))
+    rows.update(provisional_day=None, needs_gap_confirmation=False)
+    return imported
+
+
 def _fail(owner, connection):
     _sync_payload(owner, connection, _read_with_bank_error())
 
@@ -79,7 +98,7 @@ def _assert_no_day_from_both_sources(account):
 def test_a_recovered_sync_skips_the_days_a_gap_file_supplied():
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
-    _import_file(owner, checking, GAP_CSV)
+    _legacy_gap_file(owner, checking, GAP_CSV)
 
     ledger.sync(owner, connection, SYNCED + BACKFILL + LATER)
 
@@ -96,7 +115,7 @@ def test_a_recovered_sync_skips_the_days_a_gap_file_supplied():
 def test_undoing_the_gap_file_lets_a_later_sync_supply_its_days():
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
-    gap = _import_file(owner, checking, GAP_CSV)
+    gap = _legacy_gap_file(owner, checking, GAP_CSV)
     ledger.sync(owner, connection, SYNCED + BACKFILL + LATER)
 
     undo_import_batch(owner, checking.pk, gap.batch.pk)
@@ -115,7 +134,7 @@ def test_a_file_exported_partway_through_its_last_day_owns_that_day():
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
     # Exported on the morning of 10-09, before that day's purchase posted.
-    _import_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
+    _legacy_gap_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
     evening = [("e", Row(date(2026, 10, 9), -900, "SYN SF EVENING", "", ""))]
 
     ledger.sync(owner, connection, SYNCED + BACKFILL + evening + LATER)
@@ -131,17 +150,18 @@ def test_a_file_exported_partway_through_its_last_day_owns_that_day():
 def test_two_gap_files_own_their_days_and_undoing_the_later_hands_back_only_its_days():
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
-    _import_file(owner, checking, GAP_CSV)
+    _legacy_gap_file(owner, checking, GAP_CSV)
     between = LATER + [("d", Row(date(2026, 10, 12), -600, "SYN SF BETWEEN", "", ""))]
     ledger.sync(owner, connection, SYNCED + BACKFILL + between)
     _fail(owner, connection)
-    second = _import_file(owner, checking, (
+    second = _legacy_gap_file(owner, checking, (
         b"Date,Description,Amount\n"
         b"2026-10-12,SYN CSV BETWEEN,-6.00\n"
         b"2026-10-14,SYN CSV GAP THREE,-7.00\n"
         b"2026-10-15,SYN CSV GAP FOUR,-8.00\n"
     ))
-    assert (second.new_count, second.invalid_count) == (2, 1)
+    # SimpleFIN already sent the 10-12 row, so the file's copy is a duplicate (#923).
+    assert (second.new_count, second.duplicate_count) == (2, 1)
     backfill_two = [
         ("g3", Row(date(2026, 10, 14), -700, "SYN SF GAP THREE", "", "")),
         ("g4", Row(date(2026, 10, 15), -800, "SYN SF GAP FOUR", "", "")),
@@ -177,7 +197,7 @@ def test_a_gap_file_does_not_trap_the_link_when_its_cutover_is_changed():
     """check_cutover measures "after every active file row" only up to the cut-over; the gap is owned."""
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
-    _import_file(owner, checking, GAP_CSV)
+    _legacy_gap_file(owner, checking, GAP_CSV)
 
     assert ledger.save_link(owner, connection, checking, date(2026, 9, 28)) is True
     assert AccountLink.objects.get(account=checking).cutover_date == date(2026, 9, 28)
@@ -201,32 +221,36 @@ def _preview_page(owner, account, content):
 
 
 @pytest.mark.django_db
-def test_the_preview_says_which_days_the_file_will_own(staging):  # noqa: F811 - the imported fixture
+def test_the_preview_labels_a_failing_links_rows_provisional_and_claims_no_days(staging):  # noqa: F811 - the imported fixture
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
 
     page = _preview_page(owner, checking, GAP_CSV)
 
-    assert "This file will own 2026-10-06 through 2026-10-08" in page
-    assert "skips SimpleFIN transactions posted on or before 2026-10-08" in page
+    assert "This file will own" not in page
+    assert page.count("Provisional: replaced when SimpleFIN sends the matching transaction") == 2
 
 
 @pytest.mark.django_db
-def test_the_preview_of_a_file_that_reaches_no_gap_day_claims_no_days(staging):  # noqa: F811 - the imported fixture
-    """Its days are all ones SimpleFIN supplied before it failed; owning them would drop late SimpleFIN rows."""
+def test_a_row_on_a_day_simplefin_covered_without_a_row_is_a_gap_row(staging):  # noqa: F811 - the imported fixture
+    """SimpleFIN covered 10-03 and sent rows after it but none that day: the file's row needs confirming (#923)."""
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
+    content = b"Date,Description,Amount\n2026-10-03,SYN CSV SYNCED DAY,-1.00\n"
 
-    page = _preview_page(owner, checking, b"Date,Description,Amount\n2026-10-03,SYN CSV SYNCED DAY,-1.00\n")
+    page = _preview_page(owner, checking, content)
 
+    assert "Gap: SimpleFIN covered this day but sent no transaction for it" in page
     assert "This file will own" not in page
-    imported = _import_file(owner, checking, b"Date,Description,Amount\n2026-10-03,SYN CSV SYNCED DAY,-1.00\n")
+    imported = _import_file(owner, checking, content)
     assert imported.batch.owns_simplefin_through is None
+    row = Transaction.objects.get(import_batch=imported.batch)
+    assert (row.provisional_day, row.needs_gap_confirmation) == (date(2026, 10, 3), True)
 
 
 @pytest.mark.django_db
-def test_the_preview_of_a_duplicates_only_reimport_claims_its_range(staging):  # noqa: F811 - the imported fixture
-    """Owner decision (option A): a file imported while failing owns its confirmed range, stored rows or not."""
+def test_the_preview_of_a_duplicates_only_reimport_claims_no_range(staging):  # noqa: F811 - the imported fixture
+    """A reimport finds its provisional rows standing and stores nothing, and no file owns days now (#923)."""
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
     _import_file(owner, checking, GAP_CSV)
@@ -234,16 +258,20 @@ def test_the_preview_of_a_duplicates_only_reimport_claims_its_range(staging):  #
     page = _preview_page(owner, checking, GAP_CSV)
 
     assert "<strong>2</strong> duplicate;" in page
-    assert "This file will own 2026-10-06 through 2026-10-08" in page
+    assert "This file will own" not in page
 
 
 @pytest.mark.django_db
-def test_the_stored_boundary_is_set_only_while_failing_and_cleared_by_undo():
+def test_no_new_import_stores_a_boundary_and_undo_clears_a_legacy_one():
     owner, checking, connection = _synced_checking()
     healthy = _import_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
     assert healthy.batch.owns_simplefin_through is None
+    undo_import_batch(owner, checking.pk, healthy.batch.pk)
     _fail(owner, connection)
-    gap = _import_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
+    failing = _import_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
+    assert failing.batch.owns_simplefin_through is None
+    undo_import_batch(owner, checking.pk, failing.batch.pk)
+    gap = _legacy_gap_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
     assert gap.batch.owns_simplefin_through == date(2026, 10, 9)
 
     undo_import_batch(owner, checking.pk, gap.batch.pk)
@@ -256,7 +284,7 @@ def test_the_stored_boundary_is_set_only_while_failing_and_cleared_by_undo():
 def test_connections_says_which_days_file_imports_own():
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
-    _import_file(owner, checking, GAP_CSV)
+    _legacy_gap_file(owner, checking, GAP_CSV)
 
     page = signed_in(owner).get(reverse("simplefin-connections")).content.decode()
 
@@ -275,10 +303,10 @@ def test_connections_names_no_owned_days_without_a_gap_file():
 
 @pytest.mark.django_db
 def test_a_file_imported_while_the_link_is_healthy_owns_no_days():
-    """Every row on or after the cut-over was refused, so however far its range runs it supplied no day."""
+    """Its rows on or after the cut-over are provisional, so the sync's rows retire them (#923)."""
     owner, checking, connection = _synced_checking()
-    refused = _import_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
-    assert (refused.new_count, refused.invalid_count) == (0, 2)
+    provisional = _import_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
+    assert (provisional.new_count, provisional.invalid_count) == (2, 0)
 
     ledger.sync(owner, connection, SYNCED + BACKFILL + LATER)
 
@@ -417,9 +445,9 @@ def test_a_card_purchase_posted_after_the_default_range_counts_once_after_recove
     """Review case 2: the default range ends on the transaction date, before the cut-over.
 
     On a failing link with no synced row (cut-over 10-01), a Capital One
-    purchase dated 09-30 and posted 10-02 is accepted by its posted date. The
-    batch owns through that posted date, so the recovered sync does not import
-    the purchase again.
+    purchase dated 09-30 and posted 10-02 imports as provisional by its posted
+    date (#923). The recovered sync's row for it retires the file row, so the
+    purchase counts once, now from SimpleFIN.
     """
     from finance.csv_import.profiles import CAPITAL_ONE_MAPPING
 
@@ -439,10 +467,7 @@ def test_a_card_purchase_posted_after_the_default_range_counts_once_after_recove
         ("q", Row(date(2026, 10, 3), -100, "SYN SF LATER", "", "")),
     ])
 
-    assert _ledger(card) == [
-        (date(2026, 9, 30), -4200, ImportBatch.Source.CAPITAL_ONE),
-        (date(2026, 10, 3), -100, SF),
-    ]
+    assert _ledger(card) == [(date(2026, 10, 2), -4200, SF), (date(2026, 10, 3), -100, SF)]
     assert ledger.totals(owner, [card]).spending == 4200 + 100
 
 
@@ -451,8 +476,8 @@ def test_a_duplicates_only_file_owns_the_range_it_was_confirmed_for():
     """Review case 3: a file imported while failing owns its confirmed range even if it stores no row."""
     owner, checking, connection = _synced_checking()
     _fail(owner, connection)
-    _import_file(owner, checking, GAP_CSV)
-    again = _import_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
+    _legacy_gap_file(owner, checking, GAP_CSV)
+    again = _legacy_gap_file(owner, checking, GAP_CSV, end=date(2026, 10, 9))
     assert (again.new_count, again.duplicate_count) == (0, 2)
     evening = [("e", Row(date(2026, 10, 9), -900, "SYN SF EVENING", "", ""))]
 

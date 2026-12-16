@@ -61,8 +61,11 @@ from .transaction_filters import (
     query_params_from_cleaned,
     save_transaction_filter,
     visible_transaction_queryset,
+    with_provisional_flags,
 )
 from .category_services import assign_category
+from .provisional_flags import overtaken_q
+from .provisional_rows import confirm_gap_row
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for, income_and_spending_totals, with_transfer_state
 from .refund_links import link_refund, REFUND_LINK_STANDS
 from .splits import assign_split_part_category, split_transaction, unsplit_transaction
@@ -121,7 +124,7 @@ def transaction_list(request):
     elif form.is_bound:
         transactions = transactions.none()
     matching_count = transactions.count()
-    page = paginate_transactions(transactions, request.GET.get("page"))
+    page = paginate_transactions(with_provisional_flags(transactions), request.GET.get("page"))
     show_ai = bool(person and member_has_ai(person))
     uncategorized_filter = form.is_valid() and form.cleaned_data.get("category") == "uncategorized"
     suggestions = pending_suggestions_for(person, page.object_list) if show_ai else {}
@@ -364,6 +367,8 @@ def render_transaction_edit(
                 not financial_transaction.untracked_transfer and mark_refusal(financial_transaction) is None
             ),
             "rule_offer": manual_rule_offer(request.user, financial_transaction),
+            "provisional_overtaken": financial_transaction.provisional_day is not None
+            and Transaction.objects.filter(overtaken_q(), pk=financial_transaction.pk).exists(),
             "transaction": financial_transaction,
             "correction_history": correction_history,
             "receipt_form": receipt_form,
@@ -416,6 +421,16 @@ def transaction_categorize(request, transaction_id):
             pass
     return redirect("transaction-edit", transaction_id=transaction_id)
 
+
+
+@post_only("transaction-edit", "transaction_id")
+@never_cache
+def transaction_confirm_gap(request, transaction_id):
+    """Clear a provisional gap row's needs-confirmation flag (#923); a later SimpleFIN match still retires it."""
+    visible_active_transaction(request.user, transaction_id)
+    service_or_404(lambda: confirm_gap_row(request.user, transaction_id))
+    messages.success(request, "Confirmed. The row still counts, and SimpleFIN's matching transaction replaces it if one arrives.")
+    return redirect("transaction-edit", transaction_id=transaction_id)
 
 
 @post_only("transaction-edit", "transaction_id")

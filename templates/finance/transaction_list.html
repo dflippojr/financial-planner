@@ -221,6 +221,9 @@ the bulk-edit panel stay visible from md up, as they were before Select mode (is
         <td class="max-md:col-start-1 max-md:row-start-1 max-md:min-w-0 max-md:p-0">
           <span class="block font-medium max-md:truncate md:hidden">{{ transaction.description }}</span>
           <a class="link link-hover font-medium max-md:hidden" href="{% url 'transaction-edit' transaction.pk %}">{{ transaction.description }}</a>
+          {% if transaction.provisional_day %}
+          <span class="badge badge-sm {% if transaction.needs_gap_confirmation or transaction.provisional_overtaken %}badge-warning{% else %}badge-ghost{% endif %} md:ml-1">{% if transaction.needs_gap_confirmation %}Provisional · confirm gap{% elif transaction.provisional_overtaken %}Provisional · not matched{% else %}Provisional{% endif %}</span>
+          {% endif %}
           {% if transaction.tags.all %}
           <div class="mt-1 flex flex-wrap gap-1 md:ml-1 md:mt-0 md:inline-flex md:align-text-bottom">
             {% for tag in transaction.tags.all %}

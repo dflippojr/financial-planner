@@ -82,3 +82,17 @@ def test_links_the_member_can_still_see_are_kept():
     unshare_account(owner, shared.pk)
     assert AccountLink.objects.filter(connection__in=(kept, still_visible)).count() == 2
     assert not AccountLink.objects.filter(connection=member_connection, account=shared).exists()
+
+
+@pytest.mark.django_db
+def test_a_released_link_makes_the_accounts_provisional_rows_permanent():
+    """No sync will retire them once the link is gone (#923)."""
+    owner, _member, shared, _member_connection = _setup()
+    today = timezone.localdate()
+    row = make_transaction(owner, shared, transaction_date=today, range_start=today, range_end=today)
+    Transaction.objects.filter(pk=row.pk).update(provisional_day=today, needs_gap_confirmation=True)
+
+    unshare_account(owner, shared.pk)
+
+    row.refresh_from_db()
+    assert (row.status, row.provisional_day, row.needs_gap_confirmation) == ("active", None, False)

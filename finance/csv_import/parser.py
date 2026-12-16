@@ -69,6 +69,16 @@ class Mapping:
     posted_date_column: str = ""
 
 
+# A new file row on or after a transactions-mode SimpleFIN cut-over (#923).
+PROVISIONAL = "provisional"
+# A provisional row on a day SimpleFIN covered without sending a row.
+GAP = "gap"
+PROVISIONAL_LABELS = {
+    PROVISIONAL: "Provisional: replaced when SimpleFIN sends the matching transaction",
+    GAP: "Gap: SimpleFIN covered this day but sent no transaction for it; provisional, and needs your confirmation",
+}
+
+
 @dataclass(frozen=True)
 class PreviewRow:
     row_number: int
@@ -80,6 +90,10 @@ class PreviewRow:
     source_transaction_id: str = ""
     overlap_status: str | None = None
     posted_date: object | None = None
+    # A new row on or after a transactions-mode SimpleFIN cut-over (#923):
+    # "provisional", "gap" (provisional on a day SimpleFIN covered without a
+    # row), or "" for any other row.
+    provisional: str = ""
 
     @property
     def is_valid(self):
@@ -95,6 +109,10 @@ class PreviewRow:
 
     def with_error(self, error):
         return replace(self, errors=(*self.errors, error))
+
+    @property
+    def provisional_label(self):
+        return PROVISIONAL_LABELS.get(self.provisional, "")
 
     @property
     def amount_display(self):
@@ -126,6 +144,14 @@ class Preview:
     @property
     def duplicate_count(self):
         return sum(row.overlap_status == "duplicate" for row in self.rows)
+
+    @property
+    def provisional_count(self):
+        return sum(bool(row.provisional) for row in self.rows)
+
+    @property
+    def gap_count(self):
+        return sum(row.provisional == GAP for row in self.rows)
 
 
 def _decode(content: bytes) -> str:

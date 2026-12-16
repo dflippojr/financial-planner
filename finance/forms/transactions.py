@@ -87,6 +87,15 @@ class TransactionFilterForm(forms.Form):
         required=False,
         choices=(("", "Any splits"), ("1", "Split")),
     )
+    provisional = forms.ChoiceField(
+        required=False,
+        label="Provisional",
+        choices=(
+            ("", "Any source"),
+            ("all", "Provisional file rows"),
+            ("flagged", "Provisional rows to check"),
+        ),
+    )
     set_by = forms.ChoiceField(
         required=False,
         choices=(

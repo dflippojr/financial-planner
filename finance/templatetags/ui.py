@@ -207,7 +207,8 @@ BEAD_IGNORED_FIELDS = {
     "cash-flow-totals": ("grouping", "horizon"),
     "home-budgets": ("date_from", "date_to", "account", "scope", "grouping", "horizon", "tag"),
     "spending-categories": ("grouping",),
-    "transaction-totals": ("q", "category", "amount_min", "amount_max", "has_note", "is_split", "set_by"),
+    "transaction-totals": ("q", "category", "amount_min", "amount_max", "has_note", "is_split", "set_by",
+                           "provisional"),
 }
 
 

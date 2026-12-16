@@ -1,4 +1,9 @@
-"""CSV rows on or after a SimpleFIN cut-over are refused, so a linked purchase counts once (#498)."""
+"""A linked purchase counts once whichever of a CSV import and SimpleFIN brings it first (#498, #923).
+
+CSV rows on or after a transactions-mode cut-over import as provisional; a
+SimpleFIN row with the same day and amount retires one, and a CSV row that
+SimpleFIN already sent is a duplicate.
+"""
 
 from datetime import date
 
@@ -26,7 +31,6 @@ from tests.test_simplefin import (
 )
 
 CUTOVER = date(2026, 3, 11)
-COVERED = "Covered by SimpleFIN from 2026-03-11."
 CSV = (
     b"When,Memo,Amount,Currency\n"
     b"03/10/2026,SYNTHETIC BEFORE CUTOVER,-2.00,USD\n"
@@ -86,8 +90,8 @@ def test_a_linked_purchase_counts_once_in_either_order(staging, monkeypatch, syn
     if not sync_first:
         assert sync_connection(owner, connection.pk, ignore_rate_limit=True)["imported"] == 1
 
-    assert [row.overlap_status for row in preview.rows] == ["new", "invalid"]
-    assert preview.rows[1].errors == (COVERED,)
+    assert [row.overlap_status for row in preview.rows] == ["new", "duplicate" if sync_first else "new"]
+    assert [row.provisional for row in preview.rows] == ["", "" if sync_first else "provisional"]
     active = Transaction.objects.filter(account=checking, status=Transaction.Status.ACTIVE)
     assert sorted(active.values_list("import_batch__source", "transaction_date")) == [
         (ImportBatch.Source.HUNTINGTON, date(2026, 3, 10)),
@@ -155,7 +159,7 @@ def test_a_capital_one_purchase_posting_after_a_default_cutover_counts_once():
 
 
 @pytest.mark.django_db
-def test_a_capital_one_row_posted_on_or_after_the_cutover_is_refused_after_a_sync():
+def test_a_capital_one_row_posted_on_or_after_the_cutover_is_a_duplicate_after_a_sync():
     owner = ledger.make_member()
     card = _card(owner)
     connection = ledger.link_simplefin(owner, card, date(2026, 8, 31))
@@ -166,8 +170,8 @@ def test_a_capital_one_row_posted_on_or_after_the_cutover_is_refused_after_a_syn
     assert ledger.totals(owner, [card]).spending == 4200
     assert _active_card_rows(card) == [(ImportBatch.Source.SIMPLEFIN, date(2026, 9, 2), -4200)]
     preview = _card_preview(card, csv_file, CAPITAL_ONE_MAPPING)
-    assert [row.overlap_status for row in preview.rows] == ["invalid"]
-    assert preview.rows[0].errors == ("Covered by SimpleFIN from 2026-08-31.",)
+    assert [row.overlap_status for row in preview.rows] == ["duplicate"]
+    assert preview.rows[0].errors == ()
     assert preview.rows[0].transaction_date == date(2026, 8, 30)
 
 
@@ -184,8 +188,8 @@ def test_an_apple_card_row_is_compared_by_clearing_date_or_its_transaction_date_
 
     preview = _card_preview(card, csv_file, APPLE_CARD_MAPPING)
 
-    assert [row.overlap_status for row in preview.rows] == ["invalid", "new", "invalid", "new"]
-    assert preview.rows[0].errors == ("Covered by SimpleFIN from 2026-08-31.",)
+    assert [row.overlap_status for row in preview.rows] == ["new", "new", "new", "new"]
+    assert [row.provisional for row in preview.rows] == ["provisional", "", "provisional", ""]
     assert [row.transaction_date for row in preview.rows] == [
         date(2026, 8, 30), date(2026, 8, 30), date(2026, 8, 31), date(2026, 8, 29),
     ]

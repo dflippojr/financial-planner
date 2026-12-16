@@ -466,6 +466,7 @@ OBJECT_ROUTES = {
         post_only=True,
         body={"category": BodyProbe(_own_txn, lambda s, own: {"category": s.category.pk}, HOUSEHOLD, REDIRECTED)},
     ),
+    "transaction-confirm-gap": ObjectRoute(_txn, post_only=True, body_reason=_PATH_ONLY),
     "transaction-split": ObjectRoute(
         _txn,
         data=lambda s: {"part_count": "2"},

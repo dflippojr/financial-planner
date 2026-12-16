@@ -404,10 +404,11 @@ def failing_link_cases(draw):
     """A link that synced through some day and then failed, and bank files that fill the gap (#735).
 
     The feed holds every row posted from the cut-over through `last_synced`;
-    later rows reach the ledger only through a file. Files may repeat any row,
-    including ones the feed already supplied, and arrive in any order. Then the
-    link may recover (#743): its feed holds every world row from the cut-over
-    on, the gap rows included, and later rows no file has.
+    later rows reach the ledger only through a file, as provisional rows (#923).
+    Files may repeat any row, including ones the feed already supplied, and
+    arrive in any order. Then the link may recover (#743): its feed holds every
+    world row from the cut-over on, the gap rows included, and later rows no
+    file has.
     """
     shape = draw(st.sampled_from((HUNTINGTON, CAPITAL_ONE, APPLE_CARD)))
     cutover = draw(st.dates(date(2025, 3, 1), date(2026, 8, 1)))
@@ -443,13 +444,13 @@ def _failing_read(absent):
 
 
 @given(failing_link_cases())
-# The day after the last synced row is the first a file may supply; the last synced day stays refused.
+# The day after the last synced row is the first a file supplies; the last synced day's row is a duplicate.
 @example(FailingLinkCase(HUNTINGTON, date(2026, 3, 1), date(2026, 3, 5), False,
                          (Row(date(2026, 3, 5), -2500, "SYN GROCER N0", "", "SYN-00000", None),
                           Row(date(2026, 3, 6), -1200, "SYN CAFE N1", "", "SYN-00001", None)),
                          ((Row(date(2026, 3, 5), -2500, "SYN GROCER N0", "", "SYN-00000", None),
                            Row(date(2026, 3, 6), -1200, "SYN CAFE N1", "", "SYN-00001", None)),), (0,)))
-# Gap then recover (#743): the feed's copy of the 03-06 gap row is skipped, and its later row lands.
+# Gap then recover (#743, #923): the feed's copy of the 03-06 gap row retires the file's, and its later row lands.
 @example(FailingLinkCase(HUNTINGTON, date(2026, 3, 1), date(2026, 3, 5), False,
                          (Row(date(2026, 3, 5), -2500, "SYN GROCER N0", "", "SYN-00000", None),
                           Row(date(2026, 3, 6), -1200, "SYN CAFE N1", "", "SYN-00001", None)),
@@ -473,12 +474,16 @@ def test_files_fill_a_failing_links_gap_and_count_each_transaction_once(case):
                         if posted_day(row) >= case.cutover]
             ledger.sync(owner, connection, backfill + later)
 
-        # The feed owns its days; a file owns the days before the cut-over and
-        # after the feed stopped, even once the feed recovers; the recovered
-        # feed owns the days after every file.
+        # The feed owns its days; a file owns the days before the cut-over, and
+        # the days after the feed stopped until it recovers. The recovered feed
+        # sends every day from the cut-over, and each of its rows retires the
+        # file's provisional copy (#923).
+        def from_feed(row):
+            return case.cutover <= posted_day(row) and (case.recover or posted_day(row) <= case.last_synced)
+
         expected_rows = Counter(
             (posted_day(row), row.amount_minor, "USD", _feed_row(index, row).payee)
-            if case.cutover <= posted_day(row) <= case.last_synced
+            if from_feed(row)
             else (row.day, row.amount_minor, "USD", case.shape.stored_description(row))
             for index, row in enumerate(case.world)
         )
@@ -592,13 +597,15 @@ def test_a_blank_cutover_after_a_csv_import_counts_each_transaction_once(case):
 
 @st.composite
 def cutover_edit_cases(draw):
-    """CSV imports, syncs and cut-over saves in any order, including before the first link (#671).
+    """CSV imports, syncs, cut-over saves and undos in any order, including before the first link (#671, #923).
 
     The steps reach both ways a cut-over could overlap rows already stored: a
     link saved with an explicit cut-over earlier than rows a CSV imported, and
     an existing link's cut-over moved later than rows a sync imported. Files
     and feeds may each hold any of the transactions, on either side of any
-    cut-over.
+    cut-over, so a file's rows after the cut-over import as provisional and a
+    sync retires them (#923). An undo removes one active file or SimpleFIN
+    batch, picked by its position among them.
     """
     shape = draw(st.sampled_from((HUNTINGTON, CAPITAL_ONE, APPLE_CARD)))
     anchor = draw(st.dates(date(2025, 3, 1), date(2026, 8, 1)))
@@ -609,10 +616,23 @@ def cutover_edit_cases(draw):
     feeds = draw(st.lists(indexes, min_size=1, max_size=2))
     # None is a blank cut-over: a new link defaults it, an existing one keeps it.
     cutovers = draw(st.lists(st.one_of(st.none(), near), min_size=1, max_size=3))
+    undos = draw(st.lists(st.integers(0, 3), max_size=2))
     operations = ([("csv", i) for i in range(len(csv_files))] + [("sync", i) for i in range(len(feeds))]
-                  + [("link", cutover) for cutover in cutovers])
+                  + [("link", cutover) for cutover in cutovers] + [("undo", pick) for pick in undos])
     steps = draw(st.permutations(operations))
     return shape, tuple(world), csv_files, feeds, tuple(steps)
+
+
+def _undo_one_batch(owner, account, pick):
+    """Undo the active file or SimpleFIN batch at position `pick` (modulo how many there are), if any."""
+    batches = list(
+        ImportBatch.objects.filter(account=account, status=ImportBatch.Status.ACTIVE)
+        .exclude(source=ImportBatch.Source.MANUAL)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+    if batches:
+        undo_import_batch(owner, account.pk, batches[pick % len(batches)])
 
 
 @given(cutover_edit_cases())
@@ -620,7 +640,14 @@ def cutover_edit_cases(draw):
           (("csv", 0), ("link", date(2026, 3, 1)), ("sync", 0))))
 @example((HUNTINGTON, (Row(date(2026, 3, 12), -2500, "SYN GROCER N0", "", "SYN-00000"),), [[0]], [[0]],
           (("link", date(2026, 3, 1)), ("sync", 0), ("link", date(2026, 4, 1)), ("csv", 0))))
-def test_no_order_of_imports_syncs_and_cutover_edits_counts_a_transaction_twice(case):
+# #923: a provisional file row, then the sync that retires it, then undoing the
+# file batch, a resync and a reimport.
+@example((APPLE_CARD, (Row(date(2026, 3, 12), -2500, "SYN GROCER N0", "", "SYN-00000"),), [[0]], [[0]],
+          (("link", date(2026, 3, 1)), ("csv", 0), ("sync", 0), ("undo", 0), ("sync", 0), ("csv", 0))))
+# #923: undoing the SimpleFIN batch that retired a provisional row, then reimporting the file.
+@example((HUNTINGTON, (Row(date(2026, 3, 12), -2500, "SYN GROCER N0", "", "SYN-00000"),), [[0]], [[0]],
+          (("link", date(2026, 3, 1)), ("csv", 0), ("sync", 0), ("undo", 1), ("csv", 0), ("sync", 0))))
+def test_no_order_of_imports_syncs_cutover_edits_and_undos_counts_a_transaction_twice(case):
     shape, world, csv_files, feeds, steps = case
     with ledger.isolated():
         owner = ledger.make_member()
@@ -633,10 +660,13 @@ def test_no_order_of_imports_syncs_and_cutover_edits_counts_a_transaction_twice(
                 ledger.import_rows(owner, account, shape, [world[i] for i in csv_files[value]])
             elif kind == "link":
                 linked = ledger.save_link(owner, connection, account, value) or linked
+            elif kind == "undo":
+                _undo_one_batch(owner, account, value)
             elif linked:
                 ledger.sync(owner, connection, [(i, _feed_row(i, world[i])) for i in feeds[value]])
 
-        # Each transaction is stored at most once: from a file or from the feed, never both.
+        # Each transaction is stored at most once: from a file (provisional or
+        # not) or from the feed, never both; a sync retires the provisional copy.
         index_of = {(row.day, row.amount_minor, "USD", shape.stored_description(row)): i
                     for i, row in enumerate(world)}
         index_of |= {(posted_day(row), row.amount_minor, "USD", _feed_row(i, row).payee): i

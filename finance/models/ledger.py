@@ -73,6 +73,21 @@ class Transaction(ArchivableModel):
     # the row, so it holds for every viewer; left out of income and spending
     # through `exclusion_exists_for`, like a marked transfer pair.
     untracked_transfer = models.BooleanField(default=False)
+    # A file row on or after a transactions-mode SimpleFIN cut-over (#923): the
+    # day SimpleFIN would date it (a card export's posted day). Null for every
+    # other row. It counts like any row until a SimpleFIN row with the same
+    # account, amount and day arrives and retires it.
+    provisional_day = models.DateField(null=True, blank=True)
+    # A provisional row on a day SimpleFIN already covered but sent nothing for
+    # (#923, decision 4); the member clears it once they confirm the row.
+    needs_gap_confirmation = models.BooleanField(default=False)
+    # When a member confirmed this gap row; it is not flagged again as unmatched.
+    gap_confirmed_at = models.DateTimeField(null=True, blank=True)
+    # The SimpleFIN row that retired this provisional row; set as it is archived.
+    # SET_NULL: deleting an account hard-deletes both rows in one pass.
+    retired_by = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="retired_provisional_rows"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -91,6 +106,9 @@ class Transaction(ArchivableModel):
             models.Index(fields=("amount_minor", "transaction_date"),
                          condition=Q(status="active"), name="txn_transfer_candidate_idx"),
             models.Index(fields=("account", "source_transaction_id"), name="txn_account_source_id_idx"),
+            models.Index(fields=("account", "provisional_day", "amount_minor"),
+                         condition=Q(status="active", provisional_day__isnull=False),
+                         name="txn_active_provisional_idx"),
         ]
         constraints = [
             models.CheckConstraint(condition=Q(currency="USD"), name="transaction_currency_usd"),
@@ -107,6 +125,14 @@ class Transaction(ArchivableModel):
             models.CheckConstraint(
                 condition=Q(untracked_transfer=False) | ~Q(kind="investment_activity"),
                 name="transaction_untracked_not_investment",
+            ),
+            models.CheckConstraint(
+                condition=Q(needs_gap_confirmation=False) | Q(provisional_day__isnull=False),
+                name="transaction_gap_flag_provisional",
+            ),
+            models.CheckConstraint(
+                condition=Q(retired_by__isnull=True) | Q(provisional_day__isnull=False, status="archived"),
+                name="transaction_retired_provisional_archived",
             ),
             models.CheckConstraint(
                 condition=(
