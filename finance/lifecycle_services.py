@@ -8,6 +8,7 @@ from .access import require_person
 from .account_locks import refund_dependency_transaction, AccountSetGrew as _AccountSetGrew
 from .account_locks import holding_accounts, lock_account, lock_refund_dependency_accounts, update_accounts
 from .audit_services import append_event, cleanup_member_events, prepare_account_deletion
+from .provisional_flags import settle_unlinked_accounts
 from .models import (
     AiPlanLink,
     AuditEvent,
@@ -152,7 +153,10 @@ def _release_simplefin_links_without_access(account_ids, *, initiator=None):
             continue
         released.setdefault(link.connection_id, (owner, []))[1].append(link.pk)
     for connection_id, (owner, link_ids) in released.items():
+        unlinked = list(AccountLink.objects.filter(pk__in=link_ids).values_list("account_id", flat=True))
         AccountLink.objects.filter(pk__in=link_ids).delete()
+        # No sync will retire their provisional rows now (#923).
+        settle_unlinked_accounts(unlinked)
         if initiator is not None:
             append_event(action=AuditEvent.Action.SIMPLEFIN_LINKS_CHANGED, actor=initiator, effective_member=owner,
                          affected_member=owner, private_owner=owner, target_id=connection_id,

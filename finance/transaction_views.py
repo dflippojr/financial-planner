@@ -428,12 +428,8 @@ def transaction_categorize(request, transaction_id):
 def transaction_confirm_gap(request, transaction_id):
     """Clear a provisional gap row's needs-confirmation flag (#923); a later SimpleFIN match still retires it."""
     visible_active_transaction(request.user, transaction_id)
-    try:
-        service_or_404(lambda: confirm_gap_row(request.user, transaction_id))
-    except ValidationError:
-        pass
-    else:
-        messages.success(request, "Confirmed. The row still counts, and SimpleFIN's matching transaction replaces it if one arrives.")
+    service_or_404(lambda: confirm_gap_row(request.user, transaction_id))
+    messages.success(request, "Confirmed. The row still counts, and SimpleFIN's matching transaction replaces it if one arrives.")
     return redirect("transaction-edit", transaction_id=transaction_id)
 
 

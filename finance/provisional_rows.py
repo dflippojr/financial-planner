@@ -42,10 +42,9 @@ from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
 from finance.lifecycle_services import lock_actor_household
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 from finance.transfer_pairing import revalidate_pairs_for_leg_ids
-from finance.models import Account, AccountLink, AuditEvent, ImportBatch, Receipt, Transaction, TransactionTag
+from finance.models import Account, AuditEvent, ImportBatch, Receipt, Transaction, TransactionTag
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES, row_day
 
-_POSTED_SOURCES = frozenset(POSTED_DATE_MAPPINGS)
 # How far before the cut-over an older file row's transaction date may fall
 # while it still posted on or after it: longer than any statement cycle.
 _POSTING_SLACK = timedelta(days=62)
@@ -81,7 +80,7 @@ def _standing_counts(account, cutover: date) -> Counter:
         transaction_date__gte=cutover - _POSTING_SLACK,
     ).values_list("import_batch__source", "original_fields", "transaction_date", "amount_minor")
     for source, original_fields, transaction_date, amount in older.iterator():
-        day = row_day(source, original_fields, transaction_date) if source in _POSTED_SOURCES else transaction_date
+        day = row_day(source, original_fields, transaction_date) if source in POSTED_DATE_MAPPINGS else transaction_date
         if day >= cutover:
             counts[(day, amount)] += 1
     return counts
@@ -197,19 +196,6 @@ def _archive_retired(person, pairs, retired_ids):
     revalidate_pairs_for_leg_ids(person, retired_ids)
 
 
-def settle_provisional_rows(account, cutover):
-    """Make the account's provisional rows dated before `cutover` permanent file rows, or all of them for None.
-
-    A link saved with a later cut-over, or in balances mode, will never send
-    those days, so the file's row is the only copy. check_cutover has already
-    refused a later cut-over past any SimpleFIN row.
-    """
-    rows = Transaction.objects.filter(account=account, status=Transaction.Status.ACTIVE, provisional_day__isnull=False)
-    if cutover is not None:
-        rows = rows.filter(provisional_day__lt=cutover)
-    rows.update(provisional_day=None, needs_gap_confirmation=False, updated_at=timezone.now())
-
-
 def _carry_member_work(pairs):
     """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
 
@@ -279,9 +265,3 @@ def confirm_gap_row(principal, transaction_id):
     record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.TRANSACTION, row.pk,
            audience={"account": account}, fields=("gap_confirmation",), verified=True)
     return row
-
-
-def transactions_link(account):
-    """The account's transactions-mode SimpleFIN link, or None."""
-    return AccountLink.objects.filter(account=account, mode=AccountLink.Mode.TRANSACTIONS).first()
-

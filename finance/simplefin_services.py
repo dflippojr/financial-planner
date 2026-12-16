@@ -38,7 +38,8 @@ from finance.models import (
 from finance.fx_rates import APP_CURRENCY, RateBook, RateUnavailable, currency_code, to_usd_minor
 from finance.simplefin_budget import reserve_request
 from finance.simplefin_client import CLAIM_DEADLINE_SECONDS, claim_access_url, fetch_accounts
-from finance.provisional_rows import retire_matched_provisional_rows, settle_provisional_rows
+from finance.provisional_flags import settle_provisional_rows, settle_unlinked_accounts
+from finance.provisional_rows import retire_matched_provisional_rows
 from finance.simplefin_file_days import file_owned_through, latest_file_day
 from finance.simplefin_health import read_record, schedule_health_push, stored_read
 from finance.simplefin_errors import (
@@ -481,7 +482,7 @@ def save_account_links(principal, connection_id, choices: list[dict]) -> list[Ac
             created.append(_create_and_link(person, connection, choice, simplefin_account_id))
             continue
         raise SimpleFinError("Choose how to use each SimpleFIN account.")
-    _settle_unlinked_accounts(account_id for account_id, _cutover in link_state.values())
+    settle_unlinked_accounts(account_id for account_id, _cutover in link_state.values())
     after = _link_state(connection)
     changed = []
     if {key: value[0] for key, value in link_state.items()} != {key: value[0] for key, value in after.items()}:
@@ -492,19 +493,6 @@ def save_account_links(principal, connection_id, choices: list[dict]) -> list[Ac
         append_event(action=AuditEvent.Action.SIMPLEFIN_LINKS_CHANGED, actor=person, target_id=connection.pk,
                      changed_fields=changed)
     return created
-
-
-def _settle_unlinked_accounts(account_ids):
-    """Make provisional rows permanent on each account no transactions-mode link reaches any more (#923).
-
-    Nothing will retire them: an unlinked, re-pointed or disconnected account
-    gets no more SimpleFIN rows, so the file's row is the only copy.
-    """
-    linked = set(
-        AccountLink.objects.filter(mode=AccountLink.Mode.TRANSACTIONS).values_list("account_id", flat=True)
-    )
-    for account_id in sorted(set(account_ids) - linked):
-        settle_provisional_rows(account_id, None)
 
 
 def _link_state(connection):
@@ -1230,7 +1218,7 @@ def disconnect_connection(principal, connection_id) -> None:
     connection_id = connection.pk
     linked_account_ids = list(AccountLink.objects.filter(connection=connection).values_list("account_id", flat=True))
     connection.delete()
-    _settle_unlinked_accounts(linked_account_ids)
+    settle_unlinked_accounts(linked_account_ids)
     append_event(action=AuditEvent.Action.SIMPLEFIN_DISCONNECTED, actor=person, target_id=connection_id)
 
 
