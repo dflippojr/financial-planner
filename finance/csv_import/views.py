@@ -1,3 +1,4 @@
+import logging
 from collections import namedtuple
 from functools import partial
 
@@ -54,14 +55,17 @@ from .saved_mappings import (
 )
 from .services import (
     MAPPING_CHANGED,
+    ImportStillFinishing,
     SimpleFinWindow,
-    categorize_imported_batch,
+    complete_import_follow_ups,
     classify_overlap,
     commit_csv_import,
     undo_import_batch,
 )
 from .staging import StageUnavailable, create_stage, delete_stage, find_live_stage, load_stage, set_stage_profile, stage_profile
 
+
+logger = logging.getLogger(__name__)
 
 HUB_TEMPLATE = "finance/csv_import/hub.html"
 PREVIEW_TEMPLATE = "finance/csv_import/preview.html"
@@ -498,7 +502,9 @@ def _commit_staged_import(
         context["commit_available"] = True
         return _render_preview(request, account, context)
 
-    categorize_imported_batch(request.user, result.batch)
+    # Also finishes this account's earlier batches whose follow-up failed, even
+    # when this file stored no new rows (#954).
+    complete_import_follow_ups(request.user, result.batch, logger=logger)
 
     delete_stage(request, token)
     _store_result(
@@ -634,6 +640,9 @@ def csv_undo_import(request, account_id, batch_id):
         result = undo_import_batch(request.user, account.pk, batch_id)
     except PermissionDenied as exc:
         raise Http404 from exc
+    except ImportStillFinishing as exc:
+        messages.error(request, exc.messages[0])
+        return redirect("csv-import-preview", account_id=account.pk)
     _store_result(request, account.pk, undone=True, rehomed_count=result.rehomed_count,
                   hole_warnings=[_hole_warning(hole) for hole in result.holes])
     return redirect("csv-import-preview", account_id=account.pk)

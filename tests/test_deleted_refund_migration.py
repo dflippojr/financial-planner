@@ -1,5 +1,6 @@
 """0096 preserves populated rows, reads named legacy history, and reverses cleanly."""
 
+from datetime import date
 from io import StringIO
 
 import pytest
@@ -8,10 +9,24 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
 from finance.models import DeletedRefundLink, Transaction, TransactionCorrectionHistory
-from tests.test_categorization import make_account, make_household, make_person, make_transaction
+from tests.test_categorization import make_account, make_household, make_person
 from tests.test_refund_totals import _totals
 
 BEFORE = [("finance", "0095_transfer_pair_undone_by")]
+
+
+def make_transaction(old_apps, owner, account, *, amount_minor):
+    """One imported row, written through the 0095 models: later migrations add ImportBatch columns (#954)."""
+    batch = old_apps.get_model("finance", "ImportBatch").objects.create(
+        account_id=account.pk, imported_by_id=owner.pk, source="huntington", source_file_sha256="b" * 64,
+        date_range_start=date(2026, 1, 1), date_range_end=date(2026, 1, 31),
+    )
+    return old_apps.get_model("finance", "Transaction").objects.create(
+        account_id=account.pk, import_batch=batch, transaction_date=date(2026, 1, 2), amount_minor=amount_minor,
+        description="Synthetic row", kind="cash_flow", source_row_number=2,
+        fingerprint=f"{account.pk}-{amount_minor}".encode().hex().ljust(64, "a")[:64],
+        original_fields={"Synthetic Amount": str(amount_minor)},
+    )
 
 
 @pytest.mark.migration
@@ -44,15 +59,16 @@ def test_0096_populated_upgrade_and_rollback_preserve_money_and_classify_old_his
     head = executor.loader.graph.leaf_nodes()
     try:
         executor.migrate(BEFORE)
-        old_history = executor.loader.project_state(BEFORE).apps.get_model("finance", "TransactionCorrectionHistory")
+        old_apps = executor.loader.project_state(BEFORE).apps
+        old_history = old_apps.get_model("finance", "TransactionCorrectionHistory")
         owner = make_person("owner")
         make_household(owner)
         checking = make_account(owner)
         card = make_account(owner, name="Synthetic Refunds")
-        original = make_transaction(owner, checking, amount_minor=-5000)
+        original = make_transaction(old_apps, owner, checking, amount_minor=-5000)
         Transaction.objects.filter(pk=original.pk).update(untracked_transfer=True)
-        named = make_transaction(owner, card, amount_minor=2000)
-        unnamed = make_transaction(owner, card, amount_minor=1500)
+        named = make_transaction(old_apps, owner, card, amount_minor=2000)
+        unnamed = make_transaction(old_apps, owner, card, amount_minor=1500)
         old_history.objects.create(
             transaction_id=named.pk, actor_id=owner.pk, field_name="refund_link",
             previous_description=f"linked (original transaction #{original.pk})", new_description="unlinked",

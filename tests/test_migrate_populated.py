@@ -12,6 +12,7 @@ import time
 import pytest
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
+from django.db.models import F
 
 from tests.migration_fixtures import builder
 
@@ -173,6 +174,12 @@ def test_populated_database_migrates_to_head(start):
             refund_original_id__isnull=False
         ).exists()
         assert {key: _total(target) for key, target in MOVED_MONEY.items()} == moved
+        # 0098 (#954) marks every existing batch's follow-up finished, active
+        # and archived alike, so the daily pass never reprocesses history.
+        Batch = new_apps.get_model("finance", "ImportBatch")
+        assert Batch.objects.filter(status="archived").exists()
+        assert not Batch.objects.filter(followup_finished_at__isnull=True).exists()
+        assert not Batch.objects.exclude(followup_finished_at=F("imported_at")).exists()
 
         became = _became_not_null(old_apps, new_apps)
         assert became, "expected at least one column to become NOT NULL after the start"

@@ -784,6 +784,9 @@ def _ensure_batch(person, account, connection, link, synced_at, start, end, requ
         date_range_start=start,
         date_range_end=end,
         requested_from=requested_from,
+        # Its follow-up, _refresh_after_sync, runs in this same sync
+        # transaction, so the batch never waits for a later pass (#954).
+        followup_finished_at=synced_at,
     )
 
 

@@ -533,13 +533,17 @@ class DailyAlertPassIncomplete(Exception):
 
 @notify_after_alert_run
 @journal_run("daily_alerts")
-def run_daily_alert_pass(*, today=None, now=None):
+def run_daily_alert_pass(*, today=None, now=None, import_follow_ups=None):
     """Run every daily alert and retention step, each isolated from the others.
 
     A failing step is logged by name and error type only, and the pass moves
     on. If any step failed, raises DailyAlertPassIncomplete at the end so the
     daily_alerts journal records a failure. A database-unavailable error stops
     the pass at once.
+
+    `import_follow_ups(now=...)`, when given, runs first: the daily command
+    passes the importer's completer (#954), which this module cannot import
+    without joining the importer's import cycle.
     """
     from .auth_services import purge_expired_login_throttles
     from .backup_health import evaluate_backup_alerts
@@ -581,6 +585,10 @@ def run_daily_alert_pass(*, today=None, now=None):
     )
     created = []
     failed = []
+    if import_follow_ups is not None:
+        # First, so transfers and rules are in place before the steps that read
+        # them: imports whose follow-up did not finish (#954).
+        run_step("import_follow_ups", partial(import_follow_ups, now=now), failed=failed, logger=logger)
     for name, function, returns_alerts in steps:
         result = run_step(name, function, failed=failed, logger=logger)
         if returns_alerts and result is not None:

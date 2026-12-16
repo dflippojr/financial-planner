@@ -45,8 +45,12 @@ def test_import_request_query_ceiling_and_bulk_scaling(tmp_path, profile):
             extra_bulk = len(writes) - len(set(writes)) if connection.vendor == "sqlite" else 0
             # 59 (PostgreSQL) for the import itself plus three queries for each of its two audit
             # events (the import and the winning rule's application): savepoint,
-            # insert and release. Audit writes never scale with row count.
-            assert len(queries) - extra_bulk <= 66, "\n".join(q["sql"][:160] for q in queries)
+            # insert and release. Audit writes never scale with row count. Two
+            # more for the follow-up (#954): reading the account's batches whose
+            # follow-up did not finish, and marking this one finished. One more
+            # takes the batch's follow-up lock, which refuses an undo while the
+            # follow-up runs (owner decision 2026-12-15).
+            assert len(queries) - extra_bulk <= 69, "\n".join(q["sql"][:160] for q in queries)
         # SQLite splits bulk writes at its parameter limit; PostgreSQL doesn't.
         # Every other query must have a fixed ceiling, even for the larger file.
         fixed = [q for q in queries if not q["sql"].startswith(("INSERT", "UPDATE"))]

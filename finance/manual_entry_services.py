@@ -7,6 +7,7 @@ never matches an imported row during overlap classification.
 """
 
 import hashlib
+import logging
 import secrets
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -17,11 +18,13 @@ from .audit_services import record
 from .calculated_balances import refresh_calculated_balances
 from .category_services import assignable_categories
 from .csv_import.fingerprint import manual_entry_fingerprint
-from .csv_import.services import archive_batch, categorize_imported_batch
+from .csv_import.services import archive_batch, complete_import_follow_ups
 from .lifecycle_services import _visible_account_for_update, lock_actor_household
 from .access import DENIED, require_person
 from .models import Account, AuditEvent, ImportBatch, Tag, Transaction, TransactionCorrectionHistory
 
+
+logger = logging.getLogger(__name__)
 
 MANUAL_ENTRY_ACCOUNT_TYPES = (Account.Type.CHECKING, Account.Type.SAVINGS, Account.Type.CREDIT_CARD)
 MANUAL_ENTRY_MARKER = {"entry": "manual"}
@@ -136,8 +139,9 @@ def add_manual_transaction(
         tag_ids=tag_ids,
     )
     # Transfer matching, rules, suggestions and alerts run after the entry
-    # commits, in the same order and with the same lock rules as an import.
-    categorize_imported_batch(person, entry.import_batch)
+    # commits, in the same order and with the same lock rules as an import,
+    # and also finish the account's earlier batches that did not (#954).
+    complete_import_follow_ups(person, entry.import_batch, logger=logger)
     return entry
 
 
