@@ -124,7 +124,7 @@ def test_harness_receives_only_registry_text_and_validated_values(member, harnes
         f"tools={', '.join(TILES['budgets'].tools)}",
     ]
     assert "Injected" not in str(blocks)
-    assert [block["title"] for block in _harness_context(sanitize_page_context({"tile": {"kind": "budgets"}}))] == ["How to answer", "Current tile"]
+    assert [block["title"] for block in _harness_context(sanitize_page_context({"tile": {"kind": "budgets"}}))] == ["How to answer", "Today", "Current tile"]
 
 
 def test_bead_rendering_states_and_household_gate(member):
