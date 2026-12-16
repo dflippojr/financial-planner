@@ -81,6 +81,8 @@ class Transaction(ArchivableModel):
     # A provisional row on a day SimpleFIN already covered but sent nothing for
     # (#923, decision 4); the member clears it once they confirm the row.
     needs_gap_confirmation = models.BooleanField(default=False)
+    # When a member confirmed this gap row; it is not flagged again as unmatched.
+    gap_confirmed_at = models.DateTimeField(null=True, blank=True)
     # The SimpleFIN row that retired this provisional row; set as it is archived.
     retired_by = models.ForeignKey(
         "self", on_delete=models.PROTECT, null=True, blank=True, related_name="retired_provisional_rows"

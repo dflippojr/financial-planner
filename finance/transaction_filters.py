@@ -3,12 +3,13 @@ from urllib.parse import urlencode
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError
-from django.db.models import Exists, OuterRef, Prefetch, Q
+from django.db.models import BooleanField, Exists, ExpressionWrapper, OuterRef, Prefetch, Q
 from django.db.models.functions import Abs
 from django.urls import reverse
 
 from .access import DENIED
 from .ledger_counting import exclusion_exists_for
+from .provisional_rows import overtaken_q
 from .models import (
     SAVED_FILTER_QUERY_KEYS,
     Account,
@@ -31,6 +32,8 @@ SET_BY_HAND = "hand"
 SET_BY_RULE = "rule"
 SET_BY_SUGGESTION = "suggestion"
 FLAG_YES = "1"
+PROVISIONAL_ALL = "all"
+PROVISIONAL_FLAGGED = "flagged"
 
 def apply_transaction_filters(transactions, filters, principal):
     if filters.get("date_from"):
@@ -51,6 +54,7 @@ def apply_transaction_filters(transactions, filters, principal):
     if filters.get("is_split") == FLAG_YES:
         transactions = transactions.filter(category_source=Transaction.CategorySource.SPLIT)
     transactions = _apply_set_by(transactions, filters.get("set_by") or "")
+    transactions = _apply_provisional(transactions, filters.get("provisional") or "")
     category = filters.get("category")
     if category == "uncategorized":
         return transactions.filter(
@@ -108,6 +112,8 @@ def query_params_from_cleaned(cleaned):
         params["has_note"] = FLAG_YES
     if cleaned.get("is_split") == FLAG_YES:
         params["is_split"] = FLAG_YES
+    if cleaned.get("provisional") in (PROVISIONAL_ALL, PROVISIONAL_FLAGGED):
+        params["provisional"] = cleaned["provisional"]
     set_by = cleaned.get("set_by") or ""
     if set_by:
         params["set_by"] = set_by
@@ -259,6 +265,24 @@ def _apply_set_by(transactions, set_by):
             _accepted_suggestion_exists()
         )
     return transactions
+
+
+def _apply_provisional(transactions, provisional):
+    """Provisional file rows (#923): all of them, or the flagged ones a member should check.
+
+    Flagged rows are gap rows still to confirm and rows SimpleFIN has overtaken
+    without a match; both keep counting in every total.
+    """
+    if provisional == PROVISIONAL_ALL:
+        return transactions.filter(provisional_day__isnull=False)
+    if provisional == PROVISIONAL_FLAGGED:
+        return transactions.filter(Q(needs_gap_confirmation=True) | overtaken_q())
+    return transactions
+
+
+def with_provisional_flags(transactions):
+    """Annotate `provisional_overtaken` for the list's badge (#923); kept off aggregate queries."""
+    return transactions.annotate(provisional_overtaken=ExpressionWrapper(overtaken_q(), output_field=BooleanField()))
 
 
 def filter_hidden_pairs(cleaned):

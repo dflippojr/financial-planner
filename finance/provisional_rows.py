@@ -19,9 +19,9 @@ the account is overtaken: flagged for investigation and still counted
 (decision 2). The flag is read, never stored, so undoing a SimpleFIN batch
 clears it. A gap row is one whose day SimpleFIN batches already cover with no
 SimpleFIN row, before SimpleFIN's latest row (decision 4); it carries a stored
-needs-confirmation flag the member clears. Gap rows have their own flag and
-are left out of the overtaken one. Confirming does not stop a later match from
-retiring the row.
+needs-confirmation flag the member clears (recording when). Gap rows have
+their own flag and are left out of the overtaken one, before and after they
+are confirmed. Confirming does not stop a later match from retiring the row.
 """
 
 from __future__ import annotations
@@ -227,12 +227,17 @@ def later_simplefin_row_exists():
 
 
 def overtaken_q():
-    """Active provisional rows still unmatched after SimpleFIN sent a later row (decision 2); gap rows aside."""
+    """Active provisional rows still unmatched after SimpleFIN sent a later row (decision 2).
+
+    Gap rows are left out, confirmed or not: their own flag asks the member
+    about exactly this, and a confirmed one has been checked.
+    """
     return Q(
         later_simplefin_row_exists(),
         status=Transaction.Status.ACTIVE,
         provisional_day__isnull=False,
         needs_gap_confirmation=False,
+        gap_confirmed_at__isnull=True,
     )
 
 
@@ -259,7 +264,8 @@ def confirm_gap_row(principal, transaction_id):
     if row is None:
         raise PermissionDenied(DENIED)
     row.needs_gap_confirmation = False
-    row.save(update_fields=("needs_gap_confirmation", "updated_at"))
+    row.gap_confirmed_at = timezone.now()
+    row.save(update_fields=("needs_gap_confirmation", "gap_confirmed_at", "updated_at"))
     record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.TRANSACTION, row.pk,
            audience={"account": account}, fields=("gap_confirmation",), verified=True)
     return row
