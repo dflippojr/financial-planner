@@ -44,7 +44,8 @@ FILE_IMPORT_SOURCES = (
 )
 
 
-def _row_day(source, original_fields, transaction_date) -> date:
+def row_day(source, original_fields, transaction_date) -> date:
+    """The day SimpleFIN would date a stored card-export row: its posted date, or its transaction date."""
     mapping = POSTED_DATE_MAPPINGS[source]
     cell = (original_fields or {}).get(mapping.posted_date_column)
     posted = parse_posted_date(cell, mapping.date_format) if isinstance(cell, str) else None
@@ -62,7 +63,7 @@ def _card_row_days(rows):
         "import_batch__source", "original_fields", "transaction_date"
     )
     for source, original_fields, transaction_date in card_rows.iterator():
-        yield _row_day(source, original_fields, transaction_date)
+        yield row_day(source, original_fields, transaction_date)
 
 
 def latest_file_day(active, *, owned: tuple[date, date] | None = None) -> date | None:

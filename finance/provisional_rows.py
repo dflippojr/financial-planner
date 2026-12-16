@@ -31,22 +31,20 @@ from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
-from django.db.models import Exists, Max, OuterRef, Q
+from django.db.models import Max
 from django.utils import timezone
 
 from finance.access import DENIED, require_person, visible_rows
+from finance.account_locks import lock_account
+from finance.audit_services import record
+from finance.csv_import.parser import GAP, PROVISIONAL
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
-from finance.models import AccountLink, AuditEvent, ImportBatch, Transaction
-from finance.simplefin_file_days import FILE_IMPORT_SOURCES, _row_day
+from finance.lifecycle_services import lock_actor_household
+from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
+from finance.transfer_pairing import revalidate_pairs_for_leg_ids
+from finance.models import Account, AccountLink, AuditEvent, ImportBatch, Receipt, Transaction, TransactionTag
+from finance.simplefin_file_days import FILE_IMPORT_SOURCES, row_day
 
-PROVISIONAL = "provisional"
-GAP = "gap"
-PROVISIONAL_LABEL = "Provisional: replaced when SimpleFIN sends the matching transaction"
-GAP_LABEL = (
-    "Gap: SimpleFIN covered this day but sent no transaction for it; "
-    "provisional, and needs your confirmation"
-)
-OVERTAKEN_LABEL = "Provisional, not matched: SimpleFIN has sent later transactions without this one"
 _POSTED_SOURCES = frozenset(POSTED_DATE_MAPPINGS)
 # How far before the cut-over an older file row's transaction date may fall
 # while it still posted on or after it: longer than any statement cycle.
@@ -83,7 +81,7 @@ def _standing_counts(account, cutover: date) -> Counter:
         transaction_date__gte=cutover - _POSTING_SLACK,
     ).values_list("import_batch__source", "original_fields", "transaction_date", "amount_minor")
     for source, original_fields, transaction_date, amount in older.iterator():
-        day = _row_day(source, original_fields, transaction_date) if source in _POSTED_SOURCES else transaction_date
+        day = row_day(source, original_fields, transaction_date) if source in _POSTED_SOURCES else transaction_date
         if day >= cutover:
             counts[(day, amount)] += 1
     return counts
@@ -180,8 +178,6 @@ def retire_matched_provisional_rows(person, account, synced_rows):
         return []
     retired_ids = [provisional for provisional, _synced in pairs]
     _archive_retired(person, pairs, retired_ids)
-    from finance.audit_services import record
-
     # One event per sync and account; the rows name their SimpleFIN row in retired_by.
     record(person, AuditEvent.Action.RECORD_ARCHIVED, AuditEvent.TargetType.ACCOUNT, account.pk,
            audience={"account": account}, metadata={"row_count": len(retired_ids)}, verified=True)
@@ -190,9 +186,6 @@ def retire_matched_provisional_rows(person, account, synced_rows):
 
 def _archive_retired(person, pairs, retired_ids):
     """Archive the retired rows the way undo archives a batch's rows, each pointing at its SimpleFIN row."""
-    from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
-    from finance.transfer_pairing import revalidate_pairs_for_leg_ids
-
     now = timezone.now()
     _carry_member_work(pairs)
     with track_deleted_refund_counting(retired_ids, person):
@@ -225,8 +218,6 @@ def _carry_member_work(pairs):
     row retires. A split, a refund link and a transfer pair are not carried:
     the retired row's links are dropped as undo drops them.
     """
-    from finance.models import Receipt, TransactionTag
-
     provisional = {
         row.pk: row
         for row in Transaction.objects.select_related("category").filter(pk__in=[pk for pk, _synced in pairs])
@@ -258,42 +249,12 @@ def _carry_member_work(pairs):
         Receipt.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
 
 
-def later_simplefin_row_exists():
-    """An Exists() over a provisional row: SimpleFIN sent a later-dated row on its account."""
-    return Exists(
-        Transaction.objects.filter(
-            account_id=OuterRef("account_id"),
-            status=Transaction.Status.ACTIVE,
-            import_batch__source=ImportBatch.Source.SIMPLEFIN,
-            transaction_date__gt=OuterRef("provisional_day"),
-        )
-    )
-
-
-def overtaken_q():
-    """Active provisional rows still unmatched after SimpleFIN sent a later row (decision 2).
-
-    Gap rows are left out, confirmed or not: their own flag asks the member
-    about exactly this, and a confirmed one has been checked.
-    """
-    return Q(
-        later_simplefin_row_exists(),
-        status=Transaction.Status.ACTIVE,
-        provisional_day__isnull=False,
-        needs_gap_confirmation=False,
-        gap_confirmed_at__isnull=True,
-    )
-
-
 @transaction.atomic
 def confirm_gap_row(principal, transaction_id):
-    """Clear a gap row's needs-confirmation flag; it stays provisional and can still retire.
+    """Clear a gap row's needs-confirmation flag; it stays provisional and can still retire. A no-op for any other row.
 
     Any member who can see the row's account may confirm it, as they may edit it.
     """
-    from finance.audit_services import record
-    from finance.lifecycle_services import _visible_account_for_update, lock_actor_household
-
     person = require_person(principal)
     lock_actor_household(person)
     account_id = (
@@ -301,12 +262,17 @@ def confirm_gap_row(principal, transaction_id):
     )
     if account_id is None:
         raise PermissionDenied(DENIED)
-    account = _visible_account_for_update(person, account_id)
+    account = lock_account(account_id, queryset=visible_rows(Account, person))
+    if account is None:
+        raise PermissionDenied(DENIED)
     row = Transaction.objects.select_for_update().filter(
-        pk=transaction_id, account=account, status=Transaction.Status.ACTIVE, needs_gap_confirmation=True
+        pk=transaction_id, account=account, status=Transaction.Status.ACTIVE
     ).first()
     if row is None:
         raise PermissionDenied(DENIED)
+    if not row.needs_gap_confirmation:
+        # Already confirmed, or never a gap row: nothing to change.
+        return row
     row.needs_gap_confirmation = False
     row.gap_confirmed_at = timezone.now()
     row.save(update_fields=("needs_gap_confirmation", "gap_confirmed_at", "updated_at"))

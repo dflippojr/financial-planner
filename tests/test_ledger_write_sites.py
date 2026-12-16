@@ -24,6 +24,8 @@ COVERED_BY_CALLER = {
     # The sync refreshes each account in its own transaction after it commits (see _refresh_calculated).
     "simplefin_services.py:_upsert_snapshot": "simplefin_services.py:sync_connection",
     "simplefin_services.py:_import_transactions": "simplefin_services.py:sync_connection",
+    # Retiring provisional rows (#923) runs inside _import_transactions, in the same sync.
+    "provisional_rows.py:_archive_retired": "simplefin_services.py:sync_connection",
     "snapshot_services.py:_apply_manual_fields": "snapshot_services.py:update_manual_snapshot",
 }
 EXEMPT = {

@@ -69,6 +69,16 @@ class Mapping:
     posted_date_column: str = ""
 
 
+# A new file row on or after a transactions-mode SimpleFIN cut-over (#923).
+PROVISIONAL = "provisional"
+# A provisional row on a day SimpleFIN covered without sending a row.
+GAP = "gap"
+PROVISIONAL_LABELS = {
+    PROVISIONAL: "Provisional: replaced when SimpleFIN sends the matching transaction",
+    GAP: "Gap: SimpleFIN covered this day but sent no transaction for it; provisional, and needs your confirmation",
+}
+
+
 @dataclass(frozen=True)
 class PreviewRow:
     row_number: int
@@ -102,9 +112,7 @@ class PreviewRow:
 
     @property
     def provisional_label(self):
-        from finance.provisional_rows import GAP, GAP_LABEL, PROVISIONAL, PROVISIONAL_LABEL
-
-        return {PROVISIONAL: PROVISIONAL_LABEL, GAP: GAP_LABEL}.get(self.provisional, "")
+        return PROVISIONAL_LABELS.get(self.provisional, "")
 
     @property
     def amount_display(self):
@@ -143,7 +151,7 @@ class Preview:
 
     @property
     def gap_count(self):
-        return sum(row.provisional == "gap" for row in self.rows)
+        return sum(row.provisional == GAP for row in self.rows)
 
 
 def _decode(content: bytes) -> str:

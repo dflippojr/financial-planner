@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from .access import DENIED
 from .ledger_counting import exclusion_exists_for
-from .provisional_rows import overtaken_q
+from .provisional_flags import overtaken_q
 from .models import (
     SAVED_FILTER_QUERY_KEYS,
     Account,

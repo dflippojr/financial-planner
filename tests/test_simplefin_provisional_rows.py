@@ -222,7 +222,7 @@ def test_a_provisional_row_overtaken_by_a_later_simplefin_row_is_flagged_and_sti
     assert descriptions == ["SYN CAFE"]
     assert "Provisional · not matched" in page
     assert ledger.totals(owner, [card]).spending == 1500 + 2500 + 100
-    from finance.provisional_rows import overtaken_q
+    from finance.provisional_flags import overtaken_q
 
     assert list(
         Transaction.objects.filter(overtaken_q(), account=card).values_list("transaction_date", flat=True)
@@ -324,7 +324,7 @@ def test_a_file_that_filled_a_failing_links_days_retires_into_the_recovered_sync
         (date(2026, 10, 8), -700, CARD), (date(2026, 10, 10), -500, SF),
     ]
     assert _retired(card).count() == 2
-    from finance.provisional_rows import overtaken_q
+    from finance.provisional_flags import overtaken_q
 
     assert list(Transaction.objects.filter(overtaken_q(), account=card).values_list("description", flat=True)) == [
         "SYN NEVER SENT"
