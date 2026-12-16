@@ -1,6 +1,6 @@
 """Provisional file rows on the Transactions list and edit page in a real browser (#923).
 
-Needs Playwright with Chromium and a compiled static/dist/app.css; skipped otherwise.
+Needs Playwright with Chromium and a compiled static/dist/app.css (bash scripts/build_css.sh).
 All data is synthetic.
 """
 
@@ -17,10 +17,7 @@ from tests.test_recurring_review import make_transaction
 
 expect = sync_api.expect
 
-pytestmark = [
-    pytest.mark.django_db(transaction=True),
-    pytest.mark.skipif(not CSS.exists(), reason="static/dist/app.css is not built"),
-]
+pytestmark = [pytest.mark.django_db(transaction=True)]
 
 SCROLLS_SIDEWAYS = "document.documentElement.scrollWidth > document.documentElement.clientWidth"
 
@@ -48,6 +45,7 @@ def _seed():
 
 @pytest.fixture
 def open_page(live_server, client, browser):  # noqa: F811 - the imported fixture
+    assert CSS.exists(), "Build the CSS first: bash scripts/build_css.sh"
     person, rows = _seed()
     client.force_login(person.user)
     cookie = client.cookies["sessionid"].value
