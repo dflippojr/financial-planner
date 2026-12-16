@@ -84,8 +84,9 @@ class Transaction(ArchivableModel):
     # When a member confirmed this gap row; it is not flagged again as unmatched.
     gap_confirmed_at = models.DateTimeField(null=True, blank=True)
     # The SimpleFIN row that retired this provisional row; set as it is archived.
+    # SET_NULL: deleting an account hard-deletes both rows in one pass.
     retired_by = models.ForeignKey(
-        "self", on_delete=models.PROTECT, null=True, blank=True, related_name="retired_provisional_rows"
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="retired_provisional_rows"
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -194,6 +194,7 @@ def _archive_retired(person, pairs, retired_ids):
     from finance.transfer_pairing import revalidate_pairs_for_leg_ids
 
     now = timezone.now()
+    _carry_member_work(pairs)
     with track_deleted_refund_counting(retired_ids, person):
         for provisional, synced in pairs:
             Transaction.objects.filter(pk=provisional, status=Transaction.Status.ACTIVE).update(
@@ -214,6 +215,47 @@ def settle_provisional_rows(account, cutover):
     if cutover is not None:
         rows = rows.filter(provisional_day__lt=cutover)
     rows.update(provisional_day=None, needs_gap_confirmation=False, updated_at=timezone.now())
+
+
+def _carry_member_work(pairs):
+    """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
+
+    Receipts move. A hand-set category, a note, tags and an untracked-transfer
+    mark are copied, so totals by category and budgets do not shift when the
+    row retires. A split, a refund link and a transfer pair are not carried:
+    the retired row's links are dropped as undo drops them.
+    """
+    from finance.models import Receipt, TransactionTag
+
+    provisional = {
+        row.pk: row
+        for row in Transaction.objects.select_related("category").filter(pk__in=[pk for pk, _synced in pairs])
+    }
+    synced_rows = {row.pk: row for row in Transaction.objects.filter(pk__in=[pk for _p, pk in pairs])}
+    tags = defaultdict(list)
+    for transaction_id, tag_id in TransactionTag.objects.filter(
+        transaction_id__in=provisional
+    ).values_list("transaction_id", "tag_id"):
+        tags[transaction_id].append(tag_id)
+    for provisional_id, synced_id in pairs:
+        old, new = provisional[provisional_id], synced_rows[synced_id]
+        fields = []
+        if old.category_source == Transaction.CategorySource.MANUAL and old.category is not None:
+            new.category, new.category_source = old.category, Transaction.CategorySource.MANUAL
+            fields += ["category", "category_source"]
+        if old.note and not new.note:
+            new.note = old.note
+            fields.append("note")
+        if old.untracked_transfer and new.kind != Transaction.Kind.INVESTMENT_ACTIVITY:
+            new.untracked_transfer = True
+            fields.append("untracked_transfer")
+        if fields:
+            new.save(update_fields=(*fields, "updated_at"))
+        TransactionTag.objects.bulk_create(
+            [TransactionTag(transaction_id=synced_id, tag_id=tag_id) for tag_id in tags[provisional_id]],
+            ignore_conflicts=True,
+        )
+        Receipt.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
 
 
 def later_simplefin_row_exists():

@@ -346,3 +346,107 @@ def test_a_row_on_a_day_simplefin_sent_other_rows_for_is_provisional_not_a_gap_r
     row = Transaction.objects.get(import_batch=imported.batch)
     assert (row.provisional_day, row.needs_gap_confirmation) == (CAFE.day, False)
     assert _flagged_list(owner)[0] == ["SYN CAFE"]
+
+
+# What retiring a row does to what the member added (review of #923) ----------
+
+
+@pytest.mark.django_db
+def test_retiring_carries_a_hand_set_category_note_tags_and_receipts_to_the_simplefin_row():
+    from finance.category_services import assign_category
+    from finance.models import Category, Receipt, Tag, TransactionTag
+
+    owner, card, connection = _card()
+    ledger.import_rows(owner, card, APPLE_CARD, [CAFE])
+    row = _provisional(card).get()
+    dining = Category.objects.filter(household=card.household, code=Category.Code.CUSTOM).first()
+    assign_category(owner, row.pk, dining.pk)
+    Transaction.objects.filter(pk=row.pk).update(note="Synthetic lunch note")
+    tag = Tag.objects.create(name="synthetic-trip", household=card.household)
+    TransactionTag.objects.create(transaction_id=row.pk, tag=tag)
+    Receipt.objects.create(transaction_id=row.pk, original_name="synthetic.png", stored_name="a" * 32,
+                           content_type=Receipt.ContentType.PNG, size_bytes=1, uploaded_by=owner)
+    from finance.spending_trends import spending_by_category_report
+
+    def by_category():
+        report = spending_by_category_report(owner, date_from=OCTOBER[0], date_to=OCTOBER[1])
+        return {r.name: r.spending_minor for r in report.rows if r.spending_minor}
+
+    before = by_category()
+    assert before == {dining.name: 1500}
+
+    ledger.sync(owner, connection, [("cafe", CAFE)])
+
+    synced = Transaction.objects.get(account=card, status=Transaction.Status.ACTIVE)
+    assert synced.import_batch.source == SF
+    assert (synced.category_id, synced.category_source, synced.note) == (dining.pk, "manual", "Synthetic lunch note")
+    assert list(synced.tags.values_list("name", flat=True)) == ["synthetic-trip"]
+    assert Receipt.objects.get().transaction_id == synced.pk
+    assert by_category() == before
+
+
+@pytest.mark.django_db
+def test_retiring_a_refunded_original_drops_its_refund_link_and_keeps_net_cash_flow():
+    from finance.refund_links import link_refund
+
+    owner, card, connection = _card()
+    refund = Row(date(2026, 9, 20), 500, "SYN REFUND", "", "")
+    # The refund predates the cut-over, so it stays; its original is provisional.
+    ledger.import_rows(owner, card, APPLE_CARD, [refund, CAFE])
+    original = _provisional(card).get()
+    refund_row = Transaction.objects.get(account=card, provisional_day__isnull=True, status="active")
+    link_refund(owner, refund_row.pk, original.pk)
+    assert ledger.totals(owner, [card]).spending == 1500 - 500
+
+    ledger.sync(owner, connection, [("cafe", CAFE)])
+
+    # The link goes with the retired original, as undo drops it, so the refund
+    # counts as income again: net is unchanged, spending and income each move
+    # by the refund. Carrying the link to the SimpleFIN row is an open question on #923.
+    assert not _provisional(card).exists()
+    assert ledger.totals(owner, [card]) == ledger.Totals(income=500, spending=1500, net=-1000)
+
+
+@pytest.mark.django_db
+def test_retiring_a_provisional_card_payment_leg_leaves_household_cash_flow_neutral():
+    owner, card, connection = _card()
+    checking = ledger.make_account(owner, Account.Type.CHECKING, name="Synthetic Checking",
+                                   household=card.household)
+    payment_day = date(2026, 10, 5)
+    ledger.import_rows(owner, checking, HUNTINGTON, [Row(payment_day, -5000, "SYN CARD PAYMENT", "", "")])
+    ledger.import_rows(owner, card, APPLE_CARD, [Row(payment_day, 5000, "SYN PAYMENT THANK YOU", "", "")])
+    assert ledger.totals(owner, [checking, card]).spending == 0
+
+    ledger.sync(owner, connection, [("pay", Row(payment_day, 5000, "SYN SF PAYMENT", "", ""))])
+
+    assert _active(card) == [(payment_day, 5000, SF)]
+    assert ledger.totals(owner, [checking, card]) == ledger.expected_totals([])
+
+
+@pytest.mark.django_db
+def test_deleting_an_account_with_a_retired_row_removes_both():
+    from finance.lifecycle_services import delete_account
+
+    owner, card, connection = _card()
+    ledger.import_rows(owner, card, APPLE_CARD, [CAFE])
+    ledger.sync(owner, connection, [("cafe", CAFE)])
+    assert _retired(card).count() == 1
+    card_id = card.pk
+
+    delete_account(owner, card_id)
+
+    assert not Transaction.objects.filter(account_id=card_id).exists()
+
+
+@pytest.mark.django_db
+def test_unlinking_the_account_makes_its_provisional_rows_permanent():
+    from finance.simplefin_services import save_account_links
+
+    owner, card, connection = _card()
+    ledger.import_rows(owner, card, APPLE_CARD, [CAFE])
+    assert _provisional(card).count() == 1
+
+    save_account_links(owner, connection.pk, [{"simplefin_account_id": "CON-1:sf-checking", "action": "ignore"}])
+
+    row = Transaction.objects.get(account=card, status=Transaction.Status.ACTIVE)
+    assert (row.provisional_day, row.needs_gap_confirmation) == (None, False)

@@ -47,7 +47,7 @@ def _seed():
 
 
 @pytest.fixture
-def open_page(live_server, client, browser):
+def open_page(live_server, client, browser):  # noqa: F811 - the imported fixture
     person, rows = _seed()
     client.force_login(person.user)
     cookie = client.cookies["sessionid"].value
