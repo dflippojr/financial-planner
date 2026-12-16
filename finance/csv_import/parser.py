@@ -80,6 +80,10 @@ class PreviewRow:
     source_transaction_id: str = ""
     overlap_status: str | None = None
     posted_date: object | None = None
+    # A new row on or after a transactions-mode SimpleFIN cut-over (#923):
+    # "provisional", "gap" (provisional on a day SimpleFIN covered without a
+    # row), or "" for any other row.
+    provisional: str = ""
 
     @property
     def is_valid(self):
@@ -95,6 +99,12 @@ class PreviewRow:
 
     def with_error(self, error):
         return replace(self, errors=(*self.errors, error))
+
+    @property
+    def provisional_label(self):
+        from finance.provisional_rows import GAP, GAP_LABEL, PROVISIONAL, PROVISIONAL_LABEL
+
+        return {PROVISIONAL: PROVISIONAL_LABEL, GAP: GAP_LABEL}.get(self.provisional, "")
 
     @property
     def amount_display(self):
@@ -126,6 +136,14 @@ class Preview:
     @property
     def duplicate_count(self):
         return sum(row.overlap_status == "duplicate" for row in self.rows)
+
+    @property
+    def provisional_count(self):
+        return sum(bool(row.provisional) for row in self.rows)
+
+    @property
+    def gap_count(self):
+        return sum(row.provisional == "gap" for row in self.rows)
 
 
 def _decode(content: bytes) -> str:

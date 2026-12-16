@@ -38,6 +38,7 @@ from finance.models import (
 from finance.fx_rates import APP_CURRENCY, RateBook, RateUnavailable, currency_code, to_usd_minor
 from finance.simplefin_budget import reserve_request
 from finance.simplefin_client import CLAIM_DEADLINE_SECONDS, claim_access_url, fetch_accounts
+from finance.provisional_rows import retire_matched_provisional_rows, settle_provisional_rows
 from finance.simplefin_file_days import file_owned_through, latest_file_day
 from finance.simplefin_health import read_record, schedule_health_push, stored_read
 from finance.simplefin_errors import (
@@ -405,6 +406,8 @@ def _save_link(connection, simplefin_account_id, account, cutover, mode):
         simplefin_account_id=simplefin_account_id,
         defaults={"account": account, "cutover_date": cutover, "mode": mode},
     )
+    if not unchanged:
+        settle_provisional_rows(account, cutover if mode == AccountLink.Mode.TRANSACTIONS else None)
     return link
 
 
@@ -673,8 +676,11 @@ def _new_transaction(account, link, item, source_id, *, row_number, conversion=N
     )
 
 
-def _import_transactions(account, link, remote, batches, conversion=None) -> int:
-    """Import new posted rows, each into the batch whose range covers its date."""
+def _import_transactions(person, account, link, remote, batches, conversion=None) -> int:
+    """Import new posted rows, each into the batch whose range covers its date.
+
+    Each new row then retires one matching provisional file row (#923).
+    """
     existing_ids = set(
         Transaction.objects.filter(
             account=account,
@@ -714,6 +720,7 @@ def _import_transactions(account, link, remote, batches, conversion=None) -> int
         existing_ids.add(source_id)
     if created:
         Transaction.objects.bulk_create(created)
+        retire_matched_provisional_rows(person, account, created)
     return len(created)
 
 
@@ -893,7 +900,7 @@ def _apply_one_link(person, connection, link, remote, synced_at, payload, rates,
     batches = new_batches + list(_active_link_batches(account, link).exclude(pk__in=new_ids))
     imported = 0
     if link.mode == AccountLink.Mode.TRANSACTIONS:
-        imported = _import_transactions(account, link, remote, batches, conversion)
+        imported = _import_transactions(person, account, link, remote, batches, conversion)
     batch = _batch_covering(batches, balance_date) if batches else None
     _record_balance(account, remote, balance_date, conversion, batch=batch)
     return imported, moved is not None

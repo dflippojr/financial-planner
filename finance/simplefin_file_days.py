@@ -1,8 +1,13 @@
 """The days file imports own after a transactions-mode SimpleFIN cut-over (#743).
 
-A file import refuses rows on or after a link's cut-over, except while the
-link is failing (#735): then a file may fill the days after the last synced
-row. Those days belong to the file. `commit_csv_import` stores the boundary on
+Superseded for new imports by provisional rows (#923): a file import no longer
+sets `owns_simplefin_through`, and its rows on or after the cut-over are
+provisional until a matching SimpleFIN row retires them. What follows still
+holds for batches that already own days, so their days are never counted twice.
+
+Before #923, a file import refused rows on or after a link's cut-over, except
+while the link was failing (#735): then a file could fill the days after the
+last synced row. Those days belong to the file. `commit_csv_import` stores the boundary on
 the batch as `owns_simplefin_through`, only while the link is failing: the
 later of the range the member confirmed and the latest day the import compared
 among the rows it accepted (owner decision, option A). The range is the one
@@ -47,7 +52,8 @@ def _row_day(source, original_fields, transaction_date) -> date:
 
 
 def _file_rows(active):
-    return active.filter(import_batch__source__in=FILE_IMPORT_SOURCES)
+    """The file-imported rows among `active`, leaving out provisional ones (#923): a sync retires those."""
+    return active.filter(import_batch__source__in=FILE_IMPORT_SOURCES, provisional_day__isnull=True)
 
 
 def _card_row_days(rows):

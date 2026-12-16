@@ -83,7 +83,7 @@ def test_two_identical_purchases_against_one_simplefin_row_leave_one_provisional
 
     ledger.sync(owner, connection, [("cafe-1", CAFE)])
 
-    assert _active(card) == [(CAFE.day, -1500, SF), (CAFE.day, -1500, CARD)]
+    assert _active(card) == [(CAFE.day, -1500, CARD), (CAFE.day, -1500, SF)]
     assert _provisional(card).count() == 1
     assert _retired(card).count() == 1
 

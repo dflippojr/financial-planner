@@ -1,6 +1,6 @@
 import hashlib
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -37,6 +37,7 @@ from finance.models import (
     TransactionCorrectionHistory,
 )
 from finance.pass_isolation import database_unavailable
+from finance.provisional_rows import GAP, classify_after_cutover
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
 
@@ -76,55 +77,17 @@ def _active_fingerprint_counts(account):
 
 @dataclass(frozen=True)
 class SimpleFinWindow:
-    """The days a transactions-mode SimpleFIN link claims from a file import.
+    """The account's transactions-mode SimpleFIN link, as a file import sees it (#923).
 
-    A healthy link claims every day from its cut-over. While the link is
-    failing (#735) it claims only the days through its last SimpleFIN row, so
-    a file may fill the gap after it; with no SimpleFIN row it claims none.
+    Rows compared on or after the cut-over import as provisional instead of
+    being refused; `failing` and `last_synced` only explain the link's state
+    on the preview (#735).
     """
 
     cutover: date
     failing: bool
     last_synced: date | None
-
-    @property
-    def accepted_from(self) -> date | None:
-        """The first day on or after the cut-over a file import may supply, or None for a healthy link."""
-        if not self.failing:
-            return None
-        if self.last_synced is None or self.last_synced < self.cutover:
-            return self.cutover
-        return self.last_synced + timedelta(days=1)
-
-    def refusal(self, day) -> str | None:
-        """Why a row compared on `day` is refused, or None when a file import may supply it."""
-        if day < self.cutover:
-            return None
-        accepted_from = self.accepted_from
-        if accepted_from is None:
-            return f"Covered by SimpleFIN from {self.cutover.isoformat()}."
-        if day >= accepted_from:
-            return None
-        # Only a failing link with a SimpleFIN row on or after its cut-over gets here.
-        return f"Covered by SimpleFIN through {(accepted_from - timedelta(days=1)).isoformat()}."
-
-    def owned_through(self, rows, date_range_end) -> date | None:
-        """The last day a file imported now owns once its rows are classified (#743), or None.
-
-        Only while the link is failing: the later of the confirmed range end and
-        the latest day the import compared among the rows it accepted (new or
-        duplicate), so a card row that posted after the range ended still counts.
-        A file reaching no day the failing link accepts owns none: those days
-        are SimpleFIN's, and owning them would drop its late-posting rows.
-        """
-        accepted_from = self.accepted_from
-        if accepted_from is None:
-            return None
-        days = [row.cutover_date for row in rows if row.overlap_status in ("new", "duplicate")]
-        if date_range_end is not None:
-            days.append(date_range_end)
-        through = max(days, default=None)
-        return through if through is not None and through >= accepted_from else None
+    link: AccountLink | None = None
 
 
 def simplefin_window(account, now=None) -> SimpleFinWindow | None:
@@ -141,30 +104,43 @@ def simplefin_window(account, now=None) -> SimpleFinWindow | None:
         cutover=link.cutover_date,
         failing=failing,
         last_synced=last_synced_days({account.pk}).get(account.pk) if failing else None,
+        link=link,
     )
 
 
 def classify_overlap(account, preview: Preview) -> Preview:
-    """Mark valid rows as new or duplicate using per-account fingerprint multiplicity.
+    """Mark valid rows as new or duplicate.
 
-    Two identical purchases on the same day are both new when the account has no
-    matching active rows, and only extras beyond the stored count are new on a
-    reimport. Matching is limited to this account so a private ledger cannot
-    hide overlap on a household account, and archived (undone) rows do not count.
-    Rows on or after a transactions-mode SimpleFIN cut-over are invalid: the sync
-    supplies that period, and its descriptions differ from the bank's CSV. While
-    the link is failing, only rows through its last SimpleFIN row are (#735). A
-    card row is compared by its posted date, the day SimpleFIN dates it by.
+    Before a transactions-mode SimpleFIN cut-over, rows match by per-account
+    fingerprint multiplicity: two identical purchases on the same day are both
+    new when the account has no matching active rows, and only extras beyond
+    the stored count are new on a reimport. Matching is limited to this
+    account so a private ledger cannot hide overlap on a household account,
+    and archived (undone) rows do not count.
+
+    On or after the cut-over, compared by the day SimpleFIN dates a row (a
+    card row's posted date), rows match by day and amount against the active
+    SimpleFIN and provisional rows, since SimpleFIN's descriptions differ from
+    the bank's; the new ones import as provisional, or as gap rows (#923).
     """
     remaining = _active_fingerprint_counts(account)
     window = simplefin_window(account)
+    after = [
+        row for row in preview.rows
+        if row.is_valid and window is not None and row.cutover_date >= window.cutover
+    ]
+    labels = classify_after_cutover(account, window.link, after) if window is not None and after else {}
     classified = []
     for row in preview.rows:
-        refusal = window.refusal(row.cutover_date) if row.is_valid and window is not None else None
-        if refusal is not None:
-            row = row.with_error(refusal)
         if not row.is_valid:
             classified.append(row.classified("invalid"))
+            continue
+        label = labels.get(row.row_number)
+        if label == "duplicate":
+            classified.append(row.classified("duplicate"))
+            continue
+        if label is not None:
+            classified.append(replace(row.classified("new"), provisional=label))
             continue
         digest = _fingerprint_for(account, row)
         if remaining[digest] > 0:
@@ -218,12 +194,6 @@ def _locked_saved_mapping(person, saved_csv_mapping, mapping, document):
     return locked
 
 
-def _owned_through(preview, date_range_end):
-    """The day a file committed from `preview` owns through (#743), or None; see SimpleFinWindow.owned_through."""
-    window = preview.simplefin_window
-    return window.owned_through(preview.rows, date_range_end) if isinstance(window, SimpleFinWindow) else None
-
-
 @transaction.atomic
 def commit_csv_import(
     principal,
@@ -267,7 +237,7 @@ def commit_csv_import(
         date_range_start=date_range_start,
         date_range_end=date_range_end,
         saved_csv_mapping=saved_csv_mapping,
-        owns_simplefin_through=_owned_through(preview, date_range_end),
+        # Never set for a new import (#923): rows after the cut-over are provisional instead.
         skipped_duplicates=dict(skipped_duplicates),
     )
     if saved_csv_mapping is not None:
@@ -288,6 +258,8 @@ def commit_csv_import(
                     source_transaction_id=row.source_transaction_id,
                     fingerprint=_fingerprint_for(account, row),
                     original_fields=_original_fields(document.headers, source_rows[row.row_number], mapping),
+                    provisional_day=row.cutover_date if row.provisional else None,
+                    needs_gap_confirmation=row.provisional == GAP,
                 )
                 for row in new_rows
             ]
