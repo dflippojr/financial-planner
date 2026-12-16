@@ -94,12 +94,14 @@ def test_spending_rows_sum_withheld_categories_into_one_row_before_consent():
     assert f"{WITHHELD_CATEGORIES_NAME} spending" in [figure["label"] for figure in result.figures]
     assert CUSTOM not in result.text and "Tutoring" not in result.text
 
-    # Neither the withheld name, the placeholder label nor an id selects the summed row.
+    # Neither the withheld name, the placeholder label nor an id selects the summed row:
+    # each is refused exactly like a category that does not exist (#955).
+    missing = spending_by_category(alpha, {**RANGE, "category": "Synthetic Missing Name"})
+    assert missing.ok is False
     for args in ({**RANGE, "category": "Synthetic Beta Tutoring"}, {**RANGE, "category": str(custom.pk)},
                  {**RANGE, "category": WITHHELD_CATEGORY_NAME}):
-        filtered = json.loads(spending_by_category(alpha, args).text)
-        assert [row["name"] for row in filtered["rows"]] == [], args
-        assert filtered["total_spending_minor"] == 5900
+        filtered = spending_by_category(alpha, args)
+        assert (filtered.ok, filtered.text) == (missing.ok, missing.text), args
 
 
 def test_search_answers_a_withheld_category_like_a_missing_one():
@@ -196,11 +198,15 @@ def test_restricted_review_facts_withhold_household_category_names_on_unusual_fl
 def test_spending_by_category_answers_a_withheld_category_id_like_a_missing_one():
     alpha, beta, _household, custom, _private = _household_without_consent()
 
+    def answer(category):
+        result = spending_by_category(alpha, {**RANGE, "category": category})
+        return result.ok, result.text
+
     def rows(category):
         return json.loads(spending_by_category(alpha, {**RANGE, "category": category}).text)["rows"]
 
-    assert rows(str(custom.pk)) == rows("999999") == []
-    assert rows(CUSTOM) == []
+    assert answer(str(custom.pk)) == answer("999999") == answer(CUSTOM)
+    assert answer(CUSTOM)[0] is False
 
     accept_policy(beta, current_policy())
 
