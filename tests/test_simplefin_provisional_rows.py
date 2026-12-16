@@ -330,3 +330,19 @@ def test_a_file_that_filled_a_failing_links_days_retires_into_the_recovered_sync
         "SYN NEVER SENT"
     ]
     assert ledger.totals(owner, [card]).spending == 1100 + 300 + 400 + 700 + 500
+
+
+@pytest.mark.django_db
+def test_a_row_on_a_day_simplefin_sent_other_rows_for_is_provisional_not_a_gap_row():
+    """Only a day with no SimpleFIN row is a gap; here the row is overtaken at once and flagged."""
+    owner, card, connection = _card()
+    ledger.sync(owner, connection, [
+        ("same-day", Row(CAFE.day, -100, "SYN SF SAME DAY", "", "")),
+        ("late", Row(date(2026, 10, 9), -200, "SYN SF LATE", "", "")),
+    ])
+
+    imported = ledger.import_rows(owner, card, APPLE_CARD, [CAFE])
+
+    row = Transaction.objects.get(import_batch=imported.batch)
+    assert (row.provisional_day, row.needs_gap_confirmation) == (CAFE.day, False)
+    assert _flagged_list(owner)[0] == ["SYN CAFE"]

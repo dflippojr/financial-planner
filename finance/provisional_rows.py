@@ -107,6 +107,8 @@ def _gap_days(account, link, days) -> set[date]:
         return set()
     with_rows = set(synced.filter(transaction_date__in=candidates).values_list("transaction_date", flat=True))
     candidates -= with_rows
+    if not candidates:
+        return set()
     ranges = list(
         ImportBatch.objects.filter(
             account=account,
