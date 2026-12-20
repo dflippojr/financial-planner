@@ -1056,6 +1056,11 @@ def _upsert_detected(
     claimed = _active_member_transaction_ids(person)
     if claimed & set(item.transaction_ids):
         return
+    # A chain made only of charges the member dismissed keeps that dismissal,
+    # even when it now joins two dismissed halves of one bill (#924).
+    dismissed_ids = _active_member_transaction_ids(person, include_dismissed=True) - claimed
+    if set(item.transaction_ids) <= dismissed_ids:
+        return
     # Another row (for example a confirmed series already refreshed this
     # pass) owns the fingerprint: never create a duplicate.
     if not _fingerprint_taken(person, item.fingerprint, exclude_pk=None):
