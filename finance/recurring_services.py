@@ -1026,6 +1026,28 @@ def _release_from_open_rows(target, items, open_rows):
         row._member_transaction_ids = None
 
 
+def _past_a_dismissed_run(item, dismissed_ids, rows_by_pk):
+    """The charges a chain adds across a skipped period after a dismissed run, or None.
+
+    Before #924 a chain ended at a skipped period, so a dismissed run and the
+    charges after the gap were two chains: the dismissal held by fingerprint
+    and the later charges were judged on their own. When the chain now joins
+    them (every charge before one skip step is dismissed and none after it
+    is), those later charges are returned to be detected alone, so the
+    dismissal still holds after the version bump. A charge right after the
+    dismissed run, with no skipped period, is ordinary growth and still
+    brings the whole bill back, as before.
+    """
+    ids = item.transaction_ids
+    first_free = next((index for index, pk in enumerate(ids) if pk not in dismissed_ids), 0)
+    if first_free == 0 or any(pk in dismissed_ids for pk in ids[first_free:]):
+        return None
+    rows = [rows_by_pk[pk] for pk in ids]
+    steps = _step_slops([row.transaction_date for row in rows], item.cadence)
+    _slop, skipped = steps[first_free - 1]
+    return rows[first_free:] if skipped else None
+
+
 def _upsert_detected(
     person,
     item,
@@ -1036,6 +1058,7 @@ def _upsert_detected(
     open_by_fingerprint,
     kept_ids,
     eligible_ids,
+    rows_by_pk,
 ):
     if item.fingerprint in dismissed_fingerprints:
         return
@@ -1060,6 +1083,23 @@ def _upsert_detected(
     # even when it now joins two dismissed halves of one bill (#924).
     dismissed_ids = _active_member_transaction_ids(person, include_dismissed=True) - claimed
     if set(item.transaction_ids) <= dismissed_ids:
+        return
+    later = _past_a_dismissed_run(item, dismissed_ids, rows_by_pk)
+    if later is not None:
+        found = []
+        _detect_for_merchant(item.merchant_key, later, found)
+        for part in _drop_overlaps(found):
+            _upsert_detected(
+                person,
+                part,
+                dismissed_fingerprints=dismissed_fingerprints,
+                confirmed=confirmed,
+                open_rows=open_rows,
+                open_by_fingerprint=open_by_fingerprint,
+                kept_ids=kept_ids,
+                eligible_ids=eligible_ids,
+                rows_by_pk=rows_by_pk,
+            )
         return
     # Another row (for example a confirmed series already refreshed this
     # pass) owns the fingerprint: never create a duplicate.
@@ -1174,7 +1214,8 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
     ]
     kept_ids = {series.pk for series in existing if series.status == RecurringSeries.Status.DISMISSED}
     open_by_fingerprint = {series.fingerprint: series for series in open_rows}
-    eligible_ids = {row.pk for row in candidates}
+    rows_by_pk = {row.pk: row for row in candidates}
+    eligible_ids = set(rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
         open_rows,
@@ -1193,6 +1234,7 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
             open_by_fingerprint=open_by_fingerprint,
             kept_ids=kept_ids,
             eligible_ids=eligible_ids,
+            rows_by_pk=rows_by_pk,
         )
     _drop_stale_open_rows(open_rows, kept_ids)
     _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids)

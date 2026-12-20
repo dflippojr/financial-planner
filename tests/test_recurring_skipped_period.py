@@ -571,3 +571,20 @@ def test_a_charge_right_after_a_dismissed_run_still_suggests_the_bill_as_on_main
     series = _active()
     assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
     assert _held(series[0]) == {row.pk for row in rows}
+
+
+@pytest.mark.django_db
+def test_a_new_charge_after_a_skipped_month_of_a_dismissed_bill_behaves_as_on_main(monkeypatch):
+    """Base ca8c413: the possible of 2 becomes a suggestion of 3, still holding no dismissed charge."""
+    owner, account = _setup()
+    rows, dismissed = _dismissed_run_then(owner, account, after=2, gap=True)
+    held_before = _held(dismissed)
+    _refresh_after_the_version_bump(monkeypatch, owner)
+    new = make_transaction(owner, account, transaction_date=date(2026, 10, 15), amount_minor=AMOUNT, description=BILL)
+
+    refresh_recurring_series(owner)
+
+    _assert_dismissal_held(dismissed, held_before)
+    series = _active()
+    assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
+    assert _held(series[0]) == {row.pk for row in rows[18:]} | {new.pk}
