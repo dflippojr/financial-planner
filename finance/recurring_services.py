@@ -315,9 +315,9 @@ def _longest_chain(ordered, dates, cadence):
     the charge before it (`_day_class`), which with the next charge decides
     the next anchor. A bill due mid-month has one state per charge.
 
-    When no charge posted within the tolerance of the expected date, a step
-    may pass over that period, skipped or waived (#924), and land within the
-    tolerance of the date after it. It may do so only from a chain of two or more charges
+    A step may also pass over one expected charge that never posted, a
+    skipped or waived period (#924), and land within the tolerance of the
+    date after it. It may do so only from a chain of two or more charges
     whose own last step was not a skip, so two missing periods in a row end
     the chain, and charges every other period (bimonthly, twice a year) never
     read as the shorter cadence. The charge after a skipped period must be
@@ -351,21 +351,17 @@ def _longest_chain(ordered, dates, cadence):
             return windows[anchor, skip]
 
         for key, state in _ranked_states(states[start]):
-            skip = False
-            low, high = window(key[0], skip)
-            if low == high and state.length >= 2 and not key[2]:
-                # Nothing posted near the expected date: try the period after it.
-                skip = True
+            for skip in (False, True) if state.length >= 2 and not key[2] else (False,):
                 low, high = window(key[0], skip)
-            for end in range(low, high):
-                if skip and not _in_confirmed_amount_band(ordered[start].amount_minor, ordered[end].amount_minor):
-                    # A price step and a missing period together read as another plan.
-                    continue
-                extended = (dates[end], *state.recent[: ANCHOR_CHARGES - 1])
-                next_key = (_anchor_day(extended, cadence), _day_class(source, cadence), skip)
-                current = states[end].get(next_key)
-                if current is None or state.length + 1 > current.length:
-                    states[end][next_key] = _ChainState(state.length + 1, start, key, extended)
+                for end in range(low, high):
+                    if skip and not _in_confirmed_amount_band(ordered[start].amount_minor, ordered[end].amount_minor):
+                        # A price step and a missing period together read as another plan.
+                        continue
+                    extended = (dates[end], *state.recent[: ANCHOR_CHARGES - 1])
+                    next_key = (_anchor_day(extended, cadence), _day_class(source, cadence), skip)
+                    current = states[end].get(next_key)
+                    if current is None or state.length + 1 > current.length:
+                        states[end][next_key] = _ChainState(state.length + 1, start, key, extended)
     best = None
     for index, by_key in enumerate(states):
         key, state = _ranked_states(by_key)[0]
@@ -518,6 +514,8 @@ class _CadenceChains:
 
     Dropping charges that are not on a cadence's chain cannot change that
     chain, so only the cadences whose chain lost a charge are searched again.
+    This holds because whether one charge may follow another, a skip
+    included (#924), depends only on those two charges and the chain before.
     """
 
     def __init__(self, transactions):
@@ -956,9 +954,7 @@ def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_f
     for item in detected:
         if item.fingerprint in dismissed_fingerprints:
             continue
-        # A member's confirmed series keeps a chain it shares charges with,
-        # even when a suggestion holds more of them.
-        overlap = _overlapping_owner(confirmed, item) or _overlapping_owner(open_rows, item)
+        overlap = _preferred_owner(confirmed, owners, item)
         if overlap is None:
             unmatched.append(item)
             continue
@@ -973,6 +969,23 @@ def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_f
         _apply_detection(series, items, eligible_ids=eligible_ids, preserve_identity=preserve_identity)
         kept_ids.add(series.pk)
     return unmatched
+
+
+def _preferred_owner(confirmed, owners, item):
+    """The series a detected chain refreshes: the one sharing the most charges with it.
+
+    A confirmed series of the chain's own merchant, cadence and amount band
+    keeps the chain even when a suggestion holds more of its charges, as
+    when one bill was stored as two halves before #924.
+    """
+    same_bill = [
+        series
+        for series in confirmed
+        if series.merchant_key == item.merchant_key
+        and series.cadence == item.cadence
+        and _in_confirmed_amount_band(series.typical_amount_minor, item.typical_amount_minor)
+    ]
+    return _overlapping_owner(same_bill, item) or _overlapping_owner(owners, item)
 
 
 def _release_from_open_rows(target, items, open_rows):

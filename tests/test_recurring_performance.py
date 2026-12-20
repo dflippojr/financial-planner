@@ -46,7 +46,7 @@ def _count_cadence_steps(rows, monkeypatch):
 
 
 def test_many_random_charges_for_one_merchant_stay_within_the_step_budget(monkeypatch):
-    # About 770,000 steps today (927,000 before #924 let a chain skip a period); the earlier cubic search took minutes on 500 charges.
+    # About 810,000 steps today (927,000 before #924 let a chain skip a period); the earlier cubic search took minutes on 500 charges.
     assert _count_cadence_steps(_random_merchant(250, seed=1), monkeypatch) < 1_000_000
 
 
@@ -110,7 +110,7 @@ def test_detected_series_match_the_ones_found_before_the_search_was_rewritten():
     # Recorded from the previous O(n^3) search over these same synthetic merchants,
     # then re-recorded when month-end bills began keeping their anchor day (#505)
     # and when a chain began stepping over one skipped period (#924).
-    assert _golden_digest() == "1f22d92f89f4313fb84e01fe089b3995eefbe5c1ba95832f6983f4560b7a1304"
+    assert _golden_digest() == "edc1b73f160ae20f6b1935de1a17383bd8d6d5f1214556dc700b07ee07b5bfef"
 
 
 @pytest.fixture

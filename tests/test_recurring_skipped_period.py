@@ -272,3 +272,56 @@ def test_a_price_step_across_the_skipped_month_is_not_joined():
     refresh_recurring_series(owner)
 
     assert sorted(series.members.count() for series in _active()) == [6, 6]
+
+
+@pytest.mark.django_db
+def test_a_one_off_charge_on_the_skipped_date_does_not_split_the_series():
+    owner, account = _setup()
+    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    _monthly(owner, account, [date(2025, 12, 16)], amount_minor=-9900)
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert len(series) == 1
+    assert set(series[0].members.values_list("transaction_id", flat=True)) == {row.pk for row in rows}
+
+
+@pytest.mark.django_db
+def test_a_cancelled_confirmed_half_takes_the_whole_bill_and_reads_as_resumed():
+    from django.utils import timezone
+
+    from finance.recurring_review import is_resumed
+
+    owner, account = _setup()
+    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    first = _stored_half(owner, rows[:11], RecurringSeries.Status.CONFIRMED)
+    first.cancelled_at = timezone.make_aware(timezone.datetime(2025, 12, 20))
+    first.save(update_fields=("cancelled_at",))
+    _stored_half(owner, rows[11:], RecurringSeries.Status.SUGGESTED)
+
+    refresh_recurring_series(owner)
+
+    assert [series.pk for series in _active()] == [first.pk]
+    first.refresh_from_db()
+    assert first.members.count() == 23
+    assert first.cancelled_at is not None
+    assert is_resumed(first)
+
+
+@pytest.mark.django_db
+def test_a_dismissed_half_stays_dismissed_and_the_bill_is_suggested_whole():
+    owner, account = _setup()
+    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    dismissed = _stored_half(owner, rows[:11], RecurringSeries.Status.DISMISSED)
+    _stored_half(owner, rows[11:], RecurringSeries.Status.SUGGESTED)
+
+    refresh_recurring_series(owner)
+
+    dismissed.refresh_from_db()
+    assert dismissed.status == RecurringSeries.Status.DISMISSED
+    series = _active()
+    assert len(series) == 1
+    assert series[0].status == RecurringSeries.Status.SUGGESTED
+    assert series[0].members.count() == 23
+
