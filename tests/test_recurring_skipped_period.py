@@ -261,3 +261,14 @@ def test_two_confirmed_halves_are_left_for_the_member_to_merge():
     assert [series.pk for series in _active()] == [first.pk, second.pk]
     held = list(RecurringSeriesMember.objects.values_list("transaction_id", flat=True))
     assert sorted(held) == sorted(row.pk for row in rows)
+
+
+@pytest.mark.django_db
+def test_a_price_step_across_the_skipped_month_is_not_joined():
+    owner, account = _setup()
+    _monthly(owner, account, _months(date(2025, 1, 15), 6), amount_minor=-1000)
+    _monthly(owner, account, _months(date(2025, 8, 15), 6), amount_minor=-2000)
+
+    refresh_recurring_series(owner)
+
+    assert sorted(series.members.count() for series in _active()) == [6, 6]

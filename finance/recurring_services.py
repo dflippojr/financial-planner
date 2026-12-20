@@ -320,39 +320,52 @@ def _longest_chain(ordered, dates, cadence):
     tolerance of the date after it. It may do so only from a chain of two or more charges
     whose own last step was not a skip, so two missing periods in a row end
     the chain, and charges every other period (bimonthly, twice a year) never
-    read as the shorter cadence. The state key carries whether the step into
-    the charge was a skip.
+    read as the shorter cadence. The charge after a skipped period must be
+    within the amount band of the one before it: a price step (#124) across
+    a gap is more likely a different plan. The state key carries whether the
+    step into the charge was a skip.
     """
     tolerance = cadence_tolerance_days(cadence)
     days = [value.toordinal() for value in dates]
     # states[index][(anchor, previous charge's class, reached by a skip)] is
     # that charge's best chain in that state.
-    states = [{(_anchor_day((value,), cadence), None, False): _ChainState(1, -1, None, (value,))} for value in dates]
+    states: list[dict[tuple, _ChainState]] = [{(_anchor_day((value,), cadence), None, False): _ChainState(1, -1, None, (value,))} for value in dates]
     for start, source in enumerate(dates):
+        # Several states of one charge share an anchor and so the same windows.
+        windows = {}
+
+        def window(anchor, skip, start=start, source=source, windows=windows):
+            """The [low, high) range of charges near the expected date, or the one a period later."""
+            if (anchor, skip) not in windows:
+                target = add_cadence(source, cadence, anchor)
+                if skip and target is not None:
+                    target = add_cadence(target, cadence, anchor)
+                if target is None:
+                    windows[anchor, skip] = (0, 0)
+                else:
+                    # A step can only land within the cadence tolerance, so look at
+                    # that window of the sorted dates instead of every later charge.
+                    expected = target.toordinal()
+                    low = bisect_left(days, expected - tolerance, start + 1)
+                    windows[anchor, skip] = (low, bisect_right(days, expected + tolerance, low))
+            return windows[anchor, skip]
+
         for key, state in _ranked_states(states[start]):
-            expected_date = add_cadence(source, cadence, key[0])
-            if expected_date is None:
-                continue
-            target, skip = expected_date, False
-            while True:
-                # A step can only land within the cadence tolerance, so look at
-                # that window of the sorted dates instead of every later charge.
-                expected = target.toordinal()
-                low = bisect_left(days, expected - tolerance, start + 1)
-                high = bisect_right(days, expected + tolerance, low)
-                if low == high and not skip and state.length >= 2 and not key[2]:
-                    # Nothing posted near the expected date: try the period after it.
-                    target, skip = add_cadence(expected_date, cadence, key[0]), True
-                    if target is None:
-                        break
+            skip = False
+            low, high = window(key[0], skip)
+            if low == high and state.length >= 2 and not key[2]:
+                # Nothing posted near the expected date: try the period after it.
+                skip = True
+                low, high = window(key[0], skip)
+            for end in range(low, high):
+                if skip and not _in_confirmed_amount_band(ordered[start].amount_minor, ordered[end].amount_minor):
+                    # A price step and a missing period together read as another plan.
                     continue
-                for end in range(low, high):
-                    extended = (dates[end], *state.recent[: ANCHOR_CHARGES - 1])
-                    next_key = (_anchor_day(extended, cadence), _day_class(source, cadence), skip)
-                    current = states[end].get(next_key)
-                    if current is None or state.length + 1 > current.length:
-                        states[end][next_key] = _ChainState(state.length + 1, start, key, extended)
-                break
+                extended = (dates[end], *state.recent[: ANCHOR_CHARGES - 1])
+                next_key = (_anchor_day(extended, cadence), _day_class(source, cadence), skip)
+                current = states[end].get(next_key)
+                if current is None or state.length + 1 > current.length:
+                    states[end][next_key] = _ChainState(state.length + 1, start, key, extended)
     best = None
     for index, by_key in enumerate(states):
         key, state = _ranked_states(by_key)[0]
@@ -362,9 +375,12 @@ def _longest_chain(ordered, dates, cadence):
         return []
     chain = []
     _length, index, key = best
-    while index >= 0:
+    while True:
         chain.append(ordered[index])
         state = states[index][key]
+        if state.previous_key is None:
+            # The chain's first charge.
+            break
         index, key = state.previous, state.previous_key
     chain.reverse()
     return chain
