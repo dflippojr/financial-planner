@@ -608,3 +608,33 @@ def test_the_database_wait_is_bounded_and_then_runs_the_one_attempt(settings, mo
     database_waits = stop.waits[:-1]
     assert sum(database_waits) >= background.DATABASE_WAIT_SECONDS
     assert max(database_waits) <= 30
+
+
+@pytest.mark.django_db
+def test_database_ready_probe(monkeypatch):
+    from django.db import OperationalError
+
+    assert background._database_ready()
+
+    close = Mock()
+    monkeypatch.setattr(background.connection, "ensure_connection", Mock(side_effect=OperationalError("down")))
+    monkeypatch.setattr(background.connection, "close", close)
+    assert not background._database_ready()
+    close.assert_called_once()
+
+    close.side_effect = OperationalError("already gone")
+    assert not background._database_ready()
+
+
+def test_a_stop_during_the_database_wait_skips_the_catch_up(settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _slot_two_minutes_ago(settings)
+    stop = threading.Event()
+    command = Mock()
+    monkeypatch.setattr(background, "_database_ready", lambda: False)
+    monkeypatch.setattr(background, "call_command", command)
+    monkeypatch.setattr(stop, "wait", lambda _seconds: stop.set())
+
+    background.run_daily_pass(stop)
+
+    command.assert_not_called()

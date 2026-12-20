@@ -12,7 +12,7 @@ from datetime import UTC
 
 from django.conf import settings
 from django.core.management import call_command
-from django.db import close_old_connections, connections
+from django.db import close_old_connections, connection, connections
 from django.utils import timezone
 
 from ops.backup.audit_journal import finished_runs
@@ -69,6 +69,49 @@ def daily_pass_missed(expression, now):
     return True
 
 
+# How long a catch-up waits for the database before it runs anyway (#963).
+DATABASE_WAIT_SECONDS = 300
+_DATABASE_WAIT_MAX_STEP = 30
+
+
+def _database_ready():
+    """True when this thread can open a usable database connection."""
+    try:
+        connection.ensure_connection()
+        if connection.is_usable():
+            return True
+        reason = "unusable connection"
+    except Exception as exc:  # Down or still starting; the caller waits and asks again.
+        reason = type(exc).__name__
+    logger.info("Database not ready for the daily pass catch-up yet (%s).", reason)
+    try:
+        connection.close()  # Drop a broken connection so the next probe reconnects.
+    except Exception as exc:  # Nothing usable to close.
+        logger.debug("Closing the broken database connection failed (%s).", type(exc).__name__)
+    return False
+
+
+def wait_for_database(stop_event):
+    """Wait, with backoff, until the database is usable, for at most DATABASE_WAIT_SECONDS.
+
+    Docker restarts background within a second of a pass failing on a lost
+    connection, and at boot it may start before Postgres. Waiting here keeps
+    the catch-up, and the one retry a failed slot gets, from being spent on
+    that outage. It never adds an attempt: the catch-up still runs once.
+    """
+    waited, step = 0, 1
+    while not _database_ready():
+        if stop_event.is_set():
+            return
+        if waited >= DATABASE_WAIT_SECONDS:
+            logger.warning("Database still unavailable after %s s; running the daily pass catch-up anyway.", waited)
+            return
+        step = min(step, DATABASE_WAIT_SECONDS - waited)
+        stop_event.wait(step)
+        waited += step
+        step = min(step * 2, _DATABASE_WAIT_MAX_STEP)
+
+
 def _run_daily_pass_once():
     close_old_connections()
     try:
@@ -83,7 +126,9 @@ def run_daily_pass(stop_event):
     # Catch up only the latest missed slot, once; the schedule then starts from now.
     if daily_pass_missed(expression, timezone.localtime()) and not stop_event.is_set():
         logger.info("The last scheduled daily pass did not run; running it now.")
-        _run_daily_pass_once()
+        wait_for_database(stop_event)
+        if not stop_event.is_set():
+            _run_daily_pass_once()
     due = next_scheduled_sync(expression)
     while not stop_event.is_set():
         wait = seconds_until(due, timezone.localtime())
