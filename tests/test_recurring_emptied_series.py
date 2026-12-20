@@ -6,7 +6,7 @@ from django.urls import reverse
 from finance.export import collect_export_tables
 from finance.csv_import.services import undo_import_batch
 from finance.lifecycle_services import delete_account, leave_household, unshare_account
-from finance.models import Account, RecurringSeries
+from finance.models import Account, RecurringSeries, Transaction
 from finance.recurring_services import confirm_recurring_series, refresh_recurring_series, set_recurring_series_note
 from tests.test_alerts import signed_in
 from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person
@@ -132,17 +132,26 @@ def test_a_series_emptied_by_undoing_the_members_own_import_is_kept():
     assert [row["display_name"] for row in collect_export_tables(builder)["recurring_series"]] == [NAME]
 
 
-def test_repair_removes_confirmed_series_without_charges_once(capsys):
+def test_repair_removes_an_emptied_series_whose_charges_are_out_of_sight_once(capsys):
     from importlib import import_module
 
     from django.apps import apps
 
     repair = import_module("finance.migrations.0100_remove_confirmed_series_without_charges")
     owner, builder, lent = household_with_lent_account()
+    own = make_account(builder, name="Synthetic Builder Card")
     emptied, _rows = confirmed_with_note(builder, lent)
-    kept, _kept_rows = confirmed_with_note(owner, lent, description="Synthetic Owner Stream", amount_minor=-1599)
+    own_gone, own_rows = confirmed_with_note(builder, own, description="Synthetic Own Box", amount_minor=-1599)
+    kept, _kept_rows = confirmed_with_note(owner, lent, description="Synthetic Owner Stream", amount_minor=-2599)
+    # The state an earlier refresh left behind: the shared charges went out
+    # of sight and the builder's own charges were deleted; both series lost
+    # their member rows and were only made inactive.
+    unshare_account(owner, lent.pk)
     emptied.members.all().delete()
-    RecurringSeries.objects.filter(pk=emptied.pk).update(is_active=False)
+    own_gone.members.all().delete()
+    Transaction.objects.filter(pk__in=[row.pk for row in own_rows]).delete()
+    RecurringSeries.objects.filter(pk__in=[emptied.pk, own_gone.pk]).update(is_active=False)
+    assert series_values(builder) != []
 
     repair.remove_confirmed_series_without_charges(apps, None)
     first = capsys.readouterr().out
@@ -152,4 +161,6 @@ def test_repair_removes_confirmed_series_without_charges_once(capsys):
     assert first.strip() == "confirmed recurring series without charges removed: 1"
     assert second.strip() == "confirmed recurring series without charges removed: 0"
     assert not RecurringSeries.objects.filter(pk=emptied.pk).exists()
+    assert RecurringSeries.objects.filter(pk=own_gone.pk).exists()
     assert RecurringSeries.objects.filter(pk=kept.pk).exists()
+    assert [row["display_name"] for row in collect_export_tables(builder)["recurring_series"]] == ["Synthetic Own Box"]

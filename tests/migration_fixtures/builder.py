@@ -336,6 +336,17 @@ class _Builder:
                     cadence="monthly", typical_amount_minor=-2_999, currency="USD", status="dismissed",
                     confidence="low", reasons=["Synthetic"], fingerprint=_digest("series", "box"), is_active=False,
                     cancelled_at=NOW)
+        # Blair's copy of a bill on Alex's private card, after its charges went
+        # out of sight: a refresh only made it inactive (0100 removes it).
+        self.create("RecurringSeries", person=blair, merchant_key="synthetic streaming svc",
+                    display_name="Synthetic emptied", cadence="monthly", typical_amount_minor=-1_599, currency="USD",
+                    status="confirmed", confidence="high", reasons=["Synthetic"],
+                    fingerprint=_digest("series", "emptied"), is_active=False, confirmed_at=NOW)
+        # Blair's own cancelled bill whose charges were deleted (0100 keeps it).
+        self.create("RecurringSeries", person=blair, merchant_key="synthetic gone box",
+                    display_name="Synthetic gone box", cadence="monthly", typical_amount_minor=-1_250, currency="USD",
+                    status="confirmed", confidence="high", reasons=["Synthetic"],
+                    fingerprint=_digest("series", "gone box"), is_active=False, confirmed_at=NOW, cancelled_at=NOW)
         self.create("RecurringExclusion", person=alex, transaction=self.series["streaming"][0])
 
     def balances(self):

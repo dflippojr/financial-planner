@@ -642,11 +642,14 @@ def _lock_rows_for_account_delete(account):
 
 def _repair_then_delete_account_rows(person, account):
     from finance.transfer_pairing import unmark_locked_pairs
-    from finance.recurring_services import revalidate_series_after_member_removal
+    from finance.recurring_services import revalidate_series_after_member_removal, series_with_hidden_charges
 
     locked_txs, pairs, refunds, members, exclusions, series_ids, tx_ids = _lock_rows_for_account_delete(account)
     from finance.refund_links import track_deleted_refund_counting
 
+    # Judged before the member rows go: a series built on charges its owner
+    # can no longer see is removed, not kept with their name and amount.
+    lost_sight = series_with_hidden_charges(series_ids)
     with track_deleted_refund_counting(tx_ids, person):
         unmark_locked_pairs(pairs, {item.pk: item for item in locked_txs}, person)
         if pairs:
@@ -657,7 +660,7 @@ def _repair_then_delete_account_rows(person, account):
             RecurringSeriesMember.objects.filter(pk__in=[member.pk for member in members]).delete()
         if exclusions:
             RecurringExclusion.objects.filter(pk__in=[row.pk for row in exclusions]).delete()
-        revalidate_series_after_member_removal(person, series_ids)
+        revalidate_series_after_member_removal(person, series_ids, lost_sight_ids=lost_sight)
         _delete_rule_history_for_account(account, tx_ids)
         if tx_ids:
             from finance.receipt_services import delete_receipts_for_transactions

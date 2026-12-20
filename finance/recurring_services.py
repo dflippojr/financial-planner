@@ -1132,8 +1132,17 @@ def _drop_stale_open_rows(open_rows, kept_ids):
     RecurringSeries.objects.filter(pk__in=[series.pk for series in drop]).delete()
 
 
-def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids):
+def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, lost_sight_ids=frozenset()):
+    """Bring confirmed series no detection refreshed in line with their charges.
+
+    A series left with none of its charges is removed when any of them went
+    out of its owner's sight (an account unshared, or a member leaving the
+    household): its name, amount and note came from charges the owner can no
+    longer see. lost_sight_ids names series a caller already found that way.
+    A series emptied only of the owner's own charges is kept, inactive.
+    """
     stale = [series for series in confirmed if series.pk not in kept_ids]
+    hidden = series_with_hidden_charges(series.pk for series in stale) | set(lost_sight_ids)
     # A transaction belongs to one series: anything a refreshed series now
     # holds no longer counts toward an unmatched one.
     claimed = set(
@@ -1155,15 +1164,36 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids):
             series.save(update_fields=("display_name", "updated_at"))
             continue
         RecurringSeriesMember.objects.filter(series=series).delete()
+        if series.pk in hidden:
+            RecurringSeries.objects.filter(pk=series.pk).delete()
+            continue
         RecurringSeries.objects.filter(pk=series.pk).update(is_active=False)
 
 
-def revalidate_series_after_member_removal(principal, series_ids):
+def series_with_hidden_charges(series_ids):
+    """The ids among series_ids of series holding a charge their owner can no longer see."""
+    by_owner = defaultdict(list)
+    for pk, owner_id in RecurringSeries.objects.filter(pk__in=list(series_ids)).values_list("pk", "person_id"):
+        by_owner[owner_id].append(pk)
+    hidden = set()
+    for owner_id, ids in by_owner.items():
+        visible = Transaction.objects.visible_to(Person.objects.get(pk=owner_id)).values("pk")
+        hidden.update(
+            RecurringSeriesMember.objects.filter(series_id__in=ids)
+            .exclude(transaction_id__in=visible)
+            .values_list("series_id", flat=True)
+        )
+    return hidden
+
+
+def revalidate_series_after_member_removal(principal, series_ids, *, lost_sight_ids=frozenset()):
     """Revalidate series after some members were removed. Caller holds locks.
 
     A confirmed series with remaining eligible members stays active. A series
-    left with none is deactivated. Open series with no remaining members are
-    deactivated the same way.
+    of any status left with none is deactivated, or removed when a charge it
+    lost was out of its owner's sight: its name and amount came from charges
+    the owner can no longer see. lost_sight_ids names series a caller judged
+    that way before it removed their members itself.
     """
     require_person(principal)
     ids = sorted({pk for pk in series_ids if pk is not None})
@@ -1173,17 +1203,21 @@ def revalidate_series_after_member_removal(principal, series_ids):
     by_owner = {}
     for series in locked:
         by_owner.setdefault(series.person_id, []).append(series)
+    # Judge sight before the ineligible members are dropped below.
+    lost_sight = series_with_hidden_charges(ids) | set(lost_sight_ids)
     for owner_id, owned in by_owner.items():
         owner = Person.objects.get(pk=owner_id)
         eligible_ids = {row.pk for row in candidate_transactions(owner)}
         RecurringSeriesMember.objects.filter(series__in=owned).exclude(transaction_id__in=eligible_ids).delete()
         confirmed = [series for series in owned if series.status == RecurringSeries.Status.CONFIRMED]
-        _reconcile_unmatched_confirmed(confirmed, set(), eligible_ids)
+        _reconcile_unmatched_confirmed(confirmed, set(), eligible_ids, lost_sight_ids=lost_sight)
     open_ids = [series.pk for series in locked if series.status != RecurringSeries.Status.CONFIRMED]
     if not open_ids:
         return
     still_membered = set(RecurringSeriesMember.objects.filter(series_id__in=open_ids).values_list("series_id", flat=True))
-    RecurringSeries.objects.filter(pk__in=open_ids).exclude(pk__in=still_membered).update(is_active=False)
+    emptied = RecurringSeries.objects.filter(pk__in=open_ids).exclude(pk__in=still_membered)
+    emptied.filter(pk__in=lost_sight).delete()
+    emptied.update(is_active=False)
 
 
 def refresh_recurring_series(principal, *, only_if_changed=False, today=None):

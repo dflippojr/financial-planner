@@ -25,6 +25,10 @@ START_POINTS = {
 DELETED_ALERT_KINDS = ("recurring_price", "recurring_missed")
 # 0076 deletes chat that may have quoted a row its member no longer sees (#569).
 DELETED_CHAT_MEMBER = "Synthetic Drew"
+# 0100 deletes a confirmed recurring series with no charges whose merchant's
+# charges sit out of its owner's sight, and keeps one emptied of their own.
+DELETED_SERIES_NAME = "Synthetic emptied"
+KEPT_SERIES_NAME = "Synthetic gone box"
 # 0060 appends the restorations it makes to the correction history.
 APPEND_ONLY = {"finance_transactioncorrectionhistory"}
 # Money columns a migration drops after copying their values elsewhere. Each
@@ -149,6 +153,16 @@ def test_populated_database_migrates_to_head(start):
             conversation__in=chats
         ).count()
         assert deleted_chats > 0
+        deleted_rows = old_apps.get_model("finance", "RecurringSeries").objects.filter(
+            display_name=DELETED_SERIES_NAME, status="confirmed", members__isnull=True
+        )
+        deleted_series = deleted_rows.count()
+        deleted_series_minor = sum(deleted_rows.values_list("typical_amount_minor", flat=True))
+        assert deleted_series > 0
+        # Its usual amount leaves the series' money total with it.
+        series_money = "finance_recurringseries.typical_amount_minor"
+        ((series_count, series_sum),) = money[series_money]
+        money = dict(money, **{series_money: [(series_count - deleted_series, series_sum - deleted_series_minor)]})
         # 0079 (#642) must leave every rule's category as it was.
         rule_categories = dict(old_apps.get_model("finance", "CategoryRule").objects.values_list("pk", "category_id"))
         assert rule_categories
@@ -161,7 +175,8 @@ def test_populated_database_migrates_to_head(start):
         after = _counts()
         expected = dict(counts, finance_alert=counts["finance_alert"] - deleted_alerts,
                         finance_aiconversation=counts["finance_aiconversation"] - deleted_chats,
-                        finance_aiconversationmessage=counts["finance_aiconversationmessage"] - deleted_chat_messages)
+                        finance_aiconversationmessage=counts["finance_aiconversationmessage"] - deleted_chat_messages,
+                        finance_recurringseries=counts["finance_recurringseries"] - deleted_series)
         for table, count in expected.items():
             if table in APPEND_ONLY:
                 assert after[table] >= count, table
@@ -174,6 +189,12 @@ def test_populated_database_migrates_to_head(start):
             refund_original_id__isnull=False
         ).exists()
         assert {key: _total(target) for key, target in MOVED_MONEY.items()} == moved
+        assert not new_apps.get_model("finance", "RecurringSeries").objects.filter(
+            display_name=DELETED_SERIES_NAME
+        ).exists()
+        assert new_apps.get_model("finance", "RecurringSeries").objects.filter(
+            display_name=KEPT_SERIES_NAME, members__isnull=True
+        ).exists()
         # 0098 (#954) marks every existing batch's follow-up finished, active
         # and archived alike, so the daily pass never reprocesses history.
         Batch = new_apps.get_model("finance", "ImportBatch")
@@ -213,6 +234,8 @@ def test_populated_database_migrates_to_head(start):
             "Synthetic software": "subscription",
             "Synthetic gym": "bill",
             "Synthetic box": "bill",
+            # 0100 keeps this one: its charges were its owner's own, now deleted.
+            "Synthetic gone box": "bill",
         }
         assert not Series.objects.filter(kind_set_at__isnull=False).exists()
         # Conversations from before #569 record every household plan and budget their member could see.
