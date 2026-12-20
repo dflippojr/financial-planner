@@ -451,20 +451,23 @@ def test_a_bill_with_both_halves_dismissed_is_not_suggested_again_without_a_new_
 
 
 @pytest.mark.django_db
-def test_a_new_charge_after_both_halves_were_dismissed_suggests_the_bill_again():
+def test_a_new_charge_after_both_halves_were_dismissed_suggests_the_later_half_again_as_on_main(monkeypatch):
+    """Base ca8c413: a suggestion of 13, the later half's 12 plus the new charge, none of the older half's 11."""
     owner, account = _setup()
     rows, first, second = _both_halves_dismissed(owner, account)
-    refresh_recurring_series(owner)
+    _refresh_after_the_version_bump(monkeypatch, owner)
     new = make_transaction(owner, account, transaction_date=date(2027, 1, 15), amount_minor=AMOUNT, description=BILL)
 
     refresh_recurring_series(owner)
 
     series = _active()
     assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
-    assert _held(series[0]) == {row.pk for row in rows} | {new.pk}
+    assert _held(series[0]) == {row.pk for row in rows[11:]} | {new.pk}
     first.refresh_from_db()
     second.refresh_from_db()
     assert first.status == second.status == RecurringSeries.Status.DISMISSED
+    assert _held(first) == {row.pk for row in rows[:11]}
+    assert _held(second) == {row.pk for row in rows[11:]}
 
 
 @pytest.mark.django_db
@@ -608,3 +611,21 @@ def test_charges_before_a_skipped_month_and_a_dismissed_run_are_judged_alone(mon
     series = _active()
     assert [item.status for item in series] == [status]
     assert _held(series[0]) == {row.pk for row in rows[:before]}
+
+
+@pytest.mark.django_db
+def test_a_dismissed_run_between_two_skipped_months_keeps_the_suggestions_on_either_side_apart(monkeypatch):
+    """Base ca8c413: suggestion A of 3, dismissed D of 10 and suggestion C of 3, each as stored."""
+    owner, account = _setup()
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 18, missing={3, 14}))
+    first = _stored_half(owner, rows[:3], RecurringSeries.Status.SUGGESTED, real_fingerprint=True)
+    dismissed = _stored_half(owner, rows[3:13], RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    last = _stored_half(owner, rows[13:], RecurringSeries.Status.SUGGESTED, real_fingerprint=True)
+    held_before = _held(dismissed)
+
+    _refresh_after_the_version_bump(monkeypatch, owner)
+
+    _assert_dismissal_held(dismissed, held_before)
+    assert [series.pk for series in _active()] == [first.pk, last.pk]
+    assert _held(first) == {row.pk for row in rows[:3]}
+    assert _held(last) == {row.pk for row in rows[13:]}
