@@ -1026,29 +1026,50 @@ def _release_from_open_rows(target, items, open_rows):
         row._member_transaction_ids = None
 
 
-def _past_a_dismissed_run(item, dismissed_ids, rows_by_pk):
-    """The charges a chain joins to a dismissed run across a skipped period, or None.
+def _dismissed_holders(person):
+    """For each charge a dismissed series holds, the set of those series."""
+    holders = defaultdict(set)
+    for transaction_id, series_id in RecurringSeriesMember.objects.filter(
+        series__person=person, series__is_active=True, series__status=RecurringSeries.Status.DISMISSED
+    ).values_list("transaction_id", "series_id"):
+        holders[transaction_id].add(series_id)
+    return {pk: frozenset(ids) for pk, ids in holders.items()}
 
-    Before #924 a chain ended at a skipped period, so a dismissed run and the
-    charges on the other side of the gap were two chains: the dismissal held
-    by fingerprint and the other charges were judged on their own. When the
-    chain now joins them (the dismissed charges and the others meet only at
-    one skip step, on either side), those other charges are returned to be
-    detected alone, so the dismissal still holds after the version bump. A
-    charge right after the dismissed run, with no skipped period, is
-    ordinary growth and still brings the whole bill back, as before.
+
+def _cut_at_dismissed_gaps(detected, holders, rows_by_pk):
+    """Cut each chain at a skipped period next to a dismissed run (#924).
+
+    Before #924 a chain ended at a skipped period, so a dismissed run and
+    the charges across the gap from it were separate chains: the dismissal
+    held by fingerprint and the other charges were judged on their own. A
+    chain is cut at each skip step with a dismissed series' charges on one
+    side and anything else on the other (another dismissed series, or
+    charges no dismissed series holds), and each part is detected alone, as
+    before. A skip step with no dismissed charge on either side still
+    joins, and a chain with no skip step (ordinary growth) is untouched.
     """
-    ids = item.transaction_ids
-    held = [pk in dismissed_ids for pk in ids]
-    boundaries = [index for index in range(1, len(ids)) if held[index] != held[index - 1]]
-    if len(boundaries) != 1:
-        return None
-    boundary = boundaries[0]
-    rows = [rows_by_pk[pk] for pk in ids]
-    _slop, skipped = _step_slops([row.transaction_date for row in rows], item.cadence)[boundary - 1]
-    if not skipped:
-        return None
-    return rows[boundary:] if held[0] else rows[:boundary]
+    result = []
+    for item in detected:
+        labels = [holders.get(pk, frozenset()) for pk in item.transaction_ids]
+        if not any(labels):
+            result.append(item)
+            continue
+        rows = [rows_by_pk[pk] for pk in item.transaction_ids]
+        steps = _step_slops([row.transaction_date for row in rows], item.cadence)
+        cuts = [
+            index
+            for index in range(1, len(rows))
+            if steps[index - 1][1] and labels[index] != labels[index - 1]
+        ]
+        if not cuts:
+            result.append(item)
+            continue
+        found = []
+        for start, end in zip([0, *cuts], [*cuts, len(rows)], strict=True):
+            _detect_for_merchant(item.merchant_key, rows[start:end], found)
+        # Each part is smaller than the chain it came from, so this ends.
+        result.extend(_cut_at_dismissed_gaps(_drop_overlaps(found), holders, rows_by_pk))
+    return result
 
 
 def _upsert_detected(
@@ -1061,7 +1082,6 @@ def _upsert_detected(
     open_by_fingerprint,
     kept_ids,
     eligible_ids,
-    rows_by_pk,
 ):
     if item.fingerprint in dismissed_fingerprints:
         return
@@ -1086,23 +1106,6 @@ def _upsert_detected(
     # even when it now joins two dismissed halves of one bill (#924).
     dismissed_ids = _active_member_transaction_ids(person, include_dismissed=True) - claimed
     if set(item.transaction_ids) <= dismissed_ids:
-        return
-    later = _past_a_dismissed_run(item, dismissed_ids, rows_by_pk)
-    if later is not None:
-        found = []
-        _detect_for_merchant(item.merchant_key, later, found)
-        for part in _drop_overlaps(found):
-            _upsert_detected(
-                person,
-                part,
-                dismissed_fingerprints=dismissed_fingerprints,
-                confirmed=confirmed,
-                open_rows=open_rows,
-                open_by_fingerprint=open_by_fingerprint,
-                kept_ids=kept_ids,
-                eligible_ids=eligible_ids,
-                rows_by_pk=rows_by_pk,
-            )
         return
     # Another row (for example a confirmed series already refreshed this
     # pass) owns the fingerprint: never create a duplicate.
@@ -1219,6 +1222,7 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
     open_by_fingerprint = {series.fingerprint: series for series in open_rows}
     rows_by_pk = {row.pk: row for row in candidates}
     eligible_ids = set(rows_by_pk)
+    detected = _cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
         open_rows,
@@ -1237,7 +1241,6 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
             open_by_fingerprint=open_by_fingerprint,
             kept_ids=kept_ids,
             eligible_ids=eligible_ids,
-            rows_by_pk=rows_by_pk,
         )
     _drop_stale_open_rows(open_rows, kept_ids)
     _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids)
