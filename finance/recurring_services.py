@@ -721,10 +721,10 @@ def _grouping_queryset(person):
     )
 
 
-def _active_member_transaction_ids(person, *, exclude_series_id=None):
-    query = RecurringSeriesMember.objects.filter(series__person=person, series__is_active=True).exclude(
-        series__status=RecurringSeries.Status.DISMISSED
-    )
+def _active_member_transaction_ids(person, *, exclude_series_id=None, include_dismissed=False):
+    query = RecurringSeriesMember.objects.filter(series__person=person, series__is_active=True)
+    if not include_dismissed:
+        query = query.exclude(series__status=RecurringSeries.Status.DISMISSED)
     if exclude_series_id is not None:
         query = query.exclude(series_id=exclude_series_id)
     return set(query.values_list("transaction_id", flat=True))
@@ -819,7 +819,11 @@ def _apply_detection(series, detected, *, eligible_ids, preserve_identity=False)
     }
     if gone:
         RecurringSeriesMember.objects.filter(series=series, transaction_id__in=gone).delete()
-    claimed_elsewhere = _active_member_transaction_ids(series.person, exclude_series_id=series.pk)
+    # A dismissed series keeps its charges: once one chain can step over a
+    # skipped period (#924), it must not hand them to a neighbouring series.
+    claimed_elsewhere = _active_member_transaction_ids(
+        series.person, exclude_series_id=series.pk, include_dismissed=True
+    )
     existing_ids = {transaction_id for transaction_id, _source in members} - gone
     joined = sorted(
         pk for pk in chain_ids if pk in eligible_ids and pk not in claimed_elsewhere and pk not in existing_ids

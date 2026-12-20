@@ -312,21 +312,19 @@ def test_a_cancelled_confirmed_half_takes_the_whole_bill_and_reads_as_resumed():
 
 
 @pytest.mark.django_db
-def test_a_dismissed_half_stays_dismissed_and_the_bill_is_suggested_whole():
+def test_a_dismissed_half_keeps_its_charges_next_to_a_suggested_half():
     owner, account = _setup()
     rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
-    dismissed = _stored_half(owner, rows[:11], RecurringSeries.Status.DISMISSED)
-    _stored_half(owner, rows[11:], RecurringSeries.Status.SUGGESTED)
+    dismissed = _stored_half(owner, rows[:11], RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    suggested = _stored_half(owner, rows[11:], RecurringSeries.Status.SUGGESTED, real_fingerprint=True)
 
     refresh_recurring_series(owner)
 
     dismissed.refresh_from_db()
     assert dismissed.status == RecurringSeries.Status.DISMISSED
-    series = _active()
-    assert len(series) == 1
-    assert series[0].status == RecurringSeries.Status.SUGGESTED
-    assert series[0].members.count() == 23
-
+    assert _held(dismissed) == {row.pk for row in rows[:11]}
+    assert [series.pk for series in _active()] == [suggested.pk]
+    assert _held(suggested) == {row.pk for row in rows[11:]}
 
 
 def _history(dates):
