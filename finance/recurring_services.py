@@ -66,7 +66,7 @@ MAX_AMOUNT_VARIANCE = Decimal("0.25")
 # the page) rather than holding a request for minutes.
 MAX_CHARGES_PER_MERCHANT = 600
 # Bump when detection rules change so every household detects again.
-DETECTION_VERSION = "2"
+DETECTION_VERSION = "3"
 CADENCE_DAYS = {
     RecurringSeries.Cadence.WEEKLY: (7, 3),
     RecurringSeries.Cadence.BIWEEKLY: (14, 3),
@@ -314,27 +314,54 @@ def _longest_chain(ordered, dates, cadence):
     state a chain can reach it in: the anchor it steps with, and the class of
     the charge before it (`_day_class`), which with the next charge decides
     the next anchor. A bill due mid-month has one state per charge.
+
+    A step may also pass over one expected charge that never posted, a
+    skipped or waived period (#924), and land within the tolerance of the
+    date after it. It may do so only from a chain of two or more charges
+    whose own last step was not a skip, so two missing periods in a row end
+    the chain, and charges every other period (bimonthly, twice a year) never
+    read as the shorter cadence. The charge after a skipped period must be
+    within the amount band of the one before it: a price step (#124) across
+    a gap is more likely a different plan. The state key carries whether the
+    step into the charge was a skip.
     """
     tolerance = cadence_tolerance_days(cadence)
     days = [value.toordinal() for value in dates]
-    # states[index][(anchor, previous charge's class)] is that charge's best chain in that state.
-    states = [{(_anchor_day((value,), cadence), None): _ChainState(1, -1, None, (value,))} for value in dates]
+    # states[index][(anchor, previous charge's class, reached by a skip)] is
+    # that charge's best chain in that state.
+    states: list[dict[tuple, _ChainState]] = [{(_anchor_day((value,), cadence), None, False): _ChainState(1, -1, None, (value,))} for value in dates]
     for start, source in enumerate(dates):
+        # Several states of one charge share an anchor and so the same windows.
+        windows = {}
+
+        def window(anchor, skip, start=start, source=source, windows=windows):
+            """The [low, high) range of charges near the expected date, or the one a period later."""
+            if (anchor, skip) not in windows:
+                target = add_cadence(source, cadence, anchor)
+                if skip and target is not None:
+                    target = add_cadence(target, cadence, anchor)
+                if target is None:
+                    windows[anchor, skip] = (0, 0)
+                else:
+                    # A step can only land within the cadence tolerance, so look at
+                    # that window of the sorted dates instead of every later charge.
+                    expected = target.toordinal()
+                    low = bisect_left(days, expected - tolerance, start + 1)
+                    windows[anchor, skip] = (low, bisect_right(days, expected + tolerance, low))
+            return windows[anchor, skip]
+
         for key, state in _ranked_states(states[start]):
-            # A step can only land within the cadence tolerance, so look at that
-            # window of the sorted dates instead of every later charge.
-            expected_date = add_cadence(source, cadence, key[0])
-            if expected_date is None:
-                continue
-            expected = expected_date.toordinal()
-            low = bisect_left(days, expected - tolerance, start + 1)
-            high = bisect_right(days, expected + tolerance, low)
-            for end in range(low, high):
-                extended = (dates[end], *state.recent[: ANCHOR_CHARGES - 1])
-                next_key = (_anchor_day(extended, cadence), _day_class(source, cadence))
-                current = states[end].get(next_key)
-                if current is None or state.length + 1 > current.length:
-                    states[end][next_key] = _ChainState(state.length + 1, start, key, extended)
+            for skip in (False, True) if state.length >= 2 and not key[2] else (False,):
+                low, high = window(key[0], skip)
+                for end in range(low, high):
+                    if skip and not _in_confirmed_amount_band(ordered[start].amount_minor, ordered[end].amount_minor):
+                        # A price step and a missing period together read as another plan.
+                        continue
+                    extended = (dates[end], *state.recent[: ANCHOR_CHARGES - 1])
+                    next_key = (_anchor_day(extended, cadence), _day_class(source, cadence), skip)
+                    current = states[end].get(next_key)
+                    if current is None or state.length + 1 > current.length:
+                        states[end][next_key] = _ChainState(state.length + 1, start, key, extended)
     best = None
     for index, by_key in enumerate(states):
         key, state = _ranked_states(by_key)[0]
@@ -344,12 +371,39 @@ def _longest_chain(ordered, dates, cadence):
         return []
     chain = []
     _length, index, key = best
-    while index >= 0:
+    while True:
         chain.append(ordered[index])
         state = states[index][key]
+        if state.previous_key is None:
+            # The chain's first charge.
+            break
         index, key = state.previous, state.previous_key
     chain.reverse()
     return chain
+
+
+def _step_slops(dates, cadence):
+    """Each step's distance in days from its expected date, and whether it skipped a period.
+
+    A charge within the cadence tolerance of the date one period after the
+    expected one stands for that date (#924), under detection's own rule:
+    only after two or more charges, and not right after another skip.
+    Any other step is measured against the expected date.
+    """
+    tolerance = cadence_tolerance_days(cadence)
+    steps = []
+    for index in range(1, len(dates)):
+        prior = dates[:index]
+        expected = next_charge_date(prior, cadence)
+        slop = abs((dates[index] - expected).days)
+        skip_allowed = index >= 2 and not (steps and steps[-1][1])
+        if slop > tolerance and skip_allowed:
+            skipped_to = add_cadence(expected, cadence, _anchor_day(prior[-ANCHOR_CHARGES:], cadence))
+            if skipped_to is not None and abs((dates[index] - skipped_to).days) <= tolerance:
+                steps.append((abs((dates[index] - skipped_to).days), True))
+                continue
+        steps.append((slop, False))
+    return steps
 
 
 def _confidence_and_reasons(chain, cadence):
@@ -357,11 +411,9 @@ def _confidence_and_reasons(chain, cadence):
     exact = len({abs(value) for value in minors}) == 1
     step = _largest_consecutive_step(chain)
     dates = [item.transaction_date for item in chain]
-    date_slop = []
-    for index in range(1, len(dates)):
-        expected = next_charge_date(dates[:index], cadence)
-        date_slop.append(abs((dates[index] - expected).days))
-    max_slop = max(date_slop) if date_slop else 0
+    steps = _step_slops(dates, cadence)
+    max_slop = max((slop for slop, _skip in steps), default=0)
+    skipped = sum(skip for _slop, skip in steps)
     count = len(chain)
     if exact:
         amount_reason = "amounts match exactly"
@@ -372,6 +424,8 @@ def _confidence_and_reasons(chain, cadence):
         amount_reason,
         f"dates within {max_slop} day(s) of expected",
     ]
+    if skipped:
+        reasons.append(f"{skipped} skipped {cadence} period" + ("s" if skipped > 1 else ""))
     first_abs = abs(chain[0].amount_minor)
     last_abs = abs(chain[-1].amount_minor)
     if first_abs and _step_ratio(chain[0].amount_minor, chain[-1].amount_minor) > MAX_AMOUNT_VARIANCE:
@@ -464,6 +518,8 @@ class _CadenceChains:
 
     Dropping charges that are not on a cadence's chain cannot change that
     chain, so only the cadences whose chain lost a charge are searched again.
+    This holds because whether one charge may follow another, a skip
+    included (#924), depends only on those two charges and the chain before.
     """
 
     def __init__(self, transactions):
@@ -665,10 +721,10 @@ def _grouping_queryset(person):
     )
 
 
-def _active_member_transaction_ids(person, *, exclude_series_id=None):
-    query = RecurringSeriesMember.objects.filter(series__person=person, series__is_active=True).exclude(
-        series__status=RecurringSeries.Status.DISMISSED
-    )
+def _active_member_transaction_ids(person, *, exclude_series_id=None, include_dismissed=False):
+    query = RecurringSeriesMember.objects.filter(series__person=person, series__is_active=True)
+    if not include_dismissed:
+        query = query.exclude(series__status=RecurringSeries.Status.DISMISSED)
     if exclude_series_id is not None:
         query = query.exclude(series_id=exclude_series_id)
     return set(query.values_list("transaction_id", flat=True))
@@ -730,10 +786,7 @@ def irregular_history_notes(ordered, cadence):
     tolerance = cadence_tolerance_days(cadence)
     notes = []
     dates = [item.transaction_date for item in ordered]
-    if any(
-        abs((dates[index] - next_charge_date(dates[:index], cadence)).days) > tolerance
-        for index in range(1, len(dates))
-    ):
+    if any(slop > tolerance for slop, _skip in _step_slops(dates, cadence)):
         notes.append(f"irregular history: some dates are more than {tolerance} days from a {cadence} interval")
     if not _chain_passes_rolling_band(ordered):
         notes.append("irregular history: some amounts change by more than 25%")
@@ -766,7 +819,11 @@ def _apply_detection(series, detected, *, eligible_ids, preserve_identity=False)
     }
     if gone:
         RecurringSeriesMember.objects.filter(series=series, transaction_id__in=gone).delete()
-    claimed_elsewhere = _active_member_transaction_ids(series.person, exclude_series_id=series.pk)
+    # A dismissed series keeps its charges: once one chain can step over a
+    # skipped period (#924), it must not hand them to a neighbouring series.
+    claimed_elsewhere = _active_member_transaction_ids(
+        series.person, exclude_series_id=series.pk, include_dismissed=True
+    )
     existing_ids = {transaction_id for transaction_id, _source in members} - gone
     joined = sorted(
         pk for pk in chain_ids if pk in eligible_ids and pk not in claimed_elsewhere and pk not in existing_ids
@@ -905,7 +962,7 @@ def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_f
     for item in detected:
         if item.fingerprint in dismissed_fingerprints:
             continue
-        overlap = _overlapping_owner(owners, item)
+        overlap = _preferred_owner(confirmed, owners, item)
         if overlap is None:
             unmatched.append(item)
             continue
@@ -913,12 +970,106 @@ def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_f
     by_pk = {series.pk: series for series in owners}
     for series_pk, items in pending.items():
         series = by_pk[series_pk]
+        _release_from_open_rows(series, items, open_rows)
         preserve_identity = any(
             series.merchant_key != item.merchant_key or series.cadence != item.cadence for item in items
         )
         _apply_detection(series, items, eligible_ids=eligible_ids, preserve_identity=preserve_identity)
         kept_ids.add(series.pk)
     return unmatched
+
+
+def _preferred_owner(confirmed, owners, item):
+    """The series a detected chain refreshes.
+
+    A confirmed series of the chain's own merchant, cadence and amount band
+    keeps the chain even when a suggestion holds more of its charges, as
+    when one bill was stored as two halves before #924. When two such
+    confirmed series hold its charges (both halves were confirmed), the one
+    holding the latest of them is the live bill and takes new charges; the
+    other keeps its own. Otherwise the series sharing the most charges wins.
+    """
+    same_bill = [
+        series
+        for series in confirmed
+        if series.merchant_key == item.merchant_key
+        and series.cadence == item.cadence
+        and _in_confirmed_amount_band(series.typical_amount_minor, item.typical_amount_minor)
+    ]
+    # transaction_ids is ordered by date, so the first held from the end is the latest.
+    for pk in reversed(item.transaction_ids):
+        holder = next((series for series in same_bill if pk in _member_transaction_ids(series)), None)
+        if holder is not None:
+            return holder
+    return _overlapping_owner(owners, item)
+
+
+def _release_from_open_rows(target, items, open_rows):
+    """Take the target's chains' detected charges off other suggestions before it is applied.
+
+    One chain can now cover charges an earlier detection split between two
+    stored rows (a skipped period, #924). The target cannot take charges
+    another active row holds, so a suggestion gives them up; a suggestion
+    left with no members is then dropped as stale. Charges a member added by
+    hand, and confirmed series, are never touched.
+    """
+    others = [row for row in open_rows if row.pk != target.pk]
+    if not others:
+        return
+    chain_ids = {pk for item in items for pk in item.transaction_ids}
+    RecurringSeriesMember.objects.filter(
+        series__in=others,
+        transaction_id__in=chain_ids,
+        source=RecurringSeriesMember.Source.DETECTED,
+    ).delete()
+    for row in others:
+        row._member_transaction_ids = None
+
+
+def _dismissed_holders(person):
+    """For each charge a dismissed series holds, the set of those series."""
+    holders = defaultdict(set)
+    for transaction_id, series_id in RecurringSeriesMember.objects.filter(
+        series__person=person, series__is_active=True, series__status=RecurringSeries.Status.DISMISSED
+    ).values_list("transaction_id", "series_id"):
+        holders[transaction_id].add(series_id)
+    return {pk: frozenset(ids) for pk, ids in holders.items()}
+
+
+def _cut_at_dismissed_gaps(detected, holders, rows_by_pk):
+    """Cut each chain at a skipped period next to a dismissed run (#924).
+
+    Before #924 a chain ended at a skipped period, so a dismissed run and
+    the charges across the gap from it were separate chains: the dismissal
+    held by fingerprint and the other charges were judged on their own. A
+    chain is cut at each skip step with a dismissed series' charges on one
+    side and anything else on the other (another dismissed series, or
+    charges no dismissed series holds), and each part is detected alone, as
+    before. A skip step with no dismissed charge on either side still
+    joins, and a chain with no skip step (ordinary growth) is untouched.
+    """
+    result = []
+    for item in detected:
+        labels = [holders.get(pk, frozenset()) for pk in item.transaction_ids]
+        if not any(labels):
+            result.append(item)
+            continue
+        rows = [rows_by_pk[pk] for pk in item.transaction_ids]
+        steps = _step_slops([row.transaction_date for row in rows], item.cadence)
+        cuts = [
+            index
+            for index in range(1, len(rows))
+            if steps[index - 1][1] and labels[index] != labels[index - 1]
+        ]
+        if not cuts:
+            result.append(item)
+            continue
+        found = []
+        for start, end in zip([0, *cuts], [*cuts, len(rows)], strict=True):
+            _detect_for_merchant(item.merchant_key, rows[start:end], found)
+        # Each part is smaller than the chain it came from, so this ends.
+        result.extend(_cut_at_dismissed_gaps(_drop_overlaps(found), holders, rows_by_pk))
+    return result
 
 
 def _upsert_detected(
@@ -950,6 +1101,11 @@ def _upsert_detected(
         return
     claimed = _active_member_transaction_ids(person)
     if claimed & set(item.transaction_ids):
+        return
+    # A chain made only of charges the member dismissed keeps that dismissal,
+    # even when it now joins two dismissed halves of one bill (#924).
+    dismissed_ids = _active_member_transaction_ids(person, include_dismissed=True) - claimed
+    if set(item.transaction_ids) <= dismissed_ids:
         return
     # Another row (for example a confirmed series already refreshed this
     # pass) owns the fingerprint: never create a duplicate.
@@ -1033,7 +1189,9 @@ def revalidate_series_after_member_removal(principal, series_ids):
 def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
     """Detect recurring series and bring the stored ones in line.
 
-    Detection runs before the household lock is taken; only the writes hold it.
+    Detection runs before the household lock is taken, except that a chain with
+    dismissed charges next to a skipped period is cut and its parts re-detected
+    under the lock, since which charges are dismissed is read there.
     With only_if_changed, a call is cheap when none of the charges detection
     reads changed since the last run (the page view and daily pass use this).
     today sets the date review alerts are judged on (default: local today).
@@ -1064,7 +1222,9 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
     ]
     kept_ids = {series.pk for series in existing if series.status == RecurringSeries.Status.DISMISSED}
     open_by_fingerprint = {series.fingerprint: series for series in open_rows}
-    eligible_ids = {row.pk for row in candidates}
+    rows_by_pk = {row.pk: row for row in candidates}
+    eligible_ids = set(rows_by_pk)
+    detected = _cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
         open_rows,
