@@ -1,0 +1,248 @@
+"""A recurring bill with one skipped period stays one series (#924).
+
+All charges are synthetic.
+"""
+
+from datetime import date, timedelta
+
+import pytest
+
+from finance.models import RecurringSeries, RecurringSeriesMember
+from finance.recurring_review import missed_charge
+from finance.recurring_services import (
+    confirm_recurring_series,
+    confirmed_totals,
+    refresh_recurring_series,
+)
+from tests.test_recurring import make_account, make_household, make_person, make_transaction
+
+BILL = "Synthetic Streaming Plan"
+AMOUNT = -1549
+
+
+def _monthly(owner, account, dates, *, amount_minor=AMOUNT, description=BILL):
+    return [
+        make_transaction(owner, account, transaction_date=value, amount_minor=amount_minor, description=description)
+        for value in dates
+    ]
+
+
+def add_months(start, months):
+    year, month0 = divmod(start.year * 12 + start.month - 1 + months, 12)
+    return start.replace(year=year, month=month0 + 1)
+
+
+def _months(start, count, *, missing=()):
+    return [add_months(start, index) for index in range(count) if index not in missing]
+
+
+def _setup():
+    owner = make_person("owner")
+    make_household(owner)
+    return owner, make_account(owner)
+
+
+def _active():
+    return list(
+        RecurringSeries.objects.filter(is_active=True)
+        .exclude(status=RecurringSeries.Status.DISMISSED)
+        .order_by("pk")
+    )
+
+
+@pytest.mark.django_db
+def test_one_skipped_month_in_23_monthly_charges_is_one_series():
+    owner, account = _setup()
+    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    assert len(rows) == 23
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert len(series) == 1
+    assert series[0].cadence == RecurringSeries.Cadence.MONTHLY
+    assert set(series[0].members.values_list("transaction_id", flat=True)) == {row.pk for row in rows}
+
+
+@pytest.mark.django_db
+def test_skipped_month_keeps_exact_confidence_and_says_a_period_was_skipped():
+    owner, account = _setup()
+    _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+
+    refresh_recurring_series(owner)
+
+    series = _active()[0]
+    assert series.confidence == RecurringSeries.Confidence.HIGH
+    assert "dates within 0 day(s) of expected" in series.reasons
+    assert "1 skipped monthly period" in series.reasons
+
+
+@pytest.mark.django_db
+def test_confirmed_bill_with_a_skipped_month_counts_once_in_totals():
+    owner, account = _setup()
+    _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    refresh_recurring_series(owner)
+    for series in _active():
+        confirm_recurring_series(owner, series.pk)
+
+    monthly, _annual = confirmed_totals(RecurringSeries.objects.filter(person=owner))
+
+    assert monthly == 1549
+
+
+@pytest.mark.django_db
+def test_a_single_charge_after_the_skipped_month_joins_the_series():
+    owner, account = _setup()
+    rows = _monthly(owner, account, _months(date(2025, 1, 15), 12, missing={10}))
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert len(series) == 1
+    assert series[0].members.count() == len(rows) == 11
+
+
+@pytest.mark.django_db
+def test_two_skipped_months_in_a_row_still_end_the_chain():
+    owner, account = _setup()
+    _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11, 12}))
+
+    refresh_recurring_series(owner)
+
+    assert sorted(series.members.count() for series in _active()) == [11, 11]
+
+
+@pytest.mark.django_db
+def test_a_bill_that_stopped_and_restarted_much_later_is_not_joined():
+    owner, account = _setup()
+    _monthly(owner, account, _months(date(2024, 1, 15), 6))
+    _monthly(owner, account, _months(date(2025, 3, 15), 6))
+
+    refresh_recurring_series(owner)
+
+    assert sorted(series.members.count() for series in _active()) == [6, 6]
+
+
+@pytest.mark.django_db
+def test_every_other_month_charges_are_not_a_monthly_series():
+    owner, account = _setup()
+    _monthly(owner, account, [add_months(date(2025, 1, 15), 2 * index) for index in range(8)])
+
+    refresh_recurring_series(owner)
+
+    assert not RecurringSeries.objects.filter(cadence=RecurringSeries.Cadence.MONTHLY).exists()
+
+
+@pytest.mark.django_db
+def test_twice_yearly_charges_are_not_a_quarterly_series():
+    owner, account = _setup()
+    _monthly(owner, account, [add_months(date(2023, 1, 10), 6 * index) for index in range(6)])
+
+    refresh_recurring_series(owner)
+
+    assert not RecurringSeries.objects.filter(cadence=RecurringSeries.Cadence.QUARTERLY).exists()
+
+
+@pytest.mark.django_db
+def test_every_other_week_charges_stay_biweekly():
+    owner, account = _setup()
+    _monthly(owner, account, [date(2026, 1, 2) + timedelta(days=14 * index) for index in range(10)])
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert [item.cadence for item in series] == [RecurringSeries.Cadence.BIWEEKLY]
+    assert series[0].members.count() == 10
+
+
+@pytest.mark.django_db
+def test_two_charges_two_months_apart_are_not_a_possible_series():
+    owner, account = _setup()
+    _monthly(owner, account, [date(2026, 1, 15), date(2026, 3, 15)])
+
+    refresh_recurring_series(owner)
+
+    assert not RecurringSeries.objects.exists()
+
+
+@pytest.mark.django_db
+def test_month_end_bill_with_a_skipped_month_keeps_its_anchor():
+    owner, account = _setup()
+    dates = [
+        date(2026, 1, 31), date(2026, 2, 28), date(2026, 3, 31),
+        # April skipped.
+        date(2026, 5, 31), date(2026, 6, 30), date(2026, 7, 31), date(2026, 9, 1),
+    ]
+    rows = _monthly(owner, account, dates)
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert len(series) == 1
+    assert series[0].members.count() == len(rows)
+
+
+@pytest.mark.django_db
+def test_missed_charge_alert_still_fires_for_the_skipped_month():
+    owner, account = _setup()
+    _monthly(owner, account, _months(date(2026, 1, 15), 10))
+    refresh_recurring_series(owner)
+    series = _active()[0]
+    confirm_recurring_series(owner, series.pk)
+    series.refresh_from_db()
+
+    missed = missed_charge(series, owner, today=date(2026, 11, 25))
+    assert missed is not None
+    assert missed.expected_on == date(2026, 11, 15)
+
+    late = make_transaction(owner, account, transaction_date=date(2026, 12, 15), amount_minor=AMOUNT, description=BILL)
+    refresh_recurring_series(owner)
+    series.refresh_from_db()
+
+    assert late.pk in set(series.members.values_list("transaction_id", flat=True))
+    assert missed_charge(series, owner, today=date(2026, 12, 20)) is None
+
+
+def _stored_half(owner, rows, status):
+    """A series as detection before #924 stored one half of a split bill."""
+    series = RecurringSeries.objects.create(
+        person=owner,
+        merchant_key="synthetic streaming plan",
+        display_name=BILL,
+        cadence=RecurringSeries.Cadence.MONTHLY,
+        typical_amount_minor=AMOUNT,
+        currency="USD",
+        status=status,
+        confidence=RecurringSeries.Confidence.HIGH,
+        reasons=["synthetic"],
+        fingerprint=f"half-{rows[0].pk}".ljust(64, "0"),
+    )
+    RecurringSeriesMember.objects.bulk_create(
+        RecurringSeriesMember(series=series, transaction=row, source=RecurringSeriesMember.Source.DETECTED)
+        for row in rows
+    )
+    return series
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("first_status", "second_status"),
+    [
+        (RecurringSeries.Status.SUGGESTED, RecurringSeries.Status.SUGGESTED),
+        (RecurringSeries.Status.CONFIRMED, RecurringSeries.Status.SUGGESTED),
+        (RecurringSeries.Status.SUGGESTED, RecurringSeries.Status.CONFIRMED),
+    ],
+)
+def test_stored_split_halves_become_one_series_on_the_next_refresh(first_status, second_status):
+    owner, account = _setup()
+    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    _stored_half(owner, rows[:11], first_status)
+    _stored_half(owner, rows[11:], second_status)
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert len(series) == 1
+    assert set(series[0].members.values_list("transaction_id", flat=True)) == {row.pk for row in rows}
+    if RecurringSeries.Status.CONFIRMED in (first_status, second_status):
+        assert series[0].status == RecurringSeries.Status.CONFIRMED
