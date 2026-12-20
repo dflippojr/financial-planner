@@ -349,3 +349,45 @@ def test_one_skip_between_regular_steps_is_not_flagged_irregular():
     history = _history([date(2026, 1, 15), date(2026, 2, 15), date(2026, 4, 15), date(2026, 5, 15)])
 
     assert irregular_history_notes(history, RecurringSeries.Cadence.MONTHLY) == []
+
+
+def _older_larger_confirmed_halves(owner, account):
+    """18 monthly charges, July 2026 skipped, then 3: both halves confirmed before #924."""
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 22, missing={18}))
+    older = _stored_half(owner, rows[:18], RecurringSeries.Status.CONFIRMED)
+    later = _stored_half(owner, rows[18:], RecurringSeries.Status.CONFIRMED)
+    return older, later
+
+
+@pytest.mark.django_db
+def test_a_new_charge_joins_the_later_confirmed_half_not_the_larger_older_one():
+    owner, account = _setup()
+    older, later = _older_larger_confirmed_halves(owner, account)
+    refresh_recurring_series(owner)
+    new = make_transaction(owner, account, transaction_date=date(2026, 11, 15), amount_minor=AMOUNT, description=BILL)
+
+    refresh_recurring_series(owner)
+
+    later.refresh_from_db()
+    older.refresh_from_db()
+    assert new.pk in set(later.members.values_list("transaction_id", flat=True))
+    assert later.members.count() == 4
+    assert older.members.count() == 18
+    assert missed_charge(later, owner, today=date(2026, 11, 20)) is None
+
+
+@pytest.mark.django_db
+def test_a_cancelled_older_confirmed_half_does_not_read_as_resumed_after_a_new_charge():
+    owner, account = _setup()
+    older, later = _older_larger_confirmed_halves(owner, account)
+    older.cancelled_at = timezone.make_aware(timezone.datetime(2026, 7, 20))
+    older.save(update_fields=("cancelled_at",))
+    refresh_recurring_series(owner)
+    make_transaction(owner, account, transaction_date=date(2026, 11, 15), amount_minor=AMOUNT, description=BILL)
+
+    refresh_recurring_series(owner)
+
+    older.refresh_from_db()
+    later.refresh_from_db()
+    assert not is_resumed(older)
+    assert missed_charge(later, owner, today=date(2026, 11, 20)) is None
