@@ -1189,7 +1189,9 @@ def revalidate_series_after_member_removal(principal, series_ids):
 def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
     """Detect recurring series and bring the stored ones in line.
 
-    Detection runs before the household lock is taken; only the writes hold it.
+    Detection runs before the household lock is taken, except that a chain with
+    dismissed charges next to a skipped period is cut and its parts re-detected
+    under the lock, since which charges are dismissed is read there.
     With only_if_changed, a call is cheap when none of the charges detection
     reads changed since the last run (the page view and daily pass use this).
     today sets the date review alerts are judged on (default: local today).
