@@ -389,3 +389,104 @@ def test_journal_last_finished_ignores_other_operations_and_bad_rows(tmp_path):
         journal.write('{"operation": "sync_simplefin", "outcome": "succeeded"}\nnot json\n')
 
     assert last_finished("sync_simplefin", tmp_path) == older
+
+
+# Fix round for the concurrency review of PR #988.
+
+NEW_YORK = "America/New_York"
+
+
+def _new_york(*args, fold=0):
+    from zoneinfo import ZoneInfo
+
+    return datetime(*args, tzinfo=ZoneInfo(NEW_YORK), fold=fold)
+
+
+def _freeze_local_time(monkeypatch, frozen):
+    real = timezone.localtime
+
+    def localtime(value=None, timezone=None):
+        return real(frozen if value is None else value, timezone)
+
+    monkeypatch.setattr(background.timezone, "localtime", localtime)
+
+
+def test_next_slot_after_a_time_in_the_repeated_fall_back_hour_is_tomorrow(settings):
+    settings.TIME_ZONE = NEW_YORK
+    # 01:10 EST on 2026-11-01 comes after that day's 01:30 EDT in real time.
+    restart = _new_york(2026, 11, 1, 1, 10, fold=1)
+
+    due = background.next_scheduled_sync("30 1 * * *", restart)
+
+    assert due == _new_york(2026, 11, 2, 1, 30)
+    assert background.seconds_until(due, restart) > 0
+
+
+def test_a_restart_in_the_repeated_fall_back_hour_does_not_rerun_the_pass(settings, monkeypatch, tmp_path):
+    settings.TIME_ZONE = NEW_YORK
+    settings.SIMPLEFIN_SYNC_CRON = "30 1 * * *"
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _record(tmp_path, "started", _new_york(2026, 11, 1, 1, 30))
+    _record(tmp_path, "succeeded", _new_york(2026, 11, 1, 1, 31))
+    _freeze_local_time(monkeypatch, _new_york(2026, 11, 1, 1, 10, fold=1))
+
+    events, stop = _start_lane(monkeypatch)
+
+    assert events == ["wait"]
+    assert stop.waits[0] == (24 * 60 + 20) * 60
+
+
+def test_a_slot_missed_before_the_repeated_fall_back_hour_is_caught_up(settings, monkeypatch, tmp_path):
+    settings.TIME_ZONE = NEW_YORK
+    settings.SIMPLEFIN_SYNC_CRON = "30 1 * * *"
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _record(tmp_path, "succeeded", _new_york(2026, 10, 31, 1, 31))
+    # 01:10 EST is 40 minutes after the 01:30 EDT slot, which had no pass.
+    _freeze_local_time(monkeypatch, _new_york(2026, 11, 1, 1, 10, fold=1))
+
+    events, _stop = _start_lane(monkeypatch)
+
+    assert events == ["sync_simplefin", "wait"]
+
+
+def test_a_deeply_nested_journal_line_is_skipped(tmp_path):
+    good = datetime(2026, 12, 19, 11, 31, tzinfo=UTC)
+    _record(tmp_path, "succeeded", good)
+    with (tmp_path / "2026-12-19.jsonl").open("a") as journal:
+        journal.write("[" * 200000 + "\n")
+
+    assert last_finished("sync_simplefin", tmp_path) == good
+    assert {"warning": "Invalid journal record"} in list(query(tmp_path))
+
+
+@pytest.mark.parametrize("error", [RecursionError, RuntimeError, MemoryError])
+def test_any_journal_read_error_counts_as_a_missed_pass(error, monkeypatch, caplog):
+    def broken(_operation):
+        raise error(SECRET)
+
+    monkeypatch.setattr(background, "last_finished", broken)
+    with caplog.at_level(logging.WARNING, logger=background.logger.name):
+        assert background.daily_pass_missed("30 6 * * *", timezone.localtime())
+    assert error.__name__ in caplog.text
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.django_db
+def test_a_lost_database_connection_in_the_purge_stops_the_pass(monkeypatch, tmp_path):
+    from django.db import InterfaceError
+
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    stages = []
+
+    def lost_connection():
+        raise InterfaceError("connection already closed")
+
+    module = "finance.management.commands.sync_simplefin"
+    monkeypatch.setattr(f"{module}.purge_old_events", lost_connection)
+    monkeypatch.setattr(f"{module}.Command._sync", lambda _self: stages.append("sync"))
+    monkeypatch.setattr(f"{module}.run_daily_alert_pass", lambda **_kwargs: stages.append("alerts"))
+
+    with pytest.raises(InterfaceError):
+        call_command("sync_simplefin", stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert stages == []
