@@ -6,6 +6,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
 from finance import category_services, refund_links, splits
 from finance.category_services import assign_category, ensure_household_categories
@@ -874,3 +875,40 @@ def test_postgres_split_waiting_on_a_committed_link_is_refused():
     purchase.refresh_from_db()
     assert purchase.category_source != Transaction.CategorySource.SPLIT
     assert RefundLink.objects.get(refund=refund).original_part_id is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_postgres_unsplit_without_a_household_waiting_on_a_committed_link_moves_the_refund_too():
+    # Without a household, lock_actor_household locks nothing; the purchase's
+    # account lock, which link_refund also takes, orders the two writers.
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the account lock require PostgreSQL")
+    owner = make_person("solo")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    account = make_account(owner)
+    purchase = make_transaction(owner, account, amount_minor=-9000)
+    refund = make_transaction(owner, account, amount_minor=1000, description="Synthetic refund")
+    split_transaction(
+        owner,
+        purchase.pk,
+        ({"category_id": groceries.pk, "amount_minor": -4000}, {"category_id": housing.pk, "amount_minor": -5000}),
+    )
+    groceries_part = purchase.splits.get(category=groceries)
+    Membership.objects.filter(person=owner).update(ended_at=timezone.now())
+
+    errors = race_two_transactions(
+        lambda: link_refund(owner, refund.pk, purchase.pk, original_part_id=groceries_part.pk),
+        lambda: unsplit_transaction(owner, purchase.pk, None),
+        refund_links,
+        "lock_accounts_and_transactions",
+    )
+
+    assert errors == {"first": None, "competing": None}
+    purchase.refresh_from_db()
+    refund.refresh_from_db()
+    assert purchase.category_source == Transaction.CategorySource.MANUAL
+    assert RefundLink.objects.get(refund=refund).original_part_id is None
+    assert refund.category_id is None
+    assert refund.category_source == Transaction.CategorySource.INHERITED
