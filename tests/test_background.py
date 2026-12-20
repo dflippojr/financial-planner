@@ -215,3 +215,141 @@ def test_daily_failure_propagates_to_supervisor_and_closes_connections(monkeypat
     with pytest.raises(RuntimeError, match="synthetic failure"):
         background.run_daily_pass(stop)
     close.assert_called_once()
+
+
+# Catch-up of a missed daily pass and purge isolation (#963). Synthetic data only.
+
+SECRET = "Synthetic Merchant 12.34"
+
+
+def _slot_two_minutes_ago(settings):
+    """Schedule a daily pass two minutes ago, so the most recent slot is known."""
+    slot = (timezone.localtime() - timedelta(minutes=2)).replace(second=0, microsecond=0)
+    settings.SIMPLEFIN_SYNC_CRON = f"{slot.minute} {slot.hour} * * *"
+    return slot
+
+
+class _StopAfterFirstWait:
+    """Stands in for the stop event: the lane stops once it starts waiting."""
+
+    def __init__(self, events):
+        self.events = events
+        self.waits = []
+
+    def is_set(self):
+        return bool(self.waits)
+
+    def wait(self, seconds):
+        self.events.append("wait")
+        self.waits.append(seconds)
+
+
+def _start_lane(monkeypatch, *, command=None):
+    events = []
+    monkeypatch.setattr(background, "close_old_connections", Mock())
+    monkeypatch.setattr(background.connections, "close_all", Mock())
+    monkeypatch.setattr(background, "call_command", command or (lambda name: events.append(name)))
+    stop = _StopAfterFirstWait(events)
+    background.run_daily_pass(stop)
+    return events, stop
+
+
+def _record(directory, outcome, when):
+    from ops.backup.audit_journal import append
+    import uuid
+
+    assert append("sync_simplefin", outcome, uuid.uuid4(), actor="scheduler", directory=directory, now=when)
+
+
+def test_a_missed_slot_runs_the_pass_at_once(settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _slot_two_minutes_ago(settings)
+
+    events, stop = _start_lane(monkeypatch)
+
+    assert events == ["sync_simplefin", "wait"]
+    # Then it waits for tomorrow's slot rather than running again.
+    assert stop.waits[0] > 23 * 3600
+
+
+def test_only_the_latest_missed_slot_is_caught_up(settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    slot = _slot_two_minutes_ago(settings)
+    _record(tmp_path, "succeeded", slot - timedelta(days=5))
+
+    events, stop = _start_lane(monkeypatch)
+
+    assert events == ["sync_simplefin", "wait"]
+    assert stop.waits[0] > 23 * 3600
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
+def test_a_pass_that_finished_after_the_slot_is_not_rerun(outcome, settings, monkeypatch, tmp_path):
+    # A pass that raised already exits the process; rerunning it on every
+    # restart would call SimpleFIN in a loop, so a failed pass counts too.
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    slot = _slot_two_minutes_ago(settings)
+    _record(tmp_path, "started", slot + timedelta(seconds=1))
+    _record(tmp_path, outcome, slot + timedelta(seconds=30))
+
+    events, _stop = _start_lane(monkeypatch)
+
+    assert events == ["wait"]
+
+
+def test_a_pass_interrupted_before_it_finished_runs_again(settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    slot = _slot_two_minutes_ago(settings)
+    _record(tmp_path, "succeeded", slot - timedelta(days=1))
+    _record(tmp_path, "started", slot + timedelta(seconds=1))
+
+    events, _stop = _start_lane(monkeypatch)
+
+    assert events == ["sync_simplefin", "wait"]
+
+
+@pytest.mark.django_db
+def test_a_restart_after_a_completed_pass_does_not_run_it_again(settings, monkeypatch, tmp_path):
+    from django.core.management import call_command
+
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _slot_two_minutes_ago(settings)
+    alert_passes = []
+    monkeypatch.setattr("finance.management.commands.sync_simplefin.run_daily_alert_pass",
+                        lambda **_kwargs: alert_passes.append(1))
+
+    # The first start catches up with the real command, which records the pass.
+    events, _stop = _start_lane(monkeypatch, command=call_command)
+    assert alert_passes == [1]
+
+    restarted, _stop = _start_lane(monkeypatch)
+
+    assert restarted == ["wait"]
+    assert alert_passes == [1]
+
+
+@pytest.mark.django_db
+def test_a_purge_failure_still_runs_the_sync_and_alert_stages(monkeypatch, tmp_path, caplog):
+    from django.core.management import call_command
+    from ops.backup.audit_journal import query
+
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    stages = []
+
+    def broken_purge():
+        raise RuntimeError(SECRET)
+
+    module = "finance.management.commands.sync_simplefin"
+    monkeypatch.setattr(f"{module}.purge_old_events", broken_purge)
+    monkeypatch.setattr(f"{module}.Command._sync", lambda _self: stages.append("sync"))
+    monkeypatch.setattr(f"{module}.run_daily_alert_pass", lambda **_kwargs: stages.append("alerts"))
+
+    with caplog.at_level(logging.ERROR, logger=module):
+        call_command("sync_simplefin", stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert stages == ["sync", "alerts"]
+    assert "RuntimeError" in caplog.text
+    assert SECRET not in caplog.text
+    outcomes = [(row["operation"], row["outcome"]) for row in query(tmp_path)]
+    assert ("retention_cleanup", "failed") in outcomes
+    assert ("sync_simplefin", "succeeded") in outcomes
