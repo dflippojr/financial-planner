@@ -976,11 +976,14 @@ def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_f
 
 
 def _preferred_owner(confirmed, owners, item):
-    """The series a detected chain refreshes: the one sharing the most charges with it.
+    """The series a detected chain refreshes.
 
     A confirmed series of the chain's own merchant, cadence and amount band
     keeps the chain even when a suggestion holds more of its charges, as
-    when one bill was stored as two halves before #924.
+    when one bill was stored as two halves before #924. When two such
+    confirmed series hold its charges (both halves were confirmed), the one
+    holding the latest of them is the live bill and takes new charges; the
+    other keeps its own. Otherwise the series sharing the most charges wins.
     """
     same_bill = [
         series
@@ -989,7 +992,12 @@ def _preferred_owner(confirmed, owners, item):
         and series.cadence == item.cadence
         and _in_confirmed_amount_band(series.typical_amount_minor, item.typical_amount_minor)
     ]
-    return _overlapping_owner(same_bill, item) or _overlapping_owner(owners, item)
+    # transaction_ids is ordered by date, so the first held from the end is the latest.
+    for pk in reversed(item.transaction_ids):
+        holder = next((series for series in same_bill if pk in _member_transaction_ids(series)), None)
+        if holder is not None:
+            return holder
+    return _overlapping_owner(owners, item)
 
 
 def _release_from_open_rows(target, items, open_rows):
