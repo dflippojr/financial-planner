@@ -272,7 +272,8 @@ def test_a_missed_slot_runs_the_pass_at_once(settings, monkeypatch, tmp_path):
 
     assert events == ["sync_simplefin", "wait"]
     # Then it waits for tomorrow's slot rather than running again.
-    assert stop.waits[0] > 23 * 3600
+    # More than 22 h: a spring-forward night is only 23 h long.
+    assert stop.waits[0] > 22 * 3600
 
 
 def test_only_the_latest_missed_slot_is_caught_up(settings, monkeypatch, tmp_path):
@@ -283,7 +284,8 @@ def test_only_the_latest_missed_slot_is_caught_up(settings, monkeypatch, tmp_pat
     events, stop = _start_lane(monkeypatch)
 
     assert events == ["sync_simplefin", "wait"]
-    assert stop.waits[0] > 23 * 3600
+    # More than 22 h: a spring-forward night is only 23 h long.
+    assert stop.waits[0] > 22 * 3600
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
