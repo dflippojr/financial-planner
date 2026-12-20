@@ -16,6 +16,7 @@ from django.utils import timezone
 
 from .access import DENIED
 from .access import require_person
+from .access import visible_rows
 from .ledger_counting import exclusion_exists_for
 from .audit_services import personal_audience, record
 from .auto_notes import (
@@ -1132,7 +1133,7 @@ def _drop_stale_open_rows(open_rows, kept_ids):
     RecurringSeries.objects.filter(pk__in=[series.pk for series in drop]).delete()
 
 
-def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, lost_sight_ids=frozenset()):
+def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, lost_sight_ids=()):
     """Bring confirmed series no detection refreshed in line with their charges.
 
     A series left with none of its charges is removed when any of them went
@@ -1177,7 +1178,7 @@ def series_with_hidden_charges(series_ids):
         by_owner[owner_id].append(pk)
     hidden = set()
     for owner_id, ids in by_owner.items():
-        visible = Transaction.objects.visible_to(Person.objects.get(pk=owner_id)).values("pk")
+        visible = visible_rows(Transaction, Person.objects.get(pk=owner_id)).values("pk")
         hidden.update(
             RecurringSeriesMember.objects.filter(series_id__in=ids)
             .exclude(transaction_id__in=visible)
@@ -1186,7 +1187,7 @@ def series_with_hidden_charges(series_ids):
     return hidden
 
 
-def revalidate_series_after_member_removal(principal, series_ids, *, lost_sight_ids=frozenset()):
+def revalidate_series_after_member_removal(principal, series_ids, *, lost_sight_ids=()):
     """Revalidate series after some members were removed. Caller holds locks.
 
     A confirmed series with remaining eligible members stays active. A series
