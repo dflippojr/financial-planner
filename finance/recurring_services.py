@@ -382,20 +382,28 @@ def _longest_chain(ordered, dates, cadence):
     return chain
 
 
-def _step_slop(prior, value, cadence):
-    """How far `value` is from the date after `prior` (oldest first), and whether it stands one period later.
+def _step_slops(dates, cadence):
+    """Each step's distance in days from its expected date, and whether it skipped a period.
 
     A charge within the cadence tolerance of the date one period after the
-    expected one stands for it: the period between was skipped (#924).
+    expected one stands for that date (#924), under detection's own rule:
+    only after two or more charges, and not right after another skip.
+    Any other step is measured against the expected date.
     """
-    expected = next_charge_date(prior, cadence)
-    slop = abs((value - expected).days)
-    if slop <= cadence_tolerance_days(cadence):
-        return slop, False
-    skipped_to = add_cadence(expected, cadence, _anchor_day(prior[-ANCHOR_CHARGES:], cadence))
-    if skipped_to is not None and abs((value - skipped_to).days) <= cadence_tolerance_days(cadence):
-        return abs((value - skipped_to).days), True
-    return slop, False
+    tolerance = cadence_tolerance_days(cadence)
+    steps = []
+    for index in range(1, len(dates)):
+        prior = dates[:index]
+        expected = next_charge_date(prior, cadence)
+        slop = abs((dates[index] - expected).days)
+        skip_allowed = index >= 2 and not (steps and steps[-1][1])
+        if slop > tolerance and skip_allowed:
+            skipped_to = add_cadence(expected, cadence, _anchor_day(prior[-ANCHOR_CHARGES:], cadence))
+            if skipped_to is not None and abs((dates[index] - skipped_to).days) <= tolerance:
+                steps.append((abs((dates[index] - skipped_to).days), True))
+                continue
+        steps.append((slop, False))
+    return steps
 
 
 def _confidence_and_reasons(chain, cadence):
@@ -403,13 +411,9 @@ def _confidence_and_reasons(chain, cadence):
     exact = len({abs(value) for value in minors}) == 1
     step = _largest_consecutive_step(chain)
     dates = [item.transaction_date for item in chain]
-    date_slop = []
-    skipped = 0
-    for index in range(1, len(dates)):
-        slop, skip = _step_slop(dates[:index], dates[index], cadence)
-        date_slop.append(slop)
-        skipped += skip
-    max_slop = max(date_slop) if date_slop else 0
+    steps = _step_slops(dates, cadence)
+    max_slop = max((slop for slop, _skip in steps), default=0)
+    skipped = sum(skip for _slop, skip in steps)
     count = len(chain)
     if exact:
         amount_reason = "amounts match exactly"
@@ -782,7 +786,7 @@ def irregular_history_notes(ordered, cadence):
     tolerance = cadence_tolerance_days(cadence)
     notes = []
     dates = [item.transaction_date for item in ordered]
-    if any(_step_slop(dates[:index], dates[index], cadence)[0] > tolerance for index in range(1, len(dates))):
+    if any(slop > tolerance for slop, _skip in _step_slops(dates, cadence)):
         notes.append(f"irregular history: some dates are more than {tolerance} days from a {cadence} interval")
     if not _chain_passes_rolling_band(ordered):
         notes.append("irregular history: some amounts change by more than 25%")
