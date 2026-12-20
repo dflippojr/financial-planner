@@ -10,7 +10,8 @@ import pytest
 
 from django.utils import timezone
 
-from finance.models import RecurringSeries, RecurringSeriesMember
+from finance import recurring_services
+from finance.models import Person, RecurringSeries, RecurringSeriesMember
 from finance.recurring_review import is_resumed, missed_charge
 from finance.recurring_services import (
     _fingerprint,
@@ -426,17 +427,26 @@ def _both_halves_dismissed(owner, account):
 
 
 @pytest.mark.django_db
-def test_a_bill_with_both_halves_dismissed_is_not_suggested_again_without_a_new_charge():
+def test_a_bill_with_both_halves_dismissed_is_not_suggested_again_without_a_new_charge(monkeypatch):
     owner, account = _setup()
     rows, first, second = _both_halves_dismissed(owner, account)
+    # The person was last refreshed under the version before #924.
+    monkeypatch.setattr(recurring_services, "DETECTION_VERSION", "2")
+    before_bump = recurring_services._inputs_signature(owner)
+    Person.objects.filter(pk=owner.pk).update(recurring_inputs_signature=before_bump)
+    monkeypatch.undo()
+    held_before = (_held(first), _held(second))
 
-    refresh_recurring_series(owner)
+    refresh_recurring_series(owner, only_if_changed=True)
 
+    assert Person.objects.get(pk=owner.pk).recurring_inputs_signature != before_bump
     first.refresh_from_db()
     second.refresh_from_db()
     assert first.status == second.status == RecurringSeries.Status.DISMISSED
-    assert _held(first) == {row.pk for row in rows[:11]}
-    assert _held(second) == {row.pk for row in rows[11:]}
+    assert (_held(first), _held(second)) == held_before == ({row.pk for row in rows[:11]}, {row.pk for row in rows[11:]})
+    assert not RecurringSeries.objects.filter(
+        person=owner, status__in=(RecurringSeries.Status.SUGGESTED, RecurringSeries.Status.POSSIBLE)
+    ).exists()
     assert _active() == []
 
 
