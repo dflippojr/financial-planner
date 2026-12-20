@@ -626,6 +626,9 @@ def run_conversation(
         history=history,
         tool_budget=tool_budget,
         connection=connection,
+        # A chat turn has no background retry to resume an open session, so it rides out a
+        # transient poll error itself, until the session deadline (#965).
+        retry_poll_errors=True,
     )
 
 
@@ -665,6 +668,7 @@ def _run(
     connection=None,
     history=(),
     tool_budget=None,
+    retry_poll_errors=False,
 ):
     person = require_person(principal)
     if not may_use_ai(person):
@@ -736,6 +740,7 @@ def _run(
                 sleep=sleep,
                 monotonic=monotonic,
                 tool_budget=tool_budget,
+                retry_poll_errors=retry_poll_errors,
             )
         elif session_id:
             result = wait_for_session(
@@ -746,6 +751,7 @@ def _run(
                 sleep=sleep,
                 monotonic=monotonic,
                 tool_budget=tool_budget,
+                retry_poll_errors=retry_poll_errors,
             )
         else:
             result = run_session(
@@ -764,6 +770,7 @@ def _run(
                 context=context,
                 end_user=end_user,
                 tool_budget=tool_budget,
+                retry_poll_errors=retry_poll_errors,
             )
     except HarnessHttpError as exc:
         # A transport or server error while polling says nothing about the session
@@ -776,6 +783,8 @@ def _run(
             usage=Usage(),
             session_id=known_session["id"] or None,
             session_open=bool(known_session["id"]) and transient,
+            # A 404 for a session this call was given to resume: the harness no longer has it.
+            session_lost=bool(session_id) and exc.status == 404,
             retry_after_seconds=exc.retry_after if code == MODEL_PARKED else None,
         )
     if (
