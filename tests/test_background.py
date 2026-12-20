@@ -5,15 +5,18 @@ import logging
 import re
 import threading
 import runpy
-from datetime import timedelta
+import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from django.core.management import call_command
 from django.utils import timezone
 
 from finance import background
 from finance.log_redaction import RedactingFormatter
+from ops.backup.audit_journal import append, last_finished, query
 
 
 def test_all_lanes_start_even_when_batch_job_blocks(monkeypatch):
@@ -258,9 +261,6 @@ def _start_lane(monkeypatch, *, command=None):
 
 
 def _record(directory, outcome, when):
-    from ops.backup.audit_journal import append
-    import uuid
-
     assert append("sync_simplefin", outcome, uuid.uuid4(), actor="scheduler", directory=directory, now=when)
 
 
@@ -315,8 +315,6 @@ def test_a_pass_interrupted_before_it_finished_runs_again(settings, monkeypatch,
 
 @pytest.mark.django_db
 def test_a_restart_after_a_completed_pass_does_not_run_it_again(settings, monkeypatch, tmp_path):
-    from django.core.management import call_command
-
     monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
     _slot_two_minutes_ago(settings)
     alert_passes = []
@@ -335,9 +333,6 @@ def test_a_restart_after_a_completed_pass_does_not_run_it_again(settings, monkey
 
 @pytest.mark.django_db
 def test_a_purge_failure_still_runs_the_sync_and_alert_stages(monkeypatch, tmp_path, caplog):
-    from django.core.management import call_command
-    from ops.backup.audit_journal import query
-
     monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
     stages = []
 
@@ -384,11 +379,6 @@ def test_an_unreadable_journal_counts_as_a_missed_pass(settings, monkeypatch, ca
 
 
 def test_journal_last_finished_ignores_other_operations_and_bad_rows(tmp_path):
-    import uuid
-    from datetime import UTC, datetime
-
-    from ops.backup.audit_journal import append, last_finished
-
     assert last_finished("sync_simplefin", tmp_path) is None
     older = datetime(2026, 12, 18, 11, 30, tzinfo=UTC)
     newer = datetime(2026, 12, 19, 11, 31, tzinfo=UTC)

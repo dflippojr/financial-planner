@@ -26,6 +26,10 @@ ACTORS = frozenset({"operator", "scheduler"})
 GAP = "Audit write gap: operator journal could not be recorded"
 
 
+def default_directory():
+    return os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit")
+
+
 def checksum(row):
     return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -59,7 +63,7 @@ def append(operation, phase, run_id, *, actor="operator", directory=None, now=No
     row["checksum"] = checksum(row)
     # Stdout has no retention promise; persisted files are the review contract.
     try:
-        directory = Path(directory or os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit"))
+        directory = Path(directory or default_directory())
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(directory, 0o700)
         with locked(directory):
@@ -100,12 +104,11 @@ def last_finished(operation, directory=None):
 
     Reads the newest day's file first and stops at the first day with a match.
     """
-    directory = directory or os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit")
-    for path in _journal_files(directory, newest_first=True):
-        ended = [datetime.fromisoformat(row["occurred_at"]) for row in _records(path)
-                 if row.get("operation") == operation and row.get("outcome") in {"succeeded", "failed"}]
+    for path in _journal_files(directory or default_directory(), newest_first=True):
         # append() always writes an aware time; skip anything else rather than fail to compare.
-        ended = [when for when in ended if when.tzinfo is not None]
+        ended = [when for row in _records(path)
+                 if row.get("operation") == operation and row.get("outcome") in {"succeeded", "failed"}
+                 and (when := datetime.fromisoformat(row["occurred_at"])).tzinfo is not None]
         if ended:
             return max(ended)
     return None
@@ -138,7 +141,7 @@ def main():
     parser.add_argument("phase", choices=sorted(PHASES), nargs="?")
     parser.add_argument("run_id", nargs="?")
     parser.add_argument("--actor", choices=sorted(ACTORS), default="operator")
-    parser.add_argument("--directory", default=os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit"))
+    parser.add_argument("--directory", default=default_directory())
     parser.add_argument("--query", action="store_true")
     options = parser.parse_args()
     if options.query:
