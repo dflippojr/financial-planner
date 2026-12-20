@@ -32,6 +32,8 @@ LOCAL_WARM_REFUSED = "The local model can't load right now."
 _POLL_INITIAL_DELAY_SECONDS = 0.25
 _POLL_MAX_DELAY_SECONDS = 0.6
 _DEFAULT_SESSION_TIMEOUT_SECONDS = 600
+# A status read that failed in transit: no branch of the poll loop matches it, so it polls again.
+_NO_NEWS = {"status": "unknown"}
 TOOL_BUDGET_SPENT = "The tool-call limit for this conversation has been reached."
 
 
@@ -200,6 +202,7 @@ def run_session(
     context=None,
     end_user="",
     tool_budget=None,
+    retry_poll_errors=False,
 ):
     payload = {
         "prompt": prompt,
@@ -236,6 +239,7 @@ def run_session(
         sleep=sleep,
         monotonic=monotonic,
         tool_budget=tool_budget,
+        retry_poll_errors=retry_poll_errors,
     )
 
 
@@ -275,6 +279,7 @@ def send_session_message(
     sleep=None,
     monotonic=None,
     tool_budget=None,
+    retry_poll_errors=False,
 ):
     json_request(
         _url(base_url, f"api/v1/sessions/{session_id}/messages"),
@@ -290,6 +295,7 @@ def send_session_message(
         sleep=sleep,
         monotonic=monotonic,
         tool_budget=tool_budget,
+        retry_poll_errors=retry_poll_errors,
     )
 
 
@@ -312,10 +318,13 @@ def wait_for_session(
     sleep=None,
     monotonic=None,
     tool_budget=None,
+    retry_poll_errors=False,
 ):
     """Poll a session to its end, answering its app tool calls, until the session timeout.
 
-    tool_budget, when given, returns how many more tool calls the caller allows.
+    tool_budget, when given, returns how many more tool calls the caller allows. With
+    retry_poll_errors, a transport error or 5xx on a status read is polled again until the
+    deadline instead of ending the wait: it says nothing about the session itself (#965).
     """
     sleeper = time.sleep if sleep is None else sleep
     clock = time.monotonic if monotonic is None else monotonic
@@ -323,7 +332,17 @@ def wait_for_session(
     deadline = clock() + timeout
     delay = _POLL_INITIAL_DELAY_SECONDS
     path = f"api/v1/sessions/{session_id}"
-    current = session if session is not None else json_request(_url(base_url, path), token=token)
+
+    def read_status():
+        url = _url(base_url, path)  # Outside the retry: a URL off the allow-list never becomes allowed.
+        try:
+            return json_request(url, token=token)
+        except HarnessHttpError as exc:
+            if retry_poll_errors and (exc.status == 0 or exc.status >= 500):
+                return _NO_NEWS
+            raise
+
+    current = session if session is not None else read_status()
     while True:
         status = str(current.get("status") or "")
         if status in {"done", "failed", "cancelled"}:
@@ -338,7 +357,7 @@ def wait_for_session(
             return ProviderResult(ok=False, failure_code=UNAVAILABLE, session_id=session_id, session_open=True)
         sleeper(delay)
         delay = min(delay * 2, _POLL_MAX_DELAY_SECONDS)
-        current = json_request(_url(base_url, path), token=token)
+        current = read_status()
 
 
 def _answer_tool_calls(base_url, token, session_id, tool_runner, *, deadline=None, clock=None, tool_budget=None):

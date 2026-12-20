@@ -113,6 +113,9 @@ class ProviderResult:
     # True only when the harness session may still be running (a client-side
     # timeout), so a retry should resume it instead of starting a new one.
     session_open: bool = False
+    # True when the harness answered 404 for a session the caller asked to resume or follow up:
+    # it no longer has that session, so only a new one can answer (#965).
+    session_lost: bool = False
     notices: tuple[str, ...] = ()
     # Seconds the harness asked the caller to wait (its Retry-After), when it sent one.
     retry_after_seconds: int | None = None
