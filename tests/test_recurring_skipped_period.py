@@ -588,3 +588,23 @@ def test_a_new_charge_after_a_skipped_month_of_a_dismissed_bill_behaves_as_on_ma
     series = _active()
     assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
     assert _held(series[0]) == {row.pk for row in rows[18:]} | {new.pk}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("before", "status"), [(2, RecurringSeries.Status.POSSIBLE), (3, RecurringSeries.Status.SUGGESTED)])
+def test_charges_before_a_skipped_month_and_a_dismissed_run_are_judged_alone(monkeypatch, before, status):
+    """The mirror layout: `before` unheld charges, a skipped month, then 18 charges stored as one dismissed series.
+
+    Base ca8c413 gives a `possible` of 2 or a suggestion of 3 holding no dismissed charge.
+    """
+    owner, account = _setup()
+    rows = _charges(owner, account, _months(date(2025, 1, 15), before + 1 + 18, missing={before}))
+    dismissed = _stored_half(owner, rows[before:], RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    held_before = _held(dismissed)
+
+    _refresh_after_the_version_bump(monkeypatch, owner)
+
+    _assert_dismissal_held(dismissed, held_before)
+    series = _active()
+    assert [item.status for item in series] == [status]
+    assert _held(series[0]) == {row.pk for row in rows[:before]}
