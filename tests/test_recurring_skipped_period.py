@@ -51,7 +51,7 @@ def _active():
 
 
 @pytest.mark.django_db
-def test_one_skipped_month_in_23_monthly_charges_is_one_series():
+def test_one_skipped_month_in_two_years_of_charges_is_one_series():
     owner, account = _setup()
     rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
     assert len(rows) == 23
