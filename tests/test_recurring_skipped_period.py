@@ -13,6 +13,7 @@ from django.utils import timezone
 from finance.models import RecurringSeries, RecurringSeriesMember
 from finance.recurring_review import is_resumed, missed_charge
 from finance.recurring_services import (
+    _fingerprint,
     confirm_recurring_series,
     irregular_history_notes,
     confirmed_totals,
@@ -207,8 +208,9 @@ def test_missed_charge_alert_still_fires_for_the_skipped_month():
     assert missed_charge(series, owner, today=date(2026, 12, 20)) is None
 
 
-def _stored_half(owner, rows, status):
+def _stored_half(owner, rows, status, *, real_fingerprint=False):
     """A series as detection before #924 stored one half of a split bill."""
+    fingerprint = _fingerprint([row.pk for row in rows]) if real_fingerprint else f"half-{rows[0].pk}".ljust(64, "0")
     series = RecurringSeries.objects.create(
         person=owner,
         merchant_key="synthetic streaming plan",
@@ -219,7 +221,7 @@ def _stored_half(owner, rows, status):
         status=status,
         confidence=RecurringSeries.Confidence.HIGH,
         reasons=["synthetic"],
-        fingerprint=f"half-{rows[0].pk}".ljust(64, "0"),
+        fingerprint=fingerprint,
     )
     RecurringSeriesMember.objects.bulk_create(
         RecurringSeriesMember(series=series, transaction=row, source=RecurringSeriesMember.Source.DETECTED)
@@ -391,3 +393,27 @@ def test_a_cancelled_older_confirmed_half_does_not_read_as_resumed_after_a_new_c
     later.refresh_from_db()
     assert not is_resumed(older)
     assert missed_charge(later, owner, today=date(2026, 11, 20)) is None
+
+
+def _held(series):
+    return set(series.members.values_list("transaction_id", flat=True))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("new_charge", [False, True])
+def test_a_confirmed_half_does_not_take_the_charges_of_a_dismissed_half(new_charge):
+    owner, account = _setup()
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 22, missing={18}))
+    dismissed = _stored_half(owner, rows[:18], RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    confirmed = _stored_half(owner, rows[18:], RecurringSeries.Status.CONFIRMED, real_fingerprint=True)
+    refresh_recurring_series(owner)
+    if new_charge:
+        make_transaction(owner, account, transaction_date=date(2026, 11, 15), amount_minor=AMOUNT, description=BILL)
+        refresh_recurring_series(owner)
+
+    dismissed.refresh_from_db()
+    assert dismissed.status == RecurringSeries.Status.DISMISSED
+    assert _held(dismissed) == {row.pk for row in rows[:18]}
+    assert len(_held(confirmed)) == (4 if new_charge else 3)
+    assert not _held(confirmed) & _held(dismissed)
+    assert [series.pk for series in _active()] == [confirmed.pk]
