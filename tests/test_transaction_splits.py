@@ -6,8 +6,9 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
-from finance import category_services, splits
+from finance import category_services, refund_links, splits
 from finance.category_services import assign_category, ensure_household_categories
 from finance.ledger_counting import income_and_spending_totals
 from finance.refund_links import link_refund, SPLIT_PART_REQUIRED
@@ -739,3 +740,175 @@ def test_postgres_unsplit_waiting_on_a_committed_unsplit_is_refused_and_keeps_it
     assert purchase.category_source == Transaction.CategorySource.MANUAL
     assert purchase.category_id == dining.pk
     assert not TransactionCorrectionHistory.objects.filter(transaction=purchase, new_description="Housing").exists()
+
+
+# #982: a refund linked while a split writer waits on the household lock.
+def _shared_purchase_and_refund(*, split):
+    member_a = make_person("member_a")
+    member_b = make_person("member_b")
+    household = make_household(member_a, member_b)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    dining = household.categories.get(name="Dining")
+    account = make_account(member_a, scope=Account.Scope.HOUSEHOLD, household=household)
+    purchase = make_transaction(member_a, account, amount_minor=-9000)
+    refund = make_transaction(member_b, account, amount_minor=1000, description="Synthetic refund")
+    parts = (
+        {"category_id": groceries.pk, "amount_minor": -4000},
+        {"category_id": housing.pk, "amount_minor": -5000},
+    )
+    if split:
+        split_transaction(member_a, purchase.pk, parts)
+    return member_a, member_b, purchase, refund, parts, groceries, dining
+
+
+def _link_while_waiting(monkeypatch, link):
+    """Run `link` just before the split writer takes the household lock, as if it committed while it waited."""
+    real_lock = splits.lock_actor_household
+
+    def link_before_lock(person):
+        monkeypatch.setattr(splits, "lock_actor_household", real_lock)
+        link()
+        return real_lock(person)
+
+    monkeypatch.setattr(splits, "lock_actor_household", link_before_lock)
+
+
+@pytest.mark.django_db
+def test_unsplit_includes_a_refund_linked_while_it_waited(monkeypatch):
+    member_a, member_b, purchase, refund, _, groceries, dining = _shared_purchase_and_refund(split=True)
+    groceries_part = purchase.splits.get(category=groceries)
+    _link_while_waiting(
+        monkeypatch, lambda: link_refund(member_b, refund.pk, purchase.pk, original_part_id=groceries_part.pk)
+    )
+
+    unsplit_transaction(member_a, purchase.pk, dining.pk)
+
+    purchase.refresh_from_db()
+    refund.refresh_from_db()
+    assert purchase.category_id == dining.pk
+    assert refund.category_id == dining.pk
+    assert refund.category_source == Transaction.CategorySource.INHERITED
+    assert RefundLink.objects.get(refund=refund).original_part_id is None
+
+
+@pytest.mark.django_db
+def test_split_refuses_when_a_refund_was_linked_while_it_waited(monkeypatch):
+    member_a, member_b, purchase, refund, parts, _, _ = _shared_purchase_and_refund(split=False)
+    _link_while_waiting(monkeypatch, lambda: link_refund(member_b, refund.pk, purchase.pk))
+
+    with pytest.raises(ValidationError) as refused:
+        split_transaction(member_a, purchase.pk, parts)
+
+    assert refused.value.messages == [SPLIT_PART_REQUIRED]
+
+
+@pytest.mark.django_db
+def test_split_gives_a_part_to_a_refund_linked_while_it_waited(monkeypatch):
+    member_a, member_b, purchase, refund, parts, groceries, _ = _shared_purchase_and_refund(split=False)
+    _link_while_waiting(monkeypatch, lambda: link_refund(member_b, refund.pk, purchase.pk))
+
+    split_transaction(member_a, purchase.pk, parts, refund_assignments={refund.pk: 0})
+
+    link = RefundLink.objects.get(refund=refund)
+    assert link.original_part is not None
+    assert link.original_part.category_id == groceries.pk
+    refund.refresh_from_db()
+    assert refund.category_id == groceries.pk
+
+
+@pytest.mark.django_db
+def test_part_recategorize_includes_a_refund_linked_to_it_while_it_waited(monkeypatch):
+    member_a, member_b, purchase, refund, _, groceries, dining = _shared_purchase_and_refund(split=True)
+    groceries_part = purchase.splits.get(category=groceries)
+    _link_while_waiting(
+        monkeypatch, lambda: link_refund(member_b, refund.pk, purchase.pk, original_part_id=groceries_part.pk)
+    )
+
+    splits.assign_split_part_category(member_a, groceries_part.pk, dining.pk)
+
+    refund.refresh_from_db()
+    assert refund.category_id == dining.pk
+    assert refund.category_source == Transaction.CategorySource.INHERITED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_postgres_unsplit_waiting_on_a_committed_link_moves_the_refund_too():
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
+    member_a, member_b, purchase, refund, _, groceries, dining = _shared_purchase_and_refund(split=True)
+    groceries_part = purchase.splits.get(category=groceries)
+
+    errors = race_two_transactions(
+        lambda: link_refund(member_b, refund.pk, purchase.pk, original_part_id=groceries_part.pk),
+        lambda: unsplit_transaction(member_a, purchase.pk, dining.pk),
+        refund_links,
+        "lock_accounts_and_transactions",
+    )
+
+    assert errors == {"first": None, "competing": None}
+    purchase.refresh_from_db()
+    refund.refresh_from_db()
+    assert purchase.category_id == dining.pk
+    assert purchase.category_source == Transaction.CategorySource.MANUAL
+    assert refund.category_id == dining.pk
+    assert refund.category_source == Transaction.CategorySource.INHERITED
+    assert RefundLink.objects.get(refund=refund).original_part_id is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_postgres_split_waiting_on_a_committed_link_is_refused():
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
+    member_a, member_b, purchase, refund, parts, _, _ = _shared_purchase_and_refund(split=False)
+
+    errors = race_two_transactions(
+        lambda: link_refund(member_b, refund.pk, purchase.pk),
+        lambda: split_transaction(member_a, purchase.pk, parts),
+        refund_links,
+        "lock_accounts_and_transactions",
+    )
+
+    assert errors["first"] is None
+    assert isinstance(errors["competing"], ValidationError)
+    assert errors["competing"].messages == [SPLIT_PART_REQUIRED]
+    purchase.refresh_from_db()
+    assert purchase.category_source != Transaction.CategorySource.SPLIT
+    assert RefundLink.objects.get(refund=refund).original_part_id is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_postgres_unsplit_without_a_household_waiting_on_a_committed_link_moves_the_refund_too():
+    # Without a household, lock_actor_household locks nothing; the purchase's
+    # account lock, which link_refund also takes, orders the two writers.
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the account lock require PostgreSQL")
+    owner = make_person("solo")
+    household = make_household(owner)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    account = make_account(owner)
+    purchase = make_transaction(owner, account, amount_minor=-9000)
+    refund = make_transaction(owner, account, amount_minor=1000, description="Synthetic refund")
+    split_transaction(
+        owner,
+        purchase.pk,
+        ({"category_id": groceries.pk, "amount_minor": -4000}, {"category_id": housing.pk, "amount_minor": -5000}),
+    )
+    groceries_part = purchase.splits.get(category=groceries)
+    Membership.objects.filter(person=owner).update(ended_at=timezone.now())
+
+    errors = race_two_transactions(
+        lambda: link_refund(owner, refund.pk, purchase.pk, original_part_id=groceries_part.pk),
+        lambda: unsplit_transaction(owner, purchase.pk, None),
+        refund_links,
+        "lock_accounts_and_transactions",
+    )
+
+    assert errors == {"first": None, "competing": None}
+    purchase.refresh_from_db()
+    refund.refresh_from_db()
+    assert purchase.category_source == Transaction.CategorySource.MANUAL
+    assert RefundLink.objects.get(refund=refund).original_part_id is None
+    assert refund.category_id is None
+    assert refund.category_source == Transaction.CategorySource.INHERITED
