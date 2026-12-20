@@ -32,6 +32,8 @@ LOCAL_WARM_REFUSED = "The local model can't load right now."
 _POLL_INITIAL_DELAY_SECONDS = 0.25
 _POLL_MAX_DELAY_SECONDS = 0.6
 _DEFAULT_SESSION_TIMEOUT_SECONDS = 600
+# A status read that failed in transit: no branch of the poll loop matches it, so it polls again.
+_NO_NEWS = {"status": "unknown"}
 TOOL_BUDGET_SPENT = "The tool-call limit for this conversation has been reached."
 
 
@@ -337,7 +339,7 @@ def wait_for_session(
             return json_request(url, token=token)
         except HarnessHttpError as exc:
             if retry_poll_errors and (exc.status == 0 or exc.status >= 500):
-                return {"status": "unknown"}
+                return _NO_NEWS
             raise
 
     current = session if session is not None else read_status()

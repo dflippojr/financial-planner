@@ -456,10 +456,10 @@ def answer_turn(turn, *, sleep=None, monotonic=None):
         used = AiConversation.objects.filter(pk=conversation.pk).values_list("tool_call_count", flat=True).first()
         return 0 if used is None else cap - used
 
-    tool_calls = [0]
+    tools_requested = [0]
 
     def allow_tool(_name, _args):
-        tool_calls[0] += 1
+        tools_requested[0] += 1
         with transaction.atomic():
             locked = _lock_conversation(conversation.pk)
             conversation.tool_call_count = locked.tool_call_count
@@ -523,14 +523,10 @@ def answer_turn(turn, *, sleep=None, monotonic=None):
     # The same earlier turns, under the same gate, go to an API-key backend on every request
     # and to a new harness session once, as context; a live session already holds them (#965).
     history = _api_history(conversation, question) if history_held else []
-    api_history = history if connection.kind in API_KINDS else ()
-
-    def new_session_context():
-        blocks = list(harness_context)
-        earlier = _history_context(history)
-        if earlier is not None:
-            blocks.append(earlier)
-        return blocks
+    stateless = connection.kind in API_KINDS
+    api_history = history if stateless else ()
+    earlier = None if stateless else _history_context(history)
+    new_session_context = harness_context if earlier is None else [*harness_context, earlier]
 
     def on_session(new_id):
         with transaction.atomic():
@@ -558,7 +554,7 @@ def answer_turn(turn, *, sleep=None, monotonic=None):
             sleep=sleep,
             monotonic=monotonic,
             tools_only=True,
-            context=harness_context if session_id else new_session_context(),
+            context=harness_context if session_id else new_session_context,
             follow_up=bool(session_id),
             on_tool=on_tool,
             allow_tool=allow_tool,
@@ -572,7 +568,7 @@ def answer_turn(turn, *, sleep=None, monotonic=None):
     if session_id and result.session_lost:
         # The harness no longer has this session, so no later turn may try it again (#965).
         _forget_session(conversation)
-        if not tool_calls[0]:
+        if not tools_requested[0]:
             # Nothing ran in the lost session, so a new one (with the earlier turns) asks once more.
             # A tool that did run is not replayed: it would run twice against the same budget.
             result = ask("")
@@ -608,6 +604,7 @@ def answer_turn(turn, *, sleep=None, monotonic=None):
 
 
 def _forget_session(conversation):
+    # Written now, not only by the save after the turn, so the dead id is gone even if the retry raises.
     with transaction.atomic():
         locked = _lock_conversation(conversation.pk)
         locked.harness_session_id = ""
