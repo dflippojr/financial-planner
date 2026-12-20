@@ -131,7 +131,7 @@ def _records(path):
             if not valid:
                 raise ValueError
             yield {**row, "checksum_valid": valid}
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, RecursionError):  # A deeply nested line: skip it too.
             yield {"warning": "Invalid journal record"}
 
 

@@ -8,6 +8,7 @@ import logging
 import os
 import threading
 import time
+from datetime import UTC
 
 from django.conf import settings
 from django.core.management import call_command
@@ -45,7 +46,7 @@ def _last_daily_pass():
     """When the newest daily pass (sync_simplefin) ended, from the operator journal."""
     try:
         return last_finished("sync_simplefin")
-    except (OSError, UnicodeDecodeError) as exc:
+    except Exception as exc:  # Any unreadable journal means run the pass, never a crashed lane.
         logger.warning("Operator journal unreadable (%s); treating the last daily pass as missed.",
                        type(exc).__name__)
         return None
@@ -59,7 +60,8 @@ def daily_pass_missed(expression, now):
     started row was interrupted, so it runs again.
     """
     last = _last_daily_pass()
-    return last is None or next_scheduled_sync(expression, last) <= now
+    # In UTC: a same-zone comparison ignores fold in the repeated fall-back hour.
+    return last is None or next_scheduled_sync(expression, last).astimezone(UTC) <= now.astimezone(UTC)
 
 
 def _run_daily_pass_once():
