@@ -1027,25 +1027,28 @@ def _release_from_open_rows(target, items, open_rows):
 
 
 def _past_a_dismissed_run(item, dismissed_ids, rows_by_pk):
-    """The charges a chain adds across a skipped period after a dismissed run, or None.
+    """The charges a chain joins to a dismissed run across a skipped period, or None.
 
     Before #924 a chain ended at a skipped period, so a dismissed run and the
-    charges after the gap were two chains: the dismissal held by fingerprint
-    and the later charges were judged on their own. When the chain now joins
-    them (every charge before one skip step is dismissed and none after it
-    is), those later charges are returned to be detected alone, so the
-    dismissal still holds after the version bump. A charge right after the
-    dismissed run, with no skipped period, is ordinary growth and still
-    brings the whole bill back, as before.
+    charges on the other side of the gap were two chains: the dismissal held
+    by fingerprint and the other charges were judged on their own. When the
+    chain now joins them (the dismissed charges and the others meet only at
+    one skip step, on either side), those other charges are returned to be
+    detected alone, so the dismissal still holds after the version bump. A
+    charge right after the dismissed run, with no skipped period, is
+    ordinary growth and still brings the whole bill back, as before.
     """
     ids = item.transaction_ids
-    first_free = next((index for index, pk in enumerate(ids) if pk not in dismissed_ids), 0)
-    if first_free == 0 or any(pk in dismissed_ids for pk in ids[first_free:]):
+    held = [pk in dismissed_ids for pk in ids]
+    boundaries = [index for index in range(1, len(ids)) if held[index] != held[index - 1]]
+    if len(boundaries) != 1:
         return None
+    boundary = boundaries[0]
     rows = [rows_by_pk[pk] for pk in ids]
-    steps = _step_slops([row.transaction_date for row in rows], item.cadence)
-    _slop, skipped = steps[first_free - 1]
-    return rows[first_free:] if skipped else None
+    _slop, skipped = _step_slops([row.transaction_date for row in rows], item.cadence)[boundary - 1]
+    if not skipped:
+        return None
+    return rows[boundary:] if held[0] else rows[:boundary]
 
 
 def _upsert_detected(
