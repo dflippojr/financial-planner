@@ -415,3 +415,61 @@ def test_a_confirmed_half_does_not_take_the_charges_of_a_dismissed_half(new_char
     assert len(_held(confirmed)) == (4 if new_charge else 3)
     assert not _held(confirmed) & _held(dismissed)
     assert [series.pk for series in _active()] == [confirmed.pk]
+
+
+def _both_halves_dismissed(owner, account):
+    """24 monthly charges, month 12 skipped, stored as two dismissed halves before #924."""
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    first = _stored_half(owner, rows[:11], RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    second = _stored_half(owner, rows[11:], RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    return rows, first, second
+
+
+@pytest.mark.django_db
+def test_a_bill_with_both_halves_dismissed_is_not_suggested_again_without_a_new_charge():
+    owner, account = _setup()
+    rows, first, second = _both_halves_dismissed(owner, account)
+
+    refresh_recurring_series(owner)
+
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert first.status == second.status == RecurringSeries.Status.DISMISSED
+    assert _held(first) == {row.pk for row in rows[:11]}
+    assert _held(second) == {row.pk for row in rows[11:]}
+    assert _active() == []
+
+
+@pytest.mark.django_db
+def test_a_new_charge_after_both_halves_were_dismissed_suggests_the_bill_again():
+    owner, account = _setup()
+    rows, first, second = _both_halves_dismissed(owner, account)
+    refresh_recurring_series(owner)
+    new = make_transaction(owner, account, transaction_date=date(2027, 1, 15), amount_minor=AMOUNT, description=BILL)
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
+    assert _held(series[0]) == {row.pk for row in rows} | {new.pk}
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert first.status == second.status == RecurringSeries.Status.DISMISSED
+
+
+@pytest.mark.django_db
+def test_a_next_month_charge_after_a_dismissed_series_suggests_it_again():
+    owner, account = _setup()
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 10))
+    dismissed = _stored_half(owner, rows, RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    refresh_recurring_series(owner)
+    assert _active() == []
+    make_transaction(owner, account, transaction_date=date(2025, 11, 15), amount_minor=AMOUNT, description=BILL)
+
+    refresh_recurring_series(owner)
+
+    series = _active()
+    assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
+    assert series[0].members.count() == 11
+    dismissed.refresh_from_db()
+    assert dismissed.status == RecurringSeries.Status.DISMISSED
