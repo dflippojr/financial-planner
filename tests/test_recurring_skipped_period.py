@@ -483,3 +483,91 @@ def test_a_next_month_charge_after_a_dismissed_series_suggests_it_again():
     assert series[0].members.count() == 11
     dismissed.refresh_from_db()
     assert dismissed.status == RecurringSeries.Status.DISMISSED
+
+
+def _dismissed_run_then(owner, account, *, after, gap):
+    """18 monthly charges from 2025-01-15 stored as one dismissed series, then `after` more charges.
+
+    With `gap` the month after the dismissed run is skipped. The later
+    charges are held by no series.
+    """
+    dates = _months(date(2025, 1, 15), 18 + after + (1 if gap else 0), missing={18} if gap else ())
+    rows = _charges(owner, account, dates)
+    dismissed = _stored_half(owner, rows[:18], RecurringSeries.Status.DISMISSED, real_fingerprint=True)
+    return rows, dismissed
+
+
+def _refresh_after_the_version_bump(monkeypatch, owner):
+    monkeypatch.setattr(recurring_services, "DETECTION_VERSION", "2")
+    before_bump = recurring_services._inputs_signature(owner)
+    Person.objects.filter(pk=owner.pk).update(recurring_inputs_signature=before_bump)
+    monkeypatch.undo()
+    refresh_recurring_series(owner, only_if_changed=True)
+    assert Person.objects.get(pk=owner.pk).recurring_inputs_signature != before_bump
+
+
+def _assert_dismissal_held(dismissed, held_before):
+    dismissed.refresh_from_db()
+    assert dismissed.status == RecurringSeries.Status.DISMISSED
+    assert _held(dismissed) == held_before
+    assert not RecurringSeriesMember.objects.filter(transaction_id__in=held_before).exclude(series=dismissed).exists()
+
+
+@pytest.mark.django_db
+def test_a_dismissed_bill_with_one_charge_after_a_skipped_month_is_not_suggested_again(monkeypatch):
+    """Base ca8c413 shows nothing new: the dismissed 18 and no other series."""
+    owner, account = _setup()
+    rows, dismissed = _dismissed_run_then(owner, account, after=1, gap=True)
+    held_before = _held(dismissed)
+
+    _refresh_after_the_version_bump(monkeypatch, owner)
+
+    _assert_dismissal_held(dismissed, held_before)
+    assert _active() == []
+
+
+@pytest.mark.django_db
+def test_two_charges_after_a_skipped_month_of_a_dismissed_bill_are_only_a_possible_series(monkeypatch):
+    """Base ca8c413 gives a `possible` of the 2 later charges, holding no dismissed charge."""
+    owner, account = _setup()
+    rows, dismissed = _dismissed_run_then(owner, account, after=2, gap=True)
+    held_before = _held(dismissed)
+
+    _refresh_after_the_version_bump(monkeypatch, owner)
+
+    _assert_dismissal_held(dismissed, held_before)
+    series = _active()
+    assert [item.status for item in series] == [RecurringSeries.Status.POSSIBLE]
+    assert _held(series[0]) == {row.pk for row in rows[18:]}
+
+
+@pytest.mark.django_db
+def test_three_charges_after_a_skipped_month_of_a_dismissed_bill_are_suggested_on_their_own(monkeypatch):
+    """Base ca8c413 suggests the 3 later charges, holding no dismissed charge."""
+    owner, account = _setup()
+    rows, dismissed = _dismissed_run_then(owner, account, after=3, gap=True)
+    held_before = _held(dismissed)
+
+    _refresh_after_the_version_bump(monkeypatch, owner)
+
+    _assert_dismissal_held(dismissed, held_before)
+    series = _active()
+    assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
+    assert _held(series[0]) == {row.pk for row in rows[18:]}
+
+
+@pytest.mark.django_db
+def test_a_charge_right_after_a_dismissed_run_still_suggests_the_bill_as_on_main(monkeypatch):
+    """Regular growth, no skipped month: base ca8c413 suggests all 19, the 18 dismissed charges included."""
+    owner, account = _setup()
+    rows, dismissed = _dismissed_run_then(owner, account, after=1, gap=False)
+    held_before = _held(dismissed)
+
+    _refresh_after_the_version_bump(monkeypatch, owner)
+
+    dismissed.refresh_from_db()
+    assert dismissed.status == RecurringSeries.Status.DISMISSED
+    assert _held(dismissed) == held_before
+    series = _active()
+    assert [item.status for item in series] == [RecurringSeries.Status.SUGGESTED]
+    assert _held(series[0]) == {row.pk for row in rows}
