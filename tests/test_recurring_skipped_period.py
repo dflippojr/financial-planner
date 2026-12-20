@@ -4,13 +4,17 @@ All charges are synthetic.
 """
 
 from datetime import date, timedelta
+from types import SimpleNamespace
 
 import pytest
 
+from django.utils import timezone
+
 from finance.models import RecurringSeries, RecurringSeriesMember
-from finance.recurring_review import missed_charge
+from finance.recurring_review import is_resumed, missed_charge
 from finance.recurring_services import (
     confirm_recurring_series,
+    irregular_history_notes,
     confirmed_totals,
     refresh_recurring_series,
 )
@@ -20,7 +24,7 @@ BILL = "Synthetic Streaming Plan"
 AMOUNT = -1549
 
 
-def _monthly(owner, account, dates, *, amount_minor=AMOUNT, description=BILL):
+def _charges(owner, account, dates, *, amount_minor=AMOUNT, description=BILL):
     return [
         make_transaction(owner, account, transaction_date=value, amount_minor=amount_minor, description=description)
         for value in dates
@@ -53,7 +57,7 @@ def _active():
 @pytest.mark.django_db
 def test_one_skipped_month_in_two_years_of_charges_is_one_series():
     owner, account = _setup()
-    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
     assert len(rows) == 23
 
     refresh_recurring_series(owner)
@@ -67,7 +71,7 @@ def test_one_skipped_month_in_two_years_of_charges_is_one_series():
 @pytest.mark.django_db
 def test_skipped_month_keeps_exact_confidence_and_says_a_period_was_skipped():
     owner, account = _setup()
-    _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
 
     refresh_recurring_series(owner)
 
@@ -80,7 +84,7 @@ def test_skipped_month_keeps_exact_confidence_and_says_a_period_was_skipped():
 @pytest.mark.django_db
 def test_confirmed_bill_with_a_skipped_month_counts_once_in_totals():
     owner, account = _setup()
-    _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
     refresh_recurring_series(owner)
     for series in _active():
         confirm_recurring_series(owner, series.pk)
@@ -93,7 +97,7 @@ def test_confirmed_bill_with_a_skipped_month_counts_once_in_totals():
 @pytest.mark.django_db
 def test_a_single_charge_after_the_skipped_month_joins_the_series():
     owner, account = _setup()
-    rows = _monthly(owner, account, _months(date(2025, 1, 15), 12, missing={10}))
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 12, missing={10}))
 
     refresh_recurring_series(owner)
 
@@ -105,7 +109,7 @@ def test_a_single_charge_after_the_skipped_month_joins_the_series():
 @pytest.mark.django_db
 def test_two_skipped_months_in_a_row_still_end_the_chain():
     owner, account = _setup()
-    _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11, 12}))
+    _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11, 12}))
 
     refresh_recurring_series(owner)
 
@@ -115,8 +119,8 @@ def test_two_skipped_months_in_a_row_still_end_the_chain():
 @pytest.mark.django_db
 def test_a_bill_that_stopped_and_restarted_much_later_is_not_joined():
     owner, account = _setup()
-    _monthly(owner, account, _months(date(2024, 1, 15), 6))
-    _monthly(owner, account, _months(date(2025, 3, 15), 6))
+    _charges(owner, account, _months(date(2024, 1, 15), 6))
+    _charges(owner, account, _months(date(2025, 3, 15), 6))
 
     refresh_recurring_series(owner)
 
@@ -126,7 +130,7 @@ def test_a_bill_that_stopped_and_restarted_much_later_is_not_joined():
 @pytest.mark.django_db
 def test_every_other_month_charges_are_not_a_monthly_series():
     owner, account = _setup()
-    _monthly(owner, account, [add_months(date(2025, 1, 15), 2 * index) for index in range(8)])
+    _charges(owner, account, [add_months(date(2025, 1, 15), 2 * index) for index in range(8)])
 
     refresh_recurring_series(owner)
 
@@ -136,7 +140,7 @@ def test_every_other_month_charges_are_not_a_monthly_series():
 @pytest.mark.django_db
 def test_twice_yearly_charges_are_not_a_quarterly_series():
     owner, account = _setup()
-    _monthly(owner, account, [add_months(date(2023, 1, 10), 6 * index) for index in range(6)])
+    _charges(owner, account, [add_months(date(2023, 1, 10), 6 * index) for index in range(6)])
 
     refresh_recurring_series(owner)
 
@@ -146,7 +150,7 @@ def test_twice_yearly_charges_are_not_a_quarterly_series():
 @pytest.mark.django_db
 def test_every_other_week_charges_stay_biweekly():
     owner, account = _setup()
-    _monthly(owner, account, [date(2026, 1, 2) + timedelta(days=14 * index) for index in range(10)])
+    _charges(owner, account, [date(2026, 1, 2) + timedelta(days=14 * index) for index in range(10)])
 
     refresh_recurring_series(owner)
 
@@ -158,7 +162,7 @@ def test_every_other_week_charges_stay_biweekly():
 @pytest.mark.django_db
 def test_two_charges_two_months_apart_are_not_a_possible_series():
     owner, account = _setup()
-    _monthly(owner, account, [date(2026, 1, 15), date(2026, 3, 15)])
+    _charges(owner, account, [date(2026, 1, 15), date(2026, 3, 15)])
 
     refresh_recurring_series(owner)
 
@@ -173,7 +177,7 @@ def test_month_end_bill_with_a_skipped_month_keeps_its_anchor():
         # April skipped.
         date(2026, 5, 31), date(2026, 6, 30), date(2026, 7, 31), date(2026, 9, 1),
     ]
-    rows = _monthly(owner, account, dates)
+    rows = _charges(owner, account, dates)
 
     refresh_recurring_series(owner)
 
@@ -185,7 +189,7 @@ def test_month_end_bill_with_a_skipped_month_keeps_its_anchor():
 @pytest.mark.django_db
 def test_missed_charge_alert_still_fires_for_the_skipped_month():
     owner, account = _setup()
-    _monthly(owner, account, _months(date(2026, 1, 15), 10))
+    _charges(owner, account, _months(date(2026, 1, 15), 10))
     refresh_recurring_series(owner)
     series = _active()[0]
     confirm_recurring_series(owner, series.pk)
@@ -235,7 +239,7 @@ def _stored_half(owner, rows, status):
 )
 def test_stored_split_halves_become_one_series_on_the_next_refresh(first_status, second_status):
     owner, account = _setup()
-    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
     _stored_half(owner, rows[:11], first_status)
     _stored_half(owner, rows[11:], second_status)
 
@@ -252,7 +256,7 @@ def test_stored_split_halves_become_one_series_on_the_next_refresh(first_status,
 def test_two_confirmed_halves_are_left_for_the_member_to_merge():
     # A refresh never joins two series a member confirmed; Merge does that.
     owner, account = _setup()
-    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
     first = _stored_half(owner, rows[:11], RecurringSeries.Status.CONFIRMED)
     second = _stored_half(owner, rows[11:], RecurringSeries.Status.CONFIRMED)
 
@@ -266,8 +270,8 @@ def test_two_confirmed_halves_are_left_for_the_member_to_merge():
 @pytest.mark.django_db
 def test_a_price_step_across_the_skipped_month_is_not_joined():
     owner, account = _setup()
-    _monthly(owner, account, _months(date(2025, 1, 15), 6), amount_minor=-1000)
-    _monthly(owner, account, _months(date(2025, 8, 15), 6), amount_minor=-2000)
+    _charges(owner, account, _months(date(2025, 1, 15), 6), amount_minor=-1000)
+    _charges(owner, account, _months(date(2025, 8, 15), 6), amount_minor=-2000)
 
     refresh_recurring_series(owner)
 
@@ -277,8 +281,8 @@ def test_a_price_step_across_the_skipped_month_is_not_joined():
 @pytest.mark.django_db
 def test_a_one_off_charge_on_the_skipped_date_does_not_split_the_series():
     owner, account = _setup()
-    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
-    _monthly(owner, account, [date(2025, 12, 16)], amount_minor=-9900)
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    _charges(owner, account, [date(2025, 12, 16)], amount_minor=-9900)
 
     refresh_recurring_series(owner)
 
@@ -289,12 +293,8 @@ def test_a_one_off_charge_on_the_skipped_date_does_not_split_the_series():
 
 @pytest.mark.django_db
 def test_a_cancelled_confirmed_half_takes_the_whole_bill_and_reads_as_resumed():
-    from django.utils import timezone
-
-    from finance.recurring_review import is_resumed
-
     owner, account = _setup()
-    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
     first = _stored_half(owner, rows[:11], RecurringSeries.Status.CONFIRMED)
     first.cancelled_at = timezone.make_aware(timezone.datetime(2025, 12, 20))
     first.save(update_fields=("cancelled_at",))
@@ -312,7 +312,7 @@ def test_a_cancelled_confirmed_half_takes_the_whole_bill_and_reads_as_resumed():
 @pytest.mark.django_db
 def test_a_dismissed_half_stays_dismissed_and_the_bill_is_suggested_whole():
     owner, account = _setup()
-    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    rows = _charges(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
     dismissed = _stored_half(owner, rows[:11], RecurringSeries.Status.DISMISSED)
     _stored_half(owner, rows[11:], RecurringSeries.Status.SUGGESTED)
 
@@ -325,3 +325,27 @@ def test_a_dismissed_half_stays_dismissed_and_the_bill_is_suggested_whole():
     assert series[0].status == RecurringSeries.Status.SUGGESTED
     assert series[0].members.count() == 23
 
+
+
+def _history(dates):
+    return [SimpleNamespace(transaction_date=value, amount_minor=AMOUNT, pk=index) for index, value in enumerate(dates)]
+
+
+def test_every_other_month_history_is_still_flagged_irregular_for_a_monthly_series():
+    history = _history([date(2026, 1, 15), date(2026, 3, 15), date(2026, 5, 15), date(2026, 7, 15)])
+
+    notes = irregular_history_notes(history, RecurringSeries.Cadence.MONTHLY)
+
+    assert any("more than 3 days from a monthly interval" in note for note in notes)
+
+
+def test_a_skip_right_after_a_skip_is_flagged_irregular():
+    history = _history([date(2026, 1, 15), date(2026, 2, 15), date(2026, 4, 15), date(2026, 6, 15)])
+
+    assert irregular_history_notes(history, RecurringSeries.Cadence.MONTHLY)
+
+
+def test_one_skip_between_regular_steps_is_not_flagged_irregular():
+    history = _history([date(2026, 1, 15), date(2026, 2, 15), date(2026, 4, 15), date(2026, 5, 15)])
+
+    assert irregular_history_notes(history, RecurringSeries.Cadence.MONTHLY) == []
