@@ -13,7 +13,8 @@ from tests.test_chat import (  # noqa: F401 - harness is a fixture
     harness,
     make_member,
 )
-from tests.test_chat_access_purge import _ask_with_tool, _make_private_behind_the_purge
+from tests.test_ai_api_key import provider  # noqa: F401 - provider is a fixture
+from tests.test_chat_access_purge import _api_member, _ask_with_tool, _make_private_behind_the_purge
 from tests.test_chat_attachments import _attach, _key
 
 from finance.ai_services import connect_harness
@@ -290,3 +291,22 @@ def test_no_earlier_turns_to_a_provider_that_still_needs_the_attachment_warning(
     send_message(person, "One more", conversation_id=conversation.pk, warned_provider=_key(person))
     process_pending_turns(sleep=_no_sleep)
     assert FIRST_QUESTION in _context_text(state.session_creates[-1].get("context"))
+
+
+# --- An API-key backend keeps today's history: messages only, never a second copy ----
+
+
+@pytest.mark.django_db
+def test_an_api_key_follow_up_sends_the_earlier_turns_once_as_messages(provider):  # noqa: F811
+    _a, _owner, household = make_member("owner")
+    member = _api_member(household)
+    ask(member, FIRST_QUESTION)
+    conversation = AiConversation.objects.get(member=member)
+
+    ask(member, FOLLOW_UP, conversation_id=conversation.pk)
+
+    body = provider.requests[-1]["body"]
+    assert [m["content"] for m in body["messages"]][0] == FIRST_QUESTION
+    assert body["messages"][-1]["content"] == FOLLOW_UP
+    # The system prompt carries no transcript: the turns are in the messages once.
+    assert FIRST_QUESTION not in str(body.get("system"))
