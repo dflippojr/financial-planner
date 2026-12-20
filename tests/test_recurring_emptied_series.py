@@ -1,5 +1,7 @@
 """A recurring series left with no charges the member can see is removed. Synthetic data only."""
 
+from datetime import date
+
 import pytest
 from django.urls import reverse
 
@@ -7,9 +9,14 @@ from finance.export import collect_export_tables
 from finance.csv_import.services import undo_import_batch
 from finance.lifecycle_services import delete_account, leave_household, unshare_account
 from finance.models import Account, RecurringSeries, Transaction
-from finance.recurring_services import confirm_recurring_series, refresh_recurring_series, set_recurring_series_note
+from finance.recurring_services import (
+    add_recurring_members,
+    confirm_recurring_series,
+    refresh_recurring_series,
+    set_recurring_series_note,
+)
 from tests.test_alerts import signed_in
-from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person
+from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person, make_transaction
 
 pytestmark = pytest.mark.django_db
 
@@ -164,3 +171,20 @@ def test_repair_removes_an_emptied_series_whose_charges_are_out_of_sight_once(ca
     assert RecurringSeries.objects.filter(pk=own_gone.pk).exists()
     assert RecurringSeries.objects.filter(pk=kept.pk).exists()
     assert [row["display_name"] for row in collect_export_tables(builder)["recurring_series"]] == ["Synthetic Own Box"]
+
+
+def test_unsharing_hides_a_suggestion_holding_a_charge_added_by_hand():
+    owner, builder, lent = household_with_lent_account()
+    add_monthly_charges(builder, lent, description=NAME, amount_minor=AMOUNT_MINOR, count=4)
+    refresh_recurring_series(builder)
+    series = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    assert series.status == RecurringSeries.Status.SUGGESTED
+    extra = make_transaction(
+        builder, lent, transaction_date=date(2026, 6, 3), amount_minor=-999, description="Synthetic Zqx Extra"
+    )
+    add_recurring_members(builder, series.pk, [extra.pk])
+
+    unshare_account(owner, lent.pk)
+    refresh_recurring_series(builder)
+
+    assert series_values(builder) == []
