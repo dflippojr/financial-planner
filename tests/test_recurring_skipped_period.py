@@ -246,3 +246,18 @@ def test_stored_split_halves_become_one_series_on_the_next_refresh(first_status,
     assert set(series[0].members.values_list("transaction_id", flat=True)) == {row.pk for row in rows}
     if RecurringSeries.Status.CONFIRMED in (first_status, second_status):
         assert series[0].status == RecurringSeries.Status.CONFIRMED
+
+
+@pytest.mark.django_db
+def test_two_confirmed_halves_are_left_for_the_member_to_merge():
+    # A refresh never joins two series a member confirmed; Merge does that.
+    owner, account = _setup()
+    rows = _monthly(owner, account, _months(date(2025, 1, 15), 24, missing={11}))
+    first = _stored_half(owner, rows[:11], RecurringSeries.Status.CONFIRMED)
+    second = _stored_half(owner, rows[11:], RecurringSeries.Status.CONFIRMED)
+
+    refresh_recurring_series(owner)
+
+    assert [series.pk for series in _active()] == [first.pk, second.pk]
+    held = list(RecurringSeriesMember.objects.values_list("transaction_id", flat=True))
+    assert sorted(held) == sorted(row.pk for row in rows)
