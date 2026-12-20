@@ -14,6 +14,8 @@ from django.core.management import call_command
 from django.db import close_old_connections, connections
 from django.utils import timezone
 
+from ops.backup.audit_journal import last_finished
+
 from .audit_operations import operation
 from .ai.jobs import AiJobLane
 from .chat.runner import ChatLane
@@ -41,8 +43,6 @@ def run_ai_jobs(stop_event):
 
 def _last_daily_pass():
     """When the newest daily pass (sync_simplefin) ended, from the operator journal."""
-    from ops.backup.audit_journal import last_finished
-
     try:
         return last_finished("sync_simplefin")
     except (OSError, UnicodeDecodeError) as exc:

@@ -374,7 +374,7 @@ def test_an_unreadable_journal_counts_as_a_missed_pass(settings, monkeypatch, ca
     def unreadable(_operation):
         raise PermissionError(SECRET)
 
-    monkeypatch.setattr("ops.backup.audit_journal.last_finished", unreadable)
+    monkeypatch.setattr(background, "last_finished", unreadable)
     with caplog.at_level(logging.WARNING, logger=background.logger.name):
         assert background.daily_pass_missed("30 6 * * *", timezone.localtime())
     assert "PermissionError" in caplog.text
