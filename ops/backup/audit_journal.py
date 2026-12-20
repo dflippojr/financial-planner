@@ -99,19 +99,22 @@ def query(directory):
         yield from _records(path)
 
 
-def last_finished(operation, directory=None):
-    """When the newest verified run of operation ended (succeeded or failed), or None.
+def finished_runs(operation, directory=None):
+    """Yield (ended_at, outcome) for each verified finished run of operation, newest first.
 
-    Reads the newest day's file first and stops at the first day with a match.
+    Reads the newest day's file first, so a caller that stops early reads only
+    the days it needs. Day files are named by the UTC date of their rows.
     """
     for path in _journal_files(directory or default_directory(), newest_first=True):
-        # append() always writes an aware time; skip anything else rather than fail to compare.
-        ended = [when for row in _records(path)
-                 if row.get("operation") == operation and row.get("outcome") in {"succeeded", "failed"}
-                 and (when := datetime.fromisoformat(row["occurred_at"])).tzinfo is not None]
-        if ended:
-            return max(ended)
-    return None
+        ended = []
+        for row in _records(path):
+            if row.get("operation") != operation or row.get("outcome") not in {"succeeded", "failed"}:
+                continue
+            when = datetime.fromisoformat(row["occurred_at"])
+            # append() always writes an aware time; skip anything else rather than fail to compare.
+            if when.tzinfo is not None:
+                ended.append((when, row["outcome"]))
+        yield from sorted(ended, key=lambda run: run[0], reverse=True)
 
 
 def _records(path):

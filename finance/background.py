@@ -15,7 +15,7 @@ from django.core.management import call_command
 from django.db import close_old_connections, connections
 from django.utils import timezone
 
-from ops.backup.audit_journal import last_finished
+from ops.backup.audit_journal import finished_runs
 
 from .audit_operations import operation
 from .ai.jobs import AiJobLane
@@ -42,26 +42,31 @@ def run_ai_jobs(stop_event):
         lane.close()
 
 
-def _last_daily_pass():
-    """When the newest daily pass (sync_simplefin) ended, from the operator journal."""
+def daily_pass_missed(expression, now):
+    """True when the most recent scheduled time still needs a pass, from the operator journal.
+
+    Owner decision on #963: a succeeded pass after that time means no. A failed
+    pass gets one retry on start, so a second failure after the same time also
+    means no; a pass that keeps failing cannot loop through restarts. A pass with
+    only a started row was interrupted and runs again, and an unreadable journal
+    means run.
+    """
+    # In UTC: a same-zone comparison ignores fold in the repeated fall-back hour.
+    now = now.astimezone(UTC)
+    failures = 0
     try:
-        return last_finished("sync_simplefin")
+        for ended, outcome in finished_runs("sync_simplefin"):
+            if next_scheduled_sync(expression, ended).astimezone(UTC) <= now:
+                return True  # This run, and every older one, ended before the latest slot.
+            if outcome == "succeeded":
+                return False
+            failures += 1
+            if failures >= 2:
+                return False
     except Exception as exc:  # Any unreadable journal means run the pass, never a crashed lane.
         logger.warning("Operator journal unreadable (%s); treating the last daily pass as missed.",
                        type(exc).__name__)
-        return None
-
-
-def daily_pass_missed(expression, now):
-    """True when the most recent scheduled time has no finished pass after it.
-
-    A failed pass counts as finished: it already exits the process, and running
-    it again on every restart would call SimpleFIN in a loop. A pass with only a
-    started row was interrupted, so it runs again.
-    """
-    last = _last_daily_pass()
-    # In UTC: a same-zone comparison ignores fold in the repeated fall-back hour.
-    return last is None or next_scheduled_sync(expression, last).astimezone(UTC) <= now.astimezone(UTC)
+    return True
 
 
 def _run_daily_pass_once():

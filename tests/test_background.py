@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from finance import background
 from finance.log_redaction import RedactingFormatter
-from ops.backup.audit_journal import append, last_finished, query
+from ops.backup.audit_journal import append, finished_runs, query
 
 
 def test_all_lanes_start_even_when_batch_job_blocks(monkeypatch):
@@ -400,27 +400,29 @@ def test_an_unreadable_journal_counts_as_a_missed_pass(settings, monkeypatch, ca
     def unreadable(_operation):
         raise PermissionError(SECRET)
 
-    monkeypatch.setattr(background, "last_finished", unreadable)
+    monkeypatch.setattr(background, "finished_runs", unreadable)
     with caplog.at_level(logging.WARNING, logger=background.logger.name):
         assert background.daily_pass_missed("30 6 * * *", timezone.localtime())
     assert "PermissionError" in caplog.text
     assert SECRET not in caplog.text
 
 
-def test_journal_last_finished_ignores_other_operations_and_bad_rows(tmp_path):
-    assert last_finished("sync_simplefin", tmp_path) is None
-    older = datetime(2026, 12, 18, 11, 30, tzinfo=UTC)
+def test_journal_finished_runs_are_newest_first_without_other_operations_or_bad_rows(tmp_path):
+    assert list(finished_runs("sync_simplefin", tmp_path)) == []
+    oldest = datetime(2026, 12, 18, 11, 30, tzinfo=UTC)
+    older = datetime(2026, 12, 18, 11, 45, tzinfo=UTC)
     newer = datetime(2026, 12, 19, 11, 31, tzinfo=UTC)
-    append("sync_simplefin", "succeeded", uuid.uuid4(), actor="scheduler", directory=tmp_path, now=older)
+    append("sync_simplefin", "succeeded", uuid.uuid4(), actor="scheduler", directory=tmp_path, now=oldest)
+    append("sync_simplefin", "failed", uuid.uuid4(), actor="scheduler", directory=tmp_path, now=older)
     append("sync_simplefin", "started", uuid.uuid4(), actor="scheduler", directory=tmp_path, now=newer)
     append("backup", "succeeded", uuid.uuid4(), directory=tmp_path, now=newer)
     with (tmp_path / "2026-12-19.jsonl").open("a") as journal:
         journal.write('{"operation": "sync_simplefin", "outcome": "succeeded"}\nnot json\n')
 
-    assert last_finished("sync_simplefin", tmp_path) == older
+    assert list(finished_runs("sync_simplefin", tmp_path)) == [(older, "failed"), (oldest, "succeeded")]
 
 
-# Fix round for the concurrency review of PR #988.
+# The fall-back hour, unreadable journal lines and a lost connection in the purge.
 
 NEW_YORK = "America/New_York"
 
@@ -484,7 +486,7 @@ def test_a_deeply_nested_journal_line_is_skipped(tmp_path):
     with (tmp_path / "2026-12-19.jsonl").open("a") as journal:
         journal.write("[" * 200000 + "\n")
 
-    assert last_finished("sync_simplefin", tmp_path) == good
+    assert list(finished_runs("sync_simplefin", tmp_path)) == [(good, "succeeded")]
     assert {"warning": "Invalid journal record"} in list(query(tmp_path))
 
 
@@ -493,7 +495,7 @@ def test_any_journal_read_error_counts_as_a_missed_pass(error, monkeypatch, capl
     def broken(_operation):
         raise error(SECRET)
 
-    monkeypatch.setattr(background, "last_finished", broken)
+    monkeypatch.setattr(background, "finished_runs", broken)
     with caplog.at_level(logging.WARNING, logger=background.logger.name):
         assert background.daily_pass_missed("30 6 * * *", timezone.localtime())
     assert error.__name__ in caplog.text
