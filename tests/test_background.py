@@ -236,22 +236,27 @@ def _slot_two_minutes_ago(settings):
 
 
 class _StopAfterFirstWait:
-    """Stands in for the stop event: the lane stops once it starts waiting."""
+    """Stands in for the stop event: the lane stops once it waits for the next slot.
+
+    Shorter waits (for the database) are recorded as "database-wait" and do not stop it.
+    """
 
     def __init__(self, events):
         self.events = events
         self.waits = []
 
     def is_set(self):
-        return bool(self.waits)
+        return any(seconds >= 3600 for seconds in self.waits)
 
     def wait(self, seconds):
-        self.events.append("wait")
+        self.events.append("wait" if seconds >= 3600 else "database-wait")
         self.waits.append(seconds)
 
 
-def _start_lane(monkeypatch, *, command=None):
+def _start_lane(monkeypatch, *, command=None, database_ready=None):
     events = []
+    # The database is up unless a test says otherwise (#963 review r3).
+    monkeypatch.setattr(background, "_database_ready", database_ready or (lambda: True), raising=False)
     monkeypatch.setattr(background, "close_old_connections", Mock())
     monkeypatch.setattr(background.connections, "close_all", Mock())
     monkeypatch.setattr(background, "call_command", command or (lambda name: events.append(name)))
@@ -388,6 +393,7 @@ def test_a_failing_catch_up_pass_propagates_to_supervisor(settings, monkeypatch,
     monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
     _slot_two_minutes_ago(settings)
     close = Mock()
+    monkeypatch.setattr(background, "_database_ready", lambda: True, raising=False)
     monkeypatch.setattr(background, "close_old_connections", Mock())
     monkeypatch.setattr(background.connections, "close_all", close)
     monkeypatch.setattr(background, "call_command", Mock(side_effect=RuntimeError("synthetic failure")))
@@ -545,3 +551,60 @@ def test_a_lost_database_connection_in_the_purge_is_retried_on_restart(settings,
     restarted, _stop = _start_lane(monkeypatch)
 
     assert restarted == ["sync_simplefin", "wait"]
+
+
+@pytest.mark.django_db
+def test_the_retry_waits_for_the_database_instead_of_failing_at_once(settings, monkeypatch, tmp_path):
+    # Review r3 on PR #988: Docker restarts background about 0.1 s after a pass
+    # fails on a lost connection, before Postgres is back. The one retry must
+    # wait for the database rather than be spent on the outage.
+    from django.db import InterfaceError
+
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _slot_two_minutes_ago(settings)
+    database = {"up": True, "probes": 0}
+    alert_passes = []
+
+    def purge():
+        if not database["up"]:
+            raise InterfaceError("connection already closed")
+        return 0
+
+    def probe():
+        database["probes"] += 1
+        database["up"] = database["probes"] > 3  # Back on the fourth probe.
+        return database["up"]
+
+    module = "finance.management.commands.sync_simplefin"
+    monkeypatch.setattr(f"{module}.purge_old_events", purge)
+    monkeypatch.setattr(f"{module}.run_daily_alert_pass", lambda **_kwargs: alert_passes.append(1))
+
+    # The slot's pass loses the database in the purge, and the lane dies.
+    database["up"] = False
+    with pytest.raises(InterfaceError):
+        _start_lane(monkeypatch, command=call_command, database_ready=lambda: True)
+
+    # The restart comes while the database is still down.
+    try:
+        _start_lane(monkeypatch, command=call_command, database_ready=probe)
+    except InterfaceError:
+        pass  # The retry was spent on the outage.
+    database["up"] = True
+    _start_lane(monkeypatch, command=call_command)
+
+    outcomes = [row["outcome"] for row in query(tmp_path) if row.get("operation") == "sync_simplefin"]
+    assert outcomes == ["started", "failed", "started", "succeeded"]
+    assert alert_passes == [1]
+
+
+def test_the_database_wait_is_bounded_and_then_runs_the_one_attempt(settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _slot_two_minutes_ago(settings)
+
+    events, stop = _start_lane(monkeypatch, database_ready=lambda: False)
+
+    assert events.count("sync_simplefin") == 1
+    assert events[-2:] == ["sync_simplefin", "wait"]
+    database_waits = stop.waits[:-1]
+    assert sum(database_waits) >= background.DATABASE_WAIT_SECONDS
+    assert max(database_waits) <= 30
