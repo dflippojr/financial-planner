@@ -64,7 +64,7 @@ def _last_reply(conversation):
 
 
 @pytest.mark.django_db
-def test_a_session_the_harness_lost_is_replaced_and_the_follow_up_is_answered(harness):
+def test_a_session_the_harness_lost_is_replaced_and_the_follow_up_is_answered(harness):  # noqa: F811
     state, url = harness
     _user, person, _household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -88,7 +88,7 @@ def test_a_session_the_harness_lost_is_replaced_and_the_follow_up_is_answered(ha
 
 
 @pytest.mark.django_db
-def test_a_lost_session_id_is_cleared_even_when_its_replacement_cannot_start(harness):
+def test_a_lost_session_id_is_cleared_even_when_its_replacement_cannot_start(harness):  # noqa: F811
     state, url = harness
     _user, person, _household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -108,7 +108,7 @@ def test_a_lost_session_id_is_cleared_even_when_its_replacement_cannot_start(har
 
 
 @pytest.mark.django_db
-def test_a_session_lost_after_a_tool_ran_is_not_replayed_in_a_new_session(harness):
+def test_a_session_lost_after_a_tool_ran_is_not_replayed_in_a_new_session(harness):  # noqa: F811
     state, url = harness
     _user, person, household = make_member("owner")
     account = checking(person, household, "Synthetic shared checking")
@@ -137,7 +137,7 @@ def test_a_session_lost_after_a_tool_ran_is_not_replayed_in_a_new_session(harnes
 
 
 @pytest.mark.django_db
-def test_one_bad_gateway_while_polling_still_returns_the_session_answer(harness):
+def test_one_bad_gateway_while_polling_still_returns_the_session_answer(harness):  # noqa: F811
     state, url = harness
     _user, person, _household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -154,7 +154,7 @@ def test_one_bad_gateway_while_polling_still_returns_the_session_answer(harness)
 
 
 @pytest.mark.django_db
-def test_poll_errors_that_never_clear_still_end_at_the_session_deadline(harness, settings):
+def test_poll_errors_that_never_clear_still_end_at_the_session_deadline(harness, settings):  # noqa: F811
     state, url = harness
     settings.AGENT_HARNESS_SESSION_TIMEOUT_SECONDS = 5
     _user, person, _household = make_member("owner")
@@ -178,7 +178,7 @@ def test_poll_errors_that_never_clear_still_end_at_the_session_deadline(harness,
 
 
 @pytest.mark.django_db
-def test_a_new_session_mid_conversation_receives_the_earlier_turns(harness):
+def test_a_new_session_mid_conversation_receives_the_earlier_turns(harness):  # noqa: F811
     state, url = harness
     _user, person, household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -199,7 +199,7 @@ def test_a_new_session_mid_conversation_receives_the_earlier_turns(harness):
 
 
 @pytest.mark.django_db
-def test_a_live_session_follow_up_never_resends_the_earlier_turns(harness):
+def test_a_live_session_follow_up_never_resends_the_earlier_turns(harness):  # noqa: F811
     state, url = harness
     _user, person, _household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -213,7 +213,7 @@ def test_a_live_session_follow_up_never_resends_the_earlier_turns(harness):
 
 
 @pytest.mark.django_db
-def test_the_first_turn_of_a_conversation_carries_no_earlier_turns_block(harness):
+def test_the_first_turn_of_a_conversation_carries_no_earlier_turns_block(harness):  # noqa: F811
     state, url = harness
     _user, person, _household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -228,7 +228,7 @@ def test_the_first_turn_of_a_conversation_carries_no_earlier_turns_block(harness
 
 
 @pytest.mark.django_db
-def test_no_earlier_turns_while_household_ai_consent_is_incomplete(harness):
+def test_no_earlier_turns_while_household_ai_consent_is_incomplete(harness):  # noqa: F811
     state, url = harness
     _user, person, household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
@@ -245,7 +245,7 @@ def test_no_earlier_turns_while_household_ai_consent_is_incomplete(harness):
 
 
 @pytest.mark.django_db
-def test_no_earlier_turns_once_a_used_row_is_out_of_sight(harness):
+def test_no_earlier_turns_once_a_used_row_is_out_of_sight(harness):  # noqa: F811
     # #451: such a conversation never resumes a provider session or resends earlier turns.
     state, url = harness
     _a, owner, household = make_member("owner")
@@ -267,7 +267,7 @@ def test_no_earlier_turns_once_a_used_row_is_out_of_sight(harness):
 
 
 @pytest.mark.django_db
-def test_no_earlier_turns_to_a_provider_that_still_needs_the_attachment_warning(harness):
+def test_no_earlier_turns_to_a_provider_that_still_needs_the_attachment_warning(harness):  # noqa: F811
     state, url = harness
     _user, person, _household = make_member("owner")
     connect_harness(person, base_url=url, token=TOKEN)
