@@ -288,18 +288,47 @@ def test_only_the_latest_missed_slot_is_caught_up(settings, monkeypatch, tmp_pat
     assert stop.waits[0] > 22 * 3600
 
 
-@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
-def test_a_pass_that_finished_after_the_slot_is_not_rerun(outcome, settings, monkeypatch, tmp_path):
-    # A pass that raised already exits the process; rerunning it on every
-    # restart would call SimpleFIN in a loop, so a failed pass counts too.
+def test_a_pass_that_succeeded_after_the_slot_is_not_rerun(settings, monkeypatch, tmp_path):
     monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
     slot = _slot_two_minutes_ago(settings)
     _record(tmp_path, "started", slot + timedelta(seconds=1))
-    _record(tmp_path, outcome, slot + timedelta(seconds=30))
+    _record(tmp_path, "succeeded", slot + timedelta(seconds=30))
 
     events, _stop = _start_lane(monkeypatch)
 
     assert events == ["wait"]
+
+
+@pytest.mark.parametrize(("failures", "expected"), [
+    (0, ["sync_simplefin", "wait"]),
+    (1, ["sync_simplefin", "wait"]),
+    (2, ["wait"]),
+])
+def test_a_failed_pass_is_retried_once_per_slot(failures, expected, settings, monkeypatch, tmp_path):
+    # Owner decision on #963: a failed pass runs once more on start; after that
+    # retry the slot counts as done, so a pass that keeps failing cannot loop.
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    slot = _slot_two_minutes_ago(settings)
+    _record(tmp_path, "succeeded", slot - timedelta(days=1))
+    for attempt in range(failures):
+        _record(tmp_path, "started", slot + timedelta(seconds=10 + 20 * attempt))
+        _record(tmp_path, "failed", slot + timedelta(seconds=20 + 20 * attempt))
+
+    events, _stop = _start_lane(monkeypatch)
+
+    assert events == expected
+
+
+def test_failures_before_the_slot_do_not_use_up_its_retry(settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    slot = _slot_two_minutes_ago(settings)
+    for minutes in (10, 20):
+        _record(tmp_path, "failed", slot - timedelta(days=1) + timedelta(minutes=minutes))
+    _record(tmp_path, "failed", slot + timedelta(seconds=20))
+
+    events, _stop = _start_lane(monkeypatch)
+
+    assert events == ["sync_simplefin", "wait"]
 
 
 def test_a_pass_interrupted_before_it_finished_runs_again(settings, monkeypatch, tmp_path):
@@ -490,3 +519,27 @@ def test_a_lost_database_connection_in_the_purge_stops_the_pass(monkeypatch, tmp
         call_command("sync_simplefin", stdout=io.StringIO(), stderr=io.StringIO())
 
     assert stages == []
+
+
+@pytest.mark.django_db
+def test_a_lost_database_connection_in_the_purge_is_retried_on_restart(settings, monkeypatch, tmp_path):
+    from django.db import InterfaceError
+
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _slot_two_minutes_ago(settings)
+
+    def lost_connection():
+        raise InterfaceError("connection already closed")
+
+    module = "finance.management.commands.sync_simplefin"
+    monkeypatch.setattr(f"{module}.purge_old_events", lost_connection)
+
+    # The catch-up's purge loses the connection: the pass is journaled failed
+    # and the lane dies, so supervise restarts the process.
+    with pytest.raises(InterfaceError):
+        _start_lane(monkeypatch, command=call_command)
+    assert ("sync_simplefin", "failed") in [(row.get("operation"), row.get("outcome")) for row in query(tmp_path)]
+
+    restarted, _stop = _start_lane(monkeypatch)
+
+    assert restarted == ["sync_simplefin", "wait"]
