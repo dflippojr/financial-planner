@@ -39,20 +39,51 @@ def run_ai_jobs(stop_event):
         lane.close()
 
 
+def _last_daily_pass():
+    """When the newest daily pass (sync_simplefin) ended, from the operator journal."""
+    from ops.backup.audit_journal import last_finished
+
+    try:
+        return last_finished("sync_simplefin")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Operator journal unreadable (%s); treating the last daily pass as missed.",
+                       type(exc).__name__)
+        return None
+
+
+def daily_pass_missed(expression, now):
+    """True when the most recent scheduled time has no finished pass after it.
+
+    A failed pass counts as finished: it already exits the process, and running
+    it again on every restart would call SimpleFIN in a loop. A pass with only a
+    started row was interrupted, so it runs again.
+    """
+    last = _last_daily_pass()
+    return last is None or next_scheduled_sync(expression, last) <= now
+
+
+def _run_daily_pass_once():
+    close_old_connections()
+    try:
+        with operation():
+            call_command("sync_simplefin")
+    finally:
+        connections.close_all()
+
+
 def run_daily_pass(stop_event):
     expression = settings.SIMPLEFIN_SYNC_CRON
+    # Catch up only the latest missed slot, once; the schedule then starts from now.
+    if daily_pass_missed(expression, timezone.localtime()) and not stop_event.is_set():
+        logger.info("The last scheduled daily pass did not run; running it now.")
+        _run_daily_pass_once()
     due = next_scheduled_sync(expression)
     while not stop_event.is_set():
         wait = seconds_until(due, timezone.localtime())
         if wait > 0:
             stop_event.wait(wait)
             continue
-        close_old_connections()
-        try:
-            with operation():
-                call_command("sync_simplefin")
-        finally:
-            connections.close_all()
+        _run_daily_pass_once()
         due = next_scheduled_sync(expression, due)
 
 

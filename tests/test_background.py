@@ -129,6 +129,8 @@ def test_daily_pass_waits_runs_and_advances_schedule(monkeypatch):
     monkeypatch.setattr(background, "close_old_connections", Mock())
     close = Mock()
     schedule = Mock(side_effect=[now, next_due])
+    # The last slot's pass already ran; catching up a missed one is tested below (#963).
+    monkeypatch.setattr(background, "daily_pass_missed", lambda *_: False)
     monkeypatch.setattr(background, "next_scheduled_sync", schedule)
     monkeypatch.setattr(background, "seconds_until", Mock(side_effect=[10, 0, 86400]))
     monkeypatch.setattr(background, "call_command", command)
@@ -209,6 +211,7 @@ def test_daily_failure_propagates_to_supervisor_and_closes_connections(monkeypat
     stop = threading.Event()
     monkeypatch.setattr(background, "close_old_connections", Mock())
     close = Mock()
+    monkeypatch.setattr(background, "daily_pass_missed", lambda *_: False)
     monkeypatch.setattr(background, "seconds_until", lambda *_: 0)
     monkeypatch.setattr(background, "call_command", Mock(side_effect=RuntimeError("synthetic failure")))
     monkeypatch.setattr(background.connections, "close_all", close)
@@ -353,3 +356,44 @@ def test_a_purge_failure_still_runs_the_sync_and_alert_stages(monkeypatch, tmp_p
     outcomes = [(row["operation"], row["outcome"]) for row in query(tmp_path)]
     assert ("retention_cleanup", "failed") in outcomes
     assert ("sync_simplefin", "succeeded") in outcomes
+
+
+def test_a_failing_catch_up_pass_propagates_to_supervisor(settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPERATOR_AUDIT_DIR", str(tmp_path))
+    _slot_two_minutes_ago(settings)
+    close = Mock()
+    monkeypatch.setattr(background, "close_old_connections", Mock())
+    monkeypatch.setattr(background.connections, "close_all", close)
+    monkeypatch.setattr(background, "call_command", Mock(side_effect=RuntimeError("synthetic failure")))
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        background.run_daily_pass(threading.Event())
+    close.assert_called_once()
+
+
+def test_an_unreadable_journal_counts_as_a_missed_pass(settings, monkeypatch, caplog):
+    def unreadable(_operation):
+        raise PermissionError(SECRET)
+
+    monkeypatch.setattr("ops.backup.audit_journal.last_finished", unreadable)
+    with caplog.at_level(logging.WARNING, logger=background.logger.name):
+        assert background.daily_pass_missed("30 6 * * *", timezone.localtime())
+    assert "PermissionError" in caplog.text
+    assert SECRET not in caplog.text
+
+
+def test_journal_last_finished_ignores_other_operations_and_bad_rows(tmp_path):
+    import uuid
+    from datetime import UTC, datetime
+
+    from ops.backup.audit_journal import append, last_finished
+
+    assert last_finished("sync_simplefin", tmp_path) is None
+    older = datetime(2026, 12, 18, 11, 30, tzinfo=UTC)
+    newer = datetime(2026, 12, 19, 11, 31, tzinfo=UTC)
+    append("sync_simplefin", "succeeded", uuid.uuid4(), actor="scheduler", directory=tmp_path, now=older)
+    append("sync_simplefin", "started", uuid.uuid4(), actor="scheduler", directory=tmp_path, now=newer)
+    append("backup", "succeeded", uuid.uuid4(), directory=tmp_path, now=newer)
+    with (tmp_path / "2026-12-19.jsonl").open("a") as journal:
+        journal.write('{"operation": "sync_simplefin", "outcome": "succeeded"}\nnot json\n')
+
+    assert last_finished("sync_simplefin", tmp_path) == older

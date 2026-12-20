@@ -20,8 +20,14 @@ class Command(AuditedCommand):
 
     @notify_after_alert_run
     def handle(self, *args, **options):
-        purged = journal_run("retention_cleanup")(purge_old_events)()
-        self.stdout.write(f"Purged {purged} expired audit event(s).")
+        try:
+            purged = journal_run("retention_cleanup")(purge_old_events)()
+        except Exception as exc:  # The sync and alert pass below must still run (#963).
+            logger.error("Audit retention purge failed (%s); running the sync and alert pass anyway.",
+                         type(exc).__name__)
+            self.stderr.write("Audit retention purge failed; the sync and alerts still run.")
+        else:
+            self.stdout.write(f"Purged {purged} expired audit event(s).")
         try:
             self._sync()
         except Exception as exc:  # The alert pass below must still run.

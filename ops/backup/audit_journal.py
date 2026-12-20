@@ -84,29 +84,52 @@ def append(operation, phase, run_id, *, actor="operator", directory=None, now=No
     return True
 
 
+def _journal_files(directory, *, newest_first=False):
+    paths = sorted(Path(directory).glob("????-??-??.jsonl"), reverse=newest_first)
+    return [path for path in paths if not path.is_symlink()]
+
+
 def query(directory):
     """Read without rotation or repair; reject unexpected keys before displaying."""
+    for path in _journal_files(directory):
+        yield from _records(path)
+
+
+def last_finished(operation, directory=None):
+    """When the newest verified run of operation ended (succeeded or failed), or None.
+
+    Reads the newest day's file first and stops at the first day with a match.
+    """
+    directory = directory or os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit")
+    for path in _journal_files(directory, newest_first=True):
+        ended = [datetime.fromisoformat(row["occurred_at"]) for row in _records(path)
+                 if row.get("operation") == operation and row.get("outcome") in {"succeeded", "failed"}]
+        # append() always writes an aware time; skip anything else rather than fail to compare.
+        ended = [when for when in ended if when.tzinfo is not None]
+        if ended:
+            return max(ended)
+    return None
+
+
+def _records(path):
     allowed = {"operation", "outcome", "correlation_id", "actor_kind", "source", "occurred_at", "checksum"}
-    for path in sorted(Path(directory).glob("????-??-??.jsonl")):
-        if path.is_symlink():
-            continue
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-                if set(row) != allowed or row["operation"] not in OPERATIONS or row["outcome"] not in PHASES:
-                    raise ValueError
-                if row["actor_kind"] not in ACTORS or row["source"] not in {"cli", "job"}:
-                    raise ValueError
-                uuid.UUID(row["correlation_id"])
-                datetime.fromisoformat(row["occurred_at"])
-                saved = row.pop("checksum")
-                valid = saved == checksum(row)
-                # Never echo malformed/unverified input from a damaged journal.
-                if not valid:
-                    raise ValueError
-                yield {**row, "checksum_valid": valid}
-            except (ValueError, TypeError, KeyError):
-                yield {"warning": "Invalid journal record"}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+            if set(row) != allowed or row["operation"] not in OPERATIONS or row["outcome"] not in PHASES:
+                raise ValueError
+            if row["actor_kind"] not in ACTORS or row["source"] not in {"cli", "job"}:
+                raise ValueError
+            uuid.UUID(row["correlation_id"])
+            datetime.fromisoformat(row["occurred_at"])
+            saved = row.pop("checksum")
+            valid = saved == checksum(row)
+            # Never echo malformed/unverified input from a damaged journal.
+            if not valid:
+                raise ValueError
+            yield {**row, "checksum_valid": valid}
+        except (ValueError, TypeError, KeyError):
+            yield {"warning": "Invalid journal record"}
 
 
 def main():
