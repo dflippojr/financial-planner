@@ -171,8 +171,10 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
     )
     if financial_transaction is None:
         raise PermissionDenied(DENIED)
-    refunds = _linked_original_refunds(financial_transaction)
     lock_actor_household(person)
+    # Read the links under the household lock: link_refund takes it first, so
+    # a link that committed while this call waited is included here (#982).
+    refunds = _linked_original_refunds(financial_transaction)
     lock_refund_dependency_accounts(household_pairing_account_ids(person))
     locked = lock_owned_transactions([financial_transaction, *refunds])
     if not visible_rows(Transaction, person).filter(pk=financial_transaction.pk).exists():
@@ -225,7 +227,6 @@ def unsplit_transaction(principal, txn_id, category_id):
         raise PermissionDenied(DENIED)
     if financial_transaction.category_source != Transaction.CategorySource.SPLIT:
         raise PermissionDenied(DENIED)
-    refunds = _linked_original_refunds(financial_transaction)
     # Resolve the category under the household lock, so a membership change cannot land in between.
     lock_actor_household(person)
     category = None
@@ -233,6 +234,8 @@ def unsplit_transaction(principal, txn_id, category_id):
         category = assignable_categories(person).filter(pk=category_id).first()
         if category is None:
             raise PermissionDenied(DENIED)
+    # Read the links under the household lock too, so one made while this call waited is included (#982).
+    refunds = _linked_original_refunds(financial_transaction)
     lock_refund_dependency_accounts(household_pairing_account_ids(person))
     locked = lock_owned_transactions([financial_transaction, *refunds])
     if not visible_rows(Transaction, person).filter(pk=financial_transaction.pk).exists():
@@ -284,17 +287,18 @@ def assign_split_part_category(principal, part_id, category_id):
         raise PermissionDenied(DENIED)
     if parent.category_source != Transaction.CategorySource.SPLIT:
         raise PermissionDenied(DENIED)
+    # Resolve the category under the household lock, so a membership change cannot land in between.
+    lock_actor_household(person)
+    category = assignable_categories(person).filter(pk=category_id).first()
+    if category is None:
+        raise PermissionDenied(DENIED)
+    # Read the part's links under the household lock too, so one made while this call waited is included (#982).
     refunds = list(
         Transaction.objects.filter(
             refund_link__original_part=part,
             status=Transaction.Status.ACTIVE,
         ).select_related("account", "category")
     )
-    # Resolve the category under the household lock, so a membership change cannot land in between.
-    lock_actor_household(person)
-    category = assignable_categories(person).filter(pk=category_id).first()
-    if category is None:
-        raise PermissionDenied(DENIED)
     locked = lock_owned_transactions([parent, *refunds])
     if not visible_rows(Transaction, person).filter(pk=parent.pk).exists():
         raise PermissionDenied(DENIED)
