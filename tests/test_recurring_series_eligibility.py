@@ -300,3 +300,19 @@ def test_removing_a_charge_by_hand_keeps_the_name_the_member_typed(account_owner
 
     series.refresh_from_db()
     assert series.display_name == TYPED_NAME
+
+
+@pytest.mark.parametrize("change", ["refresh", "one_charge_marked_as_transfer"])
+def test_a_refresh_keeps_the_name_the_member_typed(change):
+    builder = make_person("builder")
+    make_household(builder)
+    card = make_account(builder, name="Synthetic Builder Card")
+    rows = add_monthly_charges(builder, card, description="Synthetic Util", amount_minor=-6000, count=4)
+    series = create_manual_series(builder, TYPED_NAME, RecurringSeries.Cadence.MONTHLY, [row.pk for row in rows])
+
+    if change == "one_charge_marked_as_transfer":
+        mark_untracked_transfer(builder, rows[-1].pk)
+    refresh_recurring_series(builder)
+
+    series.refresh_from_db()
+    assert series.display_name == TYPED_NAME
