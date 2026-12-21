@@ -660,7 +660,7 @@ def _repair_then_delete_account_rows(person, account):
             RecurringSeriesMember.objects.filter(pk__in=[member.pk for member in members]).delete()
         if exclusions:
             RecurringExclusion.objects.filter(pk__in=[row.pk for row in exclusions]).delete()
-        revalidate_series_after_member_removal(person, series_ids, others_ids=others)
+        revalidate_series_after_member_removal(person, series_ids, others_ids=others, lost_ids=tx_ids)
         _delete_rule_history_for_account(account, tx_ids)
         if tx_ids:
             from finance.receipt_services import delete_receipts_for_transactions
