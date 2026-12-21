@@ -285,7 +285,8 @@ def comparison_rows(principal, *, account=None, scope="", tag=None, today=None):
         income_diff = app.income_minor - stored.income_minor
         spending_diff = app.spending_minor - stored.spending_minor
         net_diff = app.net_minor - sheet_net
-        matches = abs(net_diff) <= tolerance
+        # A net-only agreement is not a match: income and spending must each agree (#931).
+        matches = abs(income_diff) <= tolerance and abs(spending_diff) <= tolerance
         rows.append(
             SimpleNamespace(
                 month=stored.month,
