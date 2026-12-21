@@ -41,11 +41,8 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
     RecurringSeriesMember = apps.get_model("finance", "RecurringSeriesMember")
     Transaction = apps.get_model("finance", "Transaction")
     TransactionCorrectionHistory = apps.get_model("finance", "TransactionCorrectionHistory")
-    empty = (
-        RecurringSeries.objects.filter(status="confirmed")
-        .exclude(Exists(RecurringSeriesMember.objects.filter(series_id=OuterRef("pk"))))
-        .order_by("pk")
-    )
+    has_members = Exists(RecurringSeriesMember.objects.filter(series_id=OuterRef("pk")))
+    empty = RecurringSeries.objects.filter(status="confirmed").exclude(has_members).order_by("pk")
     by_owner = {}
     for pk, owner_id, key in empty.values_list("pk", "person_id", "merchant_key"):
         by_owner.setdefault(owner_id, []).append((pk, key))
@@ -63,9 +60,12 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
         earlier = TransactionCorrectionHistory.objects.filter(field_name="description", transaction__in=own)
         own_keys |= _keys(earlier.values_list("previous_description", flat=True), wanted - own_keys)
         removed += [pk for pk, key in rows if not key or key not in own_keys]
+    count = 0
     if removed:
-        RecurringSeries.objects.filter(pk__in=removed).delete()
-    print(f"  confirmed recurring series without charges removed: {len(removed)}")
+        # A series that gained charges since it was read keeps them.
+        _total, by_model = RecurringSeries.objects.filter(pk__in=removed).exclude(has_members).delete()
+        count = by_model.get(RecurringSeries._meta.label, 0)
+    print(f"  confirmed recurring series without charges removed: {count}")
 
 
 class Migration(migrations.Migration):
