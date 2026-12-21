@@ -26,7 +26,7 @@ from .models import (
 from .months import add_months, month_end
 from .balance_history import source_rank_expression
 from .pass_isolation import for_each_member
-from .planning_services import visible_projection_inputs
+from .planning_services import projection_inputs_and_ended
 from .recurring_review import is_overdue
 from .projection import (
     CADENCE_ONE_TIME,
@@ -127,11 +127,17 @@ def calendar_inputs(principal, *, scope="", today=None):
     A series charge a few days late (see `is_overdue`) carries `due_on=today`, so
     the forecast counts it today instead of dropping it until it posts or is missed.
     """
+    rows, _ended = calendar_inputs_and_ended(principal, scope=scope, today=today)
+    return rows
+
+
+def calendar_inputs_and_ended(principal, *, scope="", today=None):
+    """`calendar_inputs` with how many series the projection left out as possibly ended (#975)."""
     from .models import RecurringSeries
 
     today = today or timezone.localdate()
     rows = []
-    sources = visible_projection_inputs(principal, scope=scope)
+    sources, ended = projection_inputs_and_ended(principal, scope=scope, today=today)
     series_ids = [item.source_id for item in sources if item.source == SOURCE_SERIES]
     last_charges = _last_charges(series_ids)
     # A household bill another member confirmed is not on the viewer's own
@@ -165,7 +171,7 @@ def calendar_inputs(principal, *, scope="", today=None):
                 else None,
             )
         )
-    return rows
+    return rows, ended
 
 
 def _signed_amount(item):
@@ -449,7 +455,7 @@ def build_month(
     today = today or timezone.localdate()
     month_start = date(year, month, 1)
     last = month_end(month_start)
-    sources = calendar_inputs(principal, scope=scope, today=today)
+    sources, ended = calendar_inputs_and_ended(principal, scope=scope, today=today)
     selected = list(deposit_accounts(principal, scope=scope))
     wanted = set(account_ids or [])
     selected = [account for account in selected if account.pk in wanted]
@@ -537,6 +543,7 @@ def build_month(
         threshold_display=format_minor(threshold_minor) if threshold_minor is not None else None,
         upcoming=upcoming,
         first_below=first_below,
+        ended_series=ended,
         prev_year=previous_month.year,
         prev_month=previous_month.month,
         next_year=next_month.year,

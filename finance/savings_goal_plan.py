@@ -21,7 +21,7 @@ from .ledger_counting import income_and_spending_by_window, spending_account_ids
 from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, RecurringSeriesMember, SavingsGoal
 from .months import add_months, month_end, month_start
-from .planning_services import counted_series_ids, visible_projection_inputs
+from .planning_services import counted_series_ids, projection_inputs_and_ended
 from .projection import DEFAULT_HORIZON, HORIZONS, SOURCE_SERIES, project_cash_flow
 from .savings_goal_services import goal_progress
 
@@ -114,22 +114,24 @@ def target_check(target_date, funded_index, months):
     return LATE if target_month <= months[-1].start else BEYOND_HORIZON
 
 
-def _scope_inputs(principal, scope):
-    """Accounts and projection inputs for a plan scope.
+def _scope_inputs(principal, scope, today):
+    """Accounts, projection inputs and the count of possibly ended series left out, for a plan scope.
 
     The household plan uses household accounts and items only, so it comes out
     the same for every member whatever their private data holds.
     """
     if scope == SavingsGoal.Scope.HOUSEHOLD:
         accounts = Account.objects.visible_to(principal).filter(scope=Account.Scope.HOUSEHOLD)
-        inputs = visible_projection_inputs(principal, scope=scope, accounts=accounts)
+        inputs, ended = projection_inputs_and_ended(principal, today=today, scope=scope, accounts=accounts)
     elif scope == SavingsGoal.Scope.PRIVATE:
         accounts = Account.objects.visible_to(principal).filter(scope=Account.Scope.PRIVATE)
-        inputs = visible_projection_inputs(principal, scope=scope, accounts=accounts, include_household=False)
+        inputs, ended = projection_inputs_and_ended(
+            principal, today=today, scope=scope, accounts=accounts, include_household=False
+        )
     else:
         accounts = None
-        inputs = visible_projection_inputs(principal)
-    return selected_accounts(principal, cash_flow_only=True, accounts=accounts), inputs
+        inputs, ended = projection_inputs_and_ended(principal, today=today)
+    return selected_accounts(principal, cash_flow_only=True, accounts=accounts), inputs, ended
 
 
 def _buffer_windows(today):
@@ -253,7 +255,7 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     person = _person(principal, check_authenticated=False)
     household = current_household(person)
     goals = [] if scope == SavingsGoal.Scope.HOUSEHOLD and household is None else _plan_goals(principal, scope)
-    accounts, inputs = _scope_inputs(principal, scope)
+    accounts, inputs, ended = _scope_inputs(principal, scope, today)
     months = project_cash_flow(inputs, today=today, horizon=horizon)
     buffer_minor, buffer_source = _buffer(principal, household, accounts, today)
     everyday = everyday_baseline(principal, accounts, inputs, today)
@@ -299,6 +301,7 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
         # What the plan read, for plan_account_ids.
         accounts=accounts,
         inputs=inputs,
+        ended_series=ended,
         linked_account_ids=frozenset(
             progress.linked_account.pk for progress in progress_by_id.values() if progress.linked_account is not None
         ),

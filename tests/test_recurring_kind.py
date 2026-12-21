@@ -442,7 +442,7 @@ def _projection(person):
     # Every field of each projected series: name, amount, cadence, start, source copy.
     return sorted(
         repr(item)
-        for item in visible_projection_inputs(person, scope=Account.Scope.HOUSEHOLD)
+        for item in visible_projection_inputs(person, today=TODAY_AT.date(), scope=Account.Scope.HOUSEHOLD)
         if item.source == "series"
     )
 

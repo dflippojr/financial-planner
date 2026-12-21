@@ -136,7 +136,7 @@ def test_the_projection_keeps_the_anchor_day_after_february():
     for day in RENT_DATES:
         add_member(series, make_transaction(owner, account, transaction_date=day, amount_minor=-150000, description="Synthetic Rent"))
 
-    (item,) = [item for item in visible_projection_inputs(owner) if item.source == "series"]
+    (item,) = [item for item in visible_projection_inputs(owner, today=date(2030, 3, 1)) if item.source == "series"]
 
     assert item.start == date(2030, 3, 31)
     window = occurrence_dates(item.start, item.end, item.cadence, date(2030, 3, 1), date(2031, 2, 28), item.anchor_day)

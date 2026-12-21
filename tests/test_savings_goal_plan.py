@@ -502,7 +502,7 @@ def make_confirmed_series(person, name, account, *, months=(7, 8, 9), amount_min
 def household_series_names(principal):
     return sorted(
         item.name
-        for item in visible_projection_inputs(principal, scope="household")
+        for item in visible_projection_inputs(principal, today=TODAY, scope="household")
         if item.source == "series"
     )
 
@@ -564,7 +564,7 @@ def test_private_account_series_never_reach_a_household_projection():
     assert summary(build_funding_plan(owner.user, today=TODAY, scope="household")) == before
     assert not any(
         item.source == "series"
-        for item in visible_projection_inputs(member.user, scope="household")
+        for item in visible_projection_inputs(member.user, today=TODAY, scope="household")
     )
 
 
@@ -576,7 +576,7 @@ def test_household_bills_calendar_and_projection_match_for_every_member():
 
     def view(person):
         return (
-            [(row.name, row.amount_minor, row.start) for row in calendar_inputs(person.user, scope="household")],
+            [(row.name, row.amount_minor, row.start) for row in calendar_inputs(person.user, today=TODAY, scope="household")],
             [(m.start, m.income_minor, m.spending_minor) for m in projected_months_for(person.user, today=TODAY, scope="household")],
         )
 
@@ -592,8 +592,8 @@ def test_household_projection_keeps_two_distinct_bills_from_the_same_merchant():
     make_confirmed_series(owner, "Synthetic Insurance", shared, amount_minor=90_000)
     make_confirmed_series(member, "Synthetic Insurance", shared, amount_minor=40_000)
 
-    owner_items = [i for i in visible_projection_inputs(owner.user, scope="household") if i.source == "series"]
-    member_items = [i for i in visible_projection_inputs(member.user, scope="household") if i.source == "series"]
+    owner_items = [i for i in visible_projection_inputs(owner.user, today=TODAY, scope="household") if i.source == "series"]
+    member_items = [i for i in visible_projection_inputs(member.user, today=TODAY, scope="household") if i.source == "series"]
 
     assert sorted(i.amount_minor for i in owner_items) == [40_000, 40_000, 90_000]
     assert [i.amount_minor for i in owner_items] == [i.amount_minor for i in member_items]
@@ -613,7 +613,7 @@ def test_a_planned_item_replacing_a_bill_still_replaces_it_after_the_replaced_se
     RecurringSeries.objects.filter(pk=owner_series.pk).update(cancelled_at=timezone.now())
 
     for person in (owner, member):
-        names = [i.name for i in visible_projection_inputs(person.user, scope="household")]
+        names = [i.name for i in visible_projection_inputs(person.user, today=TODAY, scope="household")]
         assert "Synthetic Electric" not in names
         assert "Synthetic Electric plan" in names
 
@@ -637,7 +637,7 @@ def test_a_household_bill_that_moved_between_accounts_survives_a_single_account_
 
     for person in (owner, member):
         names = [
-            i.name for i in visible_projection_inputs(person.user, account=new_account, scope="household") if i.source == "series"
+            i.name for i in visible_projection_inputs(person.user, today=TODAY, account=new_account, scope="household") if i.source == "series"
         ]
         assert names == ["Synthetic Electric"]
 
@@ -901,7 +901,7 @@ def test_household_projection_counts_a_bill_once_when_histories_chain_through_a_
     )
 
     for person in (owner, member):
-        items = [i for i in visible_projection_inputs(person.user, scope="household") if i.source == "series"]
+        items = [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household") if i.source == "series"]
         assert len(items) == 1
 
 
@@ -912,7 +912,7 @@ def test_a_combined_view_of_only_household_accounts_keeps_the_viewers_own_series
     make_confirmed_series(owner, "Synthetic Electric", shared)
     accounts = Account.objects.visible_to(member.user).filter(scope=Account.Scope.HOUSEHOLD)
 
-    items = visible_projection_inputs(member.user, accounts=accounts)
+    items = visible_projection_inputs(member.user, today=TODAY, accounts=accounts)
 
     assert [i for i in items if i.source == "series"] == []
 
@@ -926,7 +926,7 @@ def test_household_projection_counts_one_bill_when_members_series_use_different_
     RecurringSeries.objects.filter(pk=renamed.pk).update(cadence=RecurringSeries.Cadence.QUARTERLY)
 
     for person in (owner, member):
-        items = [i for i in visible_projection_inputs(person.user, scope="household") if i.source == "series"]
+        items = [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household") if i.source == "series"]
         assert len(items) == 1
 
 
@@ -940,7 +940,7 @@ def test_calendar_links_another_members_household_bill_to_its_latest_charge():
     latest = series.members.order_by("transaction__transaction_date").last().transaction
 
     def bill_url(person):
-        (row,) = [r for r in calendar_inputs(person.user, scope="household") if r.name == "Synthetic Electric"]
+        (row,) = [r for r in calendar_inputs(person.user, today=TODAY, scope="household") if r.name == "Synthetic Electric"]
         return _item_url(row)
 
     assert bill_url(owner) == f"{reverse('recurring-review')}#series-{series.pk}"
@@ -964,7 +964,7 @@ def test_a_cancelled_series_still_links_the_histories_it_bridges():
     RecurringSeries.objects.filter(pk=bridge.pk).update(cancelled_at=timezone.now())
 
     for person in (owner, member):
-        items = [i for i in visible_projection_inputs(person.user, scope="household") if i.source == "series"]
+        items = [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household") if i.source == "series"]
         assert len(items) == 1
 
 
@@ -981,15 +981,16 @@ def test_a_series_touching_a_private_account_never_bridges_household_bills():
     owner, member, household = household_fixture()
     shared = Account.objects.get(name="Synthetic Joint")
     private_account = make_account(owner, name=SECRET_ACCOUNT)
-    first = make_confirmed_series(owner, "Synthetic Insurance", shared, months=(1, 2, 3), amount_minor=40_000)
+    # Both still charge recently enough to project (#975); only a bridge could merge them.
+    first = make_confirmed_series(owner, "Synthetic Insurance", shared, months=(6, 7, 8), amount_minor=40_000)
     second = make_confirmed_series(member, "Synthetic Insurance", shared, months=(7, 8, 9), amount_minor=90_000)
     mixed = make_confirmed_series(owner, "Synthetic Mixed", private_account, months=(5,))
     link_charges(mixed, first, second)
-    before = sorted(i.amount_minor for i in visible_projection_inputs(member.user, scope="household") if i.source == "series")
+    before = sorted(i.amount_minor for i in visible_projection_inputs(member.user, today=TODAY, scope="household") if i.source == "series")
 
     assert before == [40_000, 90_000]
     assert before == sorted(
-        i.amount_minor for i in visible_projection_inputs(owner.user, scope="household") if i.source == "series"
+        i.amount_minor for i in visible_projection_inputs(owner.user, today=TODAY, scope="household") if i.source == "series"
     )
 
 
@@ -1009,7 +1010,7 @@ def test_a_replacement_reaches_the_whole_bill_through_cancelled_bridges():
     )
 
     for person in (owner, member):
-        names = [i.name for i in visible_projection_inputs(person.user, scope="household")]
+        names = [i.name for i in visible_projection_inputs(person.user, today=TODAY, scope="household")]
         assert "Synthetic Electric" not in names
         assert "Synthetic Electric plan" in names
 
@@ -1025,7 +1026,7 @@ def test_single_account_household_view_picks_the_series_with_the_current_price()
 
     for person in (owner, member):
         items = [
-            i for i in visible_projection_inputs(person.user, account=account_a, scope="household")
+            i for i in visible_projection_inputs(person.user, today=TODAY, account=account_a, scope="household")
             if i.source == "series"
         ]
         assert [i.amount_minor for i in items] == [350_000]
@@ -1048,7 +1049,7 @@ def add_charge(series, account, on, amount_minor, *, number):
 
 
 def household_series_inputs(person, **kwargs):
-    return [i for i in visible_projection_inputs(person.user, scope="household", **kwargs) if i.source == "series"]
+    return [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household", **kwargs) if i.source == "series"]
 
 
 @pytest.mark.django_db
