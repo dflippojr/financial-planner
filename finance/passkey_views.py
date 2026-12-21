@@ -1,6 +1,7 @@
 import json
 
 from django.contrib.auth.decorators import login_not_required
+from django.db import transaction
 from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
 from django.views.decorators.cache import never_cache
@@ -38,7 +39,11 @@ from .reauth import (
     stamp_recent_auth,
 )
 from .google_auth import password_sign_in_enabled
-from .security_services import client_ip, record_sign_in_failure_for_username
+from .security_services import (
+    client_ip,
+    record_sign_in_failure_for_username,
+    sign_out_other_sessions_after_sign_in_change,
+)
 
 PASSKEY_FAILED = "Sign-in failed. Check your credentials and try again later."
 REAUTH_FAILED = "Confirmation failed. Try again later."
@@ -100,8 +105,10 @@ def passkey_register(request):
 @never_cache
 @requires_recent_auth("remove-passkey", form_url_name="account-settings")
 def passkey_delete(request, passkey_id):
-    if delete_passkey(request.user, passkey_id) is None:
-        raise Http404
+    with transaction.atomic():
+        if delete_passkey(request.user, passkey_id, request=request) is None:
+            raise Http404
+        sign_out_other_sessions_after_sign_in_change(request)
     return redirect("account-settings")
 
 
@@ -110,10 +117,14 @@ def passkey_delete(request, passkey_id):
 @requires_recent_auth("require-passkey", form_url_name="account-settings")
 def passkey_require(request):
     person = _person(request, related=True)
-    try:
-        set_require_passkey_after_password(person, request.POST.get("require_passkey") == "on")
-    except PasskeyError:
-        pass
+    was_required = bool(person and person.require_passkey_after_password)
+    with transaction.atomic():
+        try:
+            set_require_passkey_after_password(person, request.POST.get("require_passkey") == "on")
+        except PasskeyError:
+            pass
+        if person is not None and person.require_passkey_after_password and not was_required:
+            sign_out_other_sessions_after_sign_in_change(request)
     return redirect("account-settings")
 
 

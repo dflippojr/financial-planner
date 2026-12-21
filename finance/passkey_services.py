@@ -269,7 +269,7 @@ def complete_login_with_recovery_code(user, code, request=None):
 
 
 @transaction.atomic
-def delete_passkey(principal, passkey_id):
+def delete_passkey(principal, passkey_id, *, request=None):
     person = principal if isinstance(principal, Person) else getattr(principal, "person", None)
     passkey = passkeys_for(person).filter(pk=passkey_id).first()
     if passkey is None:
@@ -279,7 +279,7 @@ def delete_passkey(principal, passkey_id):
         person.require_passkey_after_password = False
         person.save(update_fields=("require_passkey_after_password", "updated_at"))
         _audit_requirement(person)
-    record_security_event(person, EVENT_TYPES.PASSKEY_REMOVED)
+    record_security_event(person, EVENT_TYPES.PASSKEY_REMOVED, request=request)
     return passkey
 
 
