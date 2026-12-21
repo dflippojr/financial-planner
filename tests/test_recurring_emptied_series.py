@@ -413,18 +413,22 @@ def test_a_series_emptied_of_the_members_co_owned_account_goes_when_they_leave(e
 def test_a_series_losing_only_its_owners_charge_keeps_what_it_has():
     _owner, builder, lent = household_with_lent_account()
     own = make_account(builder, name="Synthetic Builder Card")
-    shared = add_monthly_charges(builder, lent, description=NAME, amount_minor=AMOUNT_MINOR, count=2)
+    # One charge on each account: too few for detection, so only the stored
+    # series holds them.
+    shared = [make_transaction(builder, lent, transaction_date=date(2026, 2, 15), amount_minor=AMOUNT_MINOR, description=NAME)]
     mine = make_transaction(
         builder, own, transaction_date=date(2026, 3, 15), amount_minor=-777, description="Synthetic Other Shop"
     )
     series = create_manual_series(builder, "Synthetic Hand Bill", "monthly", [row.pk for row in shared] + [mine.pk])
     refresh_recurring_series(builder)
-    before = RecurringSeries.objects.values("merchant_key", "reasons", "fingerprint").get(pk=series.pk)
+    fields = ("merchant_key", "reasons", "fingerprint", "typical_amount_minor")
+    before = RecurringSeries.objects.values(*fields).get(pk=series.pk)
 
     archive_account(builder, own.pk)
     refresh_recurring_series(builder)
 
-    assert RecurringSeries.objects.values("merchant_key", "reasons", "fingerprint").get(pk=series.pk) == before
+    assert RecurringSeries.objects.values(*fields).get(pk=series.pk) == before
+    assert RecurringSeries.objects.get(pk=series.pk).members.count() == 1
 
 
 def test_a_charge_leaving_the_chain_while_in_sight_keeps_a_merged_series_name():

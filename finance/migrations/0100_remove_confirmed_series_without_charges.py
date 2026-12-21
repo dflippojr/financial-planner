@@ -28,8 +28,9 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
     unshared, archived, emptied of its imports or deleted, or a member leaving
     the household), so it kept a name, amount and note taken from them. The
     member rows are gone, so a row is judged by merchant against its owner's
-    own accounts only: it is kept when one of them holds a charge of the same
-    merchant (a cancelled bill on the owner's own card), and removed
+    own accounts only (those they own and keep, so not co-owned ones): it is
+    kept when one of them holds a charge of the same merchant (a cancelled
+    bill on the owner's own card), and removed
     otherwise. Other members' accounts never decide it. Running it again finds
     nothing more to delete.
     """
@@ -46,7 +47,10 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
         by_owner.setdefault(owner_id, []).append((pk, key))
     removed = []
     for owner_id, rows in by_owner.items():
-        own_keys = _keys(Transaction.objects.filter(account__owner_id=owner_id), {key for _pk, key in rows})
+        # A co-owned account passes to another member when its owner leaves,
+        # so only accounts the owner keeps count as their own.
+        own = Transaction.objects.filter(account__owner_id=owner_id).exclude(account__share_mode="co_owned")
+        own_keys = _keys(own, {key for _pk, key in rows})
         removed += [pk for pk, key in rows if key not in own_keys]
     if removed:
         RecurringSeries.objects.filter(pk__in=removed).delete()

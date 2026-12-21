@@ -813,9 +813,10 @@ def _apply_detection(series, detected, *, eligible_ids, preserve_identity=False)
         if transaction_id not in eligible_ids
         or (source == RecurringSeriesMember.Source.DETECTED and transaction_id not in chain_ids)
     }
-    # A name kept from charges that are leaving and were not the owner's own
-    # would outlive them, so the chain names the series instead.
-    if preserve_identity and gone and _others_charges(series.person, gone):
+    # A name kept from charges that leave the owner's reach and were not
+    # their own would outlive them, so the chain names the series instead.
+    unreachable = {pk for pk in gone if pk not in eligible_ids}
+    if preserve_identity and unreachable and _others_charges(series.person, unreachable):
         preserve_identity = False
     if not preserve_identity:
         series.merchant_key = primary.merchant_key
@@ -1140,17 +1141,17 @@ def _drop_stale_open_rows(open_rows, kept_ids):
 def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_ids=()):
     """Bring confirmed series no detection refreshed in line with their charges.
 
-    A series left with none of its charges is removed when any of them was
-    not its owner's own (on another member's account, or one the owner can
-    no longer see), however it lost them: its name, amount and note came from
-    that member's charges. others_ids names series a caller already found
-    that way before it removed their members. A series emptied only of the
-    owner's own charges is kept, inactive, so a cancelled bill stays listed.
-    A series that keeps some charges after losing another member's takes its
-    merchant, name, amount and reasons from the charges it keeps.
+    A series left with none of its charges is removed when a charge it lost
+    was not its owner's own (see _own_charges), however it lost it: its name,
+    amount and note came from that member's charges. others_ids names series
+    a caller found that way before it removed their members. A series emptied
+    only of the owner's own charges is kept, inactive, so a cancelled bill
+    stays listed. A series that keeps some charges after losing another
+    member's takes its merchant, name, amount and reasons from the charges it
+    keeps.
     """
     stale = [series for series in confirmed if series.pk not in kept_ids]
-    others = series_with_others_charges(series.pk for series in stale) | set(others_ids)
+    others = set(others_ids)
     # A transaction belongs to one series: anything a refreshed series now
     # holds no longer counts toward an unmatched one.
     claimed = set(
@@ -1164,6 +1165,9 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
             for member in series.members.all()
             if member.transaction_id in eligible_ids and member.transaction_id not in claimed
         ]
+        dropped = [member.transaction_id for member in series.members.all() if member.transaction_id not in remaining]
+        if dropped and _others_charges(series.person, dropped):
+            others.add(series.pk)
         if remaining:
             RecurringSeriesMember.objects.filter(series=series).exclude(transaction_id__in=remaining).delete()
             # The stored name may come from a transaction the person can no
@@ -1195,8 +1199,13 @@ def _rederive_from_members(series, *, extra_reasons=()):
 
 
 def _own_charges(owner):
-    """The owner's own charges: those on accounts they own and can see."""
-    return Transaction.objects.filter(account__in=visible_rows(Account, owner).filter(owner=owner)).values("pk")
+    """The owner's own charges: those on accounts they own, can see and keep.
+
+    A co-owned household account passes to another member when its owner
+    leaves, so its charges are not counted as the owner's own.
+    """
+    accounts = visible_rows(Account, owner).filter(owner=owner).exclude(share_mode=Account.ShareMode.CO_OWNED)
+    return Transaction.objects.filter(account__in=accounts).values("pk")
 
 
 def _others_charges(owner, transaction_ids):
@@ -1205,11 +1214,12 @@ def _others_charges(owner, transaction_ids):
     return len(ids) > Transaction.objects.filter(pk__in=ids).filter(pk__in=_own_charges(owner)).count()
 
 
-def series_with_others_charges(series_ids):
-    """The ids among series_ids of series holding a charge that is not their owner's own.
+def series_with_others_charges(series_ids, transaction_ids):
+    """The ids among series_ids of series holding one of transaction_ids that is not their owner's own.
 
-    Judge it before the members go: once they are gone, nothing records whose
-    charges a series was built from.
+    Callers pass the charges a series is about to lose, and judge it before
+    the members go: once they are gone, nothing records whose charges a
+    series was built from.
     """
     by_owner = defaultdict(list)
     for pk, owner_id in RecurringSeries.objects.filter(pk__in=list(series_ids)).values_list("pk", "person_id"):
@@ -1217,7 +1227,7 @@ def series_with_others_charges(series_ids):
     found = set()
     for owner_id, ids in by_owner.items():
         found.update(
-            RecurringSeriesMember.objects.filter(series_id__in=ids)
+            RecurringSeriesMember.objects.filter(series_id__in=ids, transaction_id__in=list(transaction_ids))
             .exclude(transaction_id__in=_own_charges(Person.objects.get(pk=owner_id)))
             .values_list("series_id", flat=True)
         )
@@ -1228,9 +1238,9 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     """Revalidate series after some members were removed. Caller holds locks.
 
     A confirmed series with remaining eligible members stays active. A series
-    of any status left with none is deactivated, or removed when it held a
-    charge that was not its owner's own: its name and amount came from that
-    member's charges. others_ids names series a caller judged that way with
+    of any status left with none is deactivated, or removed when a charge it
+    lost was not its owner's own: its name and amount came from that member's
+    charges. others_ids names series a caller judged that way with
     series_with_others_charges before it removed their members itself.
     """
     require_person(principal)
@@ -1241,12 +1251,16 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     by_owner = {}
     for series in locked:
         by_owner.setdefault(series.person_id, []).append(series)
-    # Judge before the ineligible members are dropped below.
-    others = series_with_others_charges(ids) | set(others_ids)
+    others = set(others_ids)
     for owner_id, owned in by_owner.items():
         owner = Person.objects.get(pk=owner_id)
         eligible_ids = {row.pk for row in candidate_transactions(owner)}
-        RecurringSeriesMember.objects.filter(series__in=owned).exclude(transaction_id__in=eligible_ids).delete()
+        ineligible = RecurringSeriesMember.objects.filter(series__in=owned).exclude(transaction_id__in=eligible_ids)
+        # Judge before the ineligible members are dropped.
+        others |= series_with_others_charges(
+            [series.pk for series in owned], ineligible.values_list("transaction_id", flat=True)
+        )
+        ineligible.delete()
         confirmed = [series for series in owned if series.status == RecurringSeries.Status.CONFIRMED]
         _reconcile_unmatched_confirmed(confirmed, set(), eligible_ids, others_ids=others)
     open_ids = [series.pk for series in locked if series.status != RecurringSeries.Status.CONFIRMED]
@@ -1543,13 +1557,13 @@ def remove_recurring_member(principal, series_id, transaction_id):
     if Transaction.objects.visible_to(person).filter(pk=transaction_id).first() is None:
         raise PermissionDenied(DENIED)
     RecurringExclusion.objects.get_or_create(person=person, transaction_id=transaction_id)
-    others = series_with_others_charges([series.pk])
+    others = series_with_others_charges([series.pk], [transaction_id])
     member.delete()
     _record_series(person, AuditEvent.Action.RECURRING_REMOVED, series, transaction_id=transaction_id)
     if not series.members.exists():
         revalidate_series_after_member_removal(person, [series.pk], others_ids=others)
         return RecurringSeries.objects.filter(pk=series.pk).first()
-    if _others_charges(person, [transaction_id]):
+    if others:
         return _rederive_from_members(series, extra_reasons=(MANUAL_REASON,))
     return _recompute_series_from_members(series, extra_reasons=(MANUAL_REASON,))
 
@@ -2164,13 +2178,13 @@ def keep_cancelled_recurring_series(principal, series_id):
         return series
     for pk in later_ids:
         RecurringExclusion.objects.get_or_create(person=person, transaction_id=pk)
-    others = series_with_others_charges([series.pk])
+    others = series_with_others_charges([series.pk], later_ids)
     RecurringSeriesMember.objects.filter(series=series, transaction_id__in=later_ids).delete()
     _record_series(person, AuditEvent.Action.RECURRING_REMOVED, series, row_count=len(later_ids))
     if not series.members.exists():
         revalidate_series_after_member_removal(person, [series.pk], others_ids=others)
         return RecurringSeries.objects.filter(pk=series.pk).first()
-    if _others_charges(person, later_ids):
+    if others:
         return _rederive_from_members(series, extra_reasons=(MANUAL_REASON,))
     return _recompute_series_from_members(series, extra_reasons=(MANUAL_REASON,))
 

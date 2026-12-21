@@ -649,7 +649,7 @@ def _repair_then_delete_account_rows(person, account):
 
     # Judged before the member rows go: a series built on charges that were
     # not its owner's own is removed, not kept with their name and amount.
-    others = series_with_others_charges(series_ids)
+    others = series_with_others_charges(series_ids, tx_ids)
     with track_deleted_refund_counting(tx_ids, person):
         unmark_locked_pairs(pairs, {item.pk: item for item in locked_txs}, person)
         if pairs:
