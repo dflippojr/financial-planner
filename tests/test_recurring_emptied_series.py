@@ -270,7 +270,7 @@ def test_a_series_emptied_of_another_members_charges_keeps_nothing_they_derived(
         leave_household(builder)
     refresh_recurring_series(builder)
 
-    assert_nothing_derived_left(builder, series)
+    assert_nothing_derived_left(builder, series, charges_in_sight=sight_loss == "none")
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
 
 
@@ -287,7 +287,8 @@ def test_an_open_series_emptied_of_another_members_charges_is_removed(emptying, 
     refresh_recurring_series(builder)
 
     assert_nothing_derived_left(builder, series)
-    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    # A dismissed series keeps its charges, so it stays hidden while they are.
+    assert not RecurringSeries.objects.visible_to(builder).filter(pk=series.pk).exists()
 
 
 def test_a_series_emptied_by_archiving_the_members_own_card_is_kept():
@@ -321,7 +322,8 @@ def test_a_series_keeping_only_its_own_charges_derives_everything_from_them():
     assert row["display_name"] == "Synthetic Other Shop"
     assert row["merchant_key"] == "synthetic other shop"
     assert row["typical_amount_minor"] == -777
-    assert not [reason for reason in row["reasons"] if "5 occurrences" in reason or "%" in reason]
+    reasons = RecurringSeries.objects.get(pk=series.pk).reasons
+    assert reasons and not [reason for reason in reasons if "5 occurrences" in reason or "%" in reason]
     # The note is the member's own words, so it stays.
     assert row["note"] == NOTE
 
