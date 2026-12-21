@@ -108,6 +108,12 @@ Superseded (owner decisions 2026-12-15 and 2026-12-21):
 - "The timestamp ... is set at sign-in and after a successful confirmation": it is still set then, but for a member who requires a passkey, only a passkey, Google or break-glass one counts.
 - The year-end CSVs as links (GET downloads): they are form POSTs now.
 
+### Sign-in changes end other sessions
+
+When a member changes how they sign in on **Sign-in & security**, the app signs out every other session of theirs and keeps the one they made the change from. That covers setting, changing or removing the password, disconnecting Google, removing a passkey, and turning on **Require a passkey after password**. It works like **Sign out everywhere else**: the other sessions end, leave the session list, and any unfinished passkey sign-in is dropped. When at least one other session was signed out, the page then says so. The change and the sign-out succeed or fail together. Connecting Google, adding a passkey and turning the requirement off do not sign out other sessions, and neither does a change that is refused. Break-glass is unchanged: issuing and using a link already ends all of the member's sessions.
+
+The **Signed out** event for sessions ended this way, or from the session list, and the **Passkey removed** event record the address and device of the browser that made the change. Events from host commands, which have no browser, leave both empty.
+
 ## HTTPS settings
 
 The deployment must terminate HTTPS at its proxy and forward `X-Forwarded-Proto: https`. Use `tailscale serve` for the tailnet hostname and the configured public tunnel for the public hostname. Direct HTTP requests redirect to HTTPS. Configure these environment variables:

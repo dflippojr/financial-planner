@@ -202,6 +202,23 @@ def replaced_series_ids(principal, planned_item_ids):
     return _with_whole_bills(principal, [], replaced)
 
 
+def counted_series_ids(principal, inputs):
+    """Every series whose charges projection `inputs` already count (#962).
+
+    A projected confirmed series counts its own charges, and a planned item
+    counts the charges of the series it replaces. Both are widened to whole
+    household bills, so another member's copy of a projected bill, with its own
+    stored charges, is counted once too. A planned item that replaces nothing
+    has no ledger rows behind it.
+    """
+    projected = {item.source_id for item in inputs if item.source == SOURCE_SERIES}
+    planned = {item.source_id for item in inputs if item.source == SOURCE_PLANNED}
+    counted = set(_with_whole_bills(principal, [], projected))
+    if planned:
+        counted = counted | replaced_series_ids(principal, planned)
+    return counted
+
+
 def visible_projection_inputs(principal, *, account=None, scope="", accounts=None, include_household=True):
     """Planned items and confirmed series behind the projection.
 

@@ -10,6 +10,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .cash_flow import format_minor
+from .import_due import import_only_accounts
 from .models import (
     Account,
     Alert,
@@ -88,6 +89,22 @@ def missing_import_on(principal, accounts, on_date):
         .values_list("account_id", flat=True)
     )
     return any(account.pk not in covered for account in accounts)
+
+
+def awaiting_import(accounts, on_date):
+    """An account the series charges is imported by hand and its statements stop before on_date (#964).
+
+    The charge may simply sit in the month not imported yet, and the import-due
+    alert (#428) asks for that month, so no missed-charge alert is raised. A
+    synced account, or one never imported from a statement, is not waited on.
+    """
+    if not accounts:
+        return False
+    return (
+        import_only_accounts(Account.objects.filter(pk__in=[account.pk for account in accounts]))
+        .filter(last_covered__lt=on_date)
+        .exists()
+    )
 
 
 def is_overdue(expected, cadence, today):
@@ -558,7 +575,7 @@ def raise_recurring_review_alerts(principal, series_list, *, today):
         )
     for source in sources:
         missed = missed_charge(source.series, principal, today=today)
-        if missed is None:
+        if missed is None or awaiting_import(series_accounts(source.series), missed.expected_on):
             continue
         recipients, account = _alert_audience(source.series)
         expected = missed.expected_on.isoformat()
