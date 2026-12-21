@@ -228,16 +228,24 @@ def test_month_totals_reconcile_with_the_cash_flow_page(_cash_flow_today, _sheet
     assert reverse("transaction-list") in january.drilldown_url
 
 
-SHEET_JANUARY = (100000, 40000)
+SHEET_MONTH_TOTALS = (100000, 40000)
 
 
-def _book_january(owner, account, *, income_diff, spending_diff):
-    """Synthetic January ledger whose income and spending differ from SHEET_JANUARY by the given amounts."""
+def _book_month(owner, account, *, month, income_diff, spending_diff):
+    """Synthetic ledger for one month whose income and spending differ from SHEET_MONTH_TOTALS by the given amounts."""
     make_transaction(
-        owner, account, transaction_date=date(2026, 1, 5), amount_minor=SHEET_JANUARY[0] + income_diff, description="Synthetic pay"
+        owner,
+        account,
+        transaction_date=month.replace(day=5),
+        amount_minor=SHEET_MONTH_TOTALS[0] + income_diff,
+        description="Synthetic pay",
     )
     make_transaction(
-        owner, account, transaction_date=date(2026, 1, 12), amount_minor=-(SHEET_JANUARY[1] + spending_diff), description="Synthetic grocer"
+        owner,
+        account,
+        transaction_date=month.replace(day=6),
+        amount_minor=-(SHEET_MONTH_TOTALS[1] + spending_diff),
+        description="Synthetic grocer",
     )
 
 
@@ -262,8 +270,8 @@ def test_a_month_matches_only_when_income_and_spending_are_each_within_tolerance
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
-    _book_january(owner, account, income_diff=income_diff, spending_diff=spending_diff)
-    store_month_totals(owner, {date(2026, 1, 1): SHEET_JANUARY}, "synthetic-sheet.csv")
+    _book_month(owner, account, month=date(2026, 1, 1), income_diff=income_diff, spending_diff=spending_diff)
+    store_month_totals(owner, {date(2026, 1, 1): SHEET_MONTH_TOTALS}, "synthetic-sheet.csv")
     january = next(row for row in comparison_rows(owner, today=date(2026, 2, 10)).rows if row.month == date(2026, 1, 1))
     assert january.income_diff_minor == income_diff
     assert january.spending_diff_minor == spending_diff
@@ -277,13 +285,12 @@ def test_recent_months_summary_does_not_count_a_net_only_match(_cash_flow_today,
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
-    _book_january(owner, account, income_diff=0, spending_diff=0)
+    _book_month(owner, account, month=date(2026, 1, 1), income_diff=0, spending_diff=0)
     # February: income and spending both $2,000.00 above the sheet, so the net agrees.
-    make_transaction(owner, account, transaction_date=date(2026, 2, 5), amount_minor=SHEET_JANUARY[0] + 2000_00, description="Synthetic pay")
-    make_transaction(owner, account, transaction_date=date(2026, 2, 6), amount_minor=-(SHEET_JANUARY[1] + 2000_00), description="Synthetic grocer")
+    _book_month(owner, account, month=date(2026, 2, 1), income_diff=2000_00, spending_diff=2000_00)
     store_month_totals(
         owner,
-        {date(2026, 1, 1): SHEET_JANUARY, date(2026, 2, 1): SHEET_JANUARY},
+        {date(2026, 1, 1): SHEET_MONTH_TOTALS, date(2026, 2, 1): SHEET_MONTH_TOTALS},
         "synthetic-sheet.csv",
     )
     report = comparison_rows(owner, today=date(2026, 2, 10))
