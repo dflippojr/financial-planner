@@ -151,6 +151,21 @@ def test_a_series_without_a_merchant_is_not_kept_by_an_own_charge_without_letter
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
 
 
+def test_a_series_without_a_merchant_built_from_own_charges_is_removed_too(capsys):
+    casey = make_person("casey")
+    card = make_account(casey, name="Synthetic Casey Card")
+    rows = add_monthly_charges(casey, card, description="1234 5678", amount_minor=-2500, count=3)
+    series = create_manual_series(casey, "Synthetic Digits", "monthly", [row.pk for row in rows])
+    assert series.merchant_key == ""
+    archive_account(casey, card.pk)
+    refresh_recurring_series(casey)
+    assert not RecurringSeries.objects.get(pk=series.pk).members.exists()
+
+    assert run_repair(capsys) == removed(1)
+
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+
+
 def test_upgrade_keeps_a_series_that_gains_charges_while_it_runs(capsys, monkeypatch):
     _owner, builder, lent = household_with_lent_account()
     series, _rows = confirmed_with_note(builder, lent)
