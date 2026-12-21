@@ -13,6 +13,7 @@ from finance.models import Account, RecurringSeries, Transaction
 from finance.recurring_services import (
     add_recurring_members,
     confirm_recurring_series,
+    create_manual_series,
     keep_cancelled_recurring_series,
     refresh_recurring_series,
     remove_recurring_member,
@@ -388,3 +389,52 @@ def test_removing_another_members_charges_by_hand_leaves_a_series_named_from_its
     (row,) = collect_export_tables(builder)["recurring_series"]
     assert (row["display_name"], row["merchant_key"]) == ("Synthetic Other Shop", "synthetic other shop")
     assert row["typical_amount_minor"] == -777
+
+
+@pytest.mark.parametrize("emptying", ["archives", "undoes_imports"])
+def test_a_series_emptied_of_the_members_co_owned_account_goes_when_they_leave(emptying):
+    owner, builder, _lent = household_with_lent_account()
+    household = builder.memberships.get().household
+    joint = make_account(builder, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    series, rows = confirmed_with_note(builder, joint)
+
+    if emptying == "archives":
+        archive_account(builder, joint.pk)
+    else:
+        _undo_imports(builder, joint, rows)
+    refresh_recurring_series(builder)
+    leave_household(builder)
+    refresh_recurring_series(builder)
+
+    assert_nothing_derived_left(builder, series)
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+
+
+def test_a_series_losing_only_its_owners_charge_keeps_what_it_has():
+    _owner, builder, lent = household_with_lent_account()
+    own = make_account(builder, name="Synthetic Builder Card")
+    shared = add_monthly_charges(builder, lent, description=NAME, amount_minor=AMOUNT_MINOR, count=2)
+    mine = make_transaction(
+        builder, own, transaction_date=date(2026, 3, 15), amount_minor=-777, description="Synthetic Other Shop"
+    )
+    series = create_manual_series(builder, "Synthetic Hand Bill", "monthly", [row.pk for row in shared] + [mine.pk])
+    refresh_recurring_series(builder)
+    before = RecurringSeries.objects.values("merchant_key", "reasons", "fingerprint").get(pk=series.pk)
+
+    archive_account(builder, own.pk)
+    refresh_recurring_series(builder)
+
+    assert RecurringSeries.objects.values("merchant_key", "reasons", "fingerprint").get(pk=series.pk) == before
+
+
+def test_a_charge_leaving_the_chain_while_in_sight_keeps_a_merged_series_name():
+    _owner, builder, lent = household_with_lent_account()
+    series, rows = confirmed_with_note(builder, lent)
+    RecurringSeries.objects.filter(pk=series.pk).update(merchant_key="synthetic custom", display_name="Synthetic Custom")
+    Transaction.objects.filter(pk=rows[0].pk).update(transaction_date=date(2025, 6, 15))
+
+    refresh_recurring_series(builder)
+
+    series.refresh_from_db()
+    assert (series.display_name, series.merchant_key) == ("Synthetic Custom", "synthetic custom")
+    assert not series.members.filter(transaction_id=rows[0].pk).exists()
