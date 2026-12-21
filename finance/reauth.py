@@ -7,6 +7,8 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 
+from .models import Passkey
+
 
 RECENT_AUTH_SESSION_KEY = "recent_auth_at"
 RECENT_AUTH_METHOD_SESSION_KEY = "recent_auth_method"
@@ -99,9 +101,15 @@ def recent_auth_is_fresh(request):
         return False
     if request.session.get(RECENT_AUTH_METHOD_SESSION_KEY) in CONFIRMATIONS_FOR_PASSKEY_MEMBERS:
         return True
-    from .passkey_services import passkey_required_after_password
+    return not member_requires_passkey(request.user)
 
-    return not passkey_required_after_password(request.user)
+
+def member_requires_passkey(user):
+    """Whether the member has turned on a passkey after password and still has a passkey."""
+    person = getattr(user, "person", None)
+    if person is None or not person.require_passkey_after_password:
+        return False
+    return Passkey.objects.filter(member=person).exists()
 
 
 def safe_next_url(request, target, default=None):
