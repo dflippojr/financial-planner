@@ -12,8 +12,10 @@ name the member typed is never replaced.
 from datetime import date
 
 import pytest
+from django.core.exceptions import PermissionDenied
 from django.urls import reverse
 
+from finance.alert_services import alerts_for
 from finance.export import collect_export_tables
 from finance.lifecycle_services import delete_account, leave_household, unshare_account
 from finance.models import Account, RecurringSeries, TransferPair
@@ -23,6 +25,7 @@ from finance.recurring_services import (
     create_manual_series,
     refresh_recurring_series,
     remove_recurring_member,
+    set_recurring_series_kind,
 )
 from finance.transfer_pairing import refresh_transfer_pairs, undo_transfer_pair
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
@@ -34,6 +37,7 @@ from tests.test_recurring_emptied_series import (
     NOTE,
     assert_nothing_left,
     confirmed_with_note,
+    household_with_lent_account,
     recurring_review_values,
 )
 
@@ -149,24 +153,48 @@ def test_an_automatic_pair_on_another_members_import_keeps_the_bill_and_undoing_
     )
 
 
+def _shown_to(person):
+    """Where a live bill shows: the projection and the Recurring page."""
+    page = signed_in(person).get(reverse("recurring-review"))
+    assert page.status_code == 200
+    return (NAME in {item.name for item in visible_projection_inputs(person)}, b"zqx" in page.content.lower())
+
+
 def test_a_bill_kept_for_charges_marked_as_transfers_counts_nowhere():
+    owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
+    series, rows = confirmed_with_note(builder, account)
+    # The live bill shows to the builder, and its charges to the other member.
+    assert _shown_to(builder) == (True, True)
+    raised_while_live = {alert.pk for alert in alerts_for(builder)}
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder, today=date(2027, 3, 1))
+    refresh_recurring_series(owner)
+    assert_kept_inactive(series)
+    # No new missed-charge or other review alert for a bill kept this way.
+    assert [alert for alert in alerts_for(builder) if alert.pk not in raised_while_live] == []
+
+    for person in (owner, builder):
+        assert NAME not in {item.name for item in visible_projection_inputs(person)}
+    # The other member never sees the builder's bill as a live household bill.
+    page = signed_in(owner).get(reverse("recurring-review"))
+    assert page.status_code == 200
+    assert b"zqx" not in page.content.lower()
+
+
+def test_a_bill_kept_for_marked_charges_takes_no_changes_by_hand():
     owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
     series, rows = confirmed_with_note(builder, account)
     for row in rows:
         mark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    refresh_recurring_series(owner)
-    assert_kept_inactive(series)
 
-    for person in (owner, builder):
-        assert NAME not in {item.name for item in visible_projection_inputs(person)}
-        calendar = signed_in(person).get(reverse("bills-calendar"), {"year": 2026, "month": 5})
-        assert calendar.status_code == 200
-        assert b"zqx" not in calendar.content.lower()
-    # The other member never sees the builder's bill as a live household bill.
-    page = signed_in(owner).get(reverse("recurring-review"))
-    assert page.status_code == 200
-    assert b"zqx" not in page.content.lower()
+    with pytest.raises(PermissionDenied):
+        remove_recurring_member(builder, series.pk, rows[0].pk)
+    with pytest.raises(PermissionDenied):
+        set_recurring_series_kind(builder, series.pk, RecurringSeries.Kind.SUBSCRIPTION)
+    assert_kept_inactive(series)
+    assert RecurringSeries.objects.get(pk=series.pk).members.count() == 4
 
 
 def _lose_sight(sight_loss, owner, builder, account):
@@ -316,3 +344,52 @@ def test_a_refresh_keeps_the_name_the_member_typed(change):
 
     series.refresh_from_db()
     assert series.display_name == TYPED_NAME
+
+
+@pytest.mark.parametrize("sight_loss", ["unshare", "owner_leaves"])
+def test_a_bill_kept_for_marked_charges_shows_nothing_when_the_account_is_deleted_out_of_sight(sight_loss):
+    owner, builder, _household, account = household_account(Account.ShareMode.LENT)
+    series, rows = confirmed_with_note(builder, account)
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+
+    _lose_sight(sight_loss, owner, builder, account)
+    delete_account(owner, account.pk)
+    assert_nothing_shown(builder, series)
+    refresh_recurring_series(builder)
+    assert_nothing_shown(builder, series)
+
+
+@pytest.mark.parametrize("loss", ["unshare", "delete_shared_account", "remove_by_hand"])
+def test_a_series_made_by_hand_named_after_lost_charges_takes_its_name_from_those_it_keeps(loss):
+    owner, builder, lent = household_with_lent_account()
+    rows = add_monthly_charges(owner, lent, description=NAME, amount_minor=AMOUNT_MINOR, count=4)
+    card = make_account(builder, name="Synthetic Builder Card")
+    own = make_transaction(
+        builder, card, transaction_date=date(2026, 5, 15), amount_minor=OWN_MINOR, description=OWN_NAME
+    )
+    series = create_manual_series(
+        builder, TYPED_NAME, RecurringSeries.Cadence.MONTHLY, [row.pk for row in rows] + [own.pk]
+    )
+    # A refresh used to name a series made by hand after the chain it found.
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=NAME)
+
+    if loss == "unshare":
+        unshare_account(owner, lent.pk)
+        refresh_recurring_series(builder)
+    elif loss == "delete_shared_account":
+        delete_account(owner, lent.pk)
+    else:
+        for row in rows:
+            remove_recurring_member(builder, series.pk, row.pk)
+    if loss != "remove_by_hand":
+        assert_nothing_of_the_lost_charges(builder, series)
+    else:
+        # The charges are still in sight, so only the series row is checked.
+        row = RecurringSeries.objects.get(pk=series.pk)
+        assert (row.display_name, row.merchant_key, row.typical_amount_minor) == (
+            OWN_NAME,
+            "synthetic own shop",
+            OWN_MINOR,
+        )
