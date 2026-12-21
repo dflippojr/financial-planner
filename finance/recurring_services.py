@@ -820,7 +820,8 @@ def _apply_detection(series, detected, *, eligible_ids, preserve_identity=False)
         preserve_identity = False
     if not preserve_identity:
         series.merchant_key = primary.merchant_key
-        series.display_name = primary.display_name
+        if not _has_typed_name(series):
+            series.display_name = primary.display_name
         series.cadence = primary.cadence
     series.currency = primary.currency
     if gone:
@@ -1182,7 +1183,7 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
             RecurringSeriesMember.objects.filter(series=series).exclude(transaction_id__in=remaining).delete()
             if lost_others:
                 _rederive_from_members(series)
-            else:
+            elif not _has_typed_name(series):
                 # The stored name may come from a transaction the person can
                 # no longer see, so rename from what remains.
                 series.display_name = _display_name(Transaction.objects.filter(pk__in=remaining).order_by("pk"))
@@ -1222,13 +1223,19 @@ def _rederive_from_members(series, *, extra_reasons=()):
     """Take a series' merchant, name, usual amount and reasons from the charges it holds.
 
     For a series that just lost another member's charges, so nothing it shows
-    comes from them.
+    comes from them. A name the member typed is their own and stays.
     """
     kept = _member_transactions(series)
-    series.display_name = _display_name(kept)
+    if not _has_typed_name(series):
+        series.display_name = _display_name(kept)
     series.merchant_key = Counter(merchant_key(row.description) for row in kept).most_common(1)[0][0]
     series.save(update_fields=("display_name", "merchant_key", "updated_at"))
     return _recompute_series_from_members(series, extra_reasons=extra_reasons)
+
+
+def _has_typed_name(series):
+    """Whether the series carries a name its member typed: one made by hand, whose name is never replaced."""
+    return MANUAL_CREATED_REASON in (series.reasons or [])
 
 
 def _own_charges(owner):
