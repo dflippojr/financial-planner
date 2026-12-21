@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import CharField, Sum, Value
+from django.db.models import CharField, Exists, OuterRef, Q, Sum, Value
 from django.db.models.functions import Cast, Concat
 from django.urls import reverse
 from django.utils import timezone
@@ -619,9 +619,14 @@ def evaluate_expected_balance_alert(principal, *, today=None):
 
 def evaluate_expected_balance_alerts(*, today=None):
     today = today or timezone.localdate()
+    # A member who turned the alert off mid-spell is still evaluated, so the
+    # spell can end; raise_alert creates nothing for a disabled kind.
+    open_spell = Alert.objects.filter(recipient=OuterRef("person"), dedupe_key=SPELL_OPEN_KEY)
     people = [
         prefs.person
-        for prefs in AlertSettings.objects.filter(expected_balance_enabled=True).select_related("person")
+        for prefs in AlertSettings.objects.filter(Q(expected_balance_enabled=True) | Exists(open_spell))
+        .select_related("person")
+        .order_by("pk")
     ]
     results = for_each_member(
         people,
