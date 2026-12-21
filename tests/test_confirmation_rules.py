@@ -18,7 +18,12 @@ from django.test import Client, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from finance.auth_services import create_recovery_codes, purge_expired_login_throttles
+from finance.auth_services import (
+    create_recovery_codes,
+    purge_expired_login_throttles,
+    reauth_throttle_key,
+    throttle_key,
+)
 from finance.models import Account, AuditEvent, LoginThrottle, MemberSecurityEvent, Passkey, RecoveryCode
 from finance.reauth import RECENT_AUTH_SESSION_KEY
 from finance.year_end import CSV_SECTIONS
@@ -27,7 +32,7 @@ from tests.test_account_views import make_account, make_household, make_person
 from tests.test_auth_flows import NEW_PASSWORD, PASSWORD, make_member
 from tests.test_client_throttle import THROTTLE_SETTINGS, _client_at, _fail_from_rotating_clients
 from tests.test_google_auth import GOOGLE_SUB, _finish_google, _google_settings, _id_token
-from tests.test_passkeys import PASSKEY_SETTINGS, _json, _require_passkey_after_password
+from tests.test_passkeys import PASSKEY_SETTINGS, _json, _register_passkey, _require_passkey_after_password
 
 
 def _query(response):
@@ -69,6 +74,7 @@ def test_password_alone_does_not_confirm_a_member_who_requires_a_passkey():
     assert b'name="password"' not in page.content
     assert b"Confirmation failed" in refused.content
     assert RECENT_AUTH_SESSION_KEY not in client.session
+    assert not LoginThrottle.objects.exists()
 
 
 @PASSKEY_SETTINGS
@@ -169,6 +175,256 @@ def test_production_mode_still_never_confirms_with_a_password(requires_passkey):
     assert not LoginThrottle.objects.exists()
 
 
+# --- how the confirmation was earned -------------------------------------------
+
+
+def _member_with_one_passkey(required):
+    user, person, _household = make_member()
+    if required:
+        device = _require_passkey_after_password(user)
+    else:
+        setup = Client()
+        setup.force_login(user)
+        stamp_recent_auth(setup)
+        device = _register_passkey(setup)
+        setup.post(reverse("logout"))
+    return user, person, device
+
+
+def _signed_in_without_a_confirmation(user):
+    client = Client()
+    client.force_login(user)
+    assert RECENT_AUTH_SESSION_KEY not in client.session
+    return client
+
+
+def _sign_in_with_password(user, device, password=PASSWORD):
+    client = Client()
+    signed = client.post(reverse("login"), {"username": user.username, "password": password})
+    assert signed.status_code == 302
+    assert signed.url != reverse("passkey-sign-in")
+    return client
+
+
+def _sign_in_with_password_and_passkey(user, device):
+    client = Client()
+    assert client.post(reverse("login"), {"username": user.username, "password": PASSWORD}).url == reverse(
+        "passkey-sign-in"
+    )
+    options = _json(client, reverse("passkey-sign-in-options"))
+    credential = device.get(options.json()["options"])
+    assert _json(client, reverse("passkey-sign-in-assert"), {"credential": credential}).json()["ok"] is True
+    return client
+
+
+def _sign_in_with_password_and_recovery_code(user, device, password=PASSWORD):
+    code = create_recovery_codes(user, count=1)[0]
+    client = Client()
+    assert client.post(reverse("login"), {"username": user.username, "password": password}).url == reverse(
+        "passkey-sign-in"
+    )
+    assert client.post(reverse("passkey-sign-in"), {"recovery_code": code}).status_code == 302
+    return client
+
+
+def _recover_with_a_code(user):
+    code = create_recovery_codes(user, count=1)[0]
+    Client().post(
+        reverse("recover"),
+        {"username": user.username, "recovery_code": code, "password1": NEW_PASSWORD, "password2": NEW_PASSWORD},
+    )
+    user.refresh_from_db()
+    assert user.check_password(NEW_PASSWORD)
+
+
+def _recover_then_sign_in_with_a_recovery_code(user, device):
+    _recover_with_a_code(user)
+    return _sign_in_with_password_and_recovery_code(user, device, password=NEW_PASSWORD)
+
+
+def _recover_then_sign_in_with_password(user, device):
+    _recover_with_a_code(user)
+    return _sign_in_with_password(user, device, password=NEW_PASSWORD)
+
+
+def _confirm_with_password_in_session(user, device):
+    client = _signed_in_without_a_confirmation(user)
+    assert _confirm_with_password(client, reverse("account-settings")).status_code == 302
+    return client
+
+
+def _confirm_with_password_then_turn_on_the_requirement(user, device):
+    client = _confirm_with_password_in_session(user, device)
+    client.post(reverse("passkey-require"), {"require_passkey": "on"})
+    user.person.refresh_from_db()
+    assert user.person.require_passkey_after_password
+    return client
+
+
+def _confirm_with_passkey_in_session(user, device):
+    client = _signed_in_without_a_confirmation(user)
+    assert _confirm_with_passkey(client, device).json()["ok"] is True
+    return client
+
+
+def _link_google(user):
+    SocialAccount.objects.create(user=user, provider="google", uid=GOOGLE_SUB, extra_data={"sub": GOOGLE_SUB})
+
+
+def _confirm_with_google(user, device):
+    _link_google(user)
+    client = _signed_in_without_a_confirmation(user)
+    accepted = _finish_google(
+        client,
+        client.post(reverse("reauth-google"), {"next": reverse("account-settings")}),
+        id_token=_id_token(auth_time=int(time.time())),
+    )
+    assert accepted.status_code == 302
+    return client
+
+
+def _sign_in_with_google(user, device):
+    _link_google(user)
+    client = Client()
+    assert _finish_google(client, client.post(reverse("google-sign-in"))).status_code == 302
+    return client
+
+
+def _sign_in_with_break_glass(user, device):
+    from tests.test_break_glass import _issue
+
+    path, _token = _issue(user.username)
+    client = Client()
+    assert client.post(path).status_code == 302
+    return client
+
+
+def _session_stamped_without_a_method(user, device):
+    client = _signed_in_without_a_confirmation(user)
+    stamp_recent_auth(client)
+    return client
+
+
+# (how the session was confirmed, requirement on when the member set up,
+#  requirement on at the action, the last passkey may be removed)
+CONFIRMATION_GRID = [
+    ("password-sign-in", _sign_in_with_password, False, False, True),
+    ("password-and-passkey-step", _sign_in_with_password_and_passkey, True, True, True),
+    ("password-and-recovery-code", _sign_in_with_password_and_recovery_code, True, True, False),
+    ("recover-then-password-sign-in", _recover_then_sign_in_with_password, False, False, True),
+    ("recover-then-recovery-code", _recover_then_sign_in_with_a_recovery_code, True, True, False),
+    ("password-confirmation", _confirm_with_password_in_session, False, False, True),
+    ("password-confirmation-then-requirement-on", _confirm_with_password_then_turn_on_the_requirement, False, True, False),
+    ("passkey-confirmation-required", _confirm_with_passkey_in_session, True, True, True),
+    ("passkey-confirmation-not-required", _confirm_with_passkey_in_session, False, False, True),
+    ("google-confirmation-required", _confirm_with_google, True, True, True),
+    ("google-confirmation-not-required", _confirm_with_google, False, False, True),
+    ("google-sign-in-required", _sign_in_with_google, True, True, True),
+    ("google-sign-in-not-required", _sign_in_with_google, False, False, True),
+    ("break-glass-required", _sign_in_with_break_glass, True, True, True),
+    ("break-glass-not-required", _sign_in_with_break_glass, False, False, True),
+    ("unrecorded-method-required", _session_stamped_without_a_method, True, True, False),
+    ("unrecorded-method-not-required", _session_stamped_without_a_method, False, False, True),
+]
+
+
+@PASSKEY_SETTINGS
+@pytest.mark.django_db
+@_google_settings()
+@pytest.mark.parametrize(
+    "confirm, required_at_setup, required, allowed",
+    [row[1:] for row in CONFIRMATION_GRID],
+    ids=[row[0] for row in CONFIRMATION_GRID],
+)
+def test_removing_the_last_passkey_counts_only_a_passkey_or_google_while_the_requirement_is_on(
+    confirm, required_at_setup, required, allowed
+):
+    user, person, device = _member_with_one_passkey(required_at_setup)
+    client = confirm(user, device)
+    passkey = Passkey.objects.get(member=person)
+    person.refresh_from_db()
+    assert person.require_passkey_after_password is required
+
+    response = client.post(reverse("passkey-delete", args=(passkey.pk,)))
+
+    person.refresh_from_db()
+    if allowed:
+        assert response.url == reverse("account-settings")
+        assert not Passkey.objects.filter(pk=passkey.pk).exists()
+        assert person.require_passkey_after_password is False
+    else:
+        assert urlparse(response.url).path == reverse("reauth")
+        assert _query(response)["action"] == ["remove-passkey"]
+        assert Passkey.objects.filter(pk=passkey.pk).exists()
+        assert person.require_passkey_after_password is True
+
+
+def _turn_the_requirement_off(client, person):
+    return client.post(reverse("passkey-require"), {})
+
+
+def _add_a_passkey(client, person):
+    return _json(client, reverse("passkey-register-options"))
+
+
+def _set_a_password(client, person):
+    return client.post(
+        reverse("account-settings"),
+        {"action": "add-password", "password1": NEW_PASSWORD, "password2": NEW_PASSWORD},
+    )
+
+
+def _link_google_from_settings(client, person):
+    return client.post(reverse("account-settings"), {"action": "connect-google"})
+
+
+GUARDED_SIGN_IN_ACTIONS = {
+    "turn-requirement-off": (_turn_the_requirement_off, "require-passkey"),
+    "add-passkey": (_add_a_passkey, None),
+    "set-password": (_set_a_password, "add-password"),
+    "link-google": (_link_google_from_settings, "connect-google"),
+}
+
+
+@PASSKEY_SETTINGS
+@pytest.mark.django_db
+@_google_settings()
+@pytest.mark.parametrize(
+    "confirm",
+    [_sign_in_with_password_and_recovery_code, _confirm_with_password_then_turn_on_the_requirement],
+    ids=["password-and-recovery-code", "password-confirmation-then-requirement-on"],
+)
+@pytest.mark.parametrize("action", list(GUARDED_SIGN_IN_ACTIONS))
+def test_sign_in_changes_ask_a_passkey_member_for_a_passkey_or_google(confirm, action):
+    required_at_setup = confirm is _sign_in_with_password_and_recovery_code
+    user, person, device = _member_with_one_passkey(required_at_setup)
+    client = confirm(user, device)
+    password_before = user.password
+    perform, reauth_action = GUARDED_SIGN_IN_ACTIONS[action]
+
+    response = perform(client, person)
+
+    person.refresh_from_db()
+    user.refresh_from_db()
+    if reauth_action is None:
+        assert response.status_code == 403
+    else:
+        assert urlparse(response.url).path == reverse("reauth")
+        assert _query(response)["action"] == [reauth_action]
+    assert person.require_passkey_after_password is True
+    assert Passkey.objects.filter(member=person).count() == 1
+    assert user.password == password_before
+    assert not SocialAccount.objects.filter(user=user).exists()
+
+    assert _confirm_with_passkey(client, device).json()["ok"] is True
+    if action == "turn-requirement-off":
+        assert _turn_the_requirement_off(client, person).url == reverse("account-settings")
+        person.refresh_from_db()
+        assert person.require_passkey_after_password is False
+    elif action == "add-passkey":
+        assert _add_a_passkey(client, person).status_code == 200
+
+
 # --- archive -------------------------------------------------------------------
 
 
@@ -237,7 +493,7 @@ def test_year_end_csv_without_a_fresh_confirmation_goes_to_reauth(section):
     _owner, client = _year_end_member()
     query = {"year": "2025", "scope": "private"}
 
-    refused = client.get(reverse("year-end-csv", args=[section]), query)
+    refused = client.post(reverse("year-end-csv", args=[section]), query)
 
     assert refused.status_code == 302
     assert urlparse(refused.url).path == reverse("reauth")
@@ -258,7 +514,7 @@ def test_year_end_csv_after_a_fresh_confirmation_downloads_and_records_one_secur
     stamp_recent_auth(client)
     before = timezone.now()
 
-    download = client.get(reverse("year-end-csv", args=[section]), {"year": "2025"})
+    download = client.post(reverse("year-end-csv", args=[section]), {"year": "2025"})
 
     assert download.status_code == 200
     assert download["Content-Type"].startswith("text/csv")
@@ -269,6 +525,98 @@ def test_year_end_csv_after_a_fresh_confirmation_downloads_and_records_one_secur
     assert event.occurred_at >= before
     assert event.ip_address == "192.0.2.10"
     assert event.user_agent == "Synthetic Browser/1.0"
+
+
+def _no_download_recorded():
+    return (
+        not AuditEvent.objects.filter(action=AuditEvent.Action.DOWNLOAD_PREPARED).exists()
+        and not MemberSecurityEvent.objects.filter(
+            event_type=MemberSecurityEvent.EventType.MEMBER_DATA_EXPORT
+        ).exists()
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("section", list(CSV_SECTIONS))
+def test_opening_a_year_end_csv_address_returns_to_the_report_without_a_download(section):
+    _owner, client = _year_end_member()
+    stamp_recent_auth(client)
+
+    opened = client.get(reverse("year-end-csv", args=[section]), {"year": "2025"})
+
+    assert opened.status_code == 302
+    assert urlparse(opened.url).path == reverse("year-end")
+    assert not opened.get("Content-Disposition")
+    assert _no_download_recorded()
+
+
+@pytest.mark.django_db
+def test_a_year_end_csv_form_without_its_csrf_token_downloads_nothing():
+    owner, _client = _year_end_member()
+    client = Client(enforce_csrf_checks=True)
+    client.force_login(owner.user)
+    stamp_recent_auth(client)
+
+    refused = client.post(reverse("year-end-csv", args=["spending"]), {"year": "2025"})
+
+    assert refused.status_code == 403
+    assert _no_download_recorded()
+
+
+@pytest.mark.django_db
+def test_the_year_end_export_menu_downloads_through_forms_with_a_csrf_token():
+    owner, _client = _year_end_member()
+    client = Client(enforce_csrf_checks=True)
+    client.force_login(owner.user)
+    stamp_recent_auth(client)
+
+    page = client.get(reverse("year-end"), {"year": "2025", "scope": "private"}).content.decode()
+
+    for section in CSV_SECTIONS:
+        action = reverse("year-end-csv", args=[section])
+        assert f'action="{action}"' in page
+        assert f'href="{action}' not in page
+    assert 'name="csrfmiddlewaretoken"' in page
+    token = client.cookies["csrftoken"].value
+    download = client.post(
+        reverse("year-end-csv", args=["spending"]),
+        {"csrfmiddlewaretoken": token, "year": "2025", "scope": "private"},
+    )
+    assert download.status_code == 200
+    assert download["Content-Disposition"] == 'attachment; filename="year-end-2025-spending.csv"'
+    b"".join(download.streaming_content)
+    assert MemberSecurityEvent.objects.filter(
+        event_type=MemberSecurityEvent.EventType.MEMBER_DATA_EXPORT
+    ).count() == 1
+
+
+@PASSKEY_SETTINGS
+@pytest.mark.django_db
+@pytest.mark.parametrize("confirm_with", ["password", "passkey"])
+def test_confirming_with_a_year_end_csv_as_next_ends_on_the_report(confirm_with):
+    owner, client = _year_end_member()
+    owner.user.set_password(PASSWORD)
+    owner.user.save()
+    client.force_login(owner.user)
+    csv_url = reverse("year-end-csv", args=["spending"]) + "?year=2025"
+    if confirm_with == "passkey":
+        device = _require_passkey_after_password(owner.user)
+        # Turning the requirement on signed out the member's other sessions.
+        client.force_login(owner.user)
+        options = _json(client, reverse("passkey-reauth-options"))
+        credential = device.get(options.json()["options"])
+        landing = _json(
+            client, reverse("passkey-reauth-assert"), {"credential": credential, "next": csv_url}
+        ).json()["redirect"]
+    else:
+        landing = client.post(reverse("reauth"), {"password": PASSWORD, "next": csv_url, "action": "invite"}).url
+
+    ended = client.get(landing, follow=True)
+
+    assert not ended.get("Content-Disposition")
+    assert _no_download_recorded()
+    assert ended.status_code == 200
+    assert ended.redirect_chain[-1][0].startswith(reverse("year-end"))
 
 
 # --- separate limits for confirmation and recovery ----------------------------
@@ -410,3 +758,33 @@ def test_the_daily_purge_keeps_confirmation_and_recovery_counts_inside_their_lon
     purge_expired_login_throttles()
 
     assert LoginThrottle.objects.count() == 4
+
+
+@PASSKEY_SETTINGS
+@pytest.mark.django_db
+@THROTTLE_SETTINGS
+@override_settings(REAUTH_FAILURE_LIMIT=2)
+def test_failed_passkey_confirmations_are_throttled_on_the_confirmation_counter():
+    user, _person, device, _client = _passkey_member()
+    member = _client_at("100.64.5.1")
+    member.force_login(user)
+    options = _json(member, reverse("passkey-reauth-options"))
+    assert options.status_code == 200
+    credential = device.get(options.json()["options"])
+    for _attempt in range(2):
+        assert _json(member, reverse("passkey-reauth-assert"), {"next": reverse("invite")}).status_code == 400
+
+    blocked_options = _json(member, reverse("passkey-reauth-options"))
+    blocked_assert = _json(
+        member, reverse("passkey-reauth-assert"), {"credential": credential, "next": reverse("invite")}
+    )
+
+    assert blocked_options.status_code == 429
+    assert blocked_assert.status_code == 429
+    assert RECENT_AUTH_SESSION_KEY not in member.session
+    assert LoginThrottle.objects.filter(
+        key_digest=reauth_throttle_key(user.username, "100.64.5.1").pair_digest
+    ).exists()
+    assert not LoginThrottle.objects.filter(
+        key_digest=throttle_key(user.username, "100.64.5.1").pair_digest
+    ).exists()
