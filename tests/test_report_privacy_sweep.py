@@ -46,7 +46,11 @@ def _variant_urls(world):
         (reverse("monthly-review"), {"month": month_start.strftime("%Y-%m")}),
         (reverse("home"), {"horizon": "3", "sc": token}),
     ]
-    urls += [(reverse("year-end-csv", args=[section]), year) for section in CSV_SECTIONS]
+    urls += [
+        (reverse("year-end-csv", args=[section]), {**year, **scope})
+        for section in CSV_SECTIONS
+        for scope in ({}, {"scope": "private"}, {"scope": "household"})
+    ]
     urls += [(reverse("savings-goal-plan"), {"scope": scope}) for scope in ("", "private", "household")]
     return urls
 
