@@ -3,7 +3,7 @@
 {% block title %}Funding plan · Financial Planner{% endblock %}
 {% block content %}
 <h1 class="mb-2 text-2xl font-bold">Funding plan</h1>
-<p class="mb-4 max-w-2xl opacity-80">When each savings goal could be fully funded from the projected monthly surplus. This is a projection from your planned items and confirmed recurring charges, not a promise, and it never changes the cash-flow projection.</p>
+<p class="mb-4 max-w-2xl opacity-80">When each savings goal could be fully funded from the projected monthly surplus. This is a projection from your planned items, confirmed recurring charges and recent everyday spending, not a promise, and it never changes the cash-flow projection.</p>
 <p class="mb-4"><a class="link" href="{% url 'savings-goals' %}">Back to savings goals</a></p>
 {% include "finance/_messages.html" %}
 <form method="get" class="mb-6 flex flex-wrap items-end gap-3">
@@ -26,6 +26,7 @@
   <button type="submit" class="btn btn-primary">Update plan</button>
 </form>
 
+{% with everyday_amount=plan.everyday_display|amount_text|cut:"+" %}
 {% if plan.needs_household %}
 <p class="mb-6">Join a household to plan household goals.</p>
 {% else %}
@@ -36,6 +37,7 @@
 {% endif %}
 <section class="mb-8" aria-labelledby="plan-goals-heading">
   <h2 id="plan-goals-heading" class="mb-3 text-xl font-semibold">Order and funding dates</h2>
+  <p id="plan-everyday-note" class="mb-3 max-w-2xl">{% if plan.everyday_minor is not None %}Everyday spending: about {{ everyday_amount }} a month, from {{ plan.everyday_months_label }}. The dates assume it continues.{% else %}Everyday spending could not be computed, because there is no complete month of history yet, so these dates may be early.{% endif %}</p>
   {% if plan.rows %}
   <div class="overflow-x-auto">
     <table class="table table-zebra">
@@ -87,7 +89,8 @@
   <h2 id="plan-assumptions-heading" class="mb-3 text-xl font-semibold">Assumptions</h2>
   <ul class="list-disc space-y-1 pl-6">
     <li>Horizon: the next {{ plan.horizon }} months, starting next month.</li>
-    <li>Monthly surplus is projected income minus projected expenses. A month with a negative surplus funds nothing and never undoes progress.</li>
+    <li>Monthly surplus is projected income minus planned expenses, confirmed recurring charges and everyday spending. A month with a negative surplus funds nothing and never undoes progress.</li>
+    <li id="plan-everyday-assumption">{% if plan.everyday_minor is not None %}Everyday spending: about {{ everyday_amount }} a month, the average over {{ plan.everyday_months_label }} of spending in this view that is not a planned item or a confirmed recurring charge. Transfers between your accounts and untracked transfers are left out, and a linked refund reduces spending, as in Activity.{% else %}Everyday spending could not be computed, because there is no complete month of history yet. The surplus leaves it out, so the dates may be early.{% endif %}</li>
     <li>Safety buffer: {{ plan.buffer_display|amount_text|cut:"+" }}, {% if plan.buffer_source == "household" %}set for your household{% else %}one month of average actual spending over the last 3 complete months{% endif %}. It is set aside once, from the first positive surplus, before any goal is funded.</li>
     <li>Fill order: priority first (goals without a priority last), a goal never before the goal it depends on, then the order the goals were added. The whole surplus goes to the first unfunded goal before the next.</li>
     <li>A goal counts as on time when it is fully funded in or before its target month. Current progress comes from the linked account or the manual amount.</li>
@@ -136,4 +139,5 @@
 </section>
 {% endif %}
 {% endif %}
+{% endwith %}
 {% endblock %}

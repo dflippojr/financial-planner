@@ -28,6 +28,7 @@ from finance.budget_services import budget_coverage, save_budget
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit
 from finance.cash_flow import (
     cash_flow_report,
+    format_minor,
     selected_accounts,
     spending_by_category_key_by_window,
     spending_by_category_report,
@@ -56,6 +57,7 @@ from finance.months import add_months, month_end
 from finance.net_worth import net_worth_report
 from finance.rule_services import apply_rule, save_category_rule
 from finance.planning_services import projected_months_for, save_planned_item, visible_projection_inputs
+from finance.savings_goal_plan import build_funding_plan
 from finance.savings_goal_services import goal_progress
 from finance.untracked_transfers import mark_untracked_transfer
 from finance.snapshot_services import record_manual_snapshot
@@ -437,6 +439,26 @@ def test_cash_flow_months_agree_with_totals_the_review_and_the_ledger_in_every_s
 
         review = review_for_viewer(viewer, case.review_month, today=TODAY)
         assert _review_totals(review) == _report_by_month(viewer, "")[case.review_month]
+        for scope, keys in SCOPE_ACCOUNTS.items():
+            _check_everyday_baseline(viewer, scope, [row for where, row in case.rows if where in keys])
+
+
+def _check_everyday_baseline(person, scope, rows):
+    """The funding plan's everyday baseline is the ledger's spending over the months it names (#962).
+
+    With no planned item or confirmed series nothing is already counted, so the
+    baseline is the scope's average spending over its months, the newest of the
+    last three complete months, and each projected month's surplus is minus it.
+    """
+    plan = build_funding_plan(person, today=TODAY, scope=scope, horizon=3)
+    complete = [start for start, _end in _months(date(2026, 7, 1))]
+    assert plan.everyday_months == complete[len(complete) - len(plan.everyday_months):]
+    if not plan.everyday_months:
+        assert plan.everyday_minor is None
+        return
+    spending = sum(_period_sums(rows, start, month_end(start)).spending for start in plan.everyday_months)
+    assert plan.everyday_minor == max(0, spending // len(plan.everyday_months))
+    assert [month.surplus_display for month in plan.months] == [format_minor(-plan.everyday_minor)] * 3
 
 
 @st.composite
@@ -979,7 +1001,9 @@ def _household_views(person):
     spending = spending_by_category_report(person, date_from=FIRST_MONTH, date_to=LAST_DAY, scope=HOUSEHOLD)
     worth = net_worth_report(person, date_from=FIRST_MONTH, date_to=TODAY, scope=HOUSEHOLD, today=TODAY)
     projection = projected_months_for(person, today=TODAY, horizon=3, scope=HOUSEHOLD)
+    plan = build_funding_plan(person, today=TODAY, scope=HOUSEHOLD, horizon=3)
     return {
+        "funding_plan": (plan.everyday_minor, plan.everyday_months, [m.surplus_display for m in plan.months]),
         "cash_flow": [(p.start, p.income_minor, p.spending_minor) for p in cash.periods],
         "spending": sorted((row.name, row.spending_minor, row.percent_display) for row in spending.rows),
         "net_worth": [(p.end, p.net_minor) for p in worth.periods],
