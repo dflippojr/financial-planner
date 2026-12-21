@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import CharField, Sum, Value
+from django.db.models.functions import Cast, Concat
 from django.urls import reverse
 from django.utils import timezone
 
@@ -543,15 +544,24 @@ def build_month(
     )
 
 
-def first_below_in_next_days(principal, *, today=None, days=7):
-    today = today or timezone.localdate()
+# The expected-balance alert of a member's current low spell. A pass that finds
+# no day below the threshold re-keys it, so the next spell raises a new one (#927).
+SPELL_OPEN_KEY = "expected_balance:open"
+SPELL_CLOSED_PREFIX = "expected_balance:closed:"
+# A selected account has no balance yet, so whether any day is low is unknown.
+_UNKNOWN = object()
+
+
+def _low_day_in_next_days(principal, *, today, days):
     prefs = calendar_settings_for(principal)
     if prefs.threshold_minor is None:
         return None
     selected_ids = list(prefs.accounts.values_list("pk", flat=True))
     selected = list(deposit_accounts(principal).filter(pk__in=selected_ids))
-    if not selected or accounts_without_snapshot(selected, as_of=today):
+    if not selected:
         return None
+    if accounts_without_snapshot(selected, as_of=today):
+        return _UNKNOWN
     sources = calendar_inputs(principal, today=today)
     start_balance = starting_balance_minor(selected, as_of=today)
     through = today + timedelta(days=days - 1)
@@ -569,21 +579,42 @@ def first_below_in_next_days(principal, *, today=None, days=7):
     return None
 
 
+def first_below_in_next_days(principal, *, today=None, days=UPCOMING_DAYS):
+    day = _low_day_in_next_days(principal, today=today or timezone.localdate(), days=days)
+    return None if day is _UNKNOWN else day
+
+
 def evaluate_expected_balance_alert(principal, *, today=None):
+    """Raise one alert per low spell: when the next 7 days first hold a day below
+    the threshold, and again only after an evaluation found no such day.
+
+    An evaluation that cannot compute the balance (a selected account without a
+    snapshot) leaves the spell as it was.
+    """
     from .alert_services import raise_alert
 
     today = today or timezone.localdate()
     person = _person(principal)
-    first = first_below_in_next_days(person, today=today)
-    if first is None:
-        return []
-    return raise_alert(
-        [person],
-        Alert.Kind.EXPECTED_BALANCE,
-        ALERT_TITLE,
-        reverse("bills-calendar"),
-        f"expected_balance:{first.isoformat()}",
-    )
+    with transaction.atomic():
+        # One evaluation per member at a time, so the daily pass and a page view
+        # cannot both decide a spell is new or ended.
+        prefs, _created = AlertSettings.objects.get_or_create(person=person)
+        AlertSettings.objects.select_for_update().filter(pk=prefs.pk).first()
+        first = _low_day_in_next_days(person, today=today, days=UPCOMING_DAYS)
+        if first is _UNKNOWN:
+            return []
+        if first is None:
+            Alert.objects.filter(recipient=person, dedupe_key=SPELL_OPEN_KEY).update(
+                dedupe_key=Concat(Value(SPELL_CLOSED_PREFIX), Cast("pk", output_field=CharField()))
+            )
+            return []
+        return raise_alert(
+            [person],
+            Alert.Kind.EXPECTED_BALANCE,
+            ALERT_TITLE,
+            reverse("bills-calendar"),
+            SPELL_OPEN_KEY,
+        )
 
 
 def evaluate_expected_balance_alerts(*, today=None):
