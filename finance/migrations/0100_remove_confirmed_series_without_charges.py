@@ -11,9 +11,9 @@ def _merchant_key(description):
     return " ".join(tokens)[:MERCHANT_KEY_MAX_LENGTH].rstrip()
 
 
-def _keys(transactions, wanted):
+def _keys(descriptions, wanted):
     found = set()
-    for description in transactions.values_list("description", flat=True).distinct().iterator(chunk_size=2000):
+    for description in descriptions.distinct().iterator(chunk_size=2000):
         key = _merchant_key(description)
         if key in wanted:
             found.add(key)
@@ -30,13 +30,14 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
     member rows are gone, so a row is judged by merchant against its owner's
     own accounts only (those they own and keep, so not co-owned ones): it is
     kept when one of them holds a charge of the same merchant (a cancelled
-    bill on the owner's own card), and removed
-    otherwise. Other members' accounts never decide it. Running it again finds
-    nothing more to delete.
+    bill on the owner's own card), now or before its description was
+    corrected, and removed otherwise. Other members' accounts never decide
+    it. Running it again finds nothing more to delete.
     """
     RecurringSeries = apps.get_model("finance", "RecurringSeries")
     RecurringSeriesMember = apps.get_model("finance", "RecurringSeriesMember")
     Transaction = apps.get_model("finance", "Transaction")
+    TransactionCorrectionHistory = apps.get_model("finance", "TransactionCorrectionHistory")
     empty = (
         RecurringSeries.objects.filter(status="confirmed")
         .exclude(pk__in=RecurringSeriesMember.objects.values("series_id"))
@@ -50,7 +51,12 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
         # A co-owned account passes to another member when its owner leaves,
         # so only accounts the owner keeps count as their own.
         own = Transaction.objects.filter(account__owner_id=owner_id).exclude(account__share_mode="co_owned")
-        own_keys = _keys(own, {key for _pk, key in rows})
+        wanted = {key for _pk, key in rows}
+        own_keys = _keys(own.values_list("description", flat=True), wanted)
+        # A series keeps the merchant it was confirmed under when its charges'
+        # descriptions are corrected, so their earlier descriptions count too.
+        earlier = TransactionCorrectionHistory.objects.filter(field_name="description", transaction__in=own)
+        own_keys |= _keys(earlier.values_list("previous_description", flat=True), wanted - own_keys)
         removed += [pk for pk, key in rows if key not in own_keys]
     if removed:
         RecurringSeries.objects.filter(pk__in=removed).delete()
