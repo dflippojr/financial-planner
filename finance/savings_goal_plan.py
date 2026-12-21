@@ -21,8 +21,8 @@ from .ledger_counting import income_and_spending_by_window, spending_account_ids
 from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, RecurringSeriesMember, SavingsGoal
 from .months import add_months, month_end, month_start
-from .planning_services import counted_series_ids, replaced_series_ids, visible_projection_inputs
-from .projection import DEFAULT_HORIZON, HORIZONS, SOURCE_PLANNED, SOURCE_SERIES, project_cash_flow
+from .planning_services import counted_series_ids, visible_projection_inputs
+from .projection import DEFAULT_HORIZON, HORIZONS, SOURCE_SERIES, project_cash_flow
 from .savings_goal_services import goal_progress
 
 SCOPE_ALL = ""
@@ -177,8 +177,9 @@ def everyday_baseline(principal, accounts, inputs, today):
     planned item replaces, widened to whole household bills. A refund linked
     to such a charge is left out with it. A month is used only when the plan's
     imported history reaches back to its first day; with no such month the
-    baseline is None, never zero. Returns a namespace with the amount, the months used,
-    the counted series and the account whose first row set the history start.
+    baseline is None, never zero. Returns a namespace with the amount, the
+    months used, the counted series and the account whose first import set
+    the history start.
     """
     series_ids = counted_series_ids(principal, inputs)
     start, start_account_id = _history_start(principal, accounts)
@@ -325,20 +326,14 @@ def plan_account_ids(principal, plan):
         if account.status == Account.Status.ACTIVE and account.archived_at is None
     }
     ids |= plan.linked_account_ids
-    series_ids = set()
-    planned_ids = set()
     for item in plan.inputs:
-        if item.source == SOURCE_PLANNED:
-            planned_ids.add(item.source_id)
-        elif item.source == SOURCE_SERIES:
-            series_ids.add(item.source_id)
-            if item.last_account_id is not None:
-                ids.add(item.last_account_id)
-    if planned_ids:
-        series_ids |= replaced_series_ids(principal, planned_ids)
-    if series_ids:
+        if item.source == SOURCE_SERIES and item.last_account_id is not None:
+            ids.add(item.last_account_id)
+    # The same counted series the baseline leaves out: projected and replaced
+    # series, widened to whole household bills.
+    if plan.everyday_series_ids:
         ids |= set(
-            RecurringSeriesMember.objects.filter(series_id__in=series_ids).values_list(
+            RecurringSeriesMember.objects.filter(series_id__in=plan.everyday_series_ids).values_list(
                 "transaction__account_id", flat=True
             )
         )

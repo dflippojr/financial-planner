@@ -213,9 +213,9 @@ def counted_series_ids(principal, inputs):
     """
     projected = {item.source_id for item in inputs if item.source == SOURCE_SERIES}
     planned = {item.source_id for item in inputs if item.source == SOURCE_PLANNED}
-    counted = _with_whole_bills(principal, [], projected)
+    counted = set(_with_whole_bills(principal, [], projected))
     if planned:
-        counted |= replaced_series_ids(principal, planned)
+        counted = counted | replaced_series_ids(principal, planned)
     return counted
 
 

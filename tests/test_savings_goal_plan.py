@@ -1197,7 +1197,7 @@ def test_surplus_subtracts_everyday_spending_and_moves_the_funding_date_later():
     plan_item(owner, "Synthetic rent", PlannedItem.Kind.EXPENSE, 100_000)
     make_confirmed_series(owner, "Synthetic Power", checking, amount_minor=50_000)
     card_spending(owner, card, 60_000)
-    make_goal(owner, "Car", 1_160_000, priority=1)
+    make_goal(owner, "Car", 1_050_000, priority=1)
 
     plan = build_funding_plan(owner.user, today=TODAY)
 
@@ -1205,7 +1205,8 @@ def test_surplus_subtracts_everyday_spending_and_moves_the_funding_date_later():
     # recurring charges sit in the same months as the card purchases but are
     # already counted, so the baseline is the card spending alone.
     assert [month.surplus_display for month in plan.months][:2] == ["2,900.00 USD", "2,900.00 USD"]
-    # 2,900 a month funds 11,600 in four months (February), not three (January).
+    # 3 x 3,500 = 10,500 funded the goal in January; 3 x 2,900 = 8,700 falls
+    # short, so it is funded in February.
     assert month_label(plan.rows[0]) == "2027-02"
     assert plan.everyday_minor == 60_000
     assert plan.everyday_months == [date(2026, 7, 1), date(2026, 8, 1), date(2026, 9, 1)]
