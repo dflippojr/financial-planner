@@ -148,8 +148,8 @@ def test_scenario_scope_follows_projection_and_ignores_private_ids():
         start_date=date(2026, 11, 1),
         cadence=PlannedItem.Cadence.MONTHLY,
     )
-    owner_inputs = visible_projection_inputs(owner)
-    member_inputs = visible_projection_inputs(member)
+    owner_inputs = visible_projection_inputs(owner, today=date(2026, 10, 1))
+    member_inputs = visible_projection_inputs(member, today=date(2026, 10, 1))
     change = SimpleNamespace(type=CHANGE_AMOUNT, source_id=secret.pk, amount_minor=1)
     owner_rows = scenario_projected_months(owner_inputs, (change,), today=date(2026, 10, 1), horizon=3)
     member_rows = scenario_projected_months(member_inputs, (change,), today=date(2026, 10, 1), horizon=3)
@@ -409,7 +409,8 @@ def test_scenario_form_builds_add_and_one_off_changes():
 
 
 @pytest.mark.django_db
-def test_a_member_can_pause_a_household_bill_another_member_confirmed():
+@patch("finance.dashboard_views.timezone.localdate", return_value=date(2026, 10, 1))
+def test_a_member_can_pause_a_household_bill_another_member_confirmed(_localdate):
     owner = make_person("owner")
     member = make_person("member")
     household = make_household(owner, member)

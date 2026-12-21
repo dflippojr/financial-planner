@@ -812,7 +812,7 @@ def _series_inputs(person):
 
     return [
         item
-        for item in visible_projection_inputs(person, scope=Account.Scope.HOUSEHOLD)
+        for item in visible_projection_inputs(person, today=TODAY, scope=Account.Scope.HOUSEHOLD)
         if item.source == "series"
     ]
 
@@ -966,7 +966,7 @@ def test_a_single_account_plan_keeps_a_bill_whose_latest_payment_moved_to_that_a
     new_account = make_account(owner, name="Synthetic New Joint", scope=Account.Scope.HOUSEHOLD, household=_household())
     make_transaction(owner, new_account, transaction_date=date(2026, 10, 12), amount_minor=-6000, description="Synthetic Internet")
 
-    inputs = visible_projection_inputs(member, account=new_account, scope=Account.Scope.HOUSEHOLD)
+    inputs = visible_projection_inputs(member, today=TODAY, account=new_account, scope=Account.Scope.HOUSEHOLD)
 
     assert [(item.source_id, item.start) for item in inputs if item.source == "series"] == [(series.pk, date(2026, 11, 12))]
 

@@ -102,7 +102,7 @@ def test_household_projection_keeps_a_series_on_the_household_leg():
     RecurringSeriesMember.objects.create(series=series, transaction=out_leg, source="manual")
 
     def names(**kwargs):
-        return [item.name for item in visible_projection_inputs(owner, **kwargs)]
+        return [item.name for item in visible_projection_inputs(owner, today=date(2026, 9, 1), **kwargs)]
 
     assert names(scope="household") == ["Synthetic transfer"]
     assert names() == []

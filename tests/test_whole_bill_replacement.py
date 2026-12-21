@@ -32,7 +32,7 @@ FIXTURE_ITEMS = {"Synthetic pay", "Synthetic rent"}
 
 
 def _views(person, scope=""):
-    projection = sorted(item.name for item in visible_projection_inputs(person.user, scope=scope))
+    projection = sorted(item.name for item in visible_projection_inputs(person.user, today=TODAY, scope=scope))
     calendar = sorted(item.name for item in calendar_inputs(person.user, scope=scope, today=TODAY))
     return [name for name in projection if name not in FIXTURE_ITEMS], [name for name in calendar if name not in FIXTURE_ITEMS]
 
@@ -101,7 +101,7 @@ def test_two_distinct_bills_from_one_merchant_are_unaffected():
     make_confirmed_series(member, "Synthetic Electric", shared, amount_minor=90_000)
     _replace(owner, owner_series, household=household)
 
-    items = [item for item in visible_projection_inputs(member.user) if item.source == "series"]
+    items = [item for item in visible_projection_inputs(member.user, today=TODAY) if item.source == "series"]
 
     assert [(item.name, item.amount_minor) for item in items] == [("Synthetic Electric", 90_000)]
 

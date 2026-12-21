@@ -1,0 +1,2 @@
+{% comment %}Projection pages: confirmed series left out because they may have ended (#975). `count` is the number left out; nothing renders at zero.{% endcomment %}
+{% if count %}<p role="note" class="alert alert-info mb-4" data-projection-ended="{{ count }}"><span>Not counted: {{ count }} recurring charge{{ count|pluralize }} that may have ended (<a class="link" href="{% url 'recurring-review' %}">see Recurring</a>). {% if count == 1 %}It counts{% else %}Each counts{% endif %} again when it charges again.</span></p>{% endif %}

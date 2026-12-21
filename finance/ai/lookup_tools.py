@@ -500,8 +500,12 @@ def cash_flow_what_if(person, args):
     if not scope and not include_household:
         # As the other report links do while consent is incomplete, so Home shows the same projection.
         scope = Account.Scope.PRIVATE
-    inputs = visible_projection_inputs(person, scope=scope, accounts=accounts, include_household=include_household)
-    if not include_household and _input_keys(inputs) != _input_keys(visible_projection_inputs(person, scope=scope)):
+    inputs = visible_projection_inputs(
+        person, today=today, scope=scope, accounts=accounts, include_household=include_household
+    )
+    if not include_household and _input_keys(inputs) != _input_keys(
+        visible_projection_inputs(person, today=today, scope=scope)
+    ):
         # Home's private view would count a recurring series that also charges a
         # shared account; its totals could not be cited, and quoting them would
         # reach household charges, so the what-if waits for consent.

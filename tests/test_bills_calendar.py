@@ -222,7 +222,7 @@ def test_balance_math_adds_expected_items_from_latest_snapshots():
     assert by_date[date(2026, 10, 10)].balance_minor == 60_000
     assert by_date[date(2026, 10, 10)].below_threshold is False
     tight = expected_balances_by_day(
-        calendar_inputs(owner),
+        calendar_inputs(owner, today=TODAY),
         start_balance=50_000,
         selected_ids={checking.pk},
         from_date=TODAY,
@@ -438,7 +438,7 @@ def test_today_skips_a_posted_series_charge_but_keeps_planned_items_and_counts_u
         cadence=PlannedItem.Cadence.MONTHLY,
     )
     make_transaction(owner, checking, transaction_date=today, amount_minor=-10_000, description="Synthetic unrelated purchase")
-    sources = [item for item in calendar_inputs(owner) if item.source_id in {series.pk} or item.name == "Synthetic rent"]
+    sources = [item for item in calendar_inputs(owner, today=TODAY) if item.source_id in {series.pk} or item.name == "Synthetic rent"]
     start = starting_balance_minor([checking], as_of=today)
 
     balances = expected_balances_by_day(
@@ -468,7 +468,7 @@ def test_planned_income_posted_today_counts_once():
         cadence=PlannedItem.Cadence.MONTHLY,
     )
     make_transaction(owner, checking, transaction_date=today, amount_minor=100_000, description="Synthetic paycheck deposit")
-    sources = [item for item in calendar_inputs(owner) if item.name == "Synthetic paycheck"]
+    sources = [item for item in calendar_inputs(owner, today=TODAY) if item.name == "Synthetic paycheck"]
     start = starting_balance_minor([checking], as_of=today)
 
     balances = expected_balances_by_day(

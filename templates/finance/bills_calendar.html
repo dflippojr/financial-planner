@@ -3,6 +3,7 @@
 {% block title %}Bills calendar · Financial Planner{% endblock %}
 {% block content %}
 {% include "finance/_page_header.html" with title="Bills calendar" helper="Amounts in USD. Figures are expected, not guaranteed." more="Upcoming recurring charges and planned items, with a running expected balance for the checking and savings accounts you pick. Past days show what was posted." actions="finance/_bills_calendar_actions.html" %}
+{% include "finance/_projection_ended_note.html" with count=calendar.ended_series %}
 {% if calendar.beyond_forecast %}
 <p class="mb-4 alert alert-info" role="status">Running balances are shown up to two years ahead. Expected charges are still listed below.</p>
 {% elif calendar.missing_balance_names %}
