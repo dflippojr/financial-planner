@@ -1168,20 +1168,30 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
             RecurringSeriesMember.objects.filter(series=series).exclude(transaction_id__in=remaining).delete()
             # The stored name may come from a transaction the person can no
             # longer see, so rename from what remains.
-            kept = list(Transaction.objects.filter(pk__in=remaining).order_by("pk"))
-            series.display_name = _display_name(kept)
             if series.pk not in others:
+                series.display_name = _display_name(Transaction.objects.filter(pk__in=remaining).order_by("pk"))
                 series.save(update_fields=("display_name", "updated_at"))
                 continue
-            series.merchant_key = Counter(merchant_key(row.description) for row in kept).most_common(1)[0][0]
-            series.save(update_fields=("display_name", "merchant_key", "updated_at"))
-            _recompute_series_from_members(series)
+            _rederive_from_members(series)
             continue
         RecurringSeriesMember.objects.filter(series=series).delete()
         if series.pk in others:
             RecurringSeries.objects.filter(pk=series.pk).delete()
             continue
         RecurringSeries.objects.filter(pk=series.pk).update(is_active=False)
+
+
+def _rederive_from_members(series, *, extra_reasons=()):
+    """Take a series' merchant, name, usual amount and reasons from the charges it holds.
+
+    For a series that just lost another member's charges, so nothing it shows
+    comes from them.
+    """
+    kept = _member_transactions(series)
+    series.display_name = _display_name(kept)
+    series.merchant_key = Counter(merchant_key(row.description) for row in kept).most_common(1)[0][0]
+    series.save(update_fields=("display_name", "merchant_key", "updated_at"))
+    return _recompute_series_from_members(series, extra_reasons=extra_reasons)
 
 
 def _own_charges(owner):
@@ -1539,6 +1549,8 @@ def remove_recurring_member(principal, series_id, transaction_id):
     if not series.members.exists():
         revalidate_series_after_member_removal(person, [series.pk], others_ids=others)
         return RecurringSeries.objects.filter(pk=series.pk).first()
+    if _others_charges(person, [transaction_id]):
+        return _rederive_from_members(series, extra_reasons=(MANUAL_REASON,))
     return _recompute_series_from_members(series, extra_reasons=(MANUAL_REASON,))
 
 
@@ -2158,6 +2170,8 @@ def keep_cancelled_recurring_series(principal, series_id):
     if not series.members.exists():
         revalidate_series_after_member_removal(person, [series.pk], others_ids=others)
         return RecurringSeries.objects.filter(pk=series.pk).first()
+    if _others_charges(person, later_ids):
+        return _rederive_from_members(series, extra_reasons=(MANUAL_REASON,))
     return _recompute_series_from_members(series, extra_reasons=(MANUAL_REASON,))
 
 
