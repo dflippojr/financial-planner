@@ -1166,3 +1166,40 @@ def test_plan_page_shows_amounts_in_the_shared_money_format():
     assert "Safety buffer: $" in body
     assert '<td class="tabular-nums">$1,000.00</td>' in body
     assert re.search(r"\d USD", body) is None
+
+
+# -- everyday-spending baseline (#962) ----------------------------------------
+
+
+def spend(owner, account, on, amount_minor, *, description="Synthetic groceries"):
+    return make_transaction(owner, account, transaction_date=on, amount_minor=-amount_minor, description=description)
+
+
+def card_spending(owner, account, amount_minor, *, months=(7, 8, 9)):
+    """Ordinary card purchases on the first of each month, so each month is covered from its start."""
+    return [spend(owner, account, date(2026, month, 1), amount_minor) for month in months]
+
+
+@pytest.mark.django_db
+def test_surplus_subtracts_everyday_spending_and_moves_the_funding_date_later():
+    owner = make_person("owner")
+    make_household(owner)
+    set_savings_buffer(owner.user, 0)
+    checking = make_account(owner)
+    card = make_account(owner, name="Synthetic Card", account_type=Account.Type.CREDIT_CARD)
+    plan_item(owner, "Synthetic pay", PlannedItem.Kind.INCOME, 500_000)
+    plan_item(owner, "Synthetic rent", PlannedItem.Kind.EXPENSE, 100_000)
+    make_confirmed_series(owner, "Synthetic Power", checking, amount_minor=50_000)
+    card_spending(owner, card, 60_000)
+    make_goal(owner, "Car", 1_160_000, priority=1)
+
+    plan = build_funding_plan(owner.user, today=TODAY)
+
+    # 5,000 in, 1,000 planned, 500 recurring: 3,500 before the baseline. The
+    # recurring charges sit in the same months as the card purchases but are
+    # already counted, so the baseline is the card spending alone.
+    assert [month.surplus_display for month in plan.months][:2] == ["2,900.00 USD", "2,900.00 USD"]
+    # 2,900 a month funds 11,600 in four months (February), not three (January).
+    assert month_label(plan.rows[0]) == "2027-02"
+    assert plan.everyday_minor == 60_000
+    assert plan.everyday_months == [date(2026, 7, 1), date(2026, 8, 1), date(2026, 9, 1)]
