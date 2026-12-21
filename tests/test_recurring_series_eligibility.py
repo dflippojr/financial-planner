@@ -254,11 +254,13 @@ def assert_nothing_of_the_lost_charges(builder, series):
                 if table == "recurring_series" and key == "typical_amount_minor" and value == AMOUNT_MINOR:
                     found.append((table, key, value))
     assert found == []
-    row = RecurringSeries.objects.visible_to(builder).filter(pk=series.pk).first()
-    if row is not None:
-        assert "zqx" not in row.display_name.lower()
-        assert "zqx" not in row.merchant_key.lower()
-        assert row.typical_amount_minor != AMOUNT_MINOR
+    # The series keeps the charge added by hand, and everything it shows comes from that charge.
+    row = RecurringSeries.objects.visible_to(builder).get(pk=series.pk)
+    assert (row.display_name, row.merchant_key, row.typical_amount_minor) == (
+        OWN_NAME,
+        "synthetic own shop",
+        OWN_MINOR,
+    )
 
 
 @pytest.mark.parametrize("sight_loss", ["none", "unshare", "owner_leaves"])

@@ -1307,6 +1307,11 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     emptied = RecurringSeries.objects.filter(pk__in=open_ids).exclude(pk__in=still_membered)
     emptied.filter(pk__in=others).delete()
     emptied.update(is_active=False)
+    # A series of any status that keeps some charges after losing another
+    # member's shows nothing of the ones it lost.
+    for series in locked:
+        if series.pk in open_ids and series.pk in others and series.pk in still_membered:
+            _rederive_from_members(series)
 
 
 def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
