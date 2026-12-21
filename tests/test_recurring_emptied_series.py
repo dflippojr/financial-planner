@@ -1,18 +1,21 @@
 """A recurring series left with no charges the member can see is removed. Synthetic data only."""
 
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 from django.urls import reverse
+from django.utils import timezone
 
 from finance.export import collect_export_tables
 from finance.csv_import.services import undo_import_batch
-from finance.lifecycle_services import delete_account, leave_household, unshare_account
+from finance.lifecycle_services import archive_account, delete_account, leave_household, unshare_account
 from finance.models import Account, RecurringSeries, Transaction
 from finance.recurring_services import (
     add_recurring_members,
     confirm_recurring_series,
+    keep_cancelled_recurring_series,
     refresh_recurring_series,
+    remove_recurring_member,
     set_recurring_series_note,
 )
 from tests.test_alerts import signed_in
@@ -188,3 +191,176 @@ def test_unsharing_hides_a_suggestion_holding_a_charge_added_by_hand():
     refresh_recurring_series(builder)
 
     assert series_values(builder) == []
+
+
+def recurring_review_values(person):
+    """The monthly review's recurring facts for the month the series was confirmed."""
+    from finance.monthly_review import compute_monthly_review_facts
+
+    facts = compute_monthly_review_facts(person, timezone.localdate())
+    found = []
+    for key in ("price_changes", "missed_charges", "cancellations", "new_recurring"):
+        found += [(key, item["name"], item["amount_display"]) for item in facts[key]]
+    return found
+
+
+def assert_nothing_derived_left(person, series, *, charges_in_sight=False):
+    """Export, note page and monthly review hold nothing the series took from its charges.
+
+    While the charges are still in sight, the export may list them, so only
+    its recurring series rows are checked.
+    """
+    if charges_in_sight:
+        assert [value for value in series_values(person) if value[0] == "recurring_series"] == []
+        assert signed_in(person).get(reverse("recurring-note", args=[series.pk])).status_code == 404
+    else:
+        assert_nothing_left(person, series)
+    assert recurring_review_values(person) == []
+
+
+def _undo_imports(actor, account, rows):
+    for batch_id in sorted({row.import_batch_id for row in rows}):
+        undo_import_batch(actor, account.pk, batch_id)
+
+
+def _remove_every_charge(builder, series, rows):
+    for row in rows:
+        remove_recurring_member(builder, series.pk, row.pk)
+
+
+def _keep_cancelled_before_every_charge(builder, series, _rows):
+    RecurringSeries.objects.filter(pk=series.pk).update(cancelled_at=timezone.make_aware(datetime(2025, 12, 1)))
+    keep_cancelled_recurring_series(builder, series.pk)
+
+
+EMPTYING = {
+    "owner_archives": lambda owner, builder, lent, series, rows: archive_account(owner, lent.pk),
+    "owner_undoes_imports": lambda owner, builder, lent, series, rows: _undo_imports(owner, lent, rows),
+    "builder_undoes_imports": lambda owner, builder, lent, series, rows: _undo_imports(builder, lent, rows),
+    "owner_deletes_shared_account": lambda owner, builder, lent, series, rows: delete_account(owner, lent.pk),
+    "builder_removes_every_charge": lambda owner, builder, lent, series, rows: _remove_every_charge(
+        builder, series, rows
+    ),
+    "builder_keeps_cancelled_bill": lambda owner, builder, lent, series, rows: _keep_cancelled_before_every_charge(
+        builder, series, rows
+    ),
+}
+SIGHT_LOSS = ("none", "unshare", "owner_leaves", "builder_leaves")
+
+
+@pytest.mark.parametrize("sight_loss", SIGHT_LOSS)
+@pytest.mark.parametrize("emptying", list(EMPTYING))
+def test_a_series_emptied_of_another_members_charges_keeps_nothing_they_derived(emptying, sight_loss):
+    owner, builder, lent = household_with_lent_account()
+    series, rows = confirmed_with_note(builder, lent)
+    assert recurring_review_values(builder) == [("new_recurring", NAME, "-43.21 USD")]
+
+    EMPTYING[emptying](owner, builder, lent, series, rows)
+    refresh_recurring_series(builder)
+    assert_nothing_derived_left(builder, series, charges_in_sight=True)
+
+    if sight_loss == "unshare" and emptying == "owner_deletes_shared_account":
+        # The account is gone: there is nothing left to unshare.
+        return
+    if sight_loss == "unshare":
+        unshare_account(owner, lent.pk)
+    elif sight_loss == "owner_leaves":
+        leave_household(owner)
+    elif sight_loss == "builder_leaves":
+        leave_household(builder)
+    refresh_recurring_series(builder)
+
+    assert_nothing_derived_left(builder, series)
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+
+
+@pytest.mark.parametrize("status", ["suggested", "dismissed"])
+@pytest.mark.parametrize("emptying", ["owner_archives", "owner_undoes_imports", "owner_deletes_shared_account"])
+def test_an_open_series_emptied_of_another_members_charges_is_removed(emptying, status):
+    owner, builder, lent = household_with_lent_account()
+    series, rows = confirmed_with_note(builder, lent)
+    RecurringSeries.objects.filter(pk=series.pk).update(status=status, confirmed_at=None)
+
+    EMPTYING[emptying](owner, builder, lent, series, rows)
+    refresh_recurring_series(builder)
+    leave_household(builder)
+    refresh_recurring_series(builder)
+
+    assert_nothing_derived_left(builder, series)
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+
+
+def test_a_series_emptied_by_archiving_the_members_own_card_is_kept():
+    owner, builder, _lent = household_with_lent_account()
+    own = make_account(builder, name="Synthetic Builder Card")
+    series, _rows = confirmed_with_note(builder, own)
+
+    archive_account(builder, own.pk)
+    refresh_recurring_series(builder)
+    leave_household(owner)
+    refresh_recurring_series(builder)
+
+    series.refresh_from_db()
+    assert series.status == RecurringSeries.Status.CONFIRMED and not series.is_active
+    assert series.note == NOTE and series.display_name == NAME
+
+
+def test_a_series_keeping_only_its_own_charges_derives_everything_from_them():
+    owner, builder, lent = household_with_lent_account()
+    own = make_account(builder, name="Synthetic Builder Card")
+    series, _rows = confirmed_with_note(builder, lent)
+    mine = make_transaction(
+        builder, own, transaction_date=date(2026, 5, 15), amount_minor=-777, description="Synthetic Other Shop"
+    )
+    add_recurring_members(builder, series.pk, [mine.pk])
+
+    unshare_account(owner, lent.pk)
+    refresh_recurring_series(builder)
+
+    (row,) = collect_export_tables(builder)["recurring_series"]
+    assert row["display_name"] == "Synthetic Other Shop"
+    assert row["merchant_key"] == "synthetic other shop"
+    assert row["typical_amount_minor"] == -777
+    assert not [reason for reason in row["reasons"] if "5 occurrences" in reason or "%" in reason]
+    # The note is the member's own words, so it stays.
+    assert row["note"] == NOTE
+
+
+def test_a_series_whose_own_charges_still_form_a_chain_takes_their_name():
+    owner, builder, lent = household_with_lent_account()
+    own = make_account(builder, name="Synthetic Builder Card")
+    series, _rows = confirmed_with_note(builder, lent)
+    mine = add_monthly_charges(
+        builder, own, description="Synthetic Other Shop", amount_minor=AMOUNT_MINOR, count=3, start=date(2026, 5, 15)
+    )
+    add_recurring_members(builder, series.pk, [row.pk for row in mine])
+
+    unshare_account(owner, lent.pk)
+    refresh_recurring_series(builder)
+
+    rows = collect_export_tables(builder)["recurring_series"]
+    assert [(row["display_name"], row["merchant_key"]) for row in rows] == [
+        ("Synthetic Other Shop", "synthetic other shop")
+    ]
+
+
+def test_repair_keeps_an_emptied_series_whose_merchant_is_on_a_housemates_private_card(capsys):
+    from importlib import import_module
+
+    from django.apps import apps
+
+    repair = import_module("finance.migrations.0100_remove_confirmed_series_without_charges")
+    owner, builder, _lent = household_with_lent_account()
+    own = make_account(builder, name="Synthetic Builder Card")
+    series, _rows = confirmed_with_note(builder, own, description="Synthetic Common Stream", amount_minor=-1599)
+    archive_account(builder, own.pk)
+    refresh_recurring_series(builder)
+    assert not RecurringSeries.objects.get(pk=series.pk).members.exists()
+    private = make_account(owner, name="Synthetic Owner Private Card")
+    make_transaction(owner, private, amount_minor=-1599, description="SYNTHETIC COMMON STREAM")
+
+    repair.remove_confirmed_series_without_charges(apps, None)
+
+    assert capsys.readouterr().out.strip() == "confirmed recurring series without charges removed: 0"
+    series.refresh_from_db()
+    assert series.display_name == "Synthetic Common Stream" and series.note == NOTE
