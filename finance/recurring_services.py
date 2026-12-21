@@ -1228,7 +1228,7 @@ def series_with_others_charges(series_ids, transaction_ids):
     for owner_id, ids in by_owner.items():
         found.update(
             RecurringSeriesMember.objects.filter(series_id__in=ids, transaction_id__in=list(transaction_ids))
-            .exclude(transaction_id__in=_own_charges(Person.objects.get(pk=owner_id)))
+            .exclude(Exists(_own_charges(Person.objects.get(pk=owner_id)).filter(pk=OuterRef("transaction_id"))))
             .values_list("series_id", flat=True)
         )
     return found

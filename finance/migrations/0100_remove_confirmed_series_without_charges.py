@@ -1,6 +1,7 @@
 import re
 
 from django.db import migrations
+from django.db.models import Exists, OuterRef
 
 MERCHANT_KEY_MAX_LENGTH = 200
 
@@ -40,7 +41,7 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
     TransactionCorrectionHistory = apps.get_model("finance", "TransactionCorrectionHistory")
     empty = (
         RecurringSeries.objects.filter(status="confirmed")
-        .exclude(pk__in=RecurringSeriesMember.objects.values("series_id"))
+        .exclude(Exists(RecurringSeriesMember.objects.filter(series_id=OuterRef("pk"))))
         .order_by("pk")
     )
     by_owner = {}
