@@ -228,6 +228,72 @@ def test_month_totals_reconcile_with_the_cash_flow_page(_cash_flow_today, _sheet
     assert reverse("transaction-list") in january.drilldown_url
 
 
+SHEET_JANUARY = (100000, 40000)
+
+
+def _book_january(owner, account, *, income_diff, spending_diff):
+    """Synthetic January ledger whose income and spending differ from SHEET_JANUARY by the given amounts."""
+    make_transaction(
+        owner, account, transaction_date=date(2026, 1, 5), amount_minor=SHEET_JANUARY[0] + income_diff, description="Synthetic pay"
+    )
+    make_transaction(
+        owner, account, transaction_date=date(2026, 1, 12), amount_minor=-(SHEET_JANUARY[1] + spending_diff), description="Synthetic grocer"
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("income_diff", "spending_diff", "matches"),
+    [
+        (0, 0, True),
+        (100, 100, True),
+        (100, -100, True),
+        (101, 0, False),
+        (0, -101, False),
+        (2000_00, 2000_00, False),
+        (2000_00, 0, False),
+    ],
+)
+@patch("finance.sheet_comparison.timezone.localdate", return_value=date(2026, 2, 10))
+@patch("finance.cash_flow.timezone.localdate", return_value=date(2026, 2, 10))
+def test_a_month_matches_only_when_income_and_spending_are_each_within_tolerance(
+    _cash_flow_today, _sheet_today, income_diff, spending_diff, matches
+):
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    _book_january(owner, account, income_diff=income_diff, spending_diff=spending_diff)
+    store_month_totals(owner, {date(2026, 1, 1): SHEET_JANUARY}, "synthetic-sheet.csv")
+    january = next(row for row in comparison_rows(owner, today=date(2026, 2, 10)).rows if row.month == date(2026, 1, 1))
+    assert january.income_diff_minor == income_diff
+    assert january.spending_diff_minor == spending_diff
+    assert january.matches is matches
+
+
+@pytest.mark.django_db
+@patch("finance.sheet_comparison.timezone.localdate", return_value=date(2026, 2, 10))
+@patch("finance.cash_flow.timezone.localdate", return_value=date(2026, 2, 10))
+def test_recent_months_summary_does_not_count_a_net_only_match(_cash_flow_today, _sheet_today):
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    _book_january(owner, account, income_diff=0, spending_diff=0)
+    # February: income and spending both $2,000.00 above the sheet, so the net agrees.
+    make_transaction(owner, account, transaction_date=date(2026, 2, 5), amount_minor=SHEET_JANUARY[0] + 2000_00, description="Synthetic pay")
+    make_transaction(owner, account, transaction_date=date(2026, 2, 6), amount_minor=-(SHEET_JANUARY[1] + 2000_00), description="Synthetic grocer")
+    store_month_totals(
+        owner,
+        {date(2026, 1, 1): SHEET_JANUARY, date(2026, 2, 1): SHEET_JANUARY},
+        "synthetic-sheet.csv",
+    )
+    report = comparison_rows(owner, today=date(2026, 2, 10))
+    february = next(row for row in report.rows if row.month == date(2026, 2, 1))
+    assert february.net_diff_minor == 0
+    assert not february.matches
+    assert report.recent_count == 2
+    assert report.recent_matched == 1
+
+
 @pytest.mark.django_db
 def test_stored_sheet_totals_are_private_to_the_uploader():
     owner = make_person("owner")
