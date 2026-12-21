@@ -29,6 +29,7 @@ pytestmark = pytest.mark.django_db
 repair = import_module("finance.migrations.0100_remove_confirmed_series_without_charges")
 
 NOT_IN_SUBQUERY = re.compile(r"NOT \([^()]* IN \(SELECT", re.IGNORECASE)
+NOT_EXISTS = re.compile(r"NOT \(?EXISTS", re.IGNORECASE)
 
 
 def run_repair(capsys):
@@ -179,7 +180,7 @@ def test_upgrade_reads_series_without_charges_with_not_exists(capsys):
         assert run_repair(capsys) == removed(1)
 
     reads = [query["sql"] for query in queries.captured_queries if "finance_recurringseriesmember" in query["sql"]]
-    assert any("NOT EXISTS" in sql.upper() for sql in reads)
+    assert any(NOT_EXISTS.search(sql) for sql in reads)
     assert not [sql for sql in reads if NOT_IN_SUBQUERY.search(sql)]
 
 
@@ -192,5 +193,5 @@ def test_finding_series_with_another_members_charges_uses_not_exists():
 
     assert found == {series.pk}
     member_reads = [query["sql"] for query in queries.captured_queries if "finance_recurringseriesmember" in query["sql"]]
-    assert member_reads and any("NOT EXISTS" in sql.upper() for sql in member_reads)
+    assert member_reads and any(NOT_EXISTS.search(sql) for sql in member_reads)
     assert not [sql for sql in member_reads if NOT_IN_SUBQUERY.search(sql)]
