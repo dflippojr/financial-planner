@@ -422,6 +422,18 @@ Defaults recorded with the decision (owner may change):
 - **Failed attempts** count toward the existing login throttle.
 - **Flow:** a sensitive POST without a fresh confirmation is not performed. The member is sent to a re-authentication page, then back to the page they came from, and submits the action again. Requests are never replayed automatically.
 
+### Confirmation and sign-in rules (owner decisions 2026-12-15)
+
+- **A passkey member confirms with a passkey.** A member who has turned on **Require a passkey after password** cannot pass the confirmation with the password alone. They confirm with a passkey, or with Google when it is linked. The page does not offer them a password, and a password sent anyway is refused without being checked or counted. This also covers removing the last passkey, which turns the requirement off. Members without the requirement confirm as before. Production mode is unchanged: a password never confirms there.
+- **Archiving an account asks for a confirmation.** It needs the same fresh confirmation as sharing, making private and deleting. Who may archive does not change: the owner, and any current member of a co-owned account.
+- **Year-end CSVs are exports like the others.** Each year-end CSV download needs a fresh confirmation and records a **Data exported** security event (member, time, address and device), as the full data export and the transactions CSV do. Without one the member goes to the confirmation and then back to the year-end report, and downloads again.
+- **The confirmation and recovery have their own attempt limits.** Failed confirmations (password or passkey) and failed recovery codes on **Recover account** count on counters of their own, per username and address and per username, instead of on the sign-in counters. Failed password sign-ins therefore never block a member's confirmation or recovery codes, and failed confirmations or recovery codes never block sign-in. Both stay throttled, with the sign-in limits by default; `REAUTH_*` and `RECOVERY_*` settings change them (see docs/authentication.md). The passkey step after a password is part of sign-in and stays on the sign-in counters. Responses stay generic.
+
+Superseded by these decisions:
+- "**Failed attempts** count toward the existing login throttle." Failed confirmations now count on the confirmation's own counters.
+- "A member with a password re-enters it." This no longer holds for a member who requires a passkey after the password.
+- The passkey requirement covering sign-in only: it now covers the confirmation as well.
+
 ## Planning v1: projected cash flow and savings goals (2026-10-01)
 
 Owner decision: build a projected cash-flow view **and** savings goals. #68 (Apple Card iOS app) stays research only for now. Saved CSV column mappings wait until the other providers' export shapes are known.

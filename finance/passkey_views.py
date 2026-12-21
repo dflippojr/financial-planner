@@ -13,6 +13,7 @@ from .auth_services import (
     clear_login_failures,
     complete_member_session,
     login_is_blocked,
+    reauth_throttle_key,
     record_login_failure,
     throttle_key,
 )
@@ -217,7 +218,7 @@ def passkey_reauth_options(request):
     person = _person(request, related=True)
     if not passkeys_for(person).exists():
         raise Http404()
-    key = throttle_key(request.user.username, client_ip(request))
+    key = reauth_throttle_key(request.user.username, client_ip(request))
     if login_is_blocked(key):
         return _json_error(REAUTH_FAILED, status=429)
     return JsonResponse({"ok": True, "options": json.loads(authentication_options_json(request, person))})
@@ -229,7 +230,7 @@ def passkey_reauth_assert(request):
     person = _person(request, related=True)
     if not passkeys_for(person).exists():
         raise Http404()
-    key = throttle_key(request.user.username, client_ip(request))
+    key = reauth_throttle_key(request.user.username, client_ip(request))
     if login_is_blocked(key):
         return _json_error(REAUTH_FAILED, status=429)
     payload = _json_body(request)

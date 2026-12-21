@@ -281,6 +281,7 @@ STALE_CASES = [
         lambda world: {"share_mode": "lent", "confirm_give_up_ownership": "on"},
     ),
     StaleCase("account-unshare", "unshare-account", "account-list", _account_args),
+    StaleCase("account-archive", "archive-account", "account-list", _account_args),
     StaleCase("account-delete", "delete-account", None, _account_args, lambda world: {"confirm_name": world.account.name}),
     _settings_ai(
         "ai-connect",

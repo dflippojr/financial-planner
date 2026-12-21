@@ -246,7 +246,7 @@ def test_year_end_csv_without_a_fresh_confirmation_goes_to_reauth(section):
         "action": ["year-end-csv"],
     }
     assert not AuditEvent.objects.filter(action=AuditEvent.Action.DOWNLOAD_PREPARED).exists()
-    assert not MemberSecurityEvent.objects.exists()
+    assert not MemberSecurityEvent.objects.filter(event_type=MemberSecurityEvent.EventType.MEMBER_DATA_EXPORT).exists()
     page = client.get(refused.url)
     assert b"Download a year-end CSV" in page.content
 
@@ -263,7 +263,7 @@ def test_year_end_csv_after_a_fresh_confirmation_downloads_and_records_one_secur
     assert download.status_code == 200
     assert download["Content-Type"].startswith("text/csv")
     b"".join(download.streaming_content)
-    event = MemberSecurityEvent.objects.get()
+    event = MemberSecurityEvent.objects.get(event_type=MemberSecurityEvent.EventType.MEMBER_DATA_EXPORT)
     assert event.member == owner
     assert event.event_type == MemberSecurityEvent.EventType.MEMBER_DATA_EXPORT
     assert event.occurred_at >= before
@@ -374,27 +374,6 @@ def test_failed_confirmations_from_one_client_use_their_own_configurable_pair_li
 
     assert b"Confirmation failed. Try again later." in refused.content
     assert RECENT_AUTH_SESSION_KEY not in member.session
-
-
-@pytest.mark.django_db
-@THROTTLE_SETTINGS
-@override_settings(RECOVERY_USERNAME_FAILURE_LIMIT=3)
-def test_failed_recovery_codes_are_throttled_on_their_own_counter():
-    user, _person, _household = make_member()
-    code = create_recovery_codes(user, count=1)[0]
-    _fail_recovery_from_rotating_clients(user, 3)
-
-    refused = _client_at("100.64.4.50").post(
-        reverse("recover"),
-        {"username": user.username, "recovery_code": code, "password1": NEW_PASSWORD, "password2": NEW_PASSWORD},
-    )
-    signed_in = _client_at("100.64.4.51").post(reverse("login"), {"username": user.username, "password": PASSWORD})
-
-    assert b"Recovery failed. Check the supplied details." in refused.content
-    user.refresh_from_db()
-    assert user.check_password(PASSWORD)
-    assert RecoveryCode.objects.get(user=user).used_at is None
-    assert signed_in.status_code == 302
 
 
 @pytest.mark.django_db

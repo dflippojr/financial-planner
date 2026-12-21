@@ -25,6 +25,7 @@ from finance.models import (
 from finance.net_worth import net_worth_report
 from finance.tag_services import set_transaction_note_and_tags
 from finance.year_end import CSV_SECTIONS, csv_fieldnames, iter_csv_bytes, last_full_year, year_end_report
+from tests.helpers import stamp_recent_auth
 from tests.money_helpers import minor_from_decimal_string
 
 
@@ -101,9 +102,10 @@ def make_transaction(
 
 
 def signed_client(person):
+    # Freshly confirmed, since a CSV download asks for a confirmation.
     client = Client()
     client.force_login(person.user)
-    return client
+    return stamp_recent_auth(client)
 
 
 def read_csv(response):

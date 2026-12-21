@@ -171,6 +171,30 @@ def consume_recovery_code(user, code):
     return recovery_code
 
 
+# Each scope has its own counters, so failures on one never block another:
+# failed password sign-ins don't hold up the confirmation step or a recovery
+# code. A scope's settings default to the sign-in ones (see settings.py).
+THROTTLE_SCOPES = {
+    "sign-in": ("LOGIN", ""),
+    "reauth": ("REAUTH", "\x02reauth\0"),
+    "recovery": ("RECOVERY", "\x02recovery\0"),
+}
+
+
+def _scope_setting(scope, name):
+    prefix, _digest_prefix = THROTTLE_SCOPES[scope]
+    value = getattr(settings, f"{prefix}_{name}", None)
+    return getattr(settings, f"LOGIN_{name}") if value is None else value
+
+
+def _throttle_windows():
+    return [
+        _scope_setting(scope, name)
+        for scope in THROTTLE_SCOPES
+        for name in ("FAILURE_WINDOW_SECONDS", "USERNAME_FAILURE_WINDOW_SECONDS")
+    ]
+
+
 @dataclass(frozen=True)
 class ThrottleKey:
     """The login-throttle buckets one attempt counts against.
@@ -178,29 +202,47 @@ class ThrottleKey:
     `pair_digest` limits a (username, client address) pair. `username_digest` caps the
     name across every address, so a client that rotates addresses still runs
     out of guesses; it is None where no secret is tied to a name (Google).
+    `scope` picks the limits and keeps the digests apart from other scopes'.
     """
 
     pair_digest: str
     username_digest: str | None = None
+    scope: str = "sign-in"
 
     def buckets(self):
-        yield self.pair_digest, settings.LOGIN_FAILURE_LIMIT, settings.LOGIN_FAILURE_WINDOW_SECONDS, settings.LOGIN_BLOCK_SECONDS
+        def limit(name):
+            return _scope_setting(self.scope, name)
+
+        yield self.pair_digest, limit("FAILURE_LIMIT"), limit("FAILURE_WINDOW_SECONDS"), limit("BLOCK_SECONDS")
         if self.username_digest is not None:
             # The block lasts only to the end of its window, so failures sent to
             # lock a member out hold for at most that window.
-            yield self.username_digest, settings.LOGIN_USERNAME_FAILURE_LIMIT, settings.LOGIN_USERNAME_FAILURE_WINDOW_SECONDS, None
+            yield self.username_digest, limit("USERNAME_FAILURE_LIMIT"), limit("USERNAME_FAILURE_WINDOW_SECONDS"), None
 
     def digests(self):
         return [digest for digest in (self.pair_digest, self.username_digest) if digest is not None]
 
 
-def throttle_key(username, remote_address, *, per_username=True):
+def throttle_key(username, remote_address, *, per_username=True, scope="sign-in"):
     name = username.casefold()
-    # The \x01 prefix keeps a username digest from matching any pair digest.
+    _settings_prefix, prefix = THROTTLE_SCOPES[scope]
+    # The \x01 prefix keeps a username digest from matching any pair digest,
+    # and a scope's own prefix keeps its digests from matching another scope's.
     return ThrottleKey(
-        pair_digest=_digest(f"{name}\0{remote_address or ''}"),
-        username_digest=_digest(f"\x01{name}") if per_username else None,
+        pair_digest=_digest(f"{prefix}{name}\0{remote_address or ''}"),
+        username_digest=_digest(f"{prefix}\x01{name}") if per_username else None,
+        scope=scope,
     )
+
+
+def reauth_throttle_key(username, remote_address):
+    """The confirmation step's counters: separate from sign-in, same limits by default."""
+    return throttle_key(username, remote_address, scope="reauth")
+
+
+def recovery_throttle_key(username, remote_address):
+    """Account recovery's counters: separate from sign-in, same limits by default."""
+    return throttle_key(username, remote_address, scope="recovery")
 
 
 def login_is_blocked(key):
@@ -247,7 +289,7 @@ def purge_expired_login_throttles(*, now=None):
     # holds are skipped rather than waited on, so the purge can't take part in
     # a lock cycle with record_login_failure; the next pass removes them.
     now = now or timezone.now()
-    longest_window = max(settings.LOGIN_FAILURE_WINDOW_SECONDS, settings.LOGIN_USERNAME_FAILURE_WINDOW_SECONDS)
+    longest_window = max(_throttle_windows())
     window_cutoff = now - timedelta(seconds=longest_window)
     expired = list(
         LoginThrottle.objects.select_for_update(skip_locked=True)

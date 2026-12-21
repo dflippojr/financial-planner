@@ -26,6 +26,8 @@ from .auth_services import (
     normalize_username,
     recover_account,
     record_login_failure,
+    reauth_throttle_key,
+    recovery_throttle_key,
     seed_first_household,
     setup_code_configured,
     setup_code_matches,
@@ -55,6 +57,7 @@ from .google_auth import (
     store_google_pending,
     username_is_taken,
 )
+from .passkey_services import passkey_required_after_password
 from .reauth import (
     action_label,
     reauth_redirect,
@@ -538,7 +541,7 @@ def _reauth_context(request, form, auth_error=None):
         "next": next_url,
         "action": action,
         "action_label": action_label(action),
-        "show_password": has_usable_password_sign_in(request.user),
+        "show_password": has_usable_password_sign_in(request.user) and not passkey_required_after_password(request.user),
         "show_google": has_usable_google_sign_in(request.user),
         "show_passkey": bool(
             getattr(request.user, "person", None) and request.user.person.passkeys.exists()
@@ -566,7 +569,12 @@ def reauth(request):
         return _render_reauth(request, ReauthPasswordForm(), REAUTH_FAILED, status=403)
     if not request.user.has_usable_password():
         return _render_reauth(request, ReauthPasswordForm(), REAUTH_FAILED)
-    key = throttle_key(request.user.username, client_ip(request))
+    if passkey_required_after_password(request.user):
+        # Their sign-in needs a passkey after the password, so the password
+        # alone does not confirm either: a passkey or Google does. It is not
+        # checked, so it is not counted.
+        return _render_reauth(request, ReauthPasswordForm(), REAUTH_FAILED)
+    key = reauth_throttle_key(request.user.username, client_ip(request))
     user = _authenticate_member(request, request.user.username, request.POST.get("password", ""), key)
     if user is None or user.pk != request.user.pk:
         form.add_error(None, REAUTH_FAILED)
@@ -609,7 +617,7 @@ def recover(request):
     recovered = False
     if request.method == "POST" and form.is_valid():
         username = normalize_username(form.cleaned_data["username"])
-        key = throttle_key(username, client_ip(request))
+        key = recovery_throttle_key(username, client_ip(request))
         if login_is_blocked(key):
             # Not counted as a failure: that would let retries reset the window.
             form.add_error(None, RECOVERY_FAILED)

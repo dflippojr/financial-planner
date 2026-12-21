@@ -14,6 +14,7 @@ from django.urls import reverse
 from finance.context_processors import NAV_GROUPS
 from finance.scenario import CHANGE_AMOUNT, encode_change
 from finance.year_end import CSV_SECTIONS
+from tests.helpers import stamp_recent_auth
 from tests.page_payload import json_script_payload
 from tests.privacy_world import (
     CANARY,
@@ -66,7 +67,8 @@ def _fetch(client, url, params):
 
 
 def test_member_never_sees_another_members_private_data_on_any_report(world):
-    client = signed_in(world.member)
+    # Freshly confirmed, so the year-end CSVs download instead of asking for a confirmation.
+    client = stamp_recent_auth(signed_in(world.member))
     for url, params in _sweep_urls(client, world):
         body = _fetch(client, url, params)
         leaked = [needle for needle in FORBIDDEN if needle in body]
@@ -74,7 +76,7 @@ def test_member_never_sees_another_members_private_data_on_any_report(world):
 
 
 def test_owner_sees_the_canaries_on_the_same_pages(world):
-    client = signed_in(world.owner)
+    client = stamp_recent_auth(signed_in(world.owner))
     seen = {}
     for url, params in _sweep_urls(client, world):
         body = _fetch(client, url, params)
