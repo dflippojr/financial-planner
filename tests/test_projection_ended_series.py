@@ -279,3 +279,140 @@ def test_a_series_that_moved_cards_is_not_called_ended_on_the_old_cards_view():
     assert missed_charge(series, owner, today=TODAY) is None  # Recurring: on time, not "May have ended"
     assert projection_inputs_and_ended(owner, today=TODAY, account=old)[1] == 0
     assert NOTE not in _page(owner, "home", {"account": old.pk})
+
+
+def _recurring_says_ended(person, series):
+    """The Recurring page's own answer: its missed card for the series says "May have ended"."""
+    client = Client()
+    client.login(username=person.user.username, password=PASSWORD)
+    with patch("finance.recurring_views.timezone.localdate", return_value=TODAY):
+        page = client.get(reverse("recurring-review"))
+    assert page.status_code == 200
+    missed = [item for item in page.context["missed_charges"] if item.series.pk == series.pk]
+    return bool(missed) and missed[0].may_have_ended
+
+
+OLD_CARD_DATES = [date(2026, 7, 15), date(2026, 8, 15), date(2026, 9, 15)]
+NEW_CARD_DATES = [date(2026, 10, 15), date(2026, 11, 15), date(2026, 12, 15)]
+
+
+def _moved_series(owner):
+    """A series that charged an old card until September and a new card since October.
+
+    On the old card alone its next charge was due Oct 15, 61 days before
+    TODAY, which is two monthly periods.
+    """
+    old = make_account(owner, name="Synthetic old card")
+    new = make_account(owner, name="Synthetic new card")
+    series = _series(owner, old, OLD_CARD_DATES)
+    latest = [_charge(series, new, charge_date) for charge_date in NEW_CARD_DATES]
+    return series, old, new, latest
+
+
+def _ended_counts(owner, old):
+    return [projection_inputs_and_ended(owner, today=TODAY, **filters)[1] for filters in ({}, {"account": old})]
+
+
+@pytest.mark.django_db
+def test_a_series_charging_on_time_on_a_new_card_is_not_ended_on_the_old_cards_view():
+    owner = make_person("owner")
+    make_household(owner)
+    series, old, _new, _latest = _moved_series(owner)
+
+    assert _recurring_says_ended(owner, series) is False
+    assert _ended_counts(owner, old) == [0, 0]
+    assert NOTE not in _page(owner, "home", {"account": old.pk})
+
+
+@pytest.mark.django_db
+def test_a_latest_charge_on_an_archived_account_gets_the_same_ended_answer_as_recurring():
+    # Archiving the new card leaves only the old card's charges in the
+    # series' history, here and on Recurring (whose refresh drops the rest).
+    from finance.lifecycle_services import archive_account
+
+    owner = make_person("owner")
+    make_household(owner)
+    series, old, new, _latest = _moved_series(owner)
+    archive_account(owner, new.pk)
+
+    before_refresh = _ended_counts(owner, old)
+    assert _recurring_says_ended(owner, series) is True
+    assert before_refresh == _ended_counts(owner, old) == [1, 1]
+    series.refresh_from_db()
+    assert (series.status, series.is_active, series.cancelled_at) == (RecurringSeries.Status.CONFIRMED, True, None)
+
+
+@pytest.mark.django_db
+def test_a_latest_charge_that_is_excluded_gets_the_same_ended_answer_as_recurring():
+    from finance.untracked_transfers import mark_untracked_transfer
+
+    owner = make_person("owner")
+    make_household(owner)
+    series, old, _new, latest = _moved_series(owner)
+    for txn in latest:
+        mark_untracked_transfer(owner, txn.pk)
+
+    before_refresh = _ended_counts(owner, old)
+    assert _recurring_says_ended(owner, series) is True
+    assert before_refresh == _ended_counts(owner, old) == [1, 1]
+
+
+@pytest.mark.django_db
+def test_a_series_not_ended_projects_on_the_old_cards_view_exactly_as_before():
+    # Not ended by its whole history, the series keeps the projection it had
+    # before #975: from the selected account's own charges.
+    owner = make_person("owner")
+    make_household(owner)
+    series, old, new, _latest = _moved_series(owner)
+
+    for account, start in ((old, date(2026, 10, 15)), (new, date(2027, 1, 15))):
+        inputs, ended = projection_inputs_and_ended(owner, today=TODAY, account=account)
+        assert ended == 0
+        assert [(item.source_id, item.start) for item in inputs] == [(series.pk, start)]
+
+
+@pytest.mark.django_db
+def test_a_charge_on_an_account_the_member_cannot_see_never_reaches_their_projection():
+    # The owner's bill charged the joint account until September and the
+    # owner's private card since. The series holds a private charge, so it is
+    # the owner's alone (#446): the member neither projects it nor hears it ended.
+    owner = make_person("owner")
+    member = make_person("member")
+    household = make_household(owner, member)
+    joint = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    private = make_account(owner, name="Owner Private")
+    series = _series(owner, joint, OLD_CARD_DATES, name="Synthetic secret")
+    for charge_date in NEW_CARD_DATES:
+        _charge(series, private, charge_date)
+
+    for scope in ("", Account.Scope.HOUSEHOLD):
+        assert projection_inputs_and_ended(member, today=TODAY, scope=scope) == ([], 0)
+    assert projection_inputs_and_ended(member, today=TODAY, account=joint, scope=Account.Scope.HOUSEHOLD) == ([], 0)
+    for name in ("home", "bills-calendar", "savings-goal-plan"):
+        page = _page(member, name)
+        assert NOTE not in page
+        assert "Synthetic secret" not in page
+    # The owner sees the whole history: charging now, so projected, not ended, in every view.
+    assert _recurring_says_ended(owner, series) is False
+    assert _series_ids(owner, TODAY) == [series.pk]
+    assert projection_inputs_and_ended(owner, today=TODAY, account=joint)[1] == 0
+
+
+@pytest.mark.django_db
+def test_a_household_bill_that_moved_accounts_is_judged_whole_in_a_single_account_view():
+    owner = make_person("owner")
+    member = make_person("member")
+    household = make_household(owner, member)
+    old = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    new = make_account(owner, name="Synthetic Joint Two", scope=Account.Scope.HOUSEHOLD, household=household)
+    series = _series(owner, old, OLD_CARD_DATES, name="Synthetic power")
+    for charge_date in NEW_CARD_DATES:
+        _charge(series, new, charge_date)
+
+    for person in (owner, member):
+        for account in (old, new):
+            inputs, ended = projection_inputs_and_ended(
+                person, today=TODAY, account=account, scope=Account.Scope.HOUSEHOLD
+            )
+            assert ended == 0
+            assert [(item.source_id, item.start) for item in inputs] == [(series.pk, date(2027, 1, 15))]
