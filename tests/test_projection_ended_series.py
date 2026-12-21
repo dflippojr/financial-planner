@@ -262,3 +262,20 @@ def test_the_funding_plan_no_longer_counts_an_ended_series_as_already_projected(
     assert plan.ended_series == 1
     assert live.pk in plan.everyday_series_ids
     assert ended.pk not in plan.everyday_series_ids
+
+
+@pytest.mark.django_db
+def test_a_series_that_moved_cards_is_not_called_ended_on_the_old_cards_view():
+    # Independent verification of PR 997, finding 1: the view filtered to the
+    # old card must judge "ended" on the series' whole history, as Recurring does.
+    owner = make_person("owner")
+    make_household(owner)
+    old = make_account(owner, name="Synthetic old card")
+    new = make_account(owner, name="Synthetic new card")
+    series = _series(owner, old, [date(2025, 9, 15), date(2025, 10, 15)])
+    _charge(series, new, date(2026, 11, 15))
+    _charge(series, new, date(2026, 12, 15))
+
+    assert missed_charge(series, owner, today=TODAY) is None  # Recurring: on time, not "May have ended"
+    assert projection_inputs_and_ended(owner, today=TODAY, account=old)[1] == 0
+    assert NOTE not in _page(owner, "home", {"account": old.pk})
