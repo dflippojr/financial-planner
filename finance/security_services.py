@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import ipaddress
 
 from django.conf import settings
+from django.contrib import messages
 from django.contrib.auth import get_user_model, logout
 from django.contrib.sessions.models import Session
 from django.db import transaction
@@ -221,7 +222,7 @@ def revoke_indexed_sessions_for_user(user):
 
 
 @transaction.atomic
-def revoke_session_for(principal, session_id, *, current_session_key=None):
+def revoke_session_for(principal, session_id, *, current_session_key=None, request=None):
     row = MemberSession.objects.visible_to(principal).filter(pk=session_id).first()
     if row is None:
         raise Http404()
@@ -230,12 +231,12 @@ def revoke_session_for(principal, session_id, *, current_session_key=None):
     person = _person_from(principal)
     append_event(action=AuditEvent.Action.SESSION_REVOKED, actor=person, target_id=row.pk)
     if not was_current:
-        record_security_event(principal, EVENT_TYPES.SIGN_OUT)
+        record_security_event(principal, EVENT_TYPES.SIGN_OUT, request=request)
     return was_current
 
 
 @transaction.atomic
-def revoke_other_sessions_for(principal, current_session_key, *, session=None):
+def revoke_other_sessions_for(principal, current_session_key, *, session=None, request=None):
     person = _person_from(principal)
     now = timezone.now()
     if person is not None:
@@ -255,8 +256,24 @@ def revoke_other_sessions_for(principal, current_session_key, *, session=None):
         append_event(action=AuditEvent.Action.OTHER_SESSIONS_REVOKED, actor=person, target_id=person.pk,
                      changed_fields=("session",))
     if rows:
-        record_security_event(principal, EVENT_TYPES.SIGN_OUT)
+        record_security_event(principal, EVENT_TYPES.SIGN_OUT, request=request)
     return len(rows)
+
+
+OTHER_SESSIONS_SIGNED_OUT = "Your other sessions were signed out."
+
+
+def sign_out_other_sessions_after_sign_in_change(request):
+    """End the member's other sessions after they change how they sign in.
+
+    The current session stays signed in. Call it after any session key cycle,
+    so the key kept is the one the browser now holds.
+    """
+    count = revoke_other_sessions_for(
+        request.user, request.session.session_key, session=request.session, request=request
+    )
+    messages.success(request, OTHER_SESSIONS_SIGNED_OUT)
+    return count
 
 
 def purge_old_security_events(*, now=None):

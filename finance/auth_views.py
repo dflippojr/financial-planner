@@ -69,6 +69,7 @@ from .security_services import (
     record_security_event,
     record_sign_in_failure_for_username,
     retouch_after_session_cycle,
+    sign_out_other_sessions_after_sign_in_change,
 )
 from .audit_services import append_event
 from .models import (
@@ -278,9 +279,10 @@ def account_connect_google(request):
 
 
 
-def account_disconnect_google(user):
-    if not disconnect_google_account(user):
+def account_disconnect_google(request):
+    if not disconnect_google_account(request.user):
         return LAST_SIGN_IN_METHOD
+    sign_out_other_sessions_after_sign_in_change(request)
     return None
 
 
@@ -303,6 +305,7 @@ def account_add_password(request, password_form):
     update_session_auth_hash(request, request.user)
     retouch_after_session_cycle(request, previous_key)
     record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+    sign_out_other_sessions_after_sign_in_change(request)
     password_form = PasswordPairForm()
     password_form.existing_user = request.user
     return password_form, None
@@ -317,6 +320,7 @@ def account_remove_password(request):
     update_session_auth_hash(request, request.user)
     retouch_after_session_cycle(request, previous_key)
     record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+    sign_out_other_sessions_after_sign_in_change(request)
     return None
 
 
