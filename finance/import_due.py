@@ -25,9 +25,12 @@ def import_due_cutoff(today):
     return today - timedelta(days=settings.IMPORT_DUE_DAYS)
 
 
-def due_import_accounts(accounts, *, today=None):
-    """Filter an account queryset to due accounts, annotated with ``last_covered``, in one query."""
-    today = today or timezone.localdate()
+def import_only_accounts(accounts):
+    """Filter an account queryset to accounts kept current by hand, annotated with ``last_covered``.
+
+    ``last_covered`` is the end of the newest batch that counts as coverage (see
+    the module docstring), or None for an account never imported.
+    """
     transaction_links = AccountLink.objects.filter(account_id=OuterRef("pk"), mode=AccountLink.Mode.TRANSACTIONS)
     newest_coverage = (
         ImportBatch.objects.filter(account_id=OuterRef("pk"), status=ImportBatch.Status.ACTIVE)
@@ -45,9 +48,13 @@ def due_import_accounts(accounts, *, today=None):
         .alias(_transactions_linked=Exists(transaction_links))
         .filter(_transactions_linked=False)
         .annotate(last_covered=Subquery(newest_coverage))
-        .filter(last_covered__lt=import_due_cutoff(today))
-        .order_by("name", "pk")
     )
+
+
+def due_import_accounts(accounts, *, today=None):
+    """Filter an account queryset to due accounts, annotated with ``last_covered``, in one query."""
+    today = today or timezone.localdate()
+    return import_only_accounts(accounts).filter(last_covered__lt=import_due_cutoff(today)).order_by("name", "pk")
 
 
 def last_covered_display(day):
