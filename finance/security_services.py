@@ -267,12 +267,15 @@ def sign_out_other_sessions_after_sign_in_change(request):
     """End the member's other sessions after they change how they sign in.
 
     The current session stays signed in. Call it after any session key cycle,
-    so the key kept is the one the browser now holds.
+    so the key kept is the one the browser now holds, and inside the same
+    transaction as the change, so the two succeed or fail together. The page
+    says other sessions were signed out only when there were any.
     """
     count = revoke_other_sessions_for(
         request.user, request.session.session_key, session=request.session, request=request
     )
-    messages.success(request, OTHER_SESSIONS_SIGNED_OUT)
+    if count:
+        messages.success(request, OTHER_SESSIONS_SIGNED_OUT)
     return count
 
 

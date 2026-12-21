@@ -280,9 +280,10 @@ def account_connect_google(request):
 
 
 def account_disconnect_google(request):
-    if not disconnect_google_account(request.user):
-        return LAST_SIGN_IN_METHOD
-    sign_out_other_sessions_after_sign_in_change(request)
+    with database_transaction.atomic():
+        if not disconnect_google_account(request.user):
+            return LAST_SIGN_IN_METHOD
+        sign_out_other_sessions_after_sign_in_change(request)
     return None
 
 
@@ -301,11 +302,11 @@ def account_add_password(request, password_form):
             action=AuditEvent.Action.PASSWORD_CHANGED if had_password else AuditEvent.Action.PASSWORD_ADDED,
             actor=person, target_id=person.pk,
         )
-    previous_key = request.session.session_key
-    update_session_auth_hash(request, request.user)
-    retouch_after_session_cycle(request, previous_key)
-    record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
-    sign_out_other_sessions_after_sign_in_change(request)
+        previous_key = request.session.session_key
+        update_session_auth_hash(request, request.user)
+        retouch_after_session_cycle(request, previous_key)
+        record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+        sign_out_other_sessions_after_sign_in_change(request)
     password_form = PasswordPairForm()
     password_form.existing_user = request.user
     return password_form, None
@@ -313,14 +314,15 @@ def account_add_password(request, password_form):
 
 
 def account_remove_password(request):
-    if not remove_member_password(request.user):
-        return LAST_SIGN_IN_METHOD
-    request.user.refresh_from_db()
-    previous_key = request.session.session_key
-    update_session_auth_hash(request, request.user)
-    retouch_after_session_cycle(request, previous_key)
-    record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
-    sign_out_other_sessions_after_sign_in_change(request)
+    with database_transaction.atomic():
+        if not remove_member_password(request.user):
+            return LAST_SIGN_IN_METHOD
+        request.user.refresh_from_db()
+        previous_key = request.session.session_key
+        update_session_auth_hash(request, request.user)
+        retouch_after_session_cycle(request, previous_key)
+        record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+        sign_out_other_sessions_after_sign_in_change(request)
     return None
 
 
