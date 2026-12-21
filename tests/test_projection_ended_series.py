@@ -66,7 +66,7 @@ def _series_ids(principal, today, **filters):
 
 
 @pytest.mark.django_db
-def test_a_series_last_charged_13_months_ago_adds_nothing_to_a_12_month_projection():
+def test_13_month_old_series_adds_nothing():
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
@@ -80,7 +80,7 @@ def test_a_series_last_charged_13_months_ago_adds_nothing_to_a_12_month_projecti
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("cadence", [MONTHLY, RecurringSeries.Cadence.WEEKLY, RecurringSeries.Cadence.ANNUAL])
-def test_the_boundary_is_exactly_two_periods_past_the_expected_date_as_the_review_says(cadence):
+def test_boundary_matches_may_have_ended(cadence):
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
@@ -101,7 +101,7 @@ def test_the_boundary_is_exactly_two_periods_past_the_expected_date_as_the_revie
 
 
 @pytest.mark.django_db
-def test_a_series_one_period_overdue_still_projects():
+def test_one_period_overdue_still_projects():
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
@@ -114,7 +114,7 @@ def test_a_series_one_period_overdue_still_projects():
 
 
 @pytest.mark.django_db
-def test_a_new_matched_charge_brings_the_series_back_at_once():
+def test_new_charge_brings_series_back():
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
@@ -129,7 +129,7 @@ def test_a_new_matched_charge_brings_the_series_back_at_once():
 
 
 @pytest.mark.django_db
-def test_leaving_a_series_out_changes_nothing_about_the_series_or_its_alerts():
+def test_series_and_alerts_are_unchanged():
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
@@ -183,7 +183,7 @@ def _page(person, name, query=None):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("name", ["home", "bills-calendar", "savings-goal-plan"])
-def test_each_projection_page_says_how_many_series_it_left_out(name):
+def test_each_page_counts_series_left_out(name):
     owner = make_person("owner")
     make_household(owner)
     account = make_account(owner)
@@ -200,7 +200,7 @@ def test_each_projection_page_says_how_many_series_it_left_out(name):
 
 
 @pytest.mark.django_db
-def test_a_private_ended_series_never_reaches_another_members_projection_or_note():
+def test_private_ended_series_stays_private():
     owner = make_person("owner")
     member = make_person("member")
     household = make_household(owner, member)
@@ -220,7 +220,7 @@ def test_a_private_ended_series_never_reaches_another_members_projection_or_note
 
 
 @pytest.mark.django_db
-def test_a_household_bill_that_may_have_ended_is_counted_once_for_every_member():
+def test_household_bill_counts_once_per_member():
     owner = make_person("owner")
     member = make_person("member")
     household = make_household(owner, member)
@@ -247,7 +247,7 @@ def test_a_household_bill_that_may_have_ended_is_counted_once_for_every_member()
 
 
 @pytest.mark.django_db
-def test_the_funding_plan_no_longer_counts_an_ended_series_as_already_projected():
+def test_funding_baseline_holds_ended_charges():
     # A series left out of the projection holds none of its charges, so a
     # recent one counts as everyday spending in the baseline like any other
     # spending the projection does not hold (#962).
@@ -265,7 +265,7 @@ def test_the_funding_plan_no_longer_counts_an_ended_series_as_already_projected(
 
 
 @pytest.mark.django_db
-def test_a_series_that_moved_cards_is_not_called_ended_on_the_old_cards_view():
+def test_moved_cards_not_ended_on_old_view():
     # Independent verification of PR 997, finding 1: the view filtered to the
     # old card must judge "ended" on the series' whole history, as Recurring does.
     owner = make_person("owner")
@@ -314,7 +314,7 @@ def _ended_counts(owner, old):
 
 
 @pytest.mark.django_db
-def test_a_series_charging_on_time_on_a_new_card_is_not_ended_on_the_old_cards_view():
+def test_moved_series_not_ended_on_old_card():
     owner = make_person("owner")
     make_household(owner)
     series, old, _new, _latest = _moved_series(owner)
@@ -325,7 +325,7 @@ def test_a_series_charging_on_time_on_a_new_card_is_not_ended_on_the_old_cards_v
 
 
 @pytest.mark.django_db
-def test_a_latest_charge_on_an_archived_account_gets_the_same_ended_answer_as_recurring():
+def test_archived_latest_charge_matches_recurring():
     # Archiving the new card leaves only the old card's charges in the
     # series' history, here and on Recurring (whose refresh drops the rest).
     from finance.lifecycle_services import archive_account
@@ -343,7 +343,7 @@ def test_a_latest_charge_on_an_archived_account_gets_the_same_ended_answer_as_re
 
 
 @pytest.mark.django_db
-def test_a_latest_charge_that_is_excluded_gets_the_same_ended_answer_as_recurring():
+def test_excluded_latest_charge_matches_recurring():
     from finance.untracked_transfers import mark_untracked_transfer
 
     owner = make_person("owner")
@@ -358,7 +358,7 @@ def test_a_latest_charge_that_is_excluded_gets_the_same_ended_answer_as_recurrin
 
 
 @pytest.mark.django_db
-def test_a_series_not_ended_projects_on_the_old_cards_view_exactly_as_before():
+def test_not_ended_projects_as_before():
     # Not ended by its whole history, the series keeps the projection it had
     # before #975: from the selected account's own charges.
     owner = make_person("owner")
@@ -372,7 +372,7 @@ def test_a_series_not_ended_projects_on_the_old_cards_view_exactly_as_before():
 
 
 @pytest.mark.django_db
-def test_a_charge_on_an_account_the_member_cannot_see_never_reaches_their_projection():
+def test_hidden_charge_never_reaches_member():
     # The owner's bill charged the joint account until September and the
     # owner's private card since. The series holds a private charge, so it is
     # the owner's alone (#446): the member neither projects it nor hears it ended.
@@ -399,7 +399,7 @@ def test_a_charge_on_an_account_the_member_cannot_see_never_reaches_their_projec
 
 
 @pytest.mark.django_db
-def test_a_household_bill_that_moved_accounts_is_judged_whole_in_a_single_account_view():
+def test_moved_household_bill_judged_whole():
     owner = make_person("owner")
     member = make_person("member")
     household = make_household(owner, member)
