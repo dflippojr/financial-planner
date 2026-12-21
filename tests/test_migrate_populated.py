@@ -25,10 +25,10 @@ START_POINTS = {
 DELETED_ALERT_KINDS = ("recurring_price", "recurring_missed")
 # 0076 deletes chat that may have quoted a row its member no longer sees (#569).
 DELETED_CHAT_MEMBER = "Synthetic Drew"
-# 0100 deletes a confirmed recurring series with no charges whose merchant's
-# charges sit out of its owner's sight, and keeps one emptied of their own.
+# 0100 deletes a confirmed recurring series with no charges when no account of
+# its owner's holds its merchant, and keeps one emptied of their own charges.
 DELETED_SERIES_NAME = "Synthetic emptied"
-KEPT_SERIES_NAME = "Synthetic gone box"
+KEPT_SERIES_NAME = "Synthetic kept gym"
 # 0060 appends the restorations it makes to the correction history.
 APPEND_ONLY = {"finance_transactioncorrectionhistory"}
 # Money columns a migration drops after copying their values elsewhere. Each
@@ -234,8 +234,8 @@ def test_populated_database_migrates_to_head(start):
             "Synthetic software": "subscription",
             "Synthetic gym": "bill",
             "Synthetic box": "bill",
-            # 0100 keeps this one: its charges were its owner's own, now deleted.
-            "Synthetic gone box": "bill",
+            # 0100 keeps this one: its owner's own card holds its merchant.
+            "Synthetic kept gym": "bill",
         }
         assert not Series.objects.filter(kind_set_at__isnull=False).exists()
         # Conversations from before #569 record every household plan and budget their member could see.

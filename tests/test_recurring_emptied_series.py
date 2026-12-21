@@ -155,7 +155,8 @@ def test_repair_removes_an_emptied_series_whose_charges_are_out_of_sight_once(ca
     kept, _kept_rows = confirmed_with_note(owner, lent, description="Synthetic Owner Stream", amount_minor=-2599)
     # The state an earlier refresh left behind: the shared charges went out
     # of sight and the builder's own charges were deleted; both series lost
-    # their member rows and were only made inactive.
+    # their member rows and were only made inactive. No account of the
+    # builder's holds either merchant now, so both go.
     unshare_account(owner, lent.pk)
     emptied.members.all().delete()
     own_gone.members.all().delete()
@@ -168,12 +169,11 @@ def test_repair_removes_an_emptied_series_whose_charges_are_out_of_sight_once(ca
     repair.remove_confirmed_series_without_charges(apps, None)
     second = capsys.readouterr().out
 
-    assert first.strip() == "confirmed recurring series without charges removed: 1"
+    assert first.strip() == "confirmed recurring series without charges removed: 2"
     assert second.strip() == "confirmed recurring series without charges removed: 0"
-    assert not RecurringSeries.objects.filter(pk=emptied.pk).exists()
-    assert RecurringSeries.objects.filter(pk=own_gone.pk).exists()
+    assert not RecurringSeries.objects.filter(pk__in=[emptied.pk, own_gone.pk]).exists()
     assert RecurringSeries.objects.filter(pk=kept.pk).exists()
-    assert [row["display_name"] for row in collect_export_tables(builder)["recurring_series"]] == ["Synthetic Own Box"]
+    assert collect_export_tables(builder)["recurring_series"] == []
 
 
 def test_unsharing_hides_a_suggestion_holding_a_charge_added_by_hand():
