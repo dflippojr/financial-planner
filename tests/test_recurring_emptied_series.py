@@ -366,3 +366,25 @@ def test_repair_keeps_an_emptied_series_whose_merchant_is_on_a_housemates_privat
     assert capsys.readouterr().out.strip() == "confirmed recurring series without charges removed: 0"
     series.refresh_from_db()
     assert series.display_name == "Synthetic Common Stream" and series.note == NOTE
+
+
+@pytest.mark.parametrize("removal", ["remove_by_hand", "keep_cancelled"])
+def test_removing_another_members_charges_by_hand_leaves_a_series_named_from_its_own(removal):
+    owner, builder, lent = household_with_lent_account()
+    own = make_account(builder, name="Synthetic Builder Card")
+    series, rows = confirmed_with_note(builder, lent)
+    mine = make_transaction(
+        builder, own, transaction_date=date(2025, 11, 15), amount_minor=-777, description="Synthetic Other Shop"
+    )
+    add_recurring_members(builder, series.pk, [mine.pk])
+
+    if removal == "remove_by_hand":
+        _remove_every_charge(builder, series, rows)
+    else:
+        _keep_cancelled_before_every_charge(builder, series, rows)
+    unshare_account(owner, lent.pk)
+    refresh_recurring_series(builder)
+
+    (row,) = collect_export_tables(builder)["recurring_series"]
+    assert (row["display_name"], row["merchant_key"]) == ("Synthetic Other Shop", "synthetic other shop")
+    assert row["typical_amount_minor"] == -777
