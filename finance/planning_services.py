@@ -345,9 +345,8 @@ def projection_inputs_and_ended(principal, *, today, account=None, scope="", acc
         series_rows = _one_series_per_bill(
             series_rows, replaced, member_ids, household, eligible, selected=selected_charges if narrowed else None
         )
-        for row in series_rows:
-            # The bill is judged whole, from the same current charges as its Recurring row.
-            row.history_dates = row.charge_dates
+        # The bill is judged whole, from the same current charges as its Recurring row.
+        history = {row.pk: row.charge_dates for row in series_rows}
     else:
         replaced = _with_whole_bills(principal, series_rows, replaced)
         series_rows = [row for row in series_rows if row.pk not in replaced]
@@ -357,7 +356,6 @@ def projection_inputs_and_ended(principal, *, today, account=None, scope="", acc
         history = _charge_dates(ids, all_eligible)
         for row in series_rows:
             row.charge_dates = recent.get(row.pk, [])
-            row.history_dates = history.get(row.pk, [])
     ended = 0
     for series in series_rows:
         item = _series_input(series, series.charge_dates, getattr(series, "last_charge", None))
@@ -365,7 +363,7 @@ def projection_inputs_and_ended(principal, *, today, account=None, scope="", acc
         # the calendar's end, so it cannot appear in any projection window.
         if item is None:
             continue
-        expected = next_charge_date(series.history_dates, series.cadence)
+        expected = next_charge_date(history.get(series.pk, []), series.cadence)
         if expected is not None and may_have_ended(expected, series.cadence, today):
             ended += 1
             continue
