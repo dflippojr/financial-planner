@@ -33,7 +33,9 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
     kept when one of them holds a charge of the same merchant (a cancelled
     bill on the owner's own card), now or before its description was
     corrected, and removed otherwise. Other members' accounts never decide
-    it. Running it again finds nothing more to delete.
+    it. A series with no merchant is always removed, even one built from the
+    owner's own charges, since no description can show it was. Running it
+    again finds nothing more to delete.
     """
     RecurringSeries = apps.get_model("finance", "RecurringSeries")
     RecurringSeriesMember = apps.get_model("finance", "RecurringSeriesMember")
@@ -52,13 +54,15 @@ def remove_confirmed_series_without_charges(apps, schema_editor):
         # A co-owned account passes to another member when its owner leaves,
         # so only accounts the owner keeps count as their own.
         own = Transaction.objects.filter(account__owner_id=owner_id).exclude(account__share_mode="co_owned")
-        wanted = {key for _pk, key in rows}
+        # A series with no merchant (built by hand from charges whose
+        # descriptions have no letters) has nothing to match, so it goes.
+        wanted = {key for _pk, key in rows if key}
         own_keys = _keys(own.values_list("description", flat=True), wanted)
         # A series keeps the merchant it was confirmed under when its charges'
         # descriptions are corrected, so their earlier descriptions count too.
         earlier = TransactionCorrectionHistory.objects.filter(field_name="description", transaction__in=own)
         own_keys |= _keys(earlier.values_list("previous_description", flat=True), wanted - own_keys)
-        removed += [pk for pk, key in rows if key not in own_keys]
+        removed += [pk for pk, key in rows if not key or key not in own_keys]
     if removed:
         RecurringSeries.objects.filter(pk__in=removed).delete()
     print(f"  confirmed recurring series without charges removed: {len(removed)}")
