@@ -19,6 +19,7 @@ from .models import (
     RecurringSeriesMember,
     SavingsGoal,
 )
+from .recurring_review import may_have_ended
 from .recurring_services import (
     ANCHOR_CHARGES,
     next_charge_date,
@@ -219,12 +220,34 @@ def counted_series_ids(principal, inputs):
     return counted
 
 
-def visible_projection_inputs(principal, *, account=None, scope="", accounts=None, include_household=True):
+def visible_projection_inputs(principal, *, today, account=None, scope="", accounts=None, include_household=True):
     """Planned items and confirmed series behind the projection.
 
     Filters match the actual report: a scope keeps planned items and series
     of that scope; one account keeps only that account's series, because
-    planned items are not tied to an account.
+    planned items are not tied to an account. A series that may have ended on
+    `today` is left out (#975); `projection_inputs_and_ended` also counts them.
+    """
+    inputs, _ended = projection_inputs_and_ended(
+        principal,
+        today=today,
+        account=account,
+        scope=scope,
+        accounts=accounts,
+        include_household=include_household,
+    )
+    return inputs
+
+
+def projection_inputs_and_ended(principal, *, today, account=None, scope="", accounts=None, include_household=True):
+    """`visible_projection_inputs` with how many series it left out as possibly ended (#975).
+
+    A confirmed series whose next expected charge is two or more cadence
+    periods past `today` may have ended, as the Recurring review's missed card
+    says (`may_have_ended`). It stays confirmed and keeps its alerts, but adds
+    nothing to the projection until a new charge moves its expected date. The
+    count is of series this view would otherwise project, one per household
+    bill, so it reveals nothing the view could not already show.
     """
     planned = PlannedItem.objects.visible_to(principal).filter(enabled=True)
     if scope:
@@ -319,13 +342,18 @@ def visible_projection_inputs(principal, *, account=None, scope="", accounts=Non
         recent = _recent_charge_dates([row.pk for row in series_rows], eligible)
         for row in series_rows:
             row.charge_dates = recent.get(row.pk, [])
+    ended = 0
     for series in series_rows:
         item = _series_input(series, series.charge_dates, getattr(series, "last_charge", None))
         # None when there is no charge, or when the next one would fall past
         # the calendar's end, so it cannot appear in any projection window.
-        if item is not None:
-            inputs.append(item)
-    return inputs
+        if item is None:
+            continue
+        if may_have_ended(item.start, item.cadence, today):
+            ended += 1
+            continue
+        inputs.append(item)
+    return inputs, ended
 
 
 def _recent_charge_dates(series_ids, eligible):
@@ -346,6 +374,7 @@ def projected_months_for(
 ):
     inputs = visible_projection_inputs(
         principal,
+        today=today,
         account=account,
         scope=scope,
         accounts=accounts,
@@ -403,7 +432,7 @@ def cash_flow_with_projection(
         tag=tag,
         actuals_only=True,
     )
-    inputs = visible_projection_inputs(principal, account=account, scope=scope)
+    inputs, ended = projection_inputs_and_ended(principal, today=today, account=account, scope=scope)
     report.projected_periods = project_cash_flow(inputs, today=today, horizon=horizon)
     report.scenario_projected_periods = scenario_projected_months(
         inputs, scenario_changes, today=today, horizon=horizon
@@ -430,6 +459,7 @@ def cash_flow_with_projection(
     report.scenario_changes = tuple(scenario_changes)
     report.savings_goal_dates = visible_savings_goal_dates(principal, today=today, scope=scope)
     report.projection_inputs = inputs
+    report.projection_ended_series = ended
     return report
 
 

@@ -35,6 +35,7 @@
   <span>{% for row in plan.flagged %}{{ row.goal.name }}{% if not forloop.last %}, {% endif %}{% endfor %} {% if plan.flagged|length == 1 %}is time-sensitive and would miss its target date{% else %}are time-sensitive and would miss their target dates{% endif %}.</span>
 </div>
 {% endif %}
+{% include "finance/_projection_ended_note.html" with count=plan.ended_series %}
 <section class="mb-8" aria-labelledby="plan-goals-heading">
   <h2 id="plan-goals-heading" class="mb-3 text-xl font-semibold">Order and funding dates</h2>
   <p id="plan-everyday-note" class="mb-3 max-w-2xl">{% if plan.everyday_minor is not None %}Everyday spending: about {{ everyday_amount }} a month, from {{ plan.everyday_months_label }}. The dates assume it continues.{% else %}Everyday spending could not be computed, because there is no complete month of history yet, so these dates may be early.{% endif %}</p>

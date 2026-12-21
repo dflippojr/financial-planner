@@ -308,7 +308,7 @@ def home(request):
     changes = list(parse_scenario_tokens(request.GET))
     inputs_for_form = ()
     if date_from is not None:
-        inputs_for_form = visible_projection_inputs(request.user, account=account, scope=scope)  # pyright: ignore[reportArgumentType] - None when the filter form is invalid (see _spending_filter_state)
+        inputs_for_form = visible_projection_inputs(request.user, today=today, account=account, scope=scope)  # pyright: ignore[reportArgumentType] - None when the filter form is invalid (see _spending_filter_state)
         changes = list(visible_scenario_changes(changes, inputs_for_form))
     planned_qs, series_qs = _scenario_choice_querysets(request.user, inputs_for_form)
     scenario_form = ScenarioChangeForm(

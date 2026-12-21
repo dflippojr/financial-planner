@@ -23,7 +23,7 @@ from django.utils import timezone
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from finance.bills_calendar import build_month, calendar_inputs
+from finance.bills_calendar import build_month, calendar_inputs_and_ended
 from finance.budget_services import budget_coverage, save_budget
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit
 from finance.cash_flow import (
@@ -56,7 +56,11 @@ from finance.monthly_review import review_for_viewer
 from finance.months import add_months, month_end
 from finance.net_worth import net_worth_report
 from finance.rule_services import apply_rule, save_category_rule
-from finance.planning_services import projected_months_for, save_planned_item, visible_projection_inputs
+from finance.planning_services import (
+    projected_months_for,
+    projection_inputs_and_ended,
+    save_planned_item,
+)
 from finance.savings_goal_plan import build_funding_plan
 from finance.savings_goal_services import goal_progress
 from finance.untracked_transfers import mark_untracked_transfer
@@ -906,6 +910,7 @@ class Bill:
     amount_minor: int
     confirmed_by: tuple  # members who confirmed their own copy
     replaced_by: str | None  # the member whose household plan replaces their copy
+    ended: bool = False  # last charged in February, so it may have ended by TODAY (#975)
 
 
 @st.composite
@@ -915,7 +920,7 @@ def bill_cases(draw):
     bills = []
     for size in sizes[:count]:
         confirmed = tuple(sorted(draw(st.sets(st.sampled_from(("owner", "member")), min_size=1))))
-        bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed))))
+        bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed)), draw(st.booleans())))
     plan_days = tuple(draw(st.integers(1, 28)) for _ in bills)
     return tuple(bills), tuple(sizes[count:]), plan_days
 
@@ -934,7 +939,7 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
             mine = {}
             for who in bill.confirmed_by:
                 first = make_confirmed_series(people[who], name, joint, amount_minor=bill.amount_minor,
-                                              same_charges_as=first)
+                                              months=(1, 2) if bill.ended else (7, 8, 9), same_charges_as=first)
                 mine[who] = first
             copies.append(mine)
             if bill.replaced_by is not None:
@@ -945,22 +950,29 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
 
         def expected(viewer, scope):
             # A replaced bill is its plan; any other bill counts once, and a
-            # combined view holds only the viewer's own copies.
+            # combined view holds only the viewer's own copies. A bill that may
+            # have ended is left out and counted as such, once (#975).
             names = Counter()
+            ended = 0
             for index, bill in enumerate(bills):
                 if index in plans:
                     names[(f"Synthetic Plan N{index}", plan_sizes[index])] += 1
                 elif scope == HOUSEHOLD or viewer in bill.confirmed_by:
-                    names[(f"Synthetic Bill N{index}", bill.amount_minor)] += 1
-            return names
+                    if bill.ended:
+                        ended += 1
+                    else:
+                        names[(f"Synthetic Bill N{index}", bill.amount_minor)] += 1
+            return names, ended
 
         for viewer, person in people.items():
             for scope in ("", HOUSEHOLD):
-                want = expected(viewer, scope)
-                inputs = visible_projection_inputs(person, scope=scope)
+                want, ended = expected(viewer, scope)
+                inputs, left_out = projection_inputs_and_ended(person, today=TODAY, scope=scope)
                 assert Counter((item.name, item.amount_minor) for item in inputs) == want
-                calendar = calendar_inputs(person, scope=scope, today=TODAY)
+                assert left_out == ended
+                calendar, calendar_left_out = calendar_inputs_and_ended(person, scope=scope, today=TODAY)
                 assert Counter((item.name, item.amount_minor) for item in calendar) == want
+                assert calendar_left_out == ended
                 for month in projected_months_for(person, today=TODAY, horizon=3, scope=scope):
                     seen = Counter((c.name, c.amount_minor // c.occurrence_count) for c in month.contributions)
                     assert seen == want, month.start
