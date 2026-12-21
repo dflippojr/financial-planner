@@ -61,7 +61,10 @@ def _sweep_urls(client, world):
 
 
 def _fetch(client, url, params):
-    response = client.get(url, params)
+    # The year-end CSVs download through a form POST; every other page is a GET.
+    year_end_csvs = {reverse("year-end-csv", args=[section]) for section in CSV_SECTIONS}
+    send = client.post if url in year_end_csvs else client.get
+    response = send(url, params)
     assert response.status_code == 200, f"{url} {params} answered {response.status_code}"
     return body_text(response)
 

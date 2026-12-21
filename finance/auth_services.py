@@ -349,7 +349,7 @@ def lock_first_member_creation():
     list(Person.objects.select_for_update())
 
 
-def complete_member_session(request, user):
+def complete_member_session(request, user, *, method):
     # Sessions last a fixed period from sign-in. Django's default expiry is
     # relative to the last time the session was saved, so any later write to
     # it (such as CSV staging metadata) would push the expiry out again.
@@ -357,7 +357,7 @@ def complete_member_session(request, user):
     request.session.set_expiry(timezone.now() + timedelta(seconds=settings.SESSION_COOKIE_AGE))
     from .reauth import stamp_recent_auth
 
-    stamp_recent_auth(request)
+    stamp_recent_auth(request, method)
 
 
 @transaction.atomic

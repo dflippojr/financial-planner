@@ -251,8 +251,9 @@ class StaleCase:
     """One state-changing POST that needs a recent sign-in.
 
     ``form_url_name`` is where the member is sent back to resubmit; None means
-    the page that was posted to. ``args`` and ``payload`` receive the world
-    built by ``stale_world`` so a case can point at the rows it needs.
+    the page that was posted to. ``next_url``, when given, is that page with
+    its query. ``args`` and ``payload`` receive the world built by
+    ``stale_world`` so a case can point at the rows it needs.
     """
 
     url_name: str
@@ -261,6 +262,7 @@ class StaleCase:
     args: Callable = lambda world: ()
     payload: Callable = lambda world: {}
     case_id: str | None = None
+    next_url: str | None = None
 
 
 def _settings_ai(url_name, action, **kwargs):
@@ -357,6 +359,13 @@ STALE_CASES = [
     StaleCase("revoke-session", "revoke-session", "account-settings", lambda world: (world.other_session.pk,)),
     StaleCase("revoke-other-sessions", "revoke-other-sessions", "account-settings"),
     StaleCase("account-export", "export-data", "settings-data"),
+    StaleCase(
+        "year-end-csv",
+        "year-end-csv",
+        args=lambda world: ("spending",),
+        payload=lambda world: {"year": "2025", "scope": "private"},
+        next_url="/planning/year-end/?year=2025&scope=private",
+    ),
     StaleCase("leave-household", "leave-household", "invite"),
     StaleCase(
         "delete-my-data",
@@ -433,7 +442,10 @@ def test_stale_session_is_sent_to_reauth_without_side_effects(stale_world, case)
     query = _reauth_query(refused)
     assert urlparse(refused.url).path == reverse("reauth")
     assert query["action"] == [case.action]
-    assert query["next"] == [reverse(case.form_url_name) if case.form_url_name else url]
+    if case.next_url:
+        assert query["next"] == [case.next_url]
+    else:
+        assert query["next"] == [reverse(case.form_url_name) if case.form_url_name else url]
     assert _database_state() == before
     page = world.client.get(refused.url)
     assert page.status_code == 200

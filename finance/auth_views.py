@@ -59,6 +59,9 @@ from .google_auth import (
 )
 from .passkey_services import passkey_required_after_password
 from .reauth import (
+    CONFIRMED_BY_BREAK_GLASS,
+    CONFIRMED_BY_PASSWORD,
+    CONFIRMED_BY_SETUP,
     action_label,
     reauth_redirect,
     recent_auth_is_fresh,
@@ -114,8 +117,8 @@ def _redirect_target(request):
 
 
 
-def _complete_member_session(request, user):
-    complete_member_session(request, user)
+def _complete_member_session(request, user, method):
+    complete_member_session(request, user, method=method)
 
 
 
@@ -166,7 +169,7 @@ def sign_in(request):
                 store_pending_passkey_login(request, user, _redirect_target(request))
                 return redirect("passkey-sign-in")
             clear_login_failures(key)
-            _complete_member_session(request, user)
+            _complete_member_session(request, user, CONFIRMED_BY_PASSWORD)
             return redirect(_redirect_target(request))
     return render(
         request,
@@ -261,7 +264,7 @@ def _complete_password_setup(request, form):
     except ValueError:
         raise Http404() from None
     clear_login_failures(key)
-    _complete_member_session(request, user)
+    _complete_member_session(request, user, CONFIRMED_BY_SETUP)
     record_onboarding_acceptance(
         user.person,  # pyright: ignore[reportAttributeAccessIssue] - Person.user reverse one-to-one accessor, not visible to pyright
         form.cleaned_data.get("accept_privacy_policy", False),
@@ -580,7 +583,7 @@ def reauth(request):
         form.add_error(None, REAUTH_FAILED)
         return _render_reauth(request, form)
     clear_login_failures(key)
-    stamp_recent_auth(request)
+    stamp_recent_auth(request, CONFIRMED_BY_PASSWORD)
     return redirect(safe_next_url(request, request.POST.get("next", "")))
 
 
@@ -671,6 +674,6 @@ def break_glass(request, token):
     # Redeeming ended every session of the member, this browser's included,
     # so start from an empty session with a new key.
     request.session.flush()
-    _complete_member_session(request, user)
+    _complete_member_session(request, user, CONFIRMED_BY_BREAK_GLASS)
     record_security_event(user, EVENT_TYPES.BREAK_GLASS_SIGN_IN, request=request)
     return redirect("account-settings")

@@ -34,6 +34,8 @@ from .passkey_services import (
 )
 from .post_only import post_only
 from .reauth import (
+    CONFIRMED_BY_PASSKEY,
+    CONFIRMED_BY_RECOVERY_CODE,
     recent_auth_is_fresh,
     requires_recent_auth,
     safe_next_url,
@@ -154,7 +156,9 @@ def passkey_sign_in(request):
                 clear_login_failures(key)
                 next_url = pending_passkey_next(request)
                 clear_pending_passkey_login(request)
-                complete_member_session(request, user)
+                # Signed in, but this does not count as a passkey or Google
+                # confirmation for a member who requires a passkey.
+                complete_member_session(request, user, method=CONFIRMED_BY_RECOVERY_CODE)
                 return redirect(safe_next_url(request, next_url))
         else:
             error = PASSKEY_FAILED
@@ -208,7 +212,7 @@ def passkey_sign_in_assert(request):
     clear_login_failures(key)
     next_url = pending_passkey_next(request)
     clear_pending_passkey_login(request)
-    complete_member_session(request, user)
+    complete_member_session(request, user, method=CONFIRMED_BY_PASSKEY)
     return JsonResponse({"ok": True, "redirect": safe_next_url(request, next_url)})
 
 
@@ -243,6 +247,6 @@ def passkey_reauth_assert(request):
         record_login_failure(key)
         return _json_error(REAUTH_FAILED)
     clear_login_failures(key)
-    stamp_recent_auth(request)
+    stamp_recent_auth(request, CONFIRMED_BY_PASSKEY)
     next_url = safe_next_url(request, payload.get("next") or request.GET.get("next", ""))
     return JsonResponse({"ok": True, "redirect": next_url})

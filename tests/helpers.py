@@ -3,7 +3,7 @@ from pathlib import Path
 
 from django.utils import timezone
 
-from finance.reauth import RECENT_AUTH_SESSION_KEY
+from finance.reauth import RECENT_AUTH_METHOD_SESSION_KEY, RECENT_AUTH_SESSION_KEY
 
 COMPOSE_PATH = Path(__file__).resolve().parent.parent / "compose.yml"
 
@@ -27,6 +27,6 @@ def stamp_recent_auth(client, method=None):
     session = client.session
     session[RECENT_AUTH_SESSION_KEY] = timezone.now().timestamp()
     if method is not None:
-        session["recent_auth_method"] = method
+        session[RECENT_AUTH_METHOD_SESSION_KEY] = method
     session.save()
     return client

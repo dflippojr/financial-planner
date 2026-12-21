@@ -770,7 +770,11 @@ PAGE_ROUTES = {
     ),
     "year-end": PageRoute(query=("scope",), baseline=("year",), owner_canary=True),
     "year-end-csv": PageRoute(
-        query=("scope",), baseline=("year",), kwargs=tuple({"section": section} for section in CSV_SECTIONS)
+        query=("scope",),
+        baseline=("year",),
+        kwargs=tuple({"section": section} for section in CSV_SECTIONS),
+        form=(),
+        post_reason="downloads the signed-in member's own year-end report; the body names no object",
     ),
     "budgets": PageRoute(
         baseline=("month",),
