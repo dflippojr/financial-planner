@@ -152,3 +152,16 @@ def test_each_member_keeps_their_own_spell():
     assert [a.recipient for a in evaluate_expected_balance_alerts(today=third)] == [owner]
     assert _alerts(owner).count() == 2
     assert _alerts(other).count() == 1
+
+
+@pytest.mark.django_db
+def test_a_spell_that_ends_while_the_alert_is_off_still_ends():
+    person, checking = _member()
+    assert len(_daily_pass(checking, START, LOW)) == 1
+
+    save_alert_settings(person, **_alert_kwargs(expected_balance_enabled=False))
+    assert _daily_pass(checking, START + timedelta(days=1), HIGH) == []
+
+    save_alert_settings(person, **_alert_kwargs(expected_balance_enabled=True))
+    assert len(_daily_pass(checking, START + timedelta(days=2), LOW)) == 1
+    assert _alerts(person).count() == 2
