@@ -1213,7 +1213,7 @@ def _held_charges(owner, transaction_ids, eligible_ids):
     if not ineligible:
         return set()
     return set(
-        Transaction.objects.visible_to(owner)
+        visible_rows(Transaction, owner)
         .filter(pk__in=ineligible, status=Transaction.Status.ACTIVE)
         .values_list("pk", flat=True)
     )
