@@ -1189,6 +1189,9 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
                 # no longer see, so rename from what remains.
                 series.display_name = _display_name(Transaction.objects.filter(pk__in=remaining).order_by("pk"))
                 series.save(update_fields=("display_name", "updated_at"))
+            # A series kept while its charges did not count runs again once
+            # one does, even when no chain finds it. cancelled_at stays.
+            RecurringSeries.objects.filter(pk=series.pk, is_active=False).update(is_active=True)
             continue
         if held:
             RecurringSeriesMember.objects.filter(series=series).exclude(transaction_id__in=held).delete()
