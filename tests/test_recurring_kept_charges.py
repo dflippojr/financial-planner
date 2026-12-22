@@ -1,0 +1,329 @@
+"""A bill takes its name, merchant, usual amount and reasons from the charges it keeps. Synthetic data only.
+
+The builder's confirmed bill starts on charges of their own account and also
+holds charges of a joint account. However the bill loses the first ones, every
+page and alert shows the joint charges' values, for both members.
+"""
+
+import re
+from datetime import date, datetime, timedelta
+
+import pytest
+from django.urls import reverse
+from django.utils import timezone
+
+from finance.alert_ntfy import fake_transport, send_run_ntfy
+from finance.alert_services import alerts_for, settings_for
+from finance.lifecycle_services import archive_account, delete_account, share_account, unshare_account
+from finance.models import Account, RecurringSeries, Transaction
+from finance.planning_services import visible_projection_inputs
+from finance.recurring_services import (
+    add_recurring_members,
+    confirm_recurring_series,
+    create_manual_series,
+    keep_cancelled_recurring_series,
+    merge_recurring_series,
+    refresh_recurring_series,
+    remove_recurring_member,
+)
+from finance.untracked_transfers import mark_untracked_transfer
+from tests.test_alerts import signed_in
+from tests.test_recurring import make_account, make_household, make_person, make_transaction
+
+pytestmark = pytest.mark.django_db
+
+NAME = "Synthetic Zqx Gym"
+AMOUNT_MINOR = -4321
+JOINT_NAME = "Synthetic Joint Shop"
+JOINT_MERCHANT = "synthetic joint shop"
+JOINT_MINOR = -777
+# The first charges' name, and their amount as a month's and a year's cost.
+FIRST_VALUES = re.compile(r"zqx|43\.21|518\.52|\b4321\b", re.I)
+JOINT_DAYS_AGO = {"one": (5,), "chain": (65, 35, 5)}
+
+
+def _days_ago(days):
+    return timezone.localdate() - timedelta(days=days)
+
+
+def _charge(person, account, on, amount_minor=AMOUNT_MINOR, description=NAME):
+    return make_transaction(person, account, transaction_date=on, amount_minor=amount_minor, description=description)
+
+
+def _world(first_account="private"):
+    """The other member, the builder, the joint account and the builder's account the bill starts on."""
+    other, builder = make_person("other"), make_person("builder")
+    household = make_household(other, builder)
+    joint = make_account(
+        other, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household,
+        share_mode=Account.ShareMode.CO_OWNED,
+    )
+    if first_account == "private":
+        return other, builder, joint, make_account(builder, name="Synthetic Builder Card")
+    lent = make_account(
+        builder, name="Synthetic Builder Lent", scope=Account.Scope.HOUSEHOLD, household=household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    return other, builder, joint, lent
+
+
+def _bill(builder, account, make_kept=list, *, dates=None):
+    """A bill confirmed on four charges of `account`, then given the charges `make_kept` creates, by hand."""
+    dates = dates or [_days_ago(ago) for ago in (112, 82, 52, 22)]
+    rows = [_charge(builder, account, on) for on in dates]
+    refresh_recurring_series(builder, today=dates[-1])
+    series = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    confirm_recurring_series(builder, series.pk)
+    # Made only now, so detection does not first suggest them as a bill of their own.
+    if kept := make_kept():
+        add_recurring_members(builder, series.pk, [row.pk for row in kept])
+    return series, rows
+
+
+def _joint_rows(other, joint, form):
+    return [_charge(other, joint, _days_ago(ago), JOINT_MINOR, JOINT_NAME) for ago in JOINT_DAYS_AGO[form]]
+
+
+def _mark(builder, _account, _series, rows):
+    for row in rows:
+        mark_untracked_transfer(builder, row.pk)
+
+
+def _archive(builder, account, _series, _rows):
+    archive_account(builder, account.pk)
+
+
+def _delete(builder, account, _series, _rows):
+    delete_account(builder, account.pk)
+
+
+def _remove_by_hand(builder, _account, series, rows):
+    for row in rows:
+        remove_recurring_member(builder, series.pk, row.pk)
+
+
+LOSSES = {"mark": _mark, "archive": _archive, "delete": _delete, "remove_by_hand": _remove_by_hand}
+
+
+def _values(series):
+    row = RecurringSeries.objects.get(pk=series.pk)
+    return row.display_name, row.merchant_key, row.typical_amount_minor
+
+
+def _page(person, name, **params):
+    response = signed_in(person).get(reverse(name), params, follow=True)
+    assert response.status_code == 200
+    # Form tokens are random text and could spell anything.
+    return re.sub(r"[A-Za-z0-9]{64}", "", response.content.decode())
+
+
+def _shown_to(person):
+    """Everything the pages and the projection show the person, by reader."""
+    today = timezone.localdate()
+    shown = {
+        "recurring": _page(person, "recurring-review"),
+        "year-end": _page(person, "year-end"),
+        "home": _page(person, "home", scope="household"),
+        "projection": str([
+            (row.name, row.amount_minor) for row in visible_projection_inputs(person, today=today, scope="household")
+        ]),
+    }
+    # The next charge falls in this month or the next one.
+    following = today.replace(day=1) + timedelta(days=32)
+    shown["calendar"] = "".join(
+        _page(person, "bills-calendar", scope="household", year=month.year, month=month.month)
+        for month in (today, following)
+    )
+    return shown
+
+
+def _assert_joint_values_only(person):
+    for reader, text in _shown_to(person).items():
+        assert FIRST_VALUES.findall(text) == [], reader
+        assert JOINT_NAME in text, reader
+
+
+@pytest.mark.parametrize("form", list(JOINT_DAYS_AGO))
+@pytest.mark.parametrize("loss", list(LOSSES))
+@pytest.mark.parametrize("first_account", ["private", "lent_then_unshared"])
+def test_a_bill_keeping_joint_charges_shows_both_members_their_values(first_account, loss, form):
+    other, builder, joint, account = _world(first_account)
+    series, rows = _bill(builder, account, lambda: _joint_rows(other, joint, form))
+
+    LOSSES[loss](builder, account, series, rows)
+    if first_account == "lent_then_unshared" and loss != "delete":
+        unshare_account(builder, account.pk)
+    # Before the builder's next refresh the bill is either still theirs alone
+    # or already on the joint charges.
+    for reader, text in _shown_to(other).items():
+        assert FIRST_VALUES.findall(text) == [], reader
+    refresh_recurring_series(builder)
+
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+    _assert_joint_values_only(other)
+    _assert_joint_values_only(builder)
+
+
+@pytest.mark.parametrize("form", list(JOINT_DAYS_AGO))
+def test_unsharing_the_account_a_bill_started_on_takes_the_joint_values_once_its_charges_stop_counting(form):
+    other, builder, joint, lent = _world("lent")
+    series, rows = _bill(builder, lent, lambda: _joint_rows(other, joint, form))
+
+    unshare_account(builder, lent.pk)
+    refresh_recurring_series(builder)
+    # The builder still counts their own charges, so the bill stays theirs alone.
+    assert not RecurringSeries.objects.shared_with(other).filter(pk=series.pk).exists()
+    _mark(builder, lent, series, rows)
+    refresh_recurring_series(builder)
+
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+    _assert_joint_values_only(other)
+
+
+@pytest.mark.parametrize(
+    "joint_minors, today",
+    [((-777, -777, -777), date(2026, 9, 1)), ((-777, -777, -999), date(2026, 7, 21))],
+    ids=["missed", "price"],
+)
+@pytest.mark.parametrize("loss", list(LOSSES))
+def test_review_alerts_and_push_notices_name_the_joint_charges_a_bill_keeps(loss, joint_minors, today, settings):
+    settings.NTFY_URL = "https://ntfy.example.invalid"
+    settings.NTFY_TOKEN = "tk_synthetic_ntfy_token_0000"
+    fake_transport.messages.clear()
+    other, builder, joint, card = _world()
+    prefs = settings_for(other)
+    prefs.ntfy_enabled, prefs.ntfy_topic = True, "synthetic-topic_1"
+    prefs.save()
+    series, rows = _bill(
+        builder, card,
+        lambda: [
+            _charge(other, joint, date(2026, month, 20), minor, JOINT_NAME)
+            for month, minor in zip((5, 6, 7), joint_minors, strict=True)
+        ],
+        dates=[date(2026, month, 15) for month in (1, 2, 3, 4)],
+    )
+    LOSSES[loss](builder, card, series, rows)
+
+    refresh_recurring_series(builder, today=today)
+    send_run_ntfy()
+
+    titles = [
+        title for title in alerts_for(other).values_list("title", flat=True)
+        if "was expected" in title or "changed from" in title
+    ]
+    pushed = [message["title"] + message["body"] for message in fake_transport.messages]
+    fake_transport.messages.clear()
+    assert [text for text in titles + pushed if FIRST_VALUES.search(text)] == []
+    assert titles and all(title.startswith(JOINT_NAME) for title in titles)
+    if joint_minors[-1] != joint_minors[0]:
+        # Push notices carry price changes only.
+        assert any(JOINT_NAME in text for text in pushed)
+
+
+def test_keeping_a_cancelled_bill_leaves_it_the_values_of_its_earlier_charges():
+    other, builder, joint, card = _world()
+    # The joint charge comes first; the cancellation lies between it and the others.
+    series, _rows = _bill(
+        builder, card, lambda: [_charge(other, joint, _days_ago(150), JOINT_MINOR, JOINT_NAME)]
+    )
+    cancelled = datetime.combine(_days_ago(130), datetime.min.time())
+    RecurringSeries.objects.filter(pk=series.pk).update(cancelled_at=timezone.make_aware(cancelled))
+
+    keep_cancelled_recurring_series(builder, series.pk)
+
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+
+
+@pytest.mark.parametrize("loss", ["mark", "archive", "delete", "remove_by_hand"])
+def test_a_bill_on_two_own_accounts_follows_the_one_it_keeps_before_that_is_shared(loss):
+    _other, builder, _joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    series, rows = _bill(
+        builder, card, lambda: [_charge(builder, second, _days_ago(5), JOINT_MINOR, JOINT_NAME)]
+    )
+
+    LOSSES[loss](builder, card, series, rows)
+    refresh_recurring_series(builder)
+    share_account(builder, second.pk, Account.ShareMode.LENT)
+
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+
+
+def test_a_bill_whose_first_charges_leave_its_schedule_follows_the_ones_it_keeps():
+    other, builder, joint, card = _world()
+    series, rows = _bill(builder, card, lambda: _joint_rows(other, joint, "chain"))
+    # Corrected dates, all still counted, but no longer a monthly schedule.
+    for index, row in enumerate(rows):
+        Transaction.objects.filter(pk=row.pk).update(transaction_date=_days_ago(2000 - 500 * index))
+
+    refresh_recurring_series(builder)
+
+    assert series.members.count() == 3
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+
+
+def test_a_suggestion_that_hands_its_charges_to_another_bill_follows_the_one_it_keeps():
+    other, builder, joint, card = _world()
+    start = date(2026, 1, 15)
+    early = [_charge(builder, card, start + timedelta(days=30 * step)) for step in range(3)]
+    refresh_recurring_series(builder)
+    suggestion = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    joint_row = _charge(other, joint, date(2026, 3, 20), JOINT_MINOR, JOINT_NAME)
+    add_recurring_members(builder, suggestion.pk, [joint_row.pk])
+    # A confirmed bill of the same merchant holds the later charges, and one
+    # chain now covers both, so the suggestion gives its detected charges up.
+    later = [_charge(builder, card, start + timedelta(days=30 * step)) for step in range(3, 7)]
+    bill = create_manual_series(builder, "Synthetic Typed", "monthly", [row.pk for row in later])
+
+    refresh_recurring_series(builder)
+
+    assert set(suggestion.members.values_list("transaction_id", flat=True)) == {joint_row.pk}
+    assert bill.members.count() == len(early + later)
+    assert _values(suggestion) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+
+
+def test_a_bill_is_not_named_after_a_charge_another_bill_holds():
+    other, builder, joint, card = _world()
+    start = date(2026, 1, 15)
+    # One merchant, written two ways: the builder's card has the longer run.
+    own = [
+        _charge(builder, card, start + timedelta(days=30 * step), description="SYNTHETIC ZQX GYM 0042")
+        for step in range(4)
+    ]
+    shared = [_charge(other, joint, start + timedelta(days=30 * step)) for step in range(4, 6)]
+    first = create_manual_series(builder, "Synthetic Typed", "monthly", [row.pk for row in own])
+    second = create_manual_series(builder, "Synthetic Half", "monthly", [row.pk for row in shared])
+    RecurringSeries.objects.filter(pk=second.pk).update(name_typed=False, display_name=NAME)
+
+    refresh_recurring_series(builder)
+
+    assert first.members.count() == 4 and second.members.count() == 2
+    assert RecurringSeries.objects.get(pk=second.pk).display_name == NAME
+
+
+def test_a_merged_bill_keeps_its_name_while_a_charge_it_keeps_carries_it():
+    _other, builder, _joint, card = _world()
+    target, rows = _bill(builder, card)
+    source_rows = [_charge(builder, card, _days_ago(ago), -4400, "Synthetic Second Shop") for ago in (200, 170, 140)]
+    refresh_recurring_series(builder)
+    source = RecurringSeries.objects.get(person=builder, display_name="Synthetic Second Shop")
+    merge_recurring_series(builder, source.pk, target.pk)
+
+    for row in rows[:3]:
+        remove_recurring_member(builder, target.pk, row.pk)
+
+    assert set(target.members.values_list("transaction_id", flat=True)) == {rows[3].pk, *(row.pk for row in source_rows)}
+    assert _values(target)[:2] == (NAME, "synthetic zqx gym")
+
+
+@pytest.mark.parametrize("loss", list(LOSSES))
+def test_a_typed_name_stays_while_the_merchant_and_amount_follow_the_kept_charges(loss):
+    other, builder, joint, card = _world()
+    kept = _joint_rows(other, joint, "one")
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (112, 82, 52, 22)]
+    series = create_manual_series(builder, "Builder Fitness", "monthly", [row.pk for row in rows + kept])
+
+    LOSSES[loss](builder, card, series, rows)
+    refresh_recurring_series(builder)
+
+    assert _values(series) == ("Builder Fitness", JOINT_MERCHANT, JOINT_MINOR)

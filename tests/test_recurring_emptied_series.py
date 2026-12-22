@@ -410,7 +410,7 @@ def test_a_series_emptied_of_the_members_co_owned_account_goes_when_they_leave(e
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
 
 
-def test_a_series_losing_only_its_owners_charge_keeps_what_it_has():
+def test_a_series_losing_only_its_owners_charge_takes_its_values_from_the_one_it_keeps():
     _owner, builder, lent = household_with_lent_account()
     own = make_account(builder, name="Synthetic Builder Card")
     # One charge on each account: too few for detection, so only the stored
@@ -421,14 +421,19 @@ def test_a_series_losing_only_its_owners_charge_keeps_what_it_has():
     )
     series = create_manual_series(builder, "Synthetic Hand Bill", "monthly", [row.pk for row in shared] + [mine.pk])
     refresh_recurring_series(builder)
-    fields = ("merchant_key", "reasons", "fingerprint", "typical_amount_minor")
-    before = RecurringSeries.objects.values(*fields).get(pk=series.pk)
+    before = RecurringSeries.objects.get(pk=series.pk)
+    assert "2 occurrences" in " ".join(before.reasons)
 
     archive_account(builder, own.pk)
     refresh_recurring_series(builder)
 
-    assert RecurringSeries.objects.values(*fields).get(pk=series.pk) == before
-    assert RecurringSeries.objects.get(pk=series.pk).members.count() == 1
+    after = RecurringSeries.objects.get(pk=series.pk)
+    assert list(after.members.values_list("transaction_id", flat=True)) == [shared[0].pk]
+    assert (after.merchant_key, after.typical_amount_minor) == ("synthetic zqx gym", AMOUNT_MINOR)
+    assert "1 occurrences" in " ".join(after.reasons)
+    assert after.fingerprint != before.fingerprint
+    # The member typed this name, so it stays.
+    assert after.display_name == "Synthetic Hand Bill"
 
 
 def test_a_charge_leaving_the_chain_while_in_sight_keeps_a_merged_series_name():
