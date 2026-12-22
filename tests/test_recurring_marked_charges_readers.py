@@ -111,15 +111,14 @@ def test_a_review_alert_names_nothing_of_marked_charges_once_they_leave_sight(ki
     assert _titles(owner, "own shop") == []
 
 
-@pytest.mark.parametrize("kind", ["missed", "price"])
-def test_a_review_alert_never_sends_the_other_member_a_name_from_private_charges(kind):
+@pytest.mark.parametrize("kind", list(OWN_CHARGES))
+def test_a_review_alert_names_the_joint_charges_a_bill_keeps_after_its_first_ones_are_marked(kind):
     owner, builder, joint, card = _household(Account.ShareMode.CO_OWNED)
     private = [_charge(builder, card, date(2026, month, 15), AMOUNT_MINOR) for month in (1, 2, 3, 4)]
     series = _confirmed(builder, today=date(2026, 4, 16))
     shared = [_charge(owner, joint, on, minor, JOINT_NAME) for on, minor in OWN_CHARGES[kind]]
-    extra = _charge(owner, joint, date(2026, 4, 28), -777, JOINT_NAME)
-    add_recurring_members(builder, series.pk, [row.pk for row in [*shared, extra]])
-    for row in [*private, extra]:
+    add_recurring_members(builder, series.pk, [row.pk for row in shared])
+    for row in private:
         mark_untracked_transfer(builder, row.pk)
 
     today = ALERT_DAY[kind]
