@@ -5,7 +5,8 @@ below whatever note a transaction already has, the way chat notes append
 (#680), and is skipped when that exact line is already one of the note's lines
 or when the combined note would pass the 2,000-character limit. Each added line
 writes a correction-history row whose new value names its source, for example
-"(rule: GOODYEAR)" or "(recurring: Synthetic Streaming)".
+"(rule: GOODYEAR)" or "(recurring: Synthetic Streaming)". A reader who cannot
+see the recurring bill gets "(recurring bill)" instead of its name.
 
 Adding or editing a rule's or series' note only reaches new transactions on its
 own. Existing transactions get it only through the explicit preview-then-apply
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections import defaultdict
 from datetime import timedelta
 
 from django.core.exceptions import ValidationError
@@ -23,7 +25,15 @@ from django.utils import timezone
 
 from .bulk_edit_services import ACTION_APPEND_NOTE, UNDO_MINUTES
 from .input_limits import AUTO_NOTE_MAX_CHARS, MAX_NOTE_CHARS
-from .models import BulkEditUndo, Transaction, TransactionCorrectionHistory
+from .models import (
+    BulkEditUndo,
+    RecurringSeries,
+    RecurringSeriesMember,
+    Transaction,
+    TransactionCorrectionHistory,
+    person_for,
+)
+from .note_sources import recurring_source_text
 
 NOTE_LINE_TOO_LONG = f"Notes must be {AUTO_NOTE_MAX_CHARS:,} characters or fewer."
 NOTE_PREVIEW_CHANGED = "The matching transactions changed since the preview. Check the preview and apply again."
@@ -62,7 +72,58 @@ def rule_source(rule):
 
 
 def recurring_source(series):
-    return f" (recurring: {series.display_name})"
+    return recurring_source_text(series.display_name)
+
+
+def bills_shared_with(person, bill_ids):
+    """The ids among `bill_ids` of other members' bills this member can see (`shared_with`, the Recurring page's rule)."""
+    shared = RecurringSeries.objects.shared_with(person)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for visible_to
+    return set(shared.filter(pk__in=bill_ids).values_list("pk", flat=True))
+
+
+def name_recurring_sources(entries, principal):
+    """The correction-history entries as a list, each naming its recurring bill if the reader can see that bill.
+
+    A bill adds its note as its owner, so the member who made the entry sees
+    the name as recorded. Another reader sees the name the bill has now, when
+    `shared_with` gives them the bill. An entry stores no bill id, so its bill
+    is the confirmed one of that owner's that holds the charge; a charge on
+    none is matched by the recorded name. If the reader cannot see every bill
+    that matches, the entry stays unnamed.
+    """
+    entries = list(entries)
+    person = person_for(principal)
+    others = []
+    for entry in entries:
+        note = entry.recurring_note
+        if note is None or person is None:
+            continue
+        if entry.actor_id == person.pk:
+            entry.new_value_for_reader = entry.new_description
+        elif entry.actor_id is not None:
+            others.append((entry, note))
+    if not others:
+        return entries
+    bills = RecurringSeries.objects.filter(
+        person_id__in={entry.actor_id for entry, _note in others}, status=RecurringSeries.Status.CONFIRMED,
+    )
+    # Each bill as {id: name}, by owner and the charge it holds or the name it has.
+    holding, named = defaultdict(dict), defaultdict(dict)
+    for owner_id, charge_id, bill_id, name in RecurringSeriesMember.objects.filter(
+        transaction_id__in={entry.transaction_id for entry, _note in others}, series__in=bills,
+    ).values_list("series__person_id", "transaction_id", "series_id", "series__display_name"):
+        holding[owner_id, charge_id][bill_id] = name
+    for owner_id, bill_id, name in bills.filter(
+        display_name__in={note.bill_name for _entry, note in others}
+    ).values_list("person_id", "pk", "display_name"):
+        named[owner_id, name][bill_id] = name
+    visible = bills_shared_with(person, {pk for match in (*holding.values(), *named.values()) for pk in match})
+    for entry, note in others:
+        match = holding.get((entry.actor_id, entry.transaction_id)) or named.get((entry.actor_id, note.bill_name))
+        if match and match.keys() <= visible:
+            names = sorted(match.values())
+            entry.new_value_for_reader = note.shown(note.bill_name if note.bill_name in names else names[0])
+    return entries
 
 
 def append_note_lines(actor, items, *, now=None):

@@ -1,6 +1,7 @@
 import uuid
 from ..input_limits import MAX_DESCRIPTION_CHARS
 from ..money_display import format_minor
+from ..note_sources import split_recurring_note
 
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import models
@@ -344,6 +345,17 @@ class TransactionCorrectionHistory(models.Model):
     def actor_label(self):
         return actor_display_name(self.actor)
 
+    # The new value as one reader sees it, set by auto_notes.name_recurring_sources.
+    # Until then new_display leaves out the name of a recurring bill.
+    new_value_for_reader = None
+
+    @property
+    def recurring_note(self):
+        """The new value split around the recurring bill that added its last line, or None."""
+        if self.field_name != self.Field.NOTE:
+            return None
+        return split_recurring_note(self.previous_description, self.new_description)
+
     class Meta:
         indexes = [
             models.Index(fields=("transaction", "recorded_at"), name="txn_corr_hist_txn_time_idx"),
@@ -415,6 +427,11 @@ class TransactionCorrectionHistory(models.Model):
     def new_display(self):
         if self.field_name == self.Field.TRANSACTION_DATE:
             return str(self.new_date)
+        if self.new_value_for_reader is not None:
+            return self.new_value_for_reader
+        recurring_note = self.recurring_note
+        if recurring_note is not None:
+            return recurring_note.shown()
         if self.field_name in (
             self.Field.DESCRIPTION,
             self.Field.CATEGORY,

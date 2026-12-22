@@ -23,6 +23,7 @@ from .auto_notes import (
     NO_NOTE_TO_ADD,
     append_note_lines,
     apply_line_to_existing,
+    bills_shared_with,
     recurring_source,
     rows_needing_line,
     validate_note_line,
@@ -862,6 +863,7 @@ def _note_joined_charges(actor, series, transaction_ids):
     Only charges imported after the note was last set get it, so a refresh that
     absorbs an older charge, a merge, or adding an old charge by hand never
     changes a past note; the series' note page adds it to those on confirm.
+    Charges `_without_note` names are left out.
     """
     if not transaction_ids or not series.note or series.note_updated_at is None:
         return
@@ -872,7 +874,31 @@ def _note_joined_charges(actor, series, transaction_ids):
         .filter(pk__in=transaction_ids, status=Transaction.Status.ACTIVE, created_at__gte=series.note_updated_at)
         .order_by("pk")
     )
-    append_note_lines(actor, [(txn, series.note, recurring_source(series)) for txn in rows])
+    left_out = _without_note(series, rows)
+    append_note_lines(
+        actor, [(txn, series.note, recurring_source(series)) for txn in rows if txn.pk not in left_out]
+    )
+
+
+def _without_note(series, rows):
+    """The ids among `rows` that do not get the series' note: another household member sees the charge, not the bill.
+
+    Judged from the stored members, so callers add a joining charge first.
+    """
+    ids = [txn.pk for txn in rows]
+    if not ids:
+        return set()
+    person = series.person
+    households = Membership.objects.filter(person=person, ended_at__isnull=True).values("household_id")
+    others = Person.objects.filter(
+        memberships__household_id__in=households, memberships__ended_at__isnull=True
+    ).exclude(pk=person.pk)
+    left_out = set()
+    for other in others:
+        seen = set(visible_rows(Transaction, other).filter(pk__in=ids).values_list("pk", flat=True))
+        if seen - left_out and not bills_shared_with(other, [series.pk]):
+            left_out |= seen
+    return left_out
 
 
 def _fingerprint_taken(person, fingerprint, *, exclude_pk):
@@ -1707,13 +1733,26 @@ def _series_charges(person, series):
     )
 
 
+def _charges_needing_note(series, rows):
+    """(the charges the series' note would be added to, how many more would need it but are left out)."""
+    needing = rows_needing_line(rows, series.note)
+    left_out = _without_note(series, needing)
+    return [txn for txn in needing if txn.pk not in left_out], len(left_out)
+
+
 def recurring_note_preview(principal, series_id):
     """(series, the series' current charges its note would be added to); none without a note."""
+    series, rows, _left_out = recurring_note_page(principal, series_id)
+    return series, rows
+
+
+def recurring_note_page(principal, series_id):
+    """`recurring_note_preview` plus the number of charges left out (see `_without_note`)."""
     person = require_person(principal)
     series = _own_confirmed_series(person, series_id)
     if not series.note:
-        return series, []
-    return series, rows_needing_line(_series_charges(person, series), series.note)
+        return series, [], 0
+    return series, *_charges_needing_note(series, _series_charges(person, series))
 
 
 @transaction.atomic
@@ -1736,7 +1775,8 @@ def apply_recurring_note_to_existing(principal, series_id, *, previewed_version,
         .filter(pk__in=ids, status=Transaction.Status.ACTIVE)
         .order_by("pk")
     )
-    return apply_line_to_existing(person, locked, series.note, recurring_source(series), expected_token)
+    targets, _left_out = _charges_needing_note(series, locked)
+    return apply_line_to_existing(person, targets, series.note, recurring_source(series), expected_token)
 
 
 class ManualSeriesError(ValueError):

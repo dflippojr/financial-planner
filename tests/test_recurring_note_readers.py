@@ -210,10 +210,11 @@ def test_the_note_page_of_a_household_bill_leaves_no_charge_out(home):
 
 def test_a_bill_that_turns_personal_after_the_preview_needs_a_fresh_preview(home):
     series, rows = home.bill(home.joint)
+    own = home.charge(home.card)
     series = set_recurring_series_note(home.owner, series.pk, NOTE)
     _series, previewed = recurring_note_preview(home.owner, series.pk)
     assert len(previewed) == len(rows)
-    add_recurring_members(home.owner, series.pk, [home.charge(home.card).pk])
+    add_recurring_members(home.owner, series.pk, [own.pk])
 
     with pytest.raises(ValidationError, match=NOTE_PREVIEW_CHANGED):
         apply_recurring_note_to_existing(
@@ -316,6 +317,22 @@ def test_the_ending_a_chat_card_adds_is_kept(home):
 
     assert f"{UNNAMED} (via chat suggestion)" in history_page(home.other, charge)
     assert f"{NAMED} (via chat suggestion)" in history_page(home.owner, charge)
+
+
+@pytest.mark.parametrize("previous,new,shown", (
+    ("", "Plan (recurring: Gym)", "Plan (recurring bill)"),
+    ("Old", "Old\nPlan (recurring: Gym (North))", "Old\nPlan (recurring bill)"),
+    ("Old", "Old\nPlan (recurring: Gym (recurring: North))", "Old\nPlan (recurring bill)"),
+    ("Kept (recurring: Old)", "Kept (recurring: Old)\nPlan (recurring: Gym)", "Kept (recurring: Old)\nPlan (recurring bill)"),
+    ("Old", "Old\nPlan (rule: gym)", "Old\nPlan (rule: gym)"),
+    ("Old", "Plan (recurring: monthly)", "Plan (recurring: monthly)"),
+    ("", "Plan (recurring: monthly) until May", "Plan (recurring: monthly) until May"),
+))
+def test_only_the_line_a_bill_added_is_reworded(previous, new, shown):
+    entry = TransactionCorrectionHistory(
+        field_name=TransactionCorrectionHistory.Field.NOTE, previous_description=previous, new_description=new
+    )
+    assert entry.new_display == shown
 
 
 def test_an_entry_read_without_a_reader_does_not_name_the_bill(home):
