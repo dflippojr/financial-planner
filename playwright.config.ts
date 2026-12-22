@@ -8,6 +8,7 @@ export default defineConfig({
   // deliberately code-shaped synthetic sentinels. Evidence needs the commit,
   // not source patches. Keep the privacy gate strict for every report value.
   captureGitInfo: { commit: true, diff: false },
+  globalSetup: './tests/ui/template.ts',
   testDir: './tests/ui', fullyParallel: true, workers: 2, retries: 0,
   timeout: 120_000, expect: { timeout: 10_000 },
   outputDir: 'test-results/ui',
