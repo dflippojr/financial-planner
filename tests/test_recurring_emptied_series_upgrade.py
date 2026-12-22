@@ -60,10 +60,17 @@ def corrected_series(person, account):
         correct_description(person, row, "Zqx Fitness Club")
     refresh_recurring_series(person)
     series.refresh_from_db()
-    # The series keeps its charges and the merchant it was confirmed under.
+    # The series keeps its charges and follows their corrected descriptions.
     assert series.members.count() == 4
-    assert series.merchant_key == "synthetic zqx gym"
+    assert (series.display_name, series.merchant_key) == ("Zqx Fitness Club", "zqx fitness club")
     return series
+
+
+def named_as_an_earlier_version_left_it(series):
+    """An earlier version kept the name and merchant a series was confirmed under."""
+    RecurringSeries.objects.filter(pk=series.pk).update(
+        display_name="Synthetic Zqx Gym", merchant_key="synthetic zqx gym"
+    )
 
 
 def empty_by_hand(series):
@@ -86,12 +93,13 @@ def test_an_own_bill_whose_descriptions_were_corrected_stays_cancelled_when_its_
     blair, series = archived_corrected_bill()
 
     assert not series.members.exists() and series.is_active is False
-    assert series.display_name == "Synthetic Zqx Gym" and series.note == NOTE
-    assert [row["display_name"] for row in collect_export_tables(blair)["recurring_series"]] == ["Synthetic Zqx Gym"]
+    assert series.display_name == "Zqx Fitness Club" and series.note == NOTE
+    assert [row["display_name"] for row in collect_export_tables(blair)["recurring_series"]] == ["Zqx Fitness Club"]
 
 
 def test_upgrade_keeps_an_own_bill_whose_descriptions_were_corrected(capsys):
     blair, series = archived_corrected_bill()
+    named_as_an_earlier_version_left_it(series)
     assert not series.members.exists() and series.is_active is False
 
     assert run_repair(capsys) == removed(0)
@@ -117,6 +125,7 @@ def test_corrected_descriptions_outside_the_members_own_accounts_do_not_keep_a_s
         card = make_account(blair, name="Synthetic Blair Card")
         row = make_transaction(blair, card, amount_minor=-4321, description="Synthetic Zqx Gym")
         correct_description(blair, row, "Zqx Fitness Club")
+    named_as_an_earlier_version_left_it(series)
     empty_by_hand(series)
 
     assert run_repair(capsys) == removed(1)

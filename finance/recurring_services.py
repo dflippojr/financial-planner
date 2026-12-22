@@ -815,13 +815,10 @@ def _apply_detection(series, detected, *, eligible_ids, preserve_identity=False)
         if transaction_id not in eligible_ids
         or (source == RecurringSeriesMember.Source.DETECTED and transaction_id not in chain_ids)
     }
-    # Judged before the member rows go. Charges a suggestion already gave up
-    # this pass (_release_from_open_rows) are lost to it too.
+    # Judged before the member rows go.
     unreachable = {pk for pk in gone if pk not in eligible_ids}
     if preserve_identity and unreachable and _others_charges(series.person, unreachable):
         preserve_identity = False
-    lost = gone | getattr(series, "_released_ids", set())
-    series._released_ids = set()
     series.currency = primary.currency
     if gone:
         RecurringSeriesMember.objects.filter(series=series, transaction_id__in=gone).delete()
@@ -843,9 +840,7 @@ def _apply_detection(series, detected, *, eligible_ids, preserve_identity=False)
         for pk in joined
     )
     kept = _member_transactions(series)
-    if preserve_identity and _identity_left_with(series, lost, kept, eligible_ids):
-        preserve_identity = False
-    if kept and not preserve_identity:
+    if kept and (not preserve_identity or _identity_outlives_charges(series, kept)):
         # The chain can run through charges another series holds, so only the
         # ones this series holds name it.
         primary_ids = set(primary.transaction_ids)
@@ -1032,18 +1027,13 @@ def _release_from_open_rows(target, items, open_rows):
     if not others:
         return
     chain_ids = {pk for item in items for pk in item.transaction_ids}
-    members = RecurringSeriesMember.objects.filter(
+    RecurringSeriesMember.objects.filter(
         series__in=others,
         transaction_id__in=chain_ids,
         source=RecurringSeriesMember.Source.DETECTED,
-    )
-    released = defaultdict(set)
-    for series_id, transaction_id in members.values_list("series_id", "transaction_id"):
-        released[series_id].add(transaction_id)
-    members.delete()
+    ).delete()
     for row in others:
         row._member_transaction_ids = None
-        row._released_ids = getattr(row, "_released_ids", set()) | released[row.pk]
 
 
 def _dismissed_holders(person):
@@ -1146,10 +1136,7 @@ def _drop_stale_open_rows(open_rows, kept_ids):
     drop = [series for series in stale if series.pk not in manual_ids]
     for series in stale:
         if series.pk in manual_ids:
-            if getattr(series, "_released_ids", None):
-                _refresh_after_loss(series)
-            else:
-                _recompute_series_from_members(series, extra_reasons=(MANUAL_REASON,))
+            _refresh_after_loss(series)
             kept_ids.add(series.pk)
     RecurringSeriesMember.objects.filter(series__in=drop).delete()
     RecurringSeries.objects.filter(pk__in=[series.pk for series in drop]).delete()
@@ -1218,32 +1205,10 @@ def _rederive_from_members(series, *, extra_reasons=()):
     return _recompute_series_from_members(series, extra_reasons=extra_reasons, transactions=kept)
 
 
-def _carries_identity(series, rows):
-    """(name, merchant): whether a charge in rows carries each one the series shows."""
-    return (
-        any(_display_name([row]) == series.display_name for row in rows),
-        any(merchant_key(row.description) == series.merchant_key for row in rows),
-    )
-
-
 def _identity_outlives_charges(series, kept):
     """Whether no kept charge carries the series' merchant, or its name unless the member typed it."""
-    named, same_merchant = _carries_identity(series, kept)
-    return not same_merchant or not (named or series.name_typed)
-
-
-def _identity_left_with(series, lost_ids, kept, eligible_ids):
-    """Whether a series' name or merchant went with the charges a refresh took off it.
-
-    When every lost charge still counts and is on a household account, an
-    identity none of them carries came from elsewhere (a merge) and stays.
-    """
-    if not lost_ids or not kept or not _identity_outlives_charges(series, kept):
-        return False
-    lost = list(Transaction.objects.filter(pk__in=lost_ids).select_related("account"))
-    if any(row.pk not in eligible_ids or row.account.scope != Account.Scope.HOUSEHOLD for row in lost):
-        return True
-    return any(_carries_identity(series, lost))
+    named = series.name_typed or any(_display_name([row]) == series.display_name for row in kept)
+    return not named or all(merchant_key(row.description) != series.merchant_key for row in kept)
 
 
 def _refresh_after_loss(series, *, others=False, extra_reasons=(MANUAL_REASON,)):
