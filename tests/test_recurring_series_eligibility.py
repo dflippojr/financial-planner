@@ -580,3 +580,63 @@ def test_a_bill_made_by_hand_comes_back_while_one_of_its_charges_still_does_not_
     refresh_recurring_series(builder)
     # The own charge still does not count, so the bill runs on the shared one.
     assert_active_again(series, 1, cancelled=False)
+
+
+def _mixed_bill(builder, account, *, description=NAME, amount_minor=AMOUNT_MINOR):
+    """A confirmed bill of 4 charges on a shared account and one own charge added by hand."""
+    series, rows = confirmed_with_note(builder, account, description=description, amount_minor=amount_minor)
+    card = make_account(builder, name="Synthetic Builder Card")
+    own = make_transaction(
+        builder, card, transaction_date=date(2026, 5, 20), amount_minor=OWN_MINOR, description=OWN_NAME
+    )
+    add_recurring_members(builder, series.pk, [own.pk])
+    series.refresh_from_db()
+    return series, rows, own
+
+
+def bill_values(series):
+    kept = RecurringSeries.objects.get(pk=series.pk)
+    return (
+        kept.status, kept.is_active, kept.display_name, kept.merchant_key, kept.typical_amount_minor, kept.note,
+        set(kept.members.values_list("transaction_id", flat=True)),
+    )
+
+
+@pytest.mark.parametrize("share_mode", SHARE_MODES)
+def test_marking_the_shared_charges_of_a_mixed_bill_keeps_it_and_unmarking_restores_it(share_mode):
+    owner, builder, _household, account = household_account(share_mode)
+    series, rows, own = _mixed_bill(builder, account)
+    before = bill_values(series)
+    assert before == (
+        RecurringSeries.Status.CONFIRMED, True, NAME, "synthetic zqx gym", AMOUNT_MINOR, NOTE,
+        {row.pk for row in rows} | {own.pk},
+    )
+
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    # Still the same bill: the marked charges are held, not lost.
+    assert bill_values(series) == before
+
+    for row in rows:
+        unmark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    assert bill_values(series) == before
+    assert RecurringSeries.objects.filter(person=builder).count() == 1
+
+
+@pytest.mark.parametrize("joint_owner", ["owner", "builder"])
+def test_pairing_the_shared_charges_of_a_mixed_bill_keeps_it_and_undoing_restores_it(joint_owner):
+    owner, builder, household, joint = household_account(Account.ShareMode.CO_OWNED, owned_by=joint_owner)
+    series, rows, _own = _mixed_bill(builder, joint, description=LOAN_NAME, amount_minor=LOAN_MINOR)
+    before = bill_values(series)
+
+    pairs = _pair_with_a_loan_account(owner, household, rows)
+    refresh_recurring_series(builder)
+    assert bill_values(series) == before
+
+    for pair in pairs:
+        undo_transfer_pair(owner, pair.pk)
+    refresh_recurring_series(builder)
+    assert bill_values(series) == before
+    assert RecurringSeries.objects.filter(person=builder).count() == 1
