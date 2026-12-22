@@ -312,7 +312,7 @@ def test_unauthorized_account_actions_return_identical_404(action, actor_key, ta
             else {"share_mode": Account.ShareMode.LENT}
         ),
     }.get(action, {})
-    caller = recent if action in {"share", "share-mode", "unshare", "delete"} else signed_in
+    caller = recent if action in {"share", "share-mode", "unshare", "archive", "delete"} else signed_in
     url_name = ACTION_URLS[action]
 
     denied = caller(actor).post(reverse(url_name, args=(target.pk,)), payload)
@@ -357,7 +357,7 @@ def test_share_unshare_and_archive_use_lifecycle_rules():
         reverse("account-share", args=(already_shared.pk,)),
         {"share_mode": Account.ShareMode.CO_OWNED},
     )
-    archive = signed_in(member).post(reverse("account-archive", args=(already_shared.pk,)))
+    archive = recent(member).post(reverse("account-archive", args=(already_shared.pk,)))
     already_shared.refresh_from_db()
     missing = recent(owner).post(
         reverse("account-share", args=(missing_id(private),)),

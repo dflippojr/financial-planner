@@ -29,6 +29,7 @@ from webauthn.helpers.structs import (
 from .auth_services import consume_recovery_code
 from .audit_services import append_event
 from .models import AuditEvent, Passkey, PendingSignInSession, Person
+from .reauth import member_requires_passkey
 from .security_services import EVENT_TYPES, record_security_event
 
 
@@ -78,10 +79,7 @@ def passkeys_for(principal):
 
 
 def passkey_required_after_password(user):
-    person = getattr(user, "person", None)
-    if person is None or not person.require_passkey_after_password:
-        return False
-    return passkeys_for(person).exists()
+    return member_requires_passkey(user)
 
 
 def store_pending_passkey_login(request, user, next_url):

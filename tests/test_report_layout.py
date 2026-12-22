@@ -97,8 +97,16 @@ def test_year_end_exports_are_reachable_from_the_keyboard(page_session):  # noqa
             "Net-worth CSV",
             "Print or save as PDF",
         ]
-        hrefs = menu.locator("a").evaluate_all("links => links.map((a) => a.getAttribute('href'))")
-        assert all(href.startswith("/planning/year-end/csv/") and "year=" in href for href in hrefs), hrefs
+        # Each CSV downloads through a form that carries the year the report shows.
+        report_year = page.locator(".year-end-print-header p", has_text="Year:").text_content()
+        report_year = report_year.split(":", 1)[1].strip()
+        assert report_year.isdigit(), report_year
+        forms = menu.locator("form").evaluate_all(
+            "forms => forms.map((f) => [f.getAttribute('action'), f.querySelector('input[name=year]')?.value])"
+        )
+        assert len(forms) == 7, forms
+        assert all(action.startswith("/planning/year-end/csv/") for action, _year in forms), forms
+        assert [year for _action, year in forms] == [report_year] * 7, (report_year, forms)
         page.evaluate("window.print = () => { window.__printed = true; }")
         page.keyboard.press("Enter")
         assert page.evaluate("window.__printed === true")

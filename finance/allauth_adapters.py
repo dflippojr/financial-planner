@@ -38,7 +38,7 @@ from .google_auth import (
     peek_google_pending,
 )
 from .security_services import client_ip
-from .reauth import reauth_redirect, recent_auth_is_fresh, safe_next_url, stamp_recent_auth
+from .reauth import CONFIRMED_BY_GOOGLE, reauth_redirect, recent_auth_is_fresh, safe_next_url, stamp_recent_auth
 
 
 class MemberAccountAdapter(DefaultAccountAdapter):
@@ -141,7 +141,7 @@ class MemberSocialAccountAdapter(DefaultSocialAccountAdapter):
             clear_login_failures(key)
             return
         clear_login_failures(key)
-        stamp_recent_auth(request)
+        stamp_recent_auth(request, CONFIRMED_BY_GOOGLE)
 
     def _complete_onboarding_social_login(self, request, sociallogin, pending, intent, key):
         if not pending:
@@ -221,7 +221,7 @@ class MemberSocialAccountAdapter(DefaultSocialAccountAdapter):
             request=request,
         )
         clear_login_failures(key)
-        complete_member_session(request, user)
+        complete_member_session(request, user, method=CONFIRMED_BY_GOOGLE)
         raise ImmediateHttpResponse(
             render(
                 request,
@@ -247,7 +247,7 @@ class MemberSocialAccountAdapter(DefaultSocialAccountAdapter):
             record_login_failure(key)
             raise ImmediateHttpResponse(self._failed_response(request, "reauth"))
         clear_login_failures(key)
-        stamp_recent_auth(request)
+        stamp_recent_auth(request, CONFIRMED_BY_GOOGLE)
         raise ImmediateHttpResponse(
             HttpResponseRedirect(safe_next_url(request, (pending or {}).get("next", "")))
         )

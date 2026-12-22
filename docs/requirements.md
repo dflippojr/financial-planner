@@ -411,6 +411,7 @@ Sensitive actions:
 - **Sharing:** sharing an account, making it private, changing co-owned or lent.
 - **Destructive or data-exporting:** deleting an account, downloading the data export.
 - **Connections:** connecting or disconnecting SimpleFIN.
+- **Added 2026-12-15:** archiving an account, downloading a year-end CSV.
 
 Defaults recorded with the decision (owner may change):
 - **Ways to re-authenticate:**
@@ -421,6 +422,21 @@ Defaults recorded with the decision (owner may change):
 - **Where the timestamp lives:** the session, never a cookie the client can set. Signing out clears it.
 - **Failed attempts** count toward the existing login throttle.
 - **Flow:** a sensitive POST without a fresh confirmation is not performed. The member is sent to a re-authentication page, then back to the page they came from, and submits the action again. Requests are never replayed automatically.
+
+### Confirmation and sign-in rules (owner decisions 2026-12-15)
+
+- **A passkey member confirms with a passkey.** A member who has turned on **Require a passkey after password** cannot pass the confirmation with the password alone. They confirm with a passkey, or with Google when it is linked. The page does not offer them a password, and a password sent anyway is refused without being checked or counted. This also covers removing the last passkey, which turns the requirement off. Members without the requirement confirm as before. Production mode is unchanged: a password never confirms there.
+- **Archiving an account asks for a confirmation.** It needs the same fresh confirmation as sharing, making private and deleting. Who may archive does not change: the owner, and any current member of a co-owned account.
+- **Year-end CSVs are exports like the others.** Each year-end CSV download needs a fresh confirmation and records a **Data exported** security event (member, time, address and device), as the full data export and the transactions CSV do. Without one the member goes to the confirmation and then back to the year-end report, and downloads again.
+- **A confirmation records how it was earned (2026-12-21).** The session stores the method next to the time. While a member requires a passkey after the password, only a passkey or Google confirmation counts, plus the host break-glass sign-in. A sign-in finished with the passkey step's recovery code, and a password confirmation from before the requirement was turned on, do not count. So neither lets the member remove the last passkey, turn the requirement off, add a passkey, set a password or link Google. Accepted trade-off: a member who lost their only passkey and has no Google uses break-glass.
+- **Year-end CSVs download by form (2026-12-21).** Each download is a form POST with CSRF protection that needs a fresh confirmation. Opening a CSV address with a GET downloads nothing and records no event; it returns to the year-end report.
+- **The confirmation and recovery have their own attempt limits.** Failed confirmations (password or passkey) and failed recovery codes on **Recover account** count on counters of their own, per username and address and per username, instead of on the sign-in counters. Failed password sign-ins therefore never block a member's confirmation or recovery codes, and failed confirmations or recovery codes never block sign-in. Both stay throttled, with the sign-in limits by default; `REAUTH_*` and `RECOVERY_*` settings change them (see docs/authentication.md). The passkey step after a password is part of sign-in and stays on the sign-in counters. Responses stay generic.
+
+Superseded by these decisions (2026-12-15 and 2026-12-21):
+- "**Failed attempts** count toward the existing login throttle." Failed confirmations now count on the confirmation's own counters.
+- "A member with a password re-enters it." This no longer holds for a member who requires a passkey after the password.
+- The passkey requirement covering sign-in only: it now covers the confirmation as well.
+- Any fresh confirmation counting for ten minutes: for a member who requires a passkey, only a passkey, Google or break-glass confirmation counts.
 
 ## Planning v1: projected cash flow and savings goals (2026-10-01)
 
