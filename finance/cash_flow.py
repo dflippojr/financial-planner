@@ -282,6 +282,11 @@ def _import_history(principal, accounts):
     return covering, first_import
 
 
+def first_import_dates(principal, accounts):
+    """`{account_id: date}`: when each account's imported history begins, as `_import_history` reads it."""
+    return _import_history(principal, accounts)[1]
+
+
 def _batches_by_account(principal, accounts):
     return _import_history(principal, accounts)[0]
 

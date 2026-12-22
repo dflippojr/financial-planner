@@ -812,7 +812,7 @@ def _series_inputs(person):
 
     return [
         item
-        for item in visible_projection_inputs(person, scope=Account.Scope.HOUSEHOLD)
+        for item in visible_projection_inputs(person, today=TODAY, scope=Account.Scope.HOUSEHOLD)
         if item.source == "series"
     ]
 
@@ -966,7 +966,7 @@ def test_a_single_account_plan_keeps_a_bill_whose_latest_payment_moved_to_that_a
     new_account = make_account(owner, name="Synthetic New Joint", scope=Account.Scope.HOUSEHOLD, household=_household())
     make_transaction(owner, new_account, transaction_date=date(2026, 10, 12), amount_minor=-6000, description="Synthetic Internet")
 
-    inputs = visible_projection_inputs(member, account=new_account, scope=Account.Scope.HOUSEHOLD)
+    inputs = visible_projection_inputs(member, today=TODAY, account=new_account, scope=Account.Scope.HOUSEHOLD)
 
     assert [(item.source_id, item.start) for item in inputs if item.source == "series"] == [(series.pk, date(2026, 11, 12))]
 
@@ -1727,3 +1727,162 @@ def test_a_missed_card_for_a_series_the_viewer_may_not_cancel_renders_without_th
     assert "<form" not in for_member
     assert _cancel_button(mixed) not in for_member
     assert cancellable_series_ids(member, [mixed, shared_series]) == {shared_series.pk}
+
+
+# A missed charge on an import-only account waits for the month's import (#964).
+
+STREAMING = "Synthetic Streaming"
+MONTH_ENDS = {8: date(2026, 8, 31), 9: date(2026, 9, 30), 10: date(2026, 10, 31), 11: date(2026, 11, 30)}
+BEFORE_IMPORT = date(2026, 11, 14)  # November 3 is missed; November is not imported yet.
+AFTER_IMPORT = date(2026, 12, 2)
+
+
+def _imported_months(owner, account, series_list):
+    """August to October charges, each imported with a statement for its month."""
+    for month in (8, 9, 10):
+        txn = make_transaction(
+            owner, account, transaction_date=date(2026, month, 3), amount_minor=-1500, description=STREAMING,
+            range_start=date(2026, month, 1), range_end=MONTH_ENDS[month],
+        )
+        for series in series_list:
+            add_member(series, txn)
+    return txn
+
+
+def _import_statement(owner, account, start, end, **fields):
+    """A statement for start..end that holds no charge for the bill."""
+    return ImportBatch.objects.create(
+        account=account, imported_by=owner, source_file_sha256=sha256(f"{account.pk}-{start}-{end}".encode()).hexdigest(),
+        date_range_start=start, date_range_end=end, **{"source": ImportBatch.Source.HUNTINGTON, **fields},
+    )
+
+
+def _missed_alerts():
+    return sorted(Alert.objects.filter(kind=Alert.Kind.RECURRING_MISSED).values_list("recipient_id", "dedupe_key"))
+
+
+def _link(owner, account, mode):
+    from finance.models import AccountLink, SimpleFinConnection
+
+    connection = SimpleFinConnection.objects.create(owner=owner, encrypted_access_url=b"synthetic")
+    return AccountLink.objects.create(
+        connection=connection, account=account, simplefin_account_id="CON-1:sf-synthetic",
+        cutover_date=date(2026, 8, 1), mode=mode,
+    )
+
+
+@pytest.mark.django_db
+def test_no_missed_alert_while_the_expected_month_is_not_imported():
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == []
+
+
+@pytest.mark.django_db
+def test_a_statement_covering_the_expected_date_without_the_charge_raises_the_alert_once():
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    _import_statement(owner, account, date(2026, 11, 1), MONTH_ENDS[11])
+    _raise_review_alerts(owner, today=AFTER_IMPORT)
+    _raise_review_alerts(owner, today=AFTER_IMPORT + timedelta(days=1))
+
+    assert _missed_alerts() == [(owner.pk, f"recurring:{series.pk}:missed:2026-11-03")]
+    assert Alert.objects.get(kind=Alert.Kind.RECURRING_MISSED).title == (
+        f"{STREAMING} was expected on 2026-11-03 and was not seen"
+    )
+
+
+@pytest.mark.django_db
+def test_a_shared_bill_waits_for_the_import_and_then_alerts_each_member_once():
+    owner = make_person("owner")
+    member = make_person("member")
+    household = make_household(owner, member)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    copy = make_series(member, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    latest = _imported_months(owner, shared, [series, copy])
+
+    _run_both_passes(owner, member, BEFORE_IMPORT)
+    assert _missed_alerts() == []
+
+    _import_statement(member, shared, date(2026, 11, 1), MONTH_ENDS[11])
+    _run_both_passes(owner, member, AFTER_IMPORT)
+    _run_both_passes(owner, member, AFTER_IMPORT + timedelta(days=1))
+
+    key = f"recurring:bill:{latest.pk}:missed:2026-11-03"
+    assert _missed_alerts() == sorted([(owner.pk, key), (member.pk, key)])
+
+
+@pytest.mark.django_db
+def test_a_balances_only_link_does_not_count_as_the_months_import():
+    """Its sync batches run through today with no transactions, as import-due reads them (#428)."""
+    from finance.models import AccountLink
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    link = _link(owner, account, AccountLink.Mode.BALANCES_ONLY)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    _import_statement(
+        owner, account, date(2026, 8, 1), BEFORE_IMPORT,
+        source=ImportBatch.Source.SIMPLEFIN, simplefin_account_id=link.simplefin_account_id,
+    )
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == []
+
+
+@pytest.mark.django_db
+def test_a_synced_account_alerts_as_before_even_when_its_sync_is_behind():
+    from finance.models import AccountLink
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    link = _link(owner, account, AccountLink.Mode.TRANSACTIONS)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    # Sync-shaped batches: SimpleFIN, the link's remote id, ending October 31.
+    ImportBatch.objects.filter(account=account).update(
+        source=ImportBatch.Source.SIMPLEFIN, simplefin_account_id=link.simplefin_account_id
+    )
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == [(owner.pk, f"recurring:{series.pk}:missed:2026-11-03")]
+
+
+@pytest.mark.django_db
+def test_an_account_never_imported_from_a_statement_alerts_as_before():
+    """Import-due never prompts for it, so the alert is the only signal."""
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    ImportBatch.objects.filter(account=account).update(source=ImportBatch.Source.MANUAL)
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == [(owner.pk, f"recurring:{series.pk}:missed:2026-11-03")]

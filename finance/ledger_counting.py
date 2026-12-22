@@ -129,13 +129,16 @@ def _household_only(person, accounts):
     )
 
 
-def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=None, q=None):
+def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=None, q=None, exclude=None):
     """Visible, countable cash-flow rows: no transfer legs, with a refund flag.
 
     A selection of household accounts only is a household-scope calculation,
     so transfer pairs are judged by their household legs (`exclusion_exists_for`).
     Optional `q` keeps the rows the transaction list's search matches, and
-    narrows the visible set like `tag`; it never widens it.
+    narrows the visible set like `tag`; it never widens it. Optional `exclude`
+    (transaction ids, or a query of them) leaves those rows out, together with
+    every refund linked to one of them, so a refund of a left-out charge cannot
+    reduce what remains. It only narrows.
     """
     person = require_person(principal)
     visible_accounts = visible_rows(Account, person)
@@ -176,6 +179,8 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
         transactions = transactions.filter(transaction_date__gte=date_from)
     if date_to:
         transactions = transactions.filter(transaction_date__lte=date_to)
+    if exclude is not None:
+        transactions = transactions.exclude(pk__in=exclude).exclude(refund_link__original_id__in=exclude)
     # The exclusion rule is only filtered on, never read, so it is an alias: an
     # annotation would also select it, and an aggregate over these rows would
     # then carry the whole rule twice (#893).
@@ -184,13 +189,13 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
     )
 
 
-def spending_account_ids(principal, *, date_from, date_to, accounts=None):
+def spending_account_ids(principal, *, date_from, date_to, accounts=None, exclude=None):
     """Accounts holding a row that `income_and_spending_by_window` counts as spending in the range.
 
     The same rows as the totals: no transfer legs or untracked transfers, and a
-    refund counts wherever it sits.
+    refund counts wherever it sits. `exclude` is as for `_totals_base`.
     """
-    base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts)
+    base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts, exclude=exclude)
     rows = base.filter(Q(_is_refund=True) | Q(amount_minor__lt=0)).order_by()
     return set(rows.values_list("account_id", flat=True).distinct())
 
@@ -362,12 +367,13 @@ def income_and_spending_by_tag(principal, tags, *, date_from=None, date_to=None,
     return {tag_id: grouped.get(tag_id, (0, 0)) for tag_id in wanted}
 
 
-def income_and_spending_by_window(principal, windows, *, accounts=None, tag=None, q=None):
+def income_and_spending_by_window(principal, windows, *, accounts=None, tag=None, q=None, exclude=None):
     """Income and spending for each `(start, end)` window in one grouped query.
 
     Windows must not overlap. Returns one `(income_minor, spending_minor)` pair
     per window, in order, with zeros for windows that have no activity. Optional
-    `q` counts only the rows the transaction list's search matches.
+    `q` counts only the rows the transaction list's search matches. Optional
+    `exclude` leaves out those rows and the refunds linked to them (`_totals_base`).
     """
     windows = list(windows)
     if not windows:
@@ -379,6 +385,7 @@ def income_and_spending_by_window(principal, windows, *, accounts=None, tag=None
         accounts=accounts,
         tag=tag,
         q=q,
+        exclude=exclude,
     )
     bucket = Case(
         *(

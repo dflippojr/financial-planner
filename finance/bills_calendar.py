@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import CharField, Exists, OuterRef, Q, Sum, Value
+from django.db.models.functions import Cast, Concat
 from django.urls import reverse
 from django.utils import timezone
 
@@ -25,7 +26,7 @@ from .models import (
 from .months import add_months, month_end
 from .balance_history import source_rank_expression
 from .pass_isolation import for_each_member
-from .planning_services import visible_projection_inputs
+from .planning_services import projection_inputs_and_ended
 from .recurring_review import is_overdue
 from .projection import (
     CADENCE_ONE_TIME,
@@ -126,11 +127,17 @@ def calendar_inputs(principal, *, scope="", today=None):
     A series charge a few days late (see `is_overdue`) carries `due_on=today`, so
     the forecast counts it today instead of dropping it until it posts or is missed.
     """
+    rows, _ended = calendar_inputs_and_ended(principal, scope=scope, today=today)
+    return rows
+
+
+def calendar_inputs_and_ended(principal, *, scope="", today=None):
+    """`calendar_inputs` with how many series the projection left out as possibly ended (#975)."""
     from .models import RecurringSeries
 
     today = today or timezone.localdate()
     rows = []
-    sources = visible_projection_inputs(principal, scope=scope)
+    sources, ended = projection_inputs_and_ended(principal, scope=scope, today=today)
     series_ids = [item.source_id for item in sources if item.source == SOURCE_SERIES]
     last_charges = _last_charges(series_ids)
     # A household bill another member confirmed is not on the viewer's own
@@ -164,7 +171,7 @@ def calendar_inputs(principal, *, scope="", today=None):
                 else None,
             )
         )
-    return rows
+    return rows, ended
 
 
 def _signed_amount(item):
@@ -448,7 +455,7 @@ def build_month(
     today = today or timezone.localdate()
     month_start = date(year, month, 1)
     last = month_end(month_start)
-    sources = calendar_inputs(principal, scope=scope, today=today)
+    sources, ended = calendar_inputs_and_ended(principal, scope=scope, today=today)
     selected = list(deposit_accounts(principal, scope=scope))
     wanted = set(account_ids or [])
     selected = [account for account in selected if account.pk in wanted]
@@ -536,6 +543,7 @@ def build_month(
         threshold_display=format_minor(threshold_minor) if threshold_minor is not None else None,
         upcoming=upcoming,
         first_below=first_below,
+        ended_series=ended,
         prev_year=previous_month.year,
         prev_month=previous_month.month,
         next_year=next_month.year,
@@ -543,15 +551,24 @@ def build_month(
     )
 
 
-def first_below_in_next_days(principal, *, today=None, days=7):
-    today = today or timezone.localdate()
+# The expected-balance alert of a member's current low spell. A pass that finds
+# no day below the threshold re-keys it, so the next spell raises a new one (#927).
+SPELL_OPEN_KEY = "expected_balance:open"
+SPELL_CLOSED_PREFIX = "expected_balance:closed:"
+# A selected account has no balance yet, so whether any day is low is unknown.
+_UNKNOWN = object()
+
+
+def _low_day_in_next_days(principal, *, today, days):
     prefs = calendar_settings_for(principal)
     if prefs.threshold_minor is None:
         return None
     selected_ids = list(prefs.accounts.values_list("pk", flat=True))
     selected = list(deposit_accounts(principal).filter(pk__in=selected_ids))
-    if not selected or accounts_without_snapshot(selected, as_of=today):
+    if not selected:
         return None
+    if accounts_without_snapshot(selected, as_of=today):
+        return _UNKNOWN
     sources = calendar_inputs(principal, today=today)
     start_balance = starting_balance_minor(selected, as_of=today)
     through = today + timedelta(days=days - 1)
@@ -569,28 +586,54 @@ def first_below_in_next_days(principal, *, today=None, days=7):
     return None
 
 
+def first_below_in_next_days(principal, *, today=None, days=UPCOMING_DAYS):
+    day = _low_day_in_next_days(principal, today=today or timezone.localdate(), days=days)
+    return None if day is _UNKNOWN else day
+
+
 def evaluate_expected_balance_alert(principal, *, today=None):
+    """Raise one alert per low spell: when the next 7 days first hold a day below
+    the threshold, and again only after an evaluation found no such day.
+
+    An evaluation that cannot compute the balance (a selected account without a
+    snapshot) leaves the spell as it was.
+    """
     from .alert_services import raise_alert
 
     today = today or timezone.localdate()
     person = _person(principal)
-    first = first_below_in_next_days(person, today=today)
-    if first is None:
-        return []
-    return raise_alert(
-        [person],
-        Alert.Kind.EXPECTED_BALANCE,
-        ALERT_TITLE,
-        reverse("bills-calendar"),
-        f"expected_balance:{first.isoformat()}",
-    )
+    with transaction.atomic():
+        # One evaluation per member at a time, so the daily pass and a page view
+        # cannot both decide a spell is new or ended.
+        prefs, _created = AlertSettings.objects.get_or_create(person=person)
+        AlertSettings.objects.select_for_update().filter(pk=prefs.pk).first()
+        first = _low_day_in_next_days(person, today=today, days=UPCOMING_DAYS)
+        if first is _UNKNOWN:
+            return []
+        if first is None:
+            Alert.objects.filter(recipient=person, dedupe_key=SPELL_OPEN_KEY).update(
+                dedupe_key=Concat(Value(SPELL_CLOSED_PREFIX), Cast("pk", output_field=CharField()))
+            )
+            return []
+        return raise_alert(
+            [person],
+            Alert.Kind.EXPECTED_BALANCE,
+            ALERT_TITLE,
+            reverse("bills-calendar"),
+            SPELL_OPEN_KEY,
+        )
 
 
 def evaluate_expected_balance_alerts(*, today=None):
     today = today or timezone.localdate()
+    # A member who turned the alert off mid-spell is still evaluated, so the
+    # spell can end; raise_alert creates nothing for a disabled kind.
+    open_spell = Alert.objects.filter(recipient=OuterRef("person"), dedupe_key=SPELL_OPEN_KEY)
     people = [
         prefs.person
-        for prefs in AlertSettings.objects.filter(expected_balance_enabled=True).select_related("person")
+        for prefs in AlertSettings.objects.filter(Q(expected_balance_enabled=True) | Exists(open_spell))
+        .select_related("person")
+        .order_by("pk")
     ]
     results = for_each_member(
         people,

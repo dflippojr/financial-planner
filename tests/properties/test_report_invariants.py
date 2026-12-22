@@ -23,11 +23,12 @@ from django.utils import timezone
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from finance.bills_calendar import build_month, calendar_inputs
+from finance.bills_calendar import build_month, calendar_inputs_and_ended
 from finance.budget_services import budget_coverage, save_budget
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit
 from finance.cash_flow import (
     cash_flow_report,
+    format_minor,
     selected_accounts,
     spending_by_category_key_by_window,
     spending_by_category_report,
@@ -55,7 +56,12 @@ from finance.monthly_review import review_for_viewer
 from finance.months import add_months, month_end
 from finance.net_worth import net_worth_report
 from finance.rule_services import apply_rule, save_category_rule
-from finance.planning_services import projected_months_for, save_planned_item, visible_projection_inputs
+from finance.planning_services import (
+    projected_months_for,
+    projection_inputs_and_ended,
+    save_planned_item,
+)
+from finance.savings_goal_plan import build_funding_plan
 from finance.savings_goal_services import goal_progress
 from finance.untracked_transfers import mark_untracked_transfer
 from finance.snapshot_services import record_manual_snapshot
@@ -437,6 +443,26 @@ def test_cash_flow_months_agree_with_totals_the_review_and_the_ledger_in_every_s
 
         review = review_for_viewer(viewer, case.review_month, today=TODAY)
         assert _review_totals(review) == _report_by_month(viewer, "")[case.review_month]
+        for scope, keys in SCOPE_ACCOUNTS.items():
+            _check_everyday_baseline(viewer, scope, [row for where, row in case.rows if where in keys])
+
+
+def _check_everyday_baseline(person, scope, rows):
+    """The funding plan's everyday baseline is the ledger's spending over the months it names (#962).
+
+    With no planned item or confirmed series nothing is already counted, so the
+    baseline is the scope's average spending over its months, the newest of the
+    last three complete months, and each projected month's surplus is minus it.
+    """
+    plan = build_funding_plan(person, today=TODAY, scope=scope, horizon=3)
+    complete = [start for start, _end in _months(date(2026, 7, 1))]
+    assert plan.everyday_months == complete[len(complete) - len(plan.everyday_months):]
+    if not plan.everyday_months:
+        assert plan.everyday_minor is None
+        return
+    spending = sum(_period_sums(rows, start, month_end(start)).spending for start in plan.everyday_months)
+    assert plan.everyday_minor == max(0, spending // len(plan.everyday_months))
+    assert [month.surplus_display for month in plan.months] == [format_minor(-plan.everyday_minor)] * 3
 
 
 @st.composite
@@ -884,6 +910,7 @@ class Bill:
     amount_minor: int
     confirmed_by: tuple  # members who confirmed their own copy
     replaced_by: str | None  # the member whose household plan replaces their copy
+    ended: bool = False  # last charged in February, so it may have ended by TODAY (#975)
 
 
 @st.composite
@@ -893,7 +920,7 @@ def bill_cases(draw):
     bills = []
     for size in sizes[:count]:
         confirmed = tuple(sorted(draw(st.sets(st.sampled_from(("owner", "member")), min_size=1))))
-        bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed))))
+        bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed)), draw(st.booleans())))
     plan_days = tuple(draw(st.integers(1, 28)) for _ in bills)
     return tuple(bills), tuple(sizes[count:]), plan_days
 
@@ -912,7 +939,7 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
             mine = {}
             for who in bill.confirmed_by:
                 first = make_confirmed_series(people[who], name, joint, amount_minor=bill.amount_minor,
-                                              same_charges_as=first)
+                                              months=(1, 2) if bill.ended else (7, 8, 9), same_charges_as=first)
                 mine[who] = first
             copies.append(mine)
             if bill.replaced_by is not None:
@@ -923,22 +950,29 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
 
         def expected(viewer, scope):
             # A replaced bill is its plan; any other bill counts once, and a
-            # combined view holds only the viewer's own copies.
+            # combined view holds only the viewer's own copies. A bill that may
+            # have ended is left out and counted as such, once (#975).
             names = Counter()
+            ended = 0
             for index, bill in enumerate(bills):
                 if index in plans:
                     names[(f"Synthetic Plan N{index}", plan_sizes[index])] += 1
                 elif scope == HOUSEHOLD or viewer in bill.confirmed_by:
-                    names[(f"Synthetic Bill N{index}", bill.amount_minor)] += 1
-            return names
+                    if bill.ended:
+                        ended += 1
+                    else:
+                        names[(f"Synthetic Bill N{index}", bill.amount_minor)] += 1
+            return names, ended
 
         for viewer, person in people.items():
             for scope in ("", HOUSEHOLD):
-                want = expected(viewer, scope)
-                inputs = visible_projection_inputs(person, scope=scope)
+                want, ended = expected(viewer, scope)
+                inputs, left_out = projection_inputs_and_ended(person, today=TODAY, scope=scope)
                 assert Counter((item.name, item.amount_minor) for item in inputs) == want
-                calendar = calendar_inputs(person, scope=scope, today=TODAY)
+                assert left_out == ended
+                calendar, calendar_left_out = calendar_inputs_and_ended(person, scope=scope, today=TODAY)
                 assert Counter((item.name, item.amount_minor) for item in calendar) == want
+                assert calendar_left_out == ended
                 for month in projected_months_for(person, today=TODAY, horizon=3, scope=scope):
                     seen = Counter((c.name, c.amount_minor // c.occurrence_count) for c in month.contributions)
                     assert seen == want, month.start
@@ -979,7 +1013,9 @@ def _household_views(person):
     spending = spending_by_category_report(person, date_from=FIRST_MONTH, date_to=LAST_DAY, scope=HOUSEHOLD)
     worth = net_worth_report(person, date_from=FIRST_MONTH, date_to=TODAY, scope=HOUSEHOLD, today=TODAY)
     projection = projected_months_for(person, today=TODAY, horizon=3, scope=HOUSEHOLD)
+    plan = build_funding_plan(person, today=TODAY, scope=HOUSEHOLD, horizon=3)
     return {
+        "funding_plan": (plan.everyday_minor, plan.everyday_months, [m.surplus_display for m in plan.months]),
         "cash_flow": [(p.start, p.income_minor, p.spending_minor) for p in cash.periods],
         "spending": sorted((row.name, row.spending_minor, row.percent_display) for row in spending.rows),
         "net_worth": [(p.end, p.net_minor) for p in worth.periods],

@@ -455,7 +455,9 @@ MIXED_SERIES_AMOUNT = 777001
 
 
 @pytest.mark.django_db
-def test_mixed_private_household_series_hidden_until_household_ai_allowed():
+# The series last charged in April; pin today so it has not yet been left out as possibly ended (#975).
+@patch("finance.ai.tools.timezone.localdate", return_value=date(2026, 5, 1))
+def test_mixed_private_household_series_hidden_until_household_ai_allowed(_localdate):
     _user_a, person_a, household = make_member("alpha")
     user_b = get_user_model().objects.create_user(username="beta", password=PASSWORD)
     person_b = Person.objects.create(user=user_b, display_name="Beta Example")

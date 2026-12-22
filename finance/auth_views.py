@@ -26,6 +26,8 @@ from .auth_services import (
     normalize_username,
     recover_account,
     record_login_failure,
+    reauth_throttle_key,
+    recovery_throttle_key,
     seed_first_household,
     setup_code_configured,
     setup_code_matches,
@@ -55,7 +57,11 @@ from .google_auth import (
     store_google_pending,
     username_is_taken,
 )
+from .passkey_services import passkey_required_after_password
 from .reauth import (
+    CONFIRMED_BY_BREAK_GLASS,
+    CONFIRMED_BY_PASSWORD,
+    CONFIRMED_BY_SETUP,
     action_label,
     reauth_redirect,
     recent_auth_is_fresh,
@@ -69,6 +75,7 @@ from .security_services import (
     record_security_event,
     record_sign_in_failure_for_username,
     retouch_after_session_cycle,
+    sign_out_other_sessions_after_sign_in_change,
 )
 from .audit_services import append_event
 from .models import (
@@ -110,8 +117,8 @@ def _redirect_target(request):
 
 
 
-def _complete_member_session(request, user):
-    complete_member_session(request, user)
+def _complete_member_session(request, user, method):
+    complete_member_session(request, user, method=method)
 
 
 
@@ -162,7 +169,7 @@ def sign_in(request):
                 store_pending_passkey_login(request, user, _redirect_target(request))
                 return redirect("passkey-sign-in")
             clear_login_failures(key)
-            _complete_member_session(request, user)
+            _complete_member_session(request, user, CONFIRMED_BY_PASSWORD)
             return redirect(_redirect_target(request))
     return render(
         request,
@@ -257,7 +264,7 @@ def _complete_password_setup(request, form):
     except ValueError:
         raise Http404() from None
     clear_login_failures(key)
-    _complete_member_session(request, user)
+    _complete_member_session(request, user, CONFIRMED_BY_SETUP)
     record_onboarding_acceptance(
         user.person,  # pyright: ignore[reportAttributeAccessIssue] - Person.user reverse one-to-one accessor, not visible to pyright
         form.cleaned_data.get("accept_privacy_policy", False),
@@ -278,9 +285,11 @@ def account_connect_google(request):
 
 
 
-def account_disconnect_google(user):
-    if not disconnect_google_account(user):
-        return LAST_SIGN_IN_METHOD
+def account_disconnect_google(request):
+    with database_transaction.atomic():
+        if not disconnect_google_account(request.user):
+            return LAST_SIGN_IN_METHOD
+        sign_out_other_sessions_after_sign_in_change(request)
     return None
 
 
@@ -299,10 +308,11 @@ def account_add_password(request, password_form):
             action=AuditEvent.Action.PASSWORD_CHANGED if had_password else AuditEvent.Action.PASSWORD_ADDED,
             actor=person, target_id=person.pk,
         )
-    previous_key = request.session.session_key
-    update_session_auth_hash(request, request.user)
-    retouch_after_session_cycle(request, previous_key)
-    record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+        previous_key = request.session.session_key
+        update_session_auth_hash(request, request.user)
+        retouch_after_session_cycle(request, previous_key)
+        record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+        sign_out_other_sessions_after_sign_in_change(request)
     password_form = PasswordPairForm()
     password_form.existing_user = request.user
     return password_form, None
@@ -310,13 +320,15 @@ def account_add_password(request, password_form):
 
 
 def account_remove_password(request):
-    if not remove_member_password(request.user):
-        return LAST_SIGN_IN_METHOD
-    request.user.refresh_from_db()
-    previous_key = request.session.session_key
-    update_session_auth_hash(request, request.user)
-    retouch_after_session_cycle(request, previous_key)
-    record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+    with database_transaction.atomic():
+        if not remove_member_password(request.user):
+            return LAST_SIGN_IN_METHOD
+        request.user.refresh_from_db()
+        previous_key = request.session.session_key
+        update_session_auth_hash(request, request.user)
+        retouch_after_session_cycle(request, previous_key)
+        record_security_event(request.user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+        sign_out_other_sessions_after_sign_in_change(request)
     return None
 
 
@@ -532,7 +544,7 @@ def _reauth_context(request, form, auth_error=None):
         "next": next_url,
         "action": action,
         "action_label": action_label(action),
-        "show_password": has_usable_password_sign_in(request.user),
+        "show_password": has_usable_password_sign_in(request.user) and not passkey_required_after_password(request.user),
         "show_google": has_usable_google_sign_in(request.user),
         "show_passkey": bool(
             getattr(request.user, "person", None) and request.user.person.passkeys.exists()
@@ -560,13 +572,18 @@ def reauth(request):
         return _render_reauth(request, ReauthPasswordForm(), REAUTH_FAILED, status=403)
     if not request.user.has_usable_password():
         return _render_reauth(request, ReauthPasswordForm(), REAUTH_FAILED)
-    key = throttle_key(request.user.username, client_ip(request))
+    if passkey_required_after_password(request.user):
+        # Their sign-in needs a passkey after the password, so the password
+        # alone does not confirm either: a passkey or Google does. It is not
+        # checked, so it is not counted.
+        return _render_reauth(request, ReauthPasswordForm(), REAUTH_FAILED)
+    key = reauth_throttle_key(request.user.username, client_ip(request))
     user = _authenticate_member(request, request.user.username, request.POST.get("password", ""), key)
     if user is None or user.pk != request.user.pk:
         form.add_error(None, REAUTH_FAILED)
         return _render_reauth(request, form)
     clear_login_failures(key)
-    stamp_recent_auth(request)
+    stamp_recent_auth(request, CONFIRMED_BY_PASSWORD)
     return redirect(safe_next_url(request, request.POST.get("next", "")))
 
 
@@ -603,7 +620,7 @@ def recover(request):
     recovered = False
     if request.method == "POST" and form.is_valid():
         username = normalize_username(form.cleaned_data["username"])
-        key = throttle_key(username, client_ip(request))
+        key = recovery_throttle_key(username, client_ip(request))
         if login_is_blocked(key):
             # Not counted as a failure: that would let retries reset the window.
             form.add_error(None, RECOVERY_FAILED)
@@ -657,6 +674,6 @@ def break_glass(request, token):
     # Redeeming ended every session of the member, this browser's included,
     # so start from an empty session with a new key.
     request.session.flush()
-    _complete_member_session(request, user)
+    _complete_member_session(request, user, CONFIRMED_BY_BREAK_GLASS)
     record_security_event(user, EVENT_TYPES.BREAK_GLASS_SIGN_IN, request=request)
     return redirect("account-settings")

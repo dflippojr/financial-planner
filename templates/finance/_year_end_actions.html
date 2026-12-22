@@ -7,7 +7,14 @@
   </summary>
   <ul class="row-menu-list dropdown-content menu rounded-box mt-1 p-1">
     {% for section in csv_sections %}
-    <li><a href="{% url 'year-end-csv' section %}{% if csv_query %}?{{ csv_query }}{% endif %}">{{ section|capfirst }} CSV</a></li>
+    <li>
+      <form method="post" action="{% url 'year-end-csv' section %}" class="row-menu-form">
+        {% csrf_token %}
+        {% if csv_year %}<input type="hidden" name="year" value="{{ csv_year }}">{% endif %}
+        {% if csv_scope %}<input type="hidden" name="scope" value="{{ csv_scope }}">{% endif %}
+        <button type="submit">{{ section|capfirst }} CSV</button>
+      </form>
+    </li>
     {% endfor %}
     <li><button type="button" data-print-page>Print or save as PDF</button></li>
   </ul>

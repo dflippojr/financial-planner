@@ -111,7 +111,7 @@ def account_settings(request):
         if action == "connect-google":
             return account_connect_google(request)
         if action == "disconnect-google":
-            error = account_disconnect_google(request.user)
+            error = account_disconnect_google(request)
         elif action == "add-password":
             password_form = PasswordPairForm(request.POST)
             password_form.existing_user = request.user
@@ -159,6 +159,7 @@ def revoke_session(request, session_id):
         request.user,
         session_id,
         current_session_key=request.session.session_key,
+        request=request,
     )
     if was_current:
         logout(request)
@@ -175,6 +176,7 @@ def revoke_other_sessions(request):
         request.user,
         request.session.session_key,
         session=request.session,
+        request=request,
     )
     return redirect("account-settings")
 

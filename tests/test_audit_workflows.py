@@ -506,23 +506,22 @@ def test_data_zip_and_year_end_downloads_record_enums_only():
     owner = make_person("owner")
     make_household(owner)
     make_txn(owner, make_account(owner))
-    client = signed_in(owner)
-    response = client.get(reverse("year-end-csv", args=["spending"]), {"year": "2025", "scope": "private"})
+    client = stamp_recent_auth(signed_in(owner))
+    response = client.post(reverse("year-end-csv", args=["spending"]), {"year": "2025", "scope": "private"})
     assert response.status_code == 200
     b"".join(response.streaming_content)
     year_end = only(A.DOWNLOAD_PREPARED)
     assert year_end.metadata == {"export_kind": "year_end_csv", "section": "spending"}
     assert year_end.target_type == T.EXPORT and year_end.private_owner_id == owner.pk
     assert "2025" not in json.dumps([year_end.metadata, year_end.changed_fields])
-    stamp_recent_auth(client)
     zipped = client.post(reverse("account-export"))
     assert zipped.status_code == 200
     assert zipfile.is_zipfile(BytesIO(zipped.content))
     assert AuditEvent.objects.filter(metadata={"export_kind": "data_zip"}).count() == 1
     # Unauthenticated or unauthorized requests prepare no download.
     count = AuditEvent.objects.count()
-    Client().get(reverse("year-end-csv", args=["spending"]))
-    client.get(reverse("year-end-csv", args=["unknown"]))
+    Client().post(reverse("year-end-csv", args=["spending"]))
+    client.post(reverse("year-end-csv", args=["unknown"]))
     assert AuditEvent.objects.count() == count
 
 
