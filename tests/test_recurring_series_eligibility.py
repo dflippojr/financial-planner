@@ -798,3 +798,85 @@ def test_reimporting_through_the_csv_import_only_suggests_a_held_bill_again():
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
     suggested = RecurringSeries.objects.get(person=builder, display_name=NAME)
     assert (suggested.status, suggested.note, suggested.confirmed_at) == (RecurringSeries.Status.SUGGESTED, "", None)
+
+
+def _derived_from_the_lost_charges(builder):
+    """Exported values carrying the lost charges' name, merchant or amount (the note is the member's own)."""
+    return [
+        (table, key, value)
+        for table, rows in collect_export_tables(builder).items()
+        for row in rows
+        for key, value in row.items()
+        if (table, key) != ("recurring_series", "note")
+        and ("zqx gym" in str(value).lower() or (table == "recurring_series" and value == AMOUNT_MINOR))
+    ]
+
+
+@pytest.mark.parametrize("sight_loss", ["unshare", "owner_leaves", "builder_leaves", "delete_after_unshare"])
+def test_a_mixed_bill_holding_marked_charges_shows_nothing_of_them_once_they_leave_sight(sight_loss):
+    owner, builder, _household, account = household_account(Account.ShareMode.LENT)
+    series, rows, _own = _mixed_bill(builder, account)
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    assert RecurringSeries.objects.get(pk=series.pk).members.filter(held=True).count() == 4
+
+    if sight_loss == "delete_after_unshare":
+        unshare_account(owner, account.pk)
+        delete_account(owner, account.pk)
+    else:
+        _lose_sight(sight_loss, owner, builder, account)
+    # Before any refresh the bill is hidden, and nothing of the lost charges shows.
+    assert _derived_from_the_lost_charges(builder) == []
+    assert [value for value in recurring_review_values(builder) if NAME in value or "-43.21 USD" in value] == []
+    if sight_loss != "delete_after_unshare":
+        assert not RecurringSeries.objects.visible_to(builder).filter(pk=series.pk).exists()
+
+    refresh_recurring_series(builder, only_if_changed=True)
+    assert _derived_from_the_lost_charges(builder) == []
+    row = RecurringSeries.objects.visible_to(builder).get(pk=series.pk)
+    assert (row.display_name, row.merchant_key, row.typical_amount_minor, row.members.count()) == (
+        OWN_NAME,
+        "synthetic own shop",
+        OWN_MINOR,
+        1,
+    )
+
+
+def test_removing_a_held_charge_by_hand_keeps_the_rest_of_a_mixed_bill():
+    owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
+    series, rows, own = _mixed_bill(builder, account)
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+
+    remove_recurring_member(builder, series.pk, rows[0].pk)
+    refresh_recurring_series(builder)
+
+    kept = RecurringSeries.objects.get(pk=series.pk)
+    assert (kept.is_active, kept.display_name, kept.note) == (True, NAME, NOTE)
+    assert set(kept.members.values_list("transaction_id", "held")) == {
+        *((row.pk, True) for row in rows[1:]), (own[0].pk, False)
+    }
+
+
+def test_removing_the_last_charge_that_counts_by_hand_leaves_a_held_bill_that_comes_back():
+    owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
+    series, rows, own = _mixed_bill(builder, account)
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+
+    page = signed_in(builder).post(
+        reverse("recurring-review"), {"series_id": series.pk, "action": "remove", "transaction_id": own[0].pk}
+    )
+    assert page.status_code == 302
+    # The page's refresh leaves the bill holding the marked charges, inactive.
+    assert_kept_inactive(series)
+    assert RecurringSeries.objects.get(pk=series.pk).members.filter(held=True).count() == 4
+    assert NAME not in {item.name for item in visible_projection_inputs(builder)}
+
+    for row in rows:
+        unmark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    assert_restored(series)
