@@ -211,9 +211,11 @@ def test_delete_repairs_transfer_partner_refunds_and_recurring_series():
     assert refund_on_kept.category_id == refund_category_id
     assert original_on_kept.category_id == kept_purchase_category_id
     assert not RefundLink.objects.filter(Q(refund=refund_on_kept) | Q(original=original_on_kept)).exists()
-    doomed_series.refresh_from_db()
     mixed_series.refresh_from_db()
-    assert doomed_series.is_active is False
+    # Every charge of the doomed series was on the co-owned account, which is
+    # not its owner's own (it passes to another member if they leave), so the
+    # emptied series goes rather than keeping the account's name and amount.
+    assert not RecurringSeries.objects.filter(pk=doomed_series.pk).exists()
     assert mixed_series.is_active is True
     assert mixed_series.members.count() == 1
     assert mixed_series.members.get().transaction.account_id == kept.pk

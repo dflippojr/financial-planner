@@ -1,6 +1,7 @@
 """Recurring series: create and review."""
 
 
+from django.contrib import messages
 from django.http import Http404
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -29,6 +30,7 @@ from .recurring_services import (
     keep_cancelled_recurring_series,
     list_addable_transactions,
     merge_recurring_series,
+    planned_items_replacing,
     refresh_recurring_series,
     set_recurring_series_kind,
     remove_recurring_member,
@@ -71,12 +73,26 @@ def _recurring_chart_data(confirmed, monthly_minor, annual_minor, monthly_displa
 
 
 
+def _notice_unreplaced_planned_items(request, series_id, planned_names):
+    """Tell the member when emptying a bill removed it while planned items stood in for it."""
+    if not planned_names or RecurringSeries.objects.filter(pk=series_id).exists():
+        return
+    for name in planned_names:
+        messages.info(
+            request,
+            f"The planned item \u201c{name}\u201d no longer replaces a bill: the bill was removed with its "
+            "last charge. Edit the planned item to choose another.",
+        )
+
+
 def _handle_recurring_post(request):
     try:
         series_id = int(request.POST.get("series_id", "0"))
     except (TypeError, ValueError) as exc:
         raise Http404 from exc
     action = request.POST.get("action")
+    # Read before the action: removing a bill clears the planned items' link.
+    planned_names = planned_items_replacing(request.user, series_id) if action in ("remove", "keep_cancelled") else []
     if action == "confirm":
         service_or_404(lambda: confirm_recurring_series(request.user, series_id))
     elif action == "dismiss":
@@ -116,6 +132,7 @@ def _handle_recurring_post(request):
         service_or_404(lambda: dismiss_price_change(request.user, series_id))
     else:
         raise Http404
+    _notice_unreplaced_planned_items(request, series_id, planned_names)
     service_or_404(lambda: refresh_recurring_series(request.user))
     shown = request.POST.get("shown_kind", "")
     if shown in RecurringSeries.Kind.values:

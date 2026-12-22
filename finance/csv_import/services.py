@@ -120,9 +120,10 @@ def classify_overlap(account, preview: Preview) -> Preview:
     and archived (undone) rows do not count.
 
     On or after the cut-over, compared by the day SimpleFIN dates a row (a
-    card row's posted date), rows match by day and amount against the active
-    SimpleFIN and provisional rows, since SimpleFIN's descriptions differ from
-    the bank's; the new ones import as provisional, or as gap rows (#923).
+    card row's posted date), rows match the rows earlier files stored by day
+    and fingerprint (#999), and the active SimpleFIN rows by day and amount,
+    since SimpleFIN's descriptions differ from the bank's; the new ones import
+    as provisional, or as gap rows (#923).
     """
     remaining = _active_fingerprint_counts(account)
     window = simplefin_window(account)
@@ -131,7 +132,10 @@ def classify_overlap(account, preview: Preview) -> Preview:
         row for row in preview.rows
         if row.is_valid and window is not None and cast(date, row.cutover_date) >= window.cutover
     ]
-    labels = classify_after_cutover(account, window.link, after) if window is not None and after else {}
+    labels = {}
+    if window is not None and after:
+        fingerprints = {row.row_number: _fingerprint_for(account, row) for row in after}
+        labels = classify_after_cutover(account, window.link, after, fingerprints)
     classified = []
     for row in preview.rows:
         if not row.is_valid:
