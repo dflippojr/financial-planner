@@ -1,6 +1,7 @@
 """Budget rechecks after a change to spending read only the budgets it can affect (#967)."""
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -10,7 +11,16 @@ from django.urls import reverse
 from django.utils import timezone
 
 from finance import alert_services
-from finance.models import Alert, Budget, Transaction
+from finance.bulk_edit_services import (
+    ACTION_CATEGORY, ACTION_MARK_UNTRACKED, ACTION_UNMARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit,
+)
+from finance.category_services import assign_category
+from finance.models import Account, Alert, Budget, CategoryRule, Membership, Transaction, TransferPair
+from finance.refund_links import link_refund
+from finance.rule_services import apply_rule, reverse_application, save_category_rule
+from finance.splits import assign_split_part_category, split_transaction, unsplit_transaction
+from finance.transfer_pairing import refresh_transfer_pairs
+from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
 from tests.test_budgets import add_budget, make_account, make_household, make_person, make_transaction, signed_in
 
 CANARY = "synthetic-canary-9500"
@@ -91,3 +101,226 @@ def test_failed_budget_check_does_not_turn_a_saved_change_into_an_error(caplog):
     assert records[0].exc_info is None
     assert CANARY not in caplog.text
     assert not Alert.objects.exists()
+
+
+# Every caller of the scoped check. Each case sets a ledger up and returns the change to
+# make; the change takes one category past its 100.00 budget, and names that category.
+def _assign(w):
+    txn = spend(w.owner, w.shared, -10_000)
+    return "Groceries", lambda: assign_category(w.owner, txn.pk, w.category("Groceries").pk)
+
+
+def _clear(w):
+    txn = spend(w.owner, w.shared, -10_000)
+    Transaction.objects.filter(pk=txn.pk).update(category=w.category("Groceries"))
+    return "Uncategorized", lambda: assign_category(w.owner, txn.pk, None)
+
+
+def _refund_leaves(w, category):
+    """The purchase's refund held `category` down; following its purchase, it leaves."""
+    spend_in(w, category, -12_000)
+    purchase = spend(w.owner, w.shared, -7000)
+    refund = spend(w.owner, w.shared, 6000)
+    link_refund(w.owner, refund.pk, purchase.pk)
+    Transaction.objects.filter(pk=refund.pk).update(category=category)
+    return purchase
+
+
+def spend_in(w, category, amount_minor):
+    txn = spend(w.owner, w.shared, amount_minor)
+    Transaction.objects.filter(pk=txn.pk).update(category=category)
+    return txn
+
+
+def _assign_moves_refund(w):
+    purchase = _refund_leaves(w, w.category("Shopping"))
+    return "Shopping", lambda: assign_category(w.owner, purchase.pk, w.category("Dining").pk)
+
+
+def _assign_moves_refund_from_hidden_category(w):
+    # Counted as Uncategorized: no member can see another household's category.
+    away = make_household(make_person("stranger"), name="Synthetic Other Household")
+    purchase = _refund_leaves(w, away.categories.get(name="Shopping"))
+    Transaction.objects.filter(pk=purchase.pk).update(category=w.category("Dining"))
+    return "Uncategorized", lambda: assign_category(w.owner, purchase.pk, w.category("Travel").pk)
+
+
+def _split(w, first="Groceries"):
+    txn = spend(w.owner, w.shared, -11_000)
+    parts = [
+        {"amount_minor": -10_000, "category_id": w.category(first).pk},
+        {"amount_minor": -1000, "category_id": w.category("Dining").pk},
+    ]
+    return txn, lambda: split_transaction(w.owner, txn.pk, parts)
+
+
+def _split_apply(w):
+    return "Groceries", _split(w)[1]
+
+
+def _split_part(w):
+    txn, split = _split(w)
+    split()
+    part = txn.splits.get(amount_minor=-10_000)
+    return "Shopping", lambda: assign_split_part_category(w.owner, part.pk, w.category("Shopping").pk)
+
+
+def _unsplit(w):
+    txn, split = _split(w)
+    split()
+    return "Shopping", lambda: unsplit_transaction(w.owner, txn.pk, w.category("Shopping").pk)
+
+
+def _bulk(w, txn, action, **fields):
+    return apply_bulk_edit(w.owner, matching=Transaction.objects.all(), transaction_ids=[txn.pk], action=action, **fields)
+
+
+def _bulk_category(w):
+    purchase = _refund_leaves(w, w.category("Shopping"))
+    return "Shopping", lambda: _bulk(w, purchase, ACTION_CATEGORY, category_id=w.category("Dining").pk)
+
+
+def _bulk_category_undo(w):
+    txn = spend_in(w, w.category("Groceries"), -10_000)
+    _preview, undo = _bulk(w, txn, ACTION_CATEGORY, category_id=w.category("Dining").pk)
+    return "Groceries", lambda: undo_bulk_edit(w.owner, undo.pk)
+
+
+def _bulk_unmark(w):
+    txn = spend_in(w, w.category("Groceries"), -10_000)
+    mark_untracked_transfer(w.owner, txn.pk)
+    return "Groceries", lambda: _bulk(w, txn, ACTION_UNMARK_UNTRACKED)
+
+
+def _bulk_mark_undo(w):
+    txn = spend_in(w, w.category("Groceries"), -10_000)
+    _preview, undo = _bulk(w, txn, ACTION_MARK_UNTRACKED)
+    return "Groceries", lambda: undo_bulk_edit(w.owner, undo.pk)
+
+
+def _unmark(w):
+    txn = spend_in(w, w.category("Groceries"), -10_000)
+    mark_untracked_transfer(w.owner, txn.pk)
+    return "Groceries", lambda: unmark_untracked_transfer(w.owner, txn.pk)
+
+
+def _mark_drops_refund(w):
+    # The refund stops counting with its purchase, so its own category's spending rises.
+    purchase = _refund_leaves(w, w.category("Shopping"))
+    return "Shopping", lambda: mark_untracked_transfer(w.owner, purchase.pk)
+
+
+def _rule(w, **fields):
+    return save_category_rule(
+        w.owner, owner_kind="household", description_contains="synthetic purchase", account_id=None,
+        min_amount_minor=None, max_amount_minor=None, priority=0, **fields,
+    )
+
+
+def _rule_apply(w):
+    purchase = _refund_leaves(w, w.category("Shopping"))
+    Transaction.objects.filter(pk=purchase.pk).update(description="Synthetic purchase")
+    rule = _rule(w, category_id=w.category("Dining").pk)
+    return "Shopping", lambda: apply_rule(w.owner, rule.pk)
+
+
+def _rule_reverse(w):
+    spend(w.owner, w.shared, -10_000, description="Synthetic purchase")
+    application, _skipped = apply_rule(w.owner, _rule(w, category_id=w.category("Dining").pk).pk)
+    return "Uncategorized", lambda: reverse_application(w.owner, application.pk)
+
+
+def _rule_mark(w):
+    purchase = _refund_leaves(w, w.category("Shopping"))
+    Transaction.objects.filter(pk=purchase.pk).update(description="Synthetic purchase")
+    rule = _rule(w, category_id=None, action=CategoryRule.Action.UNTRACKED_TRANSFER)
+    return "Shopping", lambda: apply_rule(w.owner, rule.pk)
+
+
+def _rule_mark_reverse(w):
+    txn = spend_in(w, w.category("Groceries"), -10_000)
+    Transaction.objects.filter(pk=txn.pk).update(description="Synthetic purchase")
+    rule = _rule(w, category_id=None, action=CategoryRule.Action.UNTRACKED_TRANSFER)
+    application, _skipped = apply_rule(w.owner, rule.pk)
+    return "Groceries", lambda: reverse_application(w.owner, application.pk)
+
+
+def _edit_frees_transfer_partner(w):
+    # Correcting one leg breaks the pair, and the other leg starts to count in its own category.
+    outgoing = spend_in(w, w.category("Groceries"), -10_000)
+    Transaction.objects.filter(pk=outgoing.pk).update(description="Transfer to Savings")
+    savings = make_account(
+        w.owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS,
+        scope=Account.Scope.HOUSEHOLD, household=w.household,
+    )
+    incoming = spend(w.owner, savings, 10_000, description="Transfer from Checking")
+    refresh_transfer_pairs(w.owner)
+    assert TransferPair.objects.get().status == TransferPair.Status.AUTO_MARKED
+    return "Groceries", lambda: signed_in(w.owner).post(reverse("transaction-edit", args=[incoming.pk]), {
+        "transaction_date": timezone.localdate().isoformat(), "description": incoming.description, "amount": "5.00",
+    })
+
+
+CASES = [
+    _assign, _clear, _assign_moves_refund, _assign_moves_refund_from_hidden_category, _split_apply, _split_part,
+    _unsplit, _bulk_category, _bulk_category_undo, _bulk_unmark, _bulk_mark_undo, _unmark, _mark_drops_refund,
+    _rule_apply, _rule_reverse, _rule_mark, _rule_mark_reverse, _edit_frees_transfer_partner,
+]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.__name__.strip("_"))
+def test_scoped_check_misses_no_alert_a_full_pass_would_raise(case):
+    owner, member = make_person("owner"), make_person("member")
+    household = make_household(owner, member)
+    world = SimpleNamespace(
+        owner=owner, household=household,
+        shared=make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household),
+        category=lambda name: household.categories.get(name=name),
+    )
+    name, change = case(world)
+    budgets = {}
+    for category in ("Groceries", "Dining", "Shopping", "Travel", "Uncategorized"):
+        budgets[category] = [
+            budget_for(owner, world.category(category)),
+            budget_for(member, world.category(category)),
+            budget_for(owner, world.category(category), scope=Budget.Scope.HOUSEHOLD),
+        ]
+    budget_for(member, None)
+    alert_services.evaluate_active_budget_alerts()
+    settled = set(Alert.objects.values_list("recipient_id", "dedupe_key"))
+
+    change()
+
+    raised = set(Alert.objects.values_list("recipient_id", "dedupe_key")) - settled
+    private, members_private, shared = budgets[name]
+    stamp = f"{timezone.localdate():%Y-%m}"
+    assert raised >= {
+        (person.pk, f"budget:{budget.pk}:{stamp}:{threshold}")
+        for person, budget in ((owner, private), (member, members_private), (owner, shared), (member, shared))
+        for threshold in (90, 100)
+    }
+    assert alert_services.evaluate_active_budget_alerts() == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_marking_a_purchase_checks_a_former_members_refund():
+    """The mark deletes the refund's link for everyone, so the refund stops counting for its owner too."""
+    owner, former = make_person("owner"), make_person("former")
+    household = make_household(owner, former)
+    purchase = spend(owner, make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household), -7000)
+    private = make_account(former)
+    spend(former, private, -12_000)
+    link_refund(former, spend(former, private, 6000).pk, purchase.pk)
+    Membership.objects.filter(person=former).update(ended_at=timezone.now())
+    budget = budget_for(former, None)
+    alert_services.evaluate_active_budget_alerts()
+    assert not Alert.objects.exists()
+
+    mark_untracked_transfer(owner, purchase.pk)
+
+    stamp = f"{timezone.localdate():%Y-%m}"
+    assert set(Alert.objects.values_list("recipient_id", "dedupe_key")) == {
+        (former.pk, f"budget:{budget.pk}:{stamp}:{threshold}") for threshold in (90, 100)
+    }
+    assert alert_services.evaluate_active_budget_alerts() == []
