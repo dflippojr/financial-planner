@@ -21,6 +21,11 @@ def history_label(category):
     return "Uncategorized" if category is None else category.name
 
 
+def category_ids_of(rows):
+    """The categories (None: uncategorized) these rows or split parts hold now; read it before a write moves them."""
+    return {row.category_id for row in rows}
+
+
 class CategoryBoundary:
     """The one place that decides which categories an actor may write onto a row or read.
 

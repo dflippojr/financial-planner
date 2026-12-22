@@ -770,7 +770,11 @@ PAGE_ROUTES = {
     ),
     "year-end": PageRoute(query=("scope",), baseline=("year",), owner_canary=True),
     "year-end-csv": PageRoute(
-        query=("scope",), baseline=("year",), kwargs=tuple({"section": section} for section in CSV_SECTIONS)
+        query=("scope",),
+        baseline=("year",),
+        kwargs=tuple({"section": section} for section in CSV_SECTIONS),
+        form=(),
+        post_reason="downloads the signed-in member's own year-end report; the body names no object",
     ),
     "budgets": PageRoute(
         baseline=("month",),
@@ -1700,13 +1704,20 @@ def test_pages_do_not_leak_through_ids_in_the_query(world, name, kwargs, who):
     requester = getattr(world, who)
     client = _client(requester)
     url = reverse(name, kwargs=kwargs)
+    # A post-only page answers a GET with a redirect and an empty body. When it
+    # reads scoping parameters, its probes go as POST data and must reach the
+    # page, or the leak check reads nothing. A post-only page that reads none
+    # is an action, probed by its form below.
+    post_only = bool(route.query or route.baseline) and hasattr(resolve(url).func, POST_ONLY_ATTR)
+    send, method = (client.post, "POST") if post_only else (client.get, "GET")
     for query in _probes(world, route):
-        response = client.get(url, query)
-        if route.form is not None and response.status_code == 405:
+        response = send(url, query)
+        if not post_only and route.form is not None and response.status_code == 405:
             break
-        assert response.status_code in PAGE_ANSWERS, f"GET {url} {query} answered {response.status_code}"
+        answers = (200,) if post_only else PAGE_ANSWERS
+        assert response.status_code in answers, f"{method} {url} {query} answered {response.status_code}"
         leaked = _leaks(response, forbidden)
-        assert not leaked, f"GET {url} {query} leaked {leaked}"
+        assert not leaked, f"{method} {url} {query} leaked {leaked}"
     if route.form is None:
         return
     data = {**route.extra, **{param: _probe_value(world, param) for param in route.form}}

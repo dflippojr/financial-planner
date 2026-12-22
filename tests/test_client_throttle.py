@@ -19,7 +19,7 @@ from django.test import Client, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from finance.auth_services import create_recovery_codes, login_is_blocked, throttle_key
+from finance.auth_services import create_recovery_codes, login_is_blocked, recovery_throttle_key, throttle_key
 from finance.models import LoginThrottle, RecoveryCode
 from finance.reauth import RECENT_AUTH_SESSION_KEY
 from financial_planner.trusted_proxies import parse_trusted_proxies
@@ -428,23 +428,32 @@ def test_username_cap_trips_across_rotating_client_addresses_and_then_expires():
 
 @pytest.mark.django_db
 @THROTTLE_SETTINGS
-@override_settings(LOGIN_USERNAME_FAILURE_LIMIT=3)
+@override_settings(RECOVERY_USERNAME_FAILURE_LIMIT=3)
 def test_username_cap_also_blocks_recovery_codes():
+    # Recovery has a username cap of its own: wrong codes from rotating
+    # addresses block even the right code, while password sign-in, which
+    # counts on its own cap, is not held up by them.
     user, _person, _household = make_member()
     code = create_recovery_codes(user, count=1)[0]
-    _fail_from_rotating_clients(user.username, 3)
+    for index in range(3):
+        _client_at(f"100.64.1.{index + 1}").post(
+            reverse("recover"),
+            {"username": user.username, "recovery_code": "000000-000000", "password1": NEW_PASSWORD, "password2": NEW_PASSWORD},
+        )
 
     response = _client_at("100.64.2.1").post(
         reverse("recover"),
         {"username": user.username, "recovery_code": code, "password1": NEW_PASSWORD, "password2": NEW_PASSWORD},
     )
+    signed_in = _client_at("100.64.2.2").post(reverse("login"), {"username": user.username, "password": PASSWORD})
 
     assert b"Recovery failed" in response.content
     user.refresh_from_db()
     assert user.check_password(PASSWORD)
-    username_row = LoginThrottle.objects.get(key_digest=throttle_key(user.username, "").username_digest)
+    username_row = LoginThrottle.objects.get(key_digest=recovery_throttle_key(user.username, "").username_digest)
     # A blocked attempt is not counted, so it can't push the window along.
     assert username_row.failure_count == 3
+    assert signed_in.status_code == 302
 
 
 @pytest.mark.django_db

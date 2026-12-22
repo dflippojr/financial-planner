@@ -29,6 +29,7 @@ from webauthn.helpers.structs import (
 from .auth_services import consume_recovery_code
 from .audit_services import append_event
 from .models import AuditEvent, Passkey, PendingSignInSession, Person
+from .reauth import member_requires_passkey
 from .security_services import EVENT_TYPES, record_security_event
 
 
@@ -78,10 +79,7 @@ def passkeys_for(principal):
 
 
 def passkey_required_after_password(user):
-    person = getattr(user, "person", None)
-    if person is None or not person.require_passkey_after_password:
-        return False
-    return passkeys_for(person).exists()
+    return member_requires_passkey(user)
 
 
 def store_pending_passkey_login(request, user, next_url):
@@ -278,23 +276,29 @@ def delete_passkey(principal, passkey_id, *, request=None):
     if not passkeys_for(person).exists() and person.require_passkey_after_password:
         person.require_passkey_after_password = False
         person.save(update_fields=("require_passkey_after_password", "updated_at"))
-        _audit_requirement(person)
+        _record_requirement_change(person, request)
     record_security_event(person, EVENT_TYPES.PASSKEY_REMOVED, request=request)
     return passkey
 
 
-def _audit_requirement(person):
+def _record_requirement_change(person, request):
     append_event(action=AuditEvent.Action.PASSKEY_REQUIREMENT_CHANGED, actor=person, target_id=person.pk,
                  changed_fields=("require_passkey",))
+    turned_on = person.require_passkey_after_password
+    record_security_event(
+        person,
+        EVENT_TYPES.PASSKEY_REQUIREMENT_ON if turned_on else EVENT_TYPES.PASSKEY_REQUIREMENT_OFF,
+        request=request,
+    )
 
 
 @transaction.atomic
-def set_require_passkey_after_password(person, enabled):
+def set_require_passkey_after_password(person, enabled, *, request=None):
     if enabled and not passkeys_for(person).exists():
         raise PasskeyError("Add a passkey before requiring one after password.")
     if person.require_passkey_after_password == bool(enabled):
         return person
     person.require_passkey_after_password = bool(enabled)
     person.save(update_fields=("require_passkey_after_password", "updated_at"))
-    _audit_requirement(person)
+    _record_requirement_change(person, request)
     return person

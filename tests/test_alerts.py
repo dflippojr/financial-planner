@@ -185,9 +185,9 @@ def test_correction_route_does_not_recheck_budgets_without_amount_or_date_change
     calls = []
     evaluate = alert_services.after_category_change
 
-    def recheck():
+    def recheck(*args):
         calls.append(True)
-        return evaluate()
+        return evaluate(*args)
 
     monkeypatch.setattr(alert_services, "after_category_change", recheck)
     response = signed_in(owner).post(reverse("transaction-edit", args=[txn.pk]), {
@@ -275,10 +275,10 @@ def test_correction_route_defers_budget_recheck_until_commit_outside_locks(rollb
     calls = []
     evaluate = alert_services.after_category_change
 
-    def recheck():
+    def recheck(*args):
         assert not connection.in_atomic_block
         calls.append(True)
-        return evaluate()
+        return evaluate(*args)
 
     monkeypatch.setattr(alert_services, "after_category_change", recheck)
     client = signed_in(owner)

@@ -99,7 +99,7 @@ def mark_untracked_transfer(principal, transaction_id):
     if refusal:
         raise ValidationError(refusal)
     set_mark(person, txn, True)
-    _after_change()
+    _after_change(txn)
     return txn
 
 
@@ -110,12 +110,12 @@ def unmark_untracked_transfer(principal, transaction_id):
     if not txn.untracked_transfer:
         raise ValidationError(NOT_MARKED)
     set_mark(person, txn, False)
-    _after_change()
+    _after_change(txn)
     return txn
 
 
-def _after_change():
+def _after_change(txn):
     # Budgets and alerts read spending, which the mark just changed.
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    schedule_after_category_change([txn.pk])
