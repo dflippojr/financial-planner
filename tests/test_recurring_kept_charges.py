@@ -369,6 +369,35 @@ def test_a_merged_bill_matched_by_the_other_merchants_chain_keeps_a_name_a_kept_
     _assert_a_second_refresh_changes_nothing(builder, target)
 
 
+@pytest.mark.parametrize("days", [(400, 290, 205), (200, 170, 140)], ids=["no_shop_chain", "shop_chain"])
+def test_a_merge_and_the_refreshes_after_it_keep_the_name(days):
+    _other, builder, _joint, card = _world()
+    target, rows = _bill(builder, card)
+    shop = _merge_shop_into(builder, card, target, days=days)
+
+    refresh_recurring_series(builder)
+
+    assert target.members.count() == len(rows) + len(shop)
+    assert _values(target) == (NAME, MERCHANT, AMOUNT_MINOR)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+def test_correcting_the_only_charge_that_carries_a_bills_name_renames_it():
+    _other, builder, _joint, card = _world()
+    target, rows = _bill(builder, card)
+    _merge_shop_into(builder, card, target)
+    _remove_by_hand(builder, card, target, rows[:3])
+    refresh_recurring_series(builder)
+    assert _values(target)[:2] == (NAME, MERCHANT)
+
+    _correct(builder, rows[3])
+    refresh_recurring_series(builder)
+
+    assert target.members.count() == 4
+    assert _values(target)[:2] == (SHOP_NAME, "synthetic second shop")
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
 def test_a_merged_bill_is_renamed_when_a_refresh_takes_the_last_charge_of_its_name_off_it():
     _other, builder, _joint, card = _world()
     target, rows = _bill(builder, card)
@@ -526,10 +555,14 @@ def test_a_bill_is_renamed_when_the_last_charge_with_its_name_is_corrected_and_a
 
     assert series.members.filter(transaction=last).exists() == (carrier == "added_by_hand")
     assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
-    _assert_joint_values_only(other)
+    if carrier == "added_by_hand":
+        # Otherwise the bill still holds it and is not shared.
+        remove_recurring_member(builder, series.pk, last.pk)
+    # The last charge itself, with its amount, leaves the shared pages.
     unshare_account(builder, second.pk)
     refresh_recurring_series(builder)
     assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+    _assert_joint_values_only(other)
     _assert_a_second_refresh_changes_nothing(builder, series)
 
 
