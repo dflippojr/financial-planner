@@ -40,9 +40,7 @@ def _ordered_transactions(series):
     members = getattr(series, "_prefetched_objects_cache", {}).get("members")
     if members is None:
         members = series.members.select_related("transaction", "transaction__account").all()
-    # A charge the series only holds while it does not count is no charge of
-    # the bill: it moves no date, missed charge or price change.
-    rows = [member.transaction for member in members if not member.held]
+    rows = [member.transaction for member in members]
     rows.sort(key=lambda row: (row.transaction_date, row.pk))
     return rows
 
