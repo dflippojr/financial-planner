@@ -305,19 +305,19 @@ def _propose_create_rule(person, args, conversation, turn):
     )
 
 
-def _budgets_in_force(person, scope):
-    """The active budgets of one scope that are the member's own or their current household's."""
-    query = Budget.objects.filter(status=Budget.Status.ACTIVE, scope=scope)
+def _in_force(query, person, scope):
+    """The active budgets of one scope in `query` that are the member's own or their current household's."""
+    query = query.filter(status=Budget.Status.ACTIVE, scope=scope)
     if scope == Budget.Scope.PRIVATE:
         return query.filter(owner=person)
     return query.filter(household=current_household(person))
 
 
 def _budget_for(person, scope, category, *, lock=False):
-    query = _budgets_in_force(person, scope).filter(category=category)
+    query = Budget.objects.filter(category=category)
     if lock:
         query = query.select_for_update()
-    return query.first()
+    return _in_force(query, person, scope).first()
 
 
 def _propose_set_budget(person, args, conversation, turn):
@@ -1532,7 +1532,8 @@ def _budget_snapshots(person, payload, category_ids):
     """{category id: (budget id, amount for the card's month)} for the budgets the member has now."""
     month = parse_month(payload.get("month"))
     assignable = rows_by_pk(assignable_categories(person), category_ids)
-    budgets = _budgets_in_force(person, payload.get("scope")).filter(category_id__in=assignable).prefetch_related("amounts")
+    named = Budget.objects.filter(category_id__in=assignable).prefetch_related("amounts")
+    budgets = _in_force(named, person, payload.get("scope"))
     return {budget.category_id: (budget.pk, amount_for(budget, month)) for budget in budgets}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
 
 
