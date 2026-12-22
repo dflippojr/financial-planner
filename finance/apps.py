@@ -34,11 +34,13 @@ def record_google_connected(sender, request, sociallogin, **kwargs):
 
     from .audit_services import append_event
     from .models import AuditEvent, Person
+    from .security_services import EVENT_TYPES, record_security_event
 
     person = Person.objects.filter(user_id=sociallogin.user.pk).first()
     if person is not None:
         with transaction.atomic():
             append_event(action=AuditEvent.Action.GOOGLE_CONNECTED, actor=person, target_id=person.pk)
+            record_security_event(person, EVENT_TYPES.GOOGLE_CONNECTED, request=request)
 
 
 class FinanceConfig(AppConfig):

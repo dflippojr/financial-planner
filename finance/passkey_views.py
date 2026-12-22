@@ -123,7 +123,9 @@ def passkey_require(request):
     was_required = bool(person and person.require_passkey_after_password)
     with transaction.atomic():
         try:
-            set_require_passkey_after_password(person, request.POST.get("require_passkey") == "on")
+            set_require_passkey_after_password(
+                person, request.POST.get("require_passkey") == "on", request=request
+            )
         except PasskeyError:
             pass
         if person is not None and person.require_passkey_after_password and not was_required:
