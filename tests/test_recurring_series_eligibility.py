@@ -10,15 +10,18 @@ name the member typed is never replaced.
 """
 
 from datetime import date
+from decimal import Decimal
 
 import pytest
 from django.core.exceptions import PermissionDenied
+from django.db import transaction as database_transaction
 from django.urls import reverse
 
+from finance.account_locks import lock_account
 from finance.alert_services import alerts_for
 from finance.export import collect_export_tables
-from finance.lifecycle_services import delete_account, leave_household, unshare_account
-from finance.models import Account, RecurringSeries, TransferPair
+from finance.lifecycle_services import delete_account, leave_household, lock_actor_household, unshare_account
+from finance.models import Account, RecurringSeries, Transaction, TransferPair
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_services import (
     _display_name,
@@ -28,6 +31,7 @@ from finance.recurring_services import (
     remove_recurring_member,
     set_recurring_series_kind,
 )
+from finance.transaction_services import correct_transaction
 from finance.transfer_pairing import refresh_transfer_pairs, undo_transfer_pair
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
 from tests.test_alerts import signed_in
@@ -459,3 +463,42 @@ def test_a_typed_name_that_matches_the_merchant_is_kept():
 
     series.refresh_from_db()
     assert series.display_name == "SYNTHETIC UTIL"
+
+
+def _correct_amount(actor, row, amount):
+    with database_transaction.atomic():
+        lock_actor_household(actor)
+        lock_account(row.account_id)
+        locked = Transaction.objects.select_for_update().get(pk=row.pk)
+        correct_transaction(actor, locked, {
+            "transaction_date": locked.transaction_date,
+            "description": locked.description,
+            "amount": amount,
+        })
+
+
+@pytest.mark.parametrize("step", ["refresh", "delete_account"])
+@pytest.mark.parametrize("amount", [Decimal("0.00"), Decimal("5.00")], ids=["zero", "positive"])
+def test_a_charge_corrected_to_no_charge_is_not_held(amount, step):
+    owner, builder, lent = household_with_lent_account()
+    series, _rows = confirmed_with_note(builder, lent)
+    joint = make_account(
+        owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=lent.household,
+        share_mode=Account.ShareMode.CO_OWNED,
+    )
+    added = make_transaction(
+        owner, joint, transaction_date=date(2026, 5, 15), amount_minor=-999, description="Synthetic Joint Shop"
+    )
+    add_recurring_members(builder, series.pk, [added.pk])
+    _correct_amount(owner, added, amount)
+    unshare_account(owner, lent.pk)
+
+    if step == "refresh":
+        refresh_recurring_series(builder)
+    else:
+        delete_account(owner, lent.pk)
+        refresh_recurring_series(builder)
+
+    # The corrected row is no charge, so nothing holds the bill.
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    assert RecurringSeries.objects.filter(person=builder, typical_amount_minor__gte=0).count() == 0
