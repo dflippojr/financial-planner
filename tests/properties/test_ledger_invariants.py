@@ -43,6 +43,7 @@ from .strategies import (
     MAX_MINOR,
     OFX,
     Row,
+    amounts,
     feed_balances,
     feed_currencies,
     overlapping_files,
@@ -416,7 +417,9 @@ def failing_link_cases(draw):
     # The days either side of each boundary are where an off-by-one would show.
     boundaries = st.sampled_from([shifted(cutover, -1), cutover, last_synced, shifted(last_synced, 1)])
     days = st.one_of(boundaries, st.integers(-20, 45).map(lambda offset: shifted(cutover, offset)))
-    world = draw(rows(min_size=1, max_size=10, unique=True, lag_strategy=_card_lags(shape), day_strategy=days))
+    # Two amounts come up often, so different rows of one day and amount do too (#999).
+    world = draw(rows(min_size=1, max_size=10, unique=True, lag_strategy=_card_lags(shape), day_strategy=days,
+                      amount_strategy=st.one_of(st.sampled_from((-1500, 1500)), amounts)))
     file_count = draw(st.integers(1, 3))
     csv_files = [[] for _ in range(file_count)]
     for row in world:

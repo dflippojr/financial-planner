@@ -148,6 +148,69 @@ def test_a_checking_file_row_matches_by_its_date():
     assert _retired(checking).count() == 1
 
 
+# Two different purchases of the same day and amount (#999) --------------------
+
+BAKERY = Row(CAFE.day, CAFE.amount_minor, "SYN BAKERY", "", "")
+
+
+def _descriptions(account):
+    rows = Transaction.objects.filter(account=account, status=Transaction.Status.ACTIVE)
+    return sorted(rows.values_list("description", flat=True))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("files", [([CAFE], [BAKERY]), ([BAKERY], [CAFE]), ([CAFE], [CAFE, BAKERY])])
+def test_files_that_each_hold_a_different_purchase_of_one_day_and_amount_keep_both(files):
+    owner, card, _connection = _card()
+
+    results = [ledger.import_rows(owner, card, APPLE_CARD, rows) for rows in (*files, *files)]
+
+    assert _descriptions(card) == ["SYN BAKERY", "SYN CAFE"]
+    # Each row is stored once; every repeat is reported as a duplicate.
+    assert sum(result.new_count for result in results) == 2
+    assert sum(result.duplicate_count for result in results) == 2 * sum(map(len, files)) - 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("reimported", [[CAFE], [BAKERY], [CAFE, BAKERY], [BAKERY, CAFE]])
+def test_a_reimport_adds_nothing_when_simplefin_retired_one_of_two_same_day_and_amount_rows(reimported):
+    owner, card, connection = _card()
+    ledger.import_rows(owner, card, APPLE_CARD, [CAFE])
+    ledger.import_rows(owner, card, APPLE_CARD, [BAKERY])
+    ledger.sync(owner, connection, [("one", Row(CAFE.day, CAFE.amount_minor, "SYN SF ONE", "", ""))])
+    assert _active(card) == [(CAFE.day, -1500, CARD), (CAFE.day, -1500, SF)]
+
+    again = ledger.import_rows(owner, card, APPLE_CARD, reimported)
+
+    assert (again.new_count, again.duplicate_count) == (0, len(reimported))
+    assert _active(card) == [(CAFE.day, -1500, CARD), (CAFE.day, -1500, SF)]
+
+
+@pytest.mark.django_db
+def test_two_same_day_and_amount_rows_from_two_files_both_retire_into_the_sync():
+    owner, card, connection = _card()
+    ledger.import_rows(owner, card, APPLE_CARD, [CAFE])
+    ledger.import_rows(owner, card, APPLE_CARD, [BAKERY])
+
+    ledger.sync(owner, connection, [("cafe", CAFE), ("bakery", BAKERY)])
+
+    assert _active(card) == [(CAFE.day, -1500, SF), (CAFE.day, -1500, SF)]
+    assert _retired(card).count() == 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sent", ["SYN CAFE", "SYN SF CAFE"])
+@pytest.mark.parametrize("rows", [[CAFE, BAKERY], [BAKERY, CAFE]])
+def test_one_simplefin_row_stands_for_only_one_file_row_even_when_it_shares_its_description(sent, rows):
+    owner, card, connection = _card()
+    ledger.sync(owner, connection, [("cafe", Row(CAFE.day, CAFE.amount_minor, sent, "", ""))])
+
+    imported = ledger.import_rows(owner, card, APPLE_CARD, rows)
+
+    assert (imported.new_count, imported.duplicate_count) == (1, 1)
+    assert _active(card) == [(CAFE.day, -1500, CARD), (CAFE.day, -1500, SF)]
+
+
 # Counting while provisional (acceptance criterion 2) -------------------------
 
 OCTOBER = (date(2026, 10, 1), date(2026, 10, 31))
