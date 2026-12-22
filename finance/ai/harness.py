@@ -61,7 +61,7 @@ def _is_discovery_document(payload):
     return isinstance(payload, dict) and isinstance(payload.get("api_version"), str) and bool(payload["api_version"])
 
 
-def discover(base_url, token):
+def _discover_backends(base_url, token):
     # Until the unauthenticated discovery document answers, every failure looks the
     # same to the caller, so connect can't be used to tell open ports from closed ones.
     try:
@@ -71,7 +71,12 @@ def discover(base_url, token):
         raise NotAHarness() from None
     if not _is_discovery_document(root):
         raise NotAHarness()
-    backends = json_request(_url(base_url, "api/v1/backends"), token=token)
+    return root, json_request(_url(base_url, "api/v1/backends"), token=token)
+
+
+def discover(base_url, token):
+    """The discovery document, backends and projects, for connect. Use list_backends for backends alone."""
+    root, backends = _discover_backends(base_url, token)
     projects = []
     try:
         projects = json_request(_url(base_url, "api/v1/projects"), token=token)
@@ -81,7 +86,7 @@ def discover(base_url, token):
 
 
 def list_backends(base_url, token):
-    _root, backends, _projects = discover(base_url, token)
+    _root, backends = _discover_backends(base_url, token)
     return [describe_backend(item) for item in _as_list(backends)]
 
 
