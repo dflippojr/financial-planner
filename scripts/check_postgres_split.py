@@ -35,6 +35,8 @@ MATRIX_SHARD = "--coverage-shard ${{ matrix.shard }}"
 
 def matrix_entries(code):
     """The quoted markers: and shard: values of each matrix entry that has markers."""
+    # Expects the include: list as postgres.yml lays it out, "- " at 10 spaces and
+    # keys at 12. Another indent finds no markers, so the check stops.
     entries = []
     for line in code.splitlines():
         if re.match(r"^ {10}- ", line):
@@ -45,9 +47,8 @@ def matrix_entries(code):
     return [entry for entry in entries if "markers" in entry]
 
 
-def matrix_selections(line, code):
+def matrix_selections(line, entries):
     """One (expression, shard) per matrix job for the pytest line that uses ${{ matrix.markers }}."""
-    entries = matrix_entries(code)
     if not entries:
         raise SystemExit("postgres.yml uses ${{ matrix.markers }} but has no quoted markers: in its matrix")
     if "--coverage-shard" in line.replace(MATRIX_SHARD, ""):
@@ -65,6 +66,7 @@ def matrix_selections(line, code):
 def workflow_selections(text):
     """(-m expression, shard or None) of every `python -m pytest tests` line, one per matrix job for ${{ matrix.markers }}."""
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    entries = matrix_entries(code)
     selections = []
     for line in code.splitlines():
         if "python -m pytest tests" not in line:
@@ -74,7 +76,7 @@ def workflow_selections(text):
             raise SystemExit(f"postgres.yml runs pytest without a -m selection: {line.strip()}")
         expression = match.group(1) or match.group(2)
         if expression == MATRIX_MARKERS:
-            selections.extend(matrix_selections(line, code))
+            selections.extend(matrix_selections(line, entries))
         elif "--coverage-shard" in line:
             raise SystemExit(f"postgres.yml shards a pytest run outside its matrix: {line.strip()}")
         else:
