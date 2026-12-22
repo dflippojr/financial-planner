@@ -33,6 +33,8 @@ from tests.test_recurring import make_account, make_household, make_person, make
 pytestmark = pytest.mark.django_db
 
 NAME = "Synthetic Zqx Gym"
+MERCHANT = "synthetic zqx gym"
+SHOP_NAME = "Synthetic Second Shop"
 AMOUNT_MINOR = -4321
 JOINT_NAME = "Synthetic Joint Shop"
 JOINT_MERCHANT = "synthetic joint shop"
@@ -301,19 +303,143 @@ def test_a_bill_is_not_named_after_a_charge_another_bill_holds():
     assert RecurringSeries.objects.get(pk=second.pk).display_name == NAME
 
 
-def test_a_merged_bill_keeps_its_name_while_a_charge_it_keeps_carries_it():
+def _merge_shop_into(builder, card, target, *, days=(400, 290, 205)):
+    """Merge a bill of three charges of a second shop, irregular by default, into target."""
+    shop = [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in days]
+    source = create_manual_series(builder, "Synthetic Source", "monthly", [row.pk for row in shop])
+    merge_recurring_series(builder, source.pk, target.pk)
+    return shop
+
+
+def _post_remove(person, series, row):
+    response = signed_in(person).post(
+        reverse("recurring-review"), {"action": "remove", "series_id": series.pk, "transaction_id": row.pk}
+    )
+    assert response.status_code == 302
+
+
+def _stored(series):
+    return RecurringSeries.objects.values(
+        "display_name", "merchant_key", "typical_amount_minor", "cadence", "reasons", "confidence", "fingerprint",
+        "is_active", "status",
+    ).get(pk=series.pk)
+
+
+def _assert_a_second_refresh_changes_nothing(builder, series):
+    before = _stored(series)
+    refresh_recurring_series(builder)
+    assert _stored(series) == before
+
+
+@pytest.mark.parametrize("lost", [3, 1], ids=["not_matched", "matched_by_its_own_chain"])
+@pytest.mark.parametrize("loss", ["remove_by_hand", "mark"])
+def test_a_merged_bill_keeps_its_name_while_a_charge_it_keeps_carries_it(loss, lost):
     _other, builder, _joint, card = _world()
     target, rows = _bill(builder, card)
-    source_rows = [_charge(builder, card, _days_ago(ago), -4400, "Synthetic Second Shop") for ago in (200, 170, 140)]
+    source_rows = _merge_shop_into(builder, card, target)
+
+    LOSSES[loss](builder, card, target, rows[:lost])
+    if loss == "remove_by_hand":
+        assert _values(target)[:2] == (NAME, MERCHANT)
     refresh_recurring_series(builder)
-    source = RecurringSeries.objects.get(person=builder, display_name="Synthetic Second Shop")
-    merge_recurring_series(builder, source.pk, target.pk)
 
+    kept = {row.pk for row in [*rows[lost:], *source_rows]}
+    assert set(target.members.values_list("transaction_id", flat=True)) == kept
+    # The usual amount is the median of the latest three charges it keeps.
+    assert _values(target) == (NAME, MERCHANT, -4400 if lost == 3 else AMOUNT_MINOR)
+    assert f"{len(kept)} occurrences" in " ".join(_stored(target)["reasons"])
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+@pytest.mark.parametrize("loss", list(LOSSES))
+def test_a_merged_bill_matched_by_the_other_merchants_chain_keeps_a_name_a_kept_charge_carries(loss):
+    _other, builder, _joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    # Added by hand, so it stays on the bill though no chain runs through it.
+    target, rows = _bill(builder, card, lambda: [_charge(builder, second, _days_ago(300))])
+    shop = _merge_shop_into(builder, second, target, days=(200, 170, 140))
+
+    LOSSES[loss](builder, card, target, rows)
+    refresh_recurring_series(builder)
+
+    assert target.members.count() == 1 + len(shop)
+    assert _values(target) == (NAME, MERCHANT, -4400)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+@pytest.mark.parametrize("loss", list(LOSSES))
+def test_a_merged_bill_is_renamed_once_no_charge_it_keeps_carries_its_name(loss):
+    _other, builder, _joint, card = _world()
+    target, rows = _bill(builder, card)
+    second = make_account(builder, name="Synthetic Builder Second")
+    _merge_shop_into(builder, second, target)
+
+    LOSSES[loss](builder, card, target, rows)
+    refresh_recurring_series(builder)
+
+    assert _values(target) == (SHOP_NAME, "synthetic second shop", -4400)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+@pytest.mark.parametrize("loss", ["archive", "delete"])
+def test_a_merged_bill_keeps_a_name_carried_on_another_of_its_accounts(loss):
+    _other, builder, _joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    target, rows = _bill(builder, card, lambda: [_charge(builder, second, _days_ago(8))])
+    _merge_shop_into(builder, second, target)
+
+    LOSSES[loss](builder, card, target, rows)
+    refresh_recurring_series(builder)
+
+    assert _values(target) == (NAME, MERCHANT, -4400)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+def test_removing_one_charge_on_the_page_does_not_rename_a_merged_bill():
+    _other, builder, _joint, card = _world()
+    gym = [_charge(builder, card, _days_ago(ago)) for ago in (100, 55, 12)]
+    target = create_manual_series(builder, "Synthetic Target", "monthly", [row.pk for row in gym])
+    RecurringSeries.objects.filter(pk=target.pk).update(name_typed=False, display_name=NAME)
+    _merge_shop_into(builder, card, target)
+    refresh_recurring_series(builder)
+
+    _post_remove(builder, target, gym[0])
+
+    assert _values(target)[:2] == (NAME, MERCHANT)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+def test_a_merged_bill_has_its_name_when_its_merchant_charges_again():
+    _other, builder, _joint, card = _world()
+    target, rows = _bill(builder, card)
+    _merge_shop_into(builder, card, target)
     for row in rows[:3]:
-        remove_recurring_member(builder, target.pk, row.pk)
+        _post_remove(builder, target, row)
+    for step in (1, 2, 3):
+        _charge(builder, card, rows[3].transaction_date + timedelta(days=30 * step))
 
-    assert set(target.members.values_list("transaction_id", flat=True)) == {rows[3].pk, *(row.pk for row in source_rows)}
-    assert _values(target)[:2] == (NAME, "synthetic zqx gym")
+    refresh_recurring_series(builder)
+
+    assert target.members.count() == 7
+    assert _values(target) == (NAME, MERCHANT, AMOUNT_MINOR)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+def test_a_mixed_bill_that_loses_another_members_charge_takes_its_name_anew():
+    other, builder, joint, card = _world()
+    target, rows = _bill(builder, card)
+    _merge_shop_into(builder, card, target)
+    row = _charge(other, joint, _days_ago(8), JOINT_MINOR, JOINT_NAME)
+    add_recurring_members(builder, target.pk, [row.pk])
+    for held in rows[:3]:
+        remove_recurring_member(builder, target.pk, held.pk)
+    assert _values(target)[:2] == (NAME, MERCHANT)
+
+    mark_untracked_transfer(other, row.pk)
+    refresh_recurring_series(builder)
+
+    assert _values(target)[:2] == (SHOP_NAME, "synthetic second shop")
+    _assert_a_second_refresh_changes_nothing(builder, target)
 
 
 @pytest.mark.parametrize("loss", list(LOSSES))
