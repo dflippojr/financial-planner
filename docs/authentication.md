@@ -91,7 +91,7 @@ Sensitive actions (invite, leave household, change sign-in methods, add or remov
 
 When a member changes how they sign in on **Sign-in & security**, the app signs out every other session of theirs and keeps the one they made the change from. That covers setting, changing or removing the password, disconnecting Google, removing a passkey, and turning on **Require a passkey after password**. It works like **Sign out everywhere else**: the other sessions end, leave the session list, and any unfinished passkey sign-in is dropped. When at least one other session was signed out, the page then says so. The change and the sign-out succeed or fail together. Connecting Google, adding a passkey and turning the requirement off do not sign out other sessions, and neither does a change that is refused. Break-glass is unchanged: issuing and using a link already ends all of the member's sessions.
 
-The **Signed out** event for sessions ended this way, or from the session list, and the **Passkey removed** event record the address and device of the browser that made the change. Events from host commands, which have no browser, leave both empty.
+The **Signed out** event for sessions ended this way, or from the session list, and the **Passkey removed**, **Google account connected**, **Passkey after password turned on** and **Passkey after password turned off** events record the address and device of the browser that made the change. Removing the last passkey while it is required after the password turns the requirement off, so it lists both **Passkey removed** and **Passkey after password turned off**. A change that is refused, or that changes nothing, lists none of these. Events from host commands, which have no browser, leave both empty.
 
 ### Confirmation and sign-in rules
 
@@ -112,7 +112,7 @@ Superseded (owner decisions 2026-12-15 and 2026-12-21):
 
 When a member changes how they sign in on **Sign-in & security**, the app signs out every other session of theirs and keeps the one they made the change from. That covers setting, changing or removing the password, disconnecting Google, removing a passkey, and turning on **Require a passkey after password**. It works like **Sign out everywhere else**: the other sessions end, leave the session list, and any unfinished passkey sign-in is dropped. When at least one other session was signed out, the page then says so. The change and the sign-out succeed or fail together. Connecting Google, adding a passkey and turning the requirement off do not sign out other sessions, and neither does a change that is refused. Break-glass is unchanged: issuing and using a link already ends all of the member's sessions.
 
-The **Signed out** event for sessions ended this way, or from the session list, and the **Passkey removed** event record the address and device of the browser that made the change. Events from host commands, which have no browser, leave both empty.
+The **Signed out** event for sessions ended this way, or from the session list, and the **Passkey removed**, **Google account connected**, **Passkey after password turned on** and **Passkey after password turned off** events record the address and device of the browser that made the change. Removing the last passkey while it is required after the password turns the requirement off, so it lists both **Passkey removed** and **Passkey after password turned off**. A change that is refused, or that changes nothing, lists none of these. Events from host commands, which have no browser, leave both empty.
 
 ## HTTPS settings
 
