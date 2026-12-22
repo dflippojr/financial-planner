@@ -1166,9 +1166,10 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
     detection only suggests the bill. others_ids names series a caller found
     that way before it removed their members. A series emptied only of the
     owner's own charges is kept, inactive, so a cancelled bill stays listed.
-    A series that keeps some charges takes its merchant, name, amount and
-    reasons from them, whoever owned the ones it lost and whenever it lost
-    them, except a name the member typed.
+    A series that keeps some charges takes its amount and reasons from them,
+    whenever it lost the others. Its name and merchant stay while the kept
+    charges carry both, and are taken anew when they do not, or when it just
+    lost a charge that was not its owner's own (see _refresh_after_loss).
     """
     stale = [series for series in confirmed if series.pk not in kept_ids]
     others = set(others_ids)
@@ -1190,7 +1191,7 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
             others.add(series.pk)
         if remaining:
             RecurringSeriesMember.objects.filter(series=series).exclude(transaction_id__in=remaining).delete()
-            _rederive_from_members(series)
+            _refresh_after_loss(series, others=series.pk in others, extra_reasons=())
             continue
         RecurringSeriesMember.objects.filter(series=series).delete()
         if series.pk in others:
@@ -1209,7 +1210,7 @@ def _take_identity(series, rows):
 def _rederive_from_members(series, *, extra_reasons=()):
     """Take a series' merchant, name, usual amount and reasons from the charges it holds.
 
-    For a series that just lost charges, so nothing it shows comes from them.
+    For a series whose name or merchant must not outlive the charges it lost.
     """
     kept = _member_transactions(series)
     _take_identity(series, kept)
@@ -1245,16 +1246,16 @@ def _identity_left_with(series, lost_ids, kept, eligible_ids):
     return any(_carries_identity(series, lost))
 
 
-def _refresh_after_loss(series, *, others=False):
-    """Recompute a series that gave charges up, by hand or to another series, from those it keeps.
+def _refresh_after_loss(series, *, others=False, extra_reasons=(MANUAL_REASON,)):
+    """Recompute a series from the charges it keeps, after it gave some up or on a refresh that found no chain for it.
 
-    Its name and merchant stay while a kept charge carries them, so a merged
-    series is not renamed after its larger half; others (it lost another
-    member's charge) always takes them anew.
+    Its name and merchant stay while kept charges carry both (a typed name
+    counts as carried), so a merged series is not renamed after its larger
+    half; others (it lost another member's charge) always takes them anew.
     """
     if others or _identity_outlives_charges(series, _member_transactions(series)):
-        return _rederive_from_members(series, extra_reasons=(MANUAL_REASON,))
-    return _recompute_series_from_members(series, extra_reasons=(MANUAL_REASON,))
+        return _rederive_from_members(series, extra_reasons=extra_reasons)
+    return _recompute_series_from_members(series, extra_reasons=extra_reasons)
 
 
 def _own_charges(owner):
@@ -1302,7 +1303,8 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     charges. others_ids names series a caller judged that way with
     series_with_others_charges before it removed their members itself. Every
     series passed has lost charges, so one of any status that keeps some
-    takes its values from them, whoever owned the lost ones.
+    takes its values from them, whoever owned the lost ones: a confirmed one
+    as in _reconcile_unmatched_confirmed, any other always anew.
     """
     require_person(principal)
     ids = sorted({pk for pk in series_ids if pk is not None})
