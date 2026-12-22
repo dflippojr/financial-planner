@@ -19,9 +19,11 @@ from django.urls import reverse
 
 from finance.account_locks import lock_account
 from finance.alert_services import alerts_for
+from finance.csv_import.parser import Mapping, read_csv
+from finance.csv_import.services import commit_csv_import
 from finance.export import collect_export_tables
 from finance.lifecycle_services import archive_account, delete_account, leave_household, lock_actor_household, unshare_account
-from finance.models import Account, RecurringSeries, Transaction, TransferPair
+from finance.models import Account, ImportBatch, RecurringSeries, Transaction, TransferPair
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_review import missed_charge, next_expected_date, price_change
 from finance.recurring_services import (
@@ -32,6 +34,7 @@ from finance.recurring_services import (
     refresh_recurring_series,
     remove_recurring_member,
     set_recurring_series_kind,
+    set_recurring_series_note,
 )
 from finance.transaction_services import correct_transaction
 from finance.transfer_pairing import refresh_transfer_pairs, undo_transfer_pair
@@ -757,3 +760,41 @@ def test_the_daily_refresh_removes_a_held_bill_once_its_charges_leave_sight(sigh
 
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
     assert_nothing_shown(builder, series)
+
+
+def _import_the_bill(owner, joint):
+    """The other member imports four monthly charges onto the joint account through the CSV import."""
+    content = b"When,Memo,Amount,Currency\n" + b"".join(
+        f"{month:02d}/15/2026,{NAME},-43.21,USD\n".encode() for month in (1, 2, 3, 4)
+    )
+    commit_csv_import(
+        owner.user, joint.pk, content=content, document=read_csv(content), mapping=Mapping(
+            date_column="When", description_column="Memo", date_format="mdy_slash_4", number_format="dot_comma",
+            amount_mode="signed", amount_column="Amount", currency_column="Currency",
+        ),
+        source=ImportBatch.Source.HUNTINGTON, date_range_start=date(2026, 1, 1), date_range_end=date(2026, 12, 31),
+    )
+    return list(Transaction.objects.filter(account=joint, status=Transaction.Status.ACTIVE).order_by("pk"))
+
+
+def test_reimporting_through_the_csv_import_only_suggests_a_held_bill_again():
+    owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
+    rows = _import_the_bill(owner, joint)
+    refresh_recurring_series(builder)
+    series = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    confirm_recurring_series(builder, series.pk)
+    set_recurring_series_note(builder, series.pk, NOTE)
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    assert_kept_inactive(series)
+
+    _undo_imports(owner, joint, rows)
+    again = _import_the_bill(owner, joint)
+    # The import makes new rows; the undone ones stay archived.
+    assert not {row.pk for row in again} & {row.pk for row in rows}
+    refresh_recurring_series(builder, only_if_changed=True)
+
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    suggested = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    assert (suggested.status, suggested.note, suggested.confirmed_at) == (RecurringSeries.Status.SUGGESTED, "", None)
