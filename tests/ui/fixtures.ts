@@ -4,10 +4,10 @@ import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { mkdir, readFile, unlink, access } from 'node:fs/promises';
 import path from 'node:path';
+import { python } from './python';
 
 const execute = promisify(execFile);
 process.env.PLAYWRIGHT_NO_COPY_PROMPT = '1';
-const python = process.env.UI_PYTHON || path.resolve(process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python');
 export const test = base.extend<{ uiURL: string }>({
   uiURL: async ({}, use, testInfo) => {
     const registry = path.resolve('test-results/ui-instances', testInfo.testId.replace(/[^a-zA-Z0-9_-]/g, '_') + '.json');
@@ -16,7 +16,8 @@ export const test = base.extend<{ uiURL: string }>({
       await access(registry);
       throw new Error('Previous cleanup handle remains; run scripts.cleanup_ui_tests before restarting');
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    const child = spawn(python, ['scripts/ui_instance.py', '--startup-handle', registry], { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const template = process.env.UI_TEMPLATE_KEY ? ['--template-key', process.env.UI_TEMPLATE_KEY] : [];
+    const child = spawn(python, ['scripts/ui_instance.py', '--startup-handle', registry, ...template], { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const exited = new Promise(resolve => child.once('close', resolve));
     let directory: string | undefined;
     let log = '';
