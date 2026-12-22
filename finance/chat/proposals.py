@@ -1291,8 +1291,9 @@ def _card_set_budget(person, proposal, payload, card):
     card["budgets_url"] = f"{reverse('budgets')}?month={month.isoformat()[:7]}"
 
 
-# Item cards: each row reads its target fresh as the member; payload values are what
-# the model proposed, never another member's data.
+# Item cards: a pending card reads its items' targets fresh as the member, one query per
+# table for the whole card; a resolved card reads none. Payload values are what the model
+# proposed, never another member's data.
 
 _APPLIED_TEXT = {
     ITEM_CREATED: "Created.",
