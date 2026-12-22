@@ -1206,16 +1206,17 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
 def _held_charges(owner, transaction_ids, eligible_ids):
     """The charges among transaction_ids that only stopped counting.
 
-    They are still in the ledger (not deleted or archived) and in the owner's
-    sight, but no longer eligible: marked as a transfer, paired, or given
-    another kind. A series that keeps them can come back when they count again.
+    They are still in the ledger (not deleted or archived), in the owner's
+    sight and still charges, but no longer eligible: marked as a transfer,
+    paired, or given another kind. A row corrected to 0.00 or to a credit is
+    no charge, so it is lost, not held. A series that keeps them can come back when they count again.
     """
     ineligible = [pk for pk in transaction_ids if pk not in eligible_ids]
     if not ineligible:
         return set()
     return set(
         visible_rows(Transaction, owner)
-        .filter(pk__in=ineligible, status=Transaction.Status.ACTIVE)
+        .filter(pk__in=ineligible, status=Transaction.Status.ACTIVE, amount_minor__lt=0)
         .values_list("pk", flat=True)
     )
 
