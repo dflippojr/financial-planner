@@ -456,6 +456,16 @@ def _failing_read(absent):
                           Row(date(2026, 3, 6), -1200, "SYN CAFE N1", "", "SYN-00001", None)),
                          ((Row(date(2026, 3, 6), -1200, "SYN CAFE N1", "", "SYN-00001", None),),), (0,),
                          (Row(date(2026, 4, 22), -700, "SYN SHOP N0 LATER", "", "SYN-00000-L", None),), True))
+# Two files each hold one real row of the same day and amount (#999): only the payee tells them apart.
+@example(FailingLinkCase(HUNTINGTON, date(2025, 3, 1), date(2025, 3, 1), False,
+                         (*(Row(date(2025, 2, 28), 1, f"SYN A N{index}", "", f"SYN-{index:05d}", None)
+                            for index in (0, 1, 3, 4)),
+                          Row(date(2025, 3, 2), 1, "SYN A N2", "", "SYN-00002", None),
+                          Row(date(2025, 3, 2), 1, "SYN A N7", "", "SYN-00007", None)),
+                         ((*(Row(date(2025, 2, 28), 1, f"SYN A N{index}", "", f"SYN-{index:05d}", None)
+                             for index in (0, 1, 3, 4)),
+                           Row(date(2025, 3, 2), 1, "SYN A N2", "", "SYN-00002", None)),
+                          (Row(date(2025, 3, 2), 1, "SYN A N7", "", "SYN-00007", None),)), (0, 1)))
 def test_files_fill_a_failing_links_gap_and_count_each_transaction_once(case):
     with ledger.isolated():
         owner, account = _new_member_with_account(case.shape)
