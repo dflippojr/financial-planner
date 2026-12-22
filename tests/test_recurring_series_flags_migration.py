@@ -7,8 +7,8 @@ import pytest
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
-BEFORE = [("finance", "0100_remove_confirmed_series_without_charges")]
-AFTER = [("finance", "0101_recurring_series_name_typed")]
+BEFORE = [("finance", "0101_remove_confirmed_series_without_charges")]
+AFTER = [("finance", "0102_recurring_series_name_typed")]
 NAMES = ["Synthetic Typed Gym", "Synthetic Derived Stream"]
 
 

@@ -25,7 +25,7 @@ START_POINTS = {
 DELETED_ALERT_KINDS = ("recurring_price", "recurring_missed")
 # 0076 deletes chat that may have quoted a row its member no longer sees (#569).
 DELETED_CHAT_MEMBER = "Synthetic Drew"
-# 0100 deletes a confirmed recurring series with no charges when no account of
+# 0101 deletes a confirmed recurring series with no charges when no account of
 # its owner's holds its merchant, and keeps one emptied of their own charges.
 DELETED_SERIES_NAME = "Synthetic emptied"
 KEPT_SERIES_NAME = "Synthetic kept gym"
@@ -195,7 +195,7 @@ def test_populated_database_migrates_to_head(start):
         assert new_apps.get_model("finance", "RecurringSeries").objects.filter(
             display_name=KEPT_SERIES_NAME, members__isnull=True
         ).exists()
-        # 0101 records no typed name: every existing series counts as named
+        # 0102 records no typed name: every existing series counts as named
         # from its charges.
         assert new_apps.get_model("finance", "RecurringSeries").objects.exists()
         assert not new_apps.get_model("finance", "RecurringSeries").objects.filter(name_typed=True).exists()
@@ -238,7 +238,7 @@ def test_populated_database_migrates_to_head(start):
             "Synthetic software": "subscription",
             "Synthetic gym": "bill",
             "Synthetic box": "bill",
-            # 0100 keeps this one: its owner's own card holds its merchant.
+            # 0101 keeps this one: its owner's own card holds its merchant.
             "Synthetic kept gym": "bill",
         }
         assert not Series.objects.filter(kind_set_at__isnull=False).exists()

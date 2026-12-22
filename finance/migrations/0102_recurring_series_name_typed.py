@@ -10,7 +10,7 @@ class Migration(migrations.Migration):
     """
 
     dependencies = [
-        ("finance", "0100_remove_confirmed_series_without_charges"),
+        ("finance", "0101_remove_confirmed_series_without_charges"),
     ]
 
     operations = [

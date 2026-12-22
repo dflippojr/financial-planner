@@ -148,7 +148,7 @@ def test_repair_removes_an_emptied_series_whose_charges_are_out_of_sight_once(ca
 
     from django.apps import apps
 
-    repair = import_module("finance.migrations.0100_remove_confirmed_series_without_charges")
+    repair = import_module("finance.migrations.0101_remove_confirmed_series_without_charges")
     owner, builder, lent = household_with_lent_account()
     own = make_account(builder, name="Synthetic Builder Card")
     emptied, _rows = confirmed_with_note(builder, lent)
@@ -352,7 +352,7 @@ def test_repair_keeps_an_emptied_series_whose_merchant_is_on_a_housemates_privat
 
     from django.apps import apps
 
-    repair = import_module("finance.migrations.0100_remove_confirmed_series_without_charges")
+    repair = import_module("finance.migrations.0101_remove_confirmed_series_without_charges")
     owner, builder, _lent = household_with_lent_account()
     own = make_account(builder, name="Synthetic Builder Card")
     series, _rows = confirmed_with_note(builder, own, description="Synthetic Common Stream", amount_minor=-1599)

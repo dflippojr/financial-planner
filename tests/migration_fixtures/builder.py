@@ -337,14 +337,14 @@ class _Builder:
                     confidence="low", reasons=["Synthetic"], fingerprint=_digest("series", "box"), is_active=False,
                     cancelled_at=NOW)
         # Blair's copy of a bill on Alex's card, after its charges went out of
-        # sight: a refresh only made it inactive (0100 removes it, since no
+        # sight: a refresh only made it inactive (0101 removes it, since no
         # account of Blair's holds that merchant).
         self.create("RecurringSeries", person=blair, merchant_key="synthetic streaming svc",
                     display_name="Synthetic emptied", cadence="monthly", typical_amount_minor=-1_599, currency="USD",
                     status="confirmed", confidence="high", reasons=["Synthetic"],
                     fingerprint=_digest("series", "emptied"), is_active=False, confirmed_at=NOW)
         # Blair's own cancelled bill on Blair's card, emptied of its charges
-        # (0100 keeps it: Blair's own card holds that merchant).
+        # (0101 keeps it: Blair's own card holds that merchant).
         self.create("RecurringSeries", person=blair, merchant_key="synthetic gym",
                     display_name="Synthetic kept gym", cadence="monthly", typical_amount_minor=-1_250, currency="USD",
                     status="confirmed", confidence="high", reasons=["Synthetic"],

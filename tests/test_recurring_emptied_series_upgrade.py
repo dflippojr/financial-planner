@@ -26,7 +26,7 @@ from tests.test_recurring_emptied_series import NOTE, confirmed_with_note, house
 
 pytestmark = pytest.mark.django_db
 
-repair = import_module("finance.migrations.0100_remove_confirmed_series_without_charges")
+repair = import_module("finance.migrations.0101_remove_confirmed_series_without_charges")
 
 NOT_IN_SUBQUERY = re.compile(r"NOT \([^()]* IN \(SELECT", re.IGNORECASE)
 NOT_EXISTS = re.compile(r"NOT \(?EXISTS", re.IGNORECASE)

@@ -79,7 +79,7 @@ class Migration(migrations.Migration):
     """
 
     dependencies = [
-        ("finance", "0099_transaction_provisional"),
+        ("finance", "0100_sign_in_change_events"),
     ]
 
     operations = [
