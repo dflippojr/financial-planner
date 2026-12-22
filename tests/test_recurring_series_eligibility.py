@@ -162,7 +162,13 @@ def _shown_to(person):
     return (NAME in {item.name for item in visible_projection_inputs(person)}, b"zqx" in page.content.lower())
 
 
-def test_a_bill_kept_for_charges_marked_as_transfers_counts_nowhere():
+@pytest.fixture
+def a_form_token_spelling_zqx(monkeypatch):
+    """Every page's form token contains "ZqX", as a random token can (about 1 load in 500)."""
+    monkeypatch.setattr("django.template.context_processors.get_token", lambda request: "ZqX" + "a" * 61)
+
+
+def test_a_bill_kept_for_charges_marked_as_transfers_counts_nowhere(a_form_token_spelling_zqx):
     owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
     series, rows = confirmed_with_note(builder, account)
     # The live bill shows to the builder, and its charges to the other member.
