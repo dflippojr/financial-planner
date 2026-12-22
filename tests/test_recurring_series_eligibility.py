@@ -149,11 +149,16 @@ def test_an_automatic_pair_on_another_members_import_removes_the_bill_and_undoin
 PAGE_MARKER = NAME.lower().split(" ", 1)[1].encode()
 
 
+# A day soon after the bill's last charge, while the projection still counts it.
+PROJECTION_DAY = date(2026, 5, 1)
+
+
 def _shown_to(person):
     """Where a live bill shows: the projection and the Recurring page."""
     page = signed_in(person).get(reverse("recurring-review"))
     assert page.status_code == 200
-    return (NAME in {item.name for item in visible_projection_inputs(person)}, PAGE_MARKER in page.content.lower())
+    projected = {item.name for item in visible_projection_inputs(person, today=PROJECTION_DAY)}
+    return (NAME in projected, PAGE_MARKER in page.content.lower())
 
 
 @pytest.fixture
@@ -177,7 +182,7 @@ def test_a_bill_whose_charges_are_marked_as_transfers_counts_nowhere(a_form_toke
     assert [alert for alert in alerts_for(builder) if alert.pk not in raised_while_live] == []
 
     for person in (owner, builder):
-        assert NAME not in {item.name for item in visible_projection_inputs(person)}
+        assert NAME not in {item.name for item in visible_projection_inputs(person, today=PROJECTION_DAY)}
     # The other member never sees the builder's bill as a live household bill.
     page = signed_in(owner).get(reverse("recurring-review"))
     assert page.status_code == 200
