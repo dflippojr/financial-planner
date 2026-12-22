@@ -63,7 +63,7 @@ PACKAGE = "finance"
 ROOT_MODULE = "__init__"
 
 # Measured on main at a4fc0ac. Lower these as they fall; raising one is a gate change.
-MAX_FUNCTION_IMPORTS = 203
+MAX_FUNCTION_IMPORTS = 202
 MAX_CYCLE_SIZE = 65
 
 # Today's private cross-module imports (main at a4fc0ac; the ai_* and chat_* keys renamed to
@@ -101,7 +101,6 @@ PRIVATE_IMPORT_BASELINE = frozenset({
     "chat.cleanup_cards -> chat.proposals._Stale",
     "chat.cleanup_cards -> chat.proposals._card_items",
     "chat.cleanup_cards -> chat.proposals._category_by_name",
-    "chat.cleanup_cards -> chat.proposals._category_name",
     "chat.cleanup_cards -> chat.proposals._int_or_none",
     "chat.cleanup_cards -> chat.proposals._items_schema",
     "chat.cleanup_cards -> chat.proposals._raw_items",
