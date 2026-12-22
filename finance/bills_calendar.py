@@ -101,11 +101,9 @@ def _last_charges(series_ids):
     from .models import RecurringSeriesMember
 
     best = {}
-    # Only active charges on active accounts, matching the projection's own
-    # filtering, and none a series only holds while it does not count.
+    # Only active charges on active accounts, matching the projection's own filtering.
     rows = RecurringSeriesMember.objects.filter(
         series_id__in=series_ids,
-        held=False,
         transaction__status=Transaction.Status.ACTIVE,
         transaction__account__status=Account.Status.ACTIVE,
     ).values(
@@ -381,7 +379,7 @@ def _posted_on(sources, on_date, selected_ids):
         transaction_date=on_date,
     )
     charged_series = set(
-        RecurringSeriesMember.objects.filter(transaction__in=todays, held=False).values_list("series_id", flat=True)
+        RecurringSeriesMember.objects.filter(transaction__in=todays).values_list("series_id", flat=True)
     )
     posted = {
         (item.source, item.source_id, on_date)

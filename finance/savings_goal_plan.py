@@ -266,7 +266,7 @@ def plan_account_ids(principal, plan):
         series_ids |= replaced_series_ids(principal, planned_ids)
     if series_ids:
         ids |= set(
-            RecurringSeriesMember.objects.filter(series_id__in=series_ids, held=False).values_list(
+            RecurringSeriesMember.objects.filter(series_id__in=series_ids).values_list(
                 "transaction__account_id", flat=True
             )
         )
