@@ -15,6 +15,7 @@ from finance.recurring_services import (
     confirm_recurring_series,
     create_manual_series,
     keep_cancelled_recurring_series,
+    merge_recurring_series,
     refresh_recurring_series,
     remove_recurring_member,
     set_recurring_series_note,
@@ -436,14 +437,37 @@ def test_a_series_losing_only_its_owners_charge_takes_its_values_from_the_one_it
     assert after.display_name == "Synthetic Hand Bill"
 
 
+def merged_series(builder, lent):
+    """A series of "Synthetic Custom" charges that the gym's series was merged into."""
+    target, rows = confirmed_with_note(builder, lent, description="Synthetic Custom", amount_minor=-1599)
+    source, source_rows = confirmed_with_note(builder, lent)
+    merge_recurring_series(builder, source.pk, target.pk)
+    return target, rows, source_rows
+
+
 def test_a_charge_leaving_the_chain_while_in_sight_keeps_a_merged_series_name():
     _owner, builder, lent = household_with_lent_account()
-    series, rows = confirmed_with_note(builder, lent)
-    RecurringSeries.objects.filter(pk=series.pk).update(merchant_key="synthetic custom", display_name="Synthetic Custom")
-    Transaction.objects.filter(pk=rows[0].pk).update(transaction_date=date(2025, 6, 15))
+    series, rows, source_rows = merged_series(builder, lent)
+    Transaction.objects.filter(pk=rows[0].pk).update(transaction_date=date(2024, 6, 15))
 
     refresh_recurring_series(builder)
 
     series.refresh_from_db()
+    # Three of the charges it keeps carry the name.
     assert (series.display_name, series.merchant_key) == ("Synthetic Custom", "synthetic custom")
-    assert not series.members.filter(transaction_id=rows[0].pk).exists()
+    assert set(series.members.values_list("transaction_id", flat=True)) == {
+        row.pk for row in [*rows[1:], *source_rows]
+    }
+
+
+def test_a_merged_series_is_renamed_when_every_charge_with_its_name_leaves_the_chain():
+    _owner, builder, lent = household_with_lent_account()
+    series, rows, source_rows = merged_series(builder, lent)
+    for index, row in enumerate(rows):
+        Transaction.objects.filter(pk=row.pk).update(transaction_date=date(2018 + 2 * index, 1 + index, 3 + 7 * index))
+
+    refresh_recurring_series(builder)
+
+    series.refresh_from_db()
+    assert (series.display_name, series.merchant_key) == (NAME, "synthetic zqx gym")
+    assert set(series.members.values_list("transaction_id", flat=True)) == {row.pk for row in source_rows}

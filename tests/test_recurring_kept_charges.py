@@ -7,6 +7,7 @@ page and alert shows the joint charges' values, for both members.
 
 import re
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from django.urls import reverse
@@ -26,6 +27,7 @@ from finance.recurring_services import (
     refresh_recurring_series,
     remove_recurring_member,
 )
+from finance.transaction_services import correct_transaction
 from finance.untracked_transfers import mark_untracked_transfer
 from tests.test_alerts import signed_in
 from tests.test_recurring import make_account, make_household, make_person, make_transaction
@@ -471,9 +473,10 @@ def test_a_typed_name_stays_while_the_merchant_and_amount_follow_the_kept_charge
     assert _values(series) == ("Builder Fitness", JOINT_MERCHANT, JOINT_MINOR)
 
 
-def test_a_refresh_corrects_a_bill_that_lost_its_first_charges_earlier():
+@pytest.mark.parametrize("form", list(JOINT_DAYS_AGO))
+def test_a_refresh_corrects_a_bill_that_lost_its_first_charges_earlier(form):
     other, builder, joint, card = _world()
-    series, rows = _bill(builder, card, lambda: _joint_rows(other, joint, "one"))
+    series, rows = _bill(builder, card, lambda: _joint_rows(other, joint, form))
     # As an earlier version left it: the charges are gone, their values are not.
     series.members.filter(transaction__in=rows).delete()
     _mark(builder, card, series, rows)
@@ -481,3 +484,65 @@ def test_a_refresh_corrects_a_bill_that_lost_its_first_charges_earlier():
     refresh_recurring_series(builder)
 
     assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+    _assert_a_second_refresh_changes_nothing(builder, series)
+
+
+def _correct(actor, row, *, on=None, description="Plain Words"):
+    correct_transaction(actor, Transaction.objects.get(pk=row.pk), {
+        "transaction_date": on or row.transaction_date,
+        "description": description,
+        "amount": Decimal(row.amount_minor) / 100,
+    })
+
+
+def _irregular_joint_rows(other, joint):
+    return [_charge(other, joint, _days_ago(ago), JOINT_MINOR, JOINT_NAME) for ago in (400, 290, 205)]
+
+
+@pytest.mark.parametrize("carrier", ["detected", "added_by_hand"])
+@pytest.mark.parametrize("loss", ["remove_by_hand", "mark"])
+def test_a_bill_is_renamed_when_the_last_charge_with_its_name_is_corrected_and_a_new_chain_matches(loss, carrier):
+    other, builder, joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (112, 82, 52)]
+    if carrier == "detected":
+        last = _charge(builder, second, _days_ago(22))
+    refresh_recurring_series(builder)
+    series = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    confirm_recurring_series(builder, series.pk)
+    if carrier == "added_by_hand":
+        last = _charge(builder, second, _days_ago(333))
+        add_recurring_members(builder, series.pk, [last.pk])
+    add_recurring_members(builder, series.pk, [row.pk for row in _irregular_joint_rows(other, joint)])
+    LOSSES[loss](builder, card, series, rows)
+    refresh_recurring_series(builder)
+    # The last charge still carries the name.
+    assert _values(series)[:2] == (NAME, MERCHANT)
+
+    _correct(builder, last)
+    share_account(builder, second.pk, Account.ShareMode.LENT)
+    add_recurring_members(builder, series.pk, [row.pk for row in _joint_rows(other, joint, "chain")])
+    refresh_recurring_series(builder)
+
+    assert series.members.filter(transaction=last).exists() == (carrier == "added_by_hand")
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+    _assert_joint_values_only(other)
+    unshare_account(builder, second.pk)
+    refresh_recurring_series(builder)
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+    _assert_a_second_refresh_changes_nothing(builder, series)
+
+
+def test_a_bill_is_renamed_when_charges_with_corrected_descriptions_leave_its_schedule():
+    other, builder, joint, lent = _world("lent")
+    series, rows = _bill(builder, lent, lambda: _joint_rows(other, joint, "chain"))
+    for index, row in enumerate(rows):
+        _correct(builder, row, on=_days_ago(2000 - 500 * index))
+
+    refresh_recurring_series(builder)
+
+    assert series.members.count() == 3
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
+    unshare_account(builder, lent.pk)
+    refresh_recurring_series(builder)
+    _assert_joint_values_only(other)
