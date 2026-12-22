@@ -10,6 +10,7 @@ from .audit_services import append_event
 from .auth_services import throttle_key
 from .lifecycle_services import lock_actor_household
 from .models import AuditEvent, Person
+from .security_services import EVENT_TYPES, record_security_event
 
 
 GOOGLE_THROTTLE_USERNAME = "\0google"
@@ -188,6 +189,13 @@ def _audit_sign_in_change(user, action):
     person = Person.objects.filter(user_id=user.pk).first()
     if person is not None:
         append_event(action=action, actor=person, target_id=person.pk)
+
+
+@transaction.atomic
+def record_google_connection(user, request):
+    """Audit a Google connect and list it in the member's own security events."""
+    _audit_sign_in_change(user, AuditEvent.Action.GOOGLE_CONNECTED)
+    record_security_event(user, EVENT_TYPES.GOOGLE_CONNECTED, request=request)
 
 
 @transaction.atomic
