@@ -840,7 +840,9 @@ def _apply_detection(series, detected, *, eligible_ids, preserve_identity=False)
         for pk in joined
     )
     kept = _member_transactions(series)
-    if kept and (not preserve_identity or _identity_outlives_charges(series, kept)):
+    if preserve_identity and _merchant_rows(series, kept):
+        _keep_carried_identity(series, kept)
+    elif kept:
         # The chain can run through charges another series holds, so only the
         # ones this series holds name it.
         primary_ids = set(primary.transaction_ids)
@@ -1188,39 +1190,55 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
 
 
 def _take_identity(series, rows):
-    """Name a series, and its merchant, after rows. A name the member typed (name_typed) is their own and stays."""
-    if not series.name_typed:
-        series.display_name = _display_name(rows)
+    """Name a series after the most common merchant among rows, and that merchant's own charges.
+
+    A name the member typed (name_typed) is their own and stays.
+    """
     series.merchant_key = Counter(merchant_key(row.description) for row in rows).most_common(1)[0][0]
+    if not series.name_typed:
+        series.display_name = _display_name(_merchant_rows(series, rows))
+
+
+def _merchant_rows(series, rows):
+    return [row for row in rows if merchant_key(row.description) == series.merchant_key]
+
+
+def _keep_carried_identity(series, kept):
+    """Keep what kept charges still carry of a series' merchant and name, and take the rest from them.
+
+    The merchant stays while a kept charge carries it. The name stays while
+    one carries it too (a typed name always does), and is otherwise taken
+    from the kept charges of that merchant. With the merchant gone, both are
+    taken anew. Charges that each have their own reference number share a
+    merchant but not a name, so the name alone never decides the merchant.
+    """
+    same_merchant = _merchant_rows(series, kept)
+    if not same_merchant:
+        if kept:
+            _take_identity(series, kept)
+    elif not series.name_typed and all(_display_name([row]) != series.display_name for row in kept):
+        series.display_name = _display_name(same_merchant)
 
 
 def _rederive_from_members(series, *, extra_reasons=()):
-    """Take a series' merchant, name, usual amount and reasons from the charges it holds.
-
-    For a series whose name or merchant must not outlive the charges it lost.
-    """
+    """Take a series' merchant, name, usual amount and reasons anew from the charges it holds."""
     kept = _member_transactions(series)
     _take_identity(series, kept)
-    series.save(update_fields=("display_name", "merchant_key", "updated_at"))
     return _recompute_series_from_members(series, extra_reasons=extra_reasons, transactions=kept)
-
-
-def _identity_outlives_charges(series, kept):
-    """Whether no kept charge carries the series' merchant, or its name unless the member typed it."""
-    named = series.name_typed or any(_display_name([row]) == series.display_name for row in kept)
-    return not named or all(merchant_key(row.description) != series.merchant_key for row in kept)
 
 
 def _refresh_after_loss(series, *, others=False, extra_reasons=(MANUAL_REASON,)):
     """Recompute a series from the charges it keeps, after it gave some up or on a refresh that found no chain for it.
 
-    Its name and merchant stay while kept charges carry both (a typed name
-    counts as carried), so a merged series is not renamed after its larger
-    half; others (it lost another member's charge) always takes them anew.
+    Its merchant and name stay as far as kept charges carry them
+    (_keep_carried_identity), so a merged series is not renamed after its
+    larger half; others (it lost another member's charge) always takes them anew.
     """
-    if others or _identity_outlives_charges(series, _member_transactions(series)):
+    if others:
         return _rederive_from_members(series, extra_reasons=extra_reasons)
-    return _recompute_series_from_members(series, extra_reasons=extra_reasons)
+    kept = _member_transactions(series)
+    _keep_carried_identity(series, kept)
+    return _recompute_series_from_members(series, extra_reasons=extra_reasons, transactions=kept)
 
 
 def _own_charges(owner):

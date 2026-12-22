@@ -266,6 +266,27 @@ def test_a_bill_whose_first_charges_leave_its_schedule_follows_the_ones_it_keeps
     assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
 
 
+@pytest.mark.parametrize("loss", ["mark", "archive"])
+def test_a_bill_left_with_a_chain_of_another_merchant_takes_that_chains_name_and_cadence(loss):
+    other, builder, joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+
+    def kept():
+        # A biweekly chain, and more charges of a third shop that form none.
+        rows = [_charge(other, joint, _days_ago(ago), JOINT_MINOR, JOINT_NAME) for ago in (47, 33, 19, 5)]
+        return rows + [_charge(builder, second, _days_ago(ago), -4400, SHOP_NAME) for ago in (400, 341, 290, 251, 205)]
+
+    series, rows = _bill(builder, card, kept)
+
+    LOSSES[loss](builder, card, series, rows)
+    refresh_recurring_series(builder)
+
+    stored = _stored(series)
+    assert (stored["display_name"], stored["merchant_key"]) == (JOINT_NAME, JOINT_MERCHANT)
+    assert stored["cadence"] == RecurringSeries.Cadence.BIWEEKLY
+    _assert_a_second_refresh_changes_nothing(builder, series)
+
+
 def test_a_suggestion_that_hands_its_charges_to_another_bill_follows_the_one_it_keeps():
     other, builder, joint, card = _world()
     start = date(2026, 1, 15)
