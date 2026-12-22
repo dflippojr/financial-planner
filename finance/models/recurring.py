@@ -217,6 +217,11 @@ class RecurringSeriesMember(models.Model):
     series = models.ForeignKey(RecurringSeries, on_delete=models.CASCADE, related_name="members")
     transaction = models.ForeignKey(Transaction, on_delete=models.PROTECT, related_name="recurring_memberships")
     source = models.CharField(max_length=8, choices=Source, default=Source.DETECTED)
+    # A confirmed series holds a charge that stopped counting (a transfer
+    # mark, a pair, another kind) while it stays in the ledger and in sight,
+    # so the bill comes back unchanged when it counts again. A refresh sets
+    # this; readers of dates, missed charges and price changes skip held rows.
+    held = models.BooleanField(default=False)
 
     class Meta:
         constraints = [

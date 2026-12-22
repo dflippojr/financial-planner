@@ -104,8 +104,9 @@ def _active_members():
 
     Undoing an import archives its charges, but their memberships stay until the
     Recurring page next refreshes the series; the digest must not count them meanwhile.
+    Nor a charge a series only holds while it does not count.
     """
-    return RecurringSeriesMember.objects.filter(transaction__status=Transaction.Status.ACTIVE)
+    return RecurringSeriesMember.objects.filter(transaction__status=Transaction.Status.ACTIVE, held=False)
 
 
 def _new_series(principal, start, end):
@@ -125,7 +126,7 @@ def _new_series(principal, start, end):
         .annotate(
             first_charge=Min(
                 "members__transaction__transaction_date",
-                filter=Q(members__transaction__status=Transaction.Status.ACTIVE),
+                filter=Q(members__transaction__status=Transaction.Status.ACTIVE, members__held=False),
             )
         )
         .filter(first_charge__isnull=False)
@@ -152,6 +153,7 @@ def _price_changes(principal, start, end, percent):
         .filter(
             status=RecurringSeries.Status.CONFIRMED,
             members__transaction__status=Transaction.Status.ACTIVE,
+            members__held=False,
             members__transaction__transaction_date__gte=start,
             members__transaction__transaction_date__lte=end,
         )

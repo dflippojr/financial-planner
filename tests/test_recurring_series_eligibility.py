@@ -23,9 +23,11 @@ from finance.export import collect_export_tables
 from finance.lifecycle_services import delete_account, leave_household, lock_actor_household, unshare_account
 from finance.models import Account, RecurringSeries, Transaction, TransferPair
 from finance.planning_services import visible_projection_inputs
+from finance.recurring_review import missed_charge, next_expected_date, price_change
 from finance.recurring_services import (
     _display_name,
     add_recurring_members,
+    confirm_recurring_series,
     create_manual_series,
     refresh_recurring_series,
     remove_recurring_member,
@@ -640,3 +642,47 @@ def test_pairing_the_shared_charges_of_a_mixed_bill_keeps_it_and_undoing_restore
     refresh_recurring_series(builder)
     assert bill_values(series) == before
     assert RecurringSeries.objects.filter(person=builder).count() == 1
+
+
+def _bill_whose_latest_charge_is_held():
+    """A confirmed bill of 3 own charges and a later, dearer one on the other member's joint account.
+
+    The other member marks the joint charge as a transfer, so the bill holds it.
+    """
+    owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
+    card = make_account(builder, name="Synthetic Builder Card")
+    add_monthly_charges(builder, card, description=NAME, amount_minor=AMOUNT_MINOR, count=3)
+    latest = make_transaction(
+        owner, joint, transaction_date=date(2026, 4, 15), amount_minor=-5000, description=NAME
+    )
+    refresh_recurring_series(builder)
+    series = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    confirm_recurring_series(builder, series.pk)
+    assert series.members.count() == 4
+    live = RecurringSeries.objects.get(pk=series.pk)
+    # While it counts, the joint charge is the bill's latest and a price change.
+    assert next_expected_date(live) == date(2026, 5, 15)
+    assert price_change(live) is not None
+
+    mark_untracked_transfer(owner, latest.pk)
+    refresh_recurring_series(builder)
+    held = RecurringSeries.objects.get(pk=series.pk)
+    assert (held.is_active, held.members.count(), held.members.filter(held=True).count()) == (True, 4, 1)
+    return builder, held
+
+
+def test_a_held_charge_moves_no_next_expected_date():
+    _builder, series = _bill_whose_latest_charge_is_held()
+    assert next_expected_date(series) == date(2026, 4, 15)
+
+
+def test_a_held_charge_is_no_price_change():
+    _builder, series = _bill_whose_latest_charge_is_held()
+    assert price_change(series) is None
+
+
+def test_a_held_charge_does_not_stand_in_for_a_missed_one():
+    builder, series = _bill_whose_latest_charge_is_held()
+    missed = missed_charge(series, builder, today=date(2026, 5, 1))
+    assert missed is not None
+    assert missed.expected_on == date(2026, 4, 15)
