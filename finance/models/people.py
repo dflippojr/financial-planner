@@ -224,6 +224,9 @@ class MemberSecurityEvent(models.Model):
         PASSKEY_ADDED = "passkey_added", "Passkey added"
         PASSKEY_REMOVED = "passkey_removed", "Passkey removed"
         PASSWORD_CHANGED = "password_changed", "Password changed"
+        GOOGLE_CONNECTED = "google_connected", "Google account connected"
+        PASSKEY_REQUIREMENT_ON = "passkey_requirement_on", "Passkey after password turned on"
+        PASSKEY_REQUIREMENT_OFF = "passkey_requirement_off", "Passkey after password turned off"
         AI_CONNECTION_CHANGED = "ai_connection_changed", "AI connection changed"
         SIMPLEFIN_CONNECTION_CHANGED = "simplefin_connection_changed", "SimpleFIN connection changed"
         MEMBER_DATA_EXPORT = "member_data_export", "Data exported"
@@ -261,6 +264,9 @@ class MemberSecurityEvent(models.Model):
                         "passkey_added",
                         "passkey_removed",
                         "password_changed",
+                        "google_connected",
+                        "passkey_requirement_on",
+                        "passkey_requirement_off",
                         "ai_connection_changed",
                         "simplefin_connection_changed",
                         "member_data_export",
