@@ -1,19 +1,18 @@
-"""A series whose charges stop counting, but stay in the ledger, is kept and comes back. Synthetic data only.
+"""A series whose charges stop counting loses them, as when they leave sight. Synthetic data only.
 
-A transfer mark, an automatic transfer pair or another change that makes a
-charge ineligible while it stays in sight and in the ledger deactivates the
-series. It keeps its confirmation and note, and comes back when the charges
-count again. Once those charges leave the member's sight, nothing the series
-took from them shows. A series that keeps some charges after losing another
-member's takes its name, merchant and amount from the ones it keeps, and a
-name the member typed is never replaced.
+A transfer mark, an automatic transfer pair or another change that makes
+another member's charges ineligible removes a confirmed bill left with none
+that count; if they count again, detection only suggests it, without its
+note or confirmation. Once those charges leave the member's sight, nothing
+the series took from them shows. A series that keeps some charges after
+losing another member's takes its name, merchant and amount from the ones it
+keeps, and a name the member typed is never replaced.
 """
 
-from datetime import UTC, date, datetime
+from datetime import date
 from decimal import Decimal
 
 import pytest
-from django.core.exceptions import PermissionDenied
 from django.db import transaction as database_transaction
 from django.urls import reverse
 
@@ -25,7 +24,6 @@ from finance.export import collect_export_tables
 from finance.lifecycle_services import archive_account, delete_account, leave_household, lock_actor_household, unshare_account
 from finance.models import Account, ImportBatch, RecurringSeries, Transaction, TransferPair
 from finance.planning_services import visible_projection_inputs
-from finance.recurring_review import missed_charge, next_expected_date, price_change
 from finance.recurring_services import (
     _display_name,
     add_recurring_members,
@@ -33,7 +31,6 @@ from finance.recurring_services import (
     create_manual_series,
     refresh_recurring_series,
     remove_recurring_member,
-    set_recurring_series_kind,
     set_recurring_series_note,
 )
 from finance.transaction_services import correct_transaction
@@ -73,42 +70,36 @@ def household_account(share_mode, *, owned_by="owner"):
     return owner, builder, household, account
 
 
-def assert_kept_inactive(series):
-    kept = RecurringSeries.objects.get(pk=series.pk)
-    assert (kept.status, kept.is_active, kept.note, kept.display_name) == (
-        RecurringSeries.Status.CONFIRMED,
-        False,
-        NOTE,
-        NAME,
-    )
+def assert_removed(series):
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    assert_nothing_derived_left(series.person, series, charges_in_sight=True)
 
 
-def assert_restored(series):
-    kept = RecurringSeries.objects.get(pk=series.pk)
-    assert (kept.status, kept.is_active, kept.note, kept.display_name, kept.members.count()) == (
-        RecurringSeries.Status.CONFIRMED,
-        True,
-        NOTE,
-        NAME,
-        4,
-    )
-    assert RecurringSeries.objects.filter(person=series.person).count() == 1
+def assert_suggested_anew(person, name=NAME):
+    """The charges count again: detection suggests them as a new bill, without a note or confirmation."""
+    again = RecurringSeries.objects.get(person=person, display_name=name)
+    assert (again.status, again.note, again.confirmed_at) == (RecurringSeries.Status.SUGGESTED, "", None)
+
+
+def assert_only_suggested_again(series, name=NAME):
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    assert_suggested_anew(series.person, name)
 
 
 @pytest.mark.parametrize("share_mode", SHARE_MODES)
-def test_marking_another_members_charges_as_transfers_keeps_the_bill_and_unmarking_restores_it(share_mode):
+def test_marking_another_members_charges_as_transfers_removes_the_bill_and_unmarking_only_suggests_it(share_mode):
     owner, builder, _household, account = household_account(share_mode)
     series, rows = confirmed_with_note(builder, account)
 
     for row in rows:
         mark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    assert_kept_inactive(series)
+    assert_removed(series)
 
     for row in rows:
         unmark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    assert_restored(series)
+    assert_only_suggested_again(series)
 
 
 LOAN_NAME = "Synthetic Auto Loan Payment"
@@ -139,31 +130,18 @@ def _pair_with_a_loan_account(owner, household, rows):
 
 
 @pytest.mark.parametrize("joint_owner", ["owner", "builder"])
-def test_an_automatic_pair_on_another_members_import_keeps_the_bill_and_undoing_it_restores_it(joint_owner):
+def test_an_automatic_pair_on_another_members_import_removes_the_bill_and_undoing_it_only_suggests_it(joint_owner):
     owner, builder, household, joint = household_account(Account.ShareMode.CO_OWNED, owned_by=joint_owner)
     series, rows = confirmed_with_note(builder, joint, description=LOAN_NAME, amount_minor=LOAN_MINOR)
 
     pairs = _pair_with_a_loan_account(owner, household, rows)
     refresh_recurring_series(builder)
-    kept = RecurringSeries.objects.get(pk=series.pk)
-    assert (kept.status, kept.is_active, kept.note, kept.display_name) == (
-        RecurringSeries.Status.CONFIRMED,
-        False,
-        NOTE,
-        LOAN_NAME,
-    )
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
 
     for pair in pairs:
         undo_transfer_pair(owner, pair.pk)
     refresh_recurring_series(builder)
-    kept = RecurringSeries.objects.get(pk=series.pk)
-    assert (kept.status, kept.is_active, kept.note, kept.display_name, kept.members.count()) == (
-        RecurringSeries.Status.CONFIRMED,
-        True,
-        NOTE,
-        LOAN_NAME,
-        4,
-    )
+    assert_only_suggested_again(series, LOAN_NAME)
 
 
 # The bill's name holds a space, which no form token can, so a random token
@@ -184,7 +162,7 @@ def a_form_token_spelling_zqx(monkeypatch):
     monkeypatch.setattr("django.template.context_processors.get_token", lambda request: "ZqX" + "a" * 61)
 
 
-def test_a_bill_kept_for_charges_marked_as_transfers_counts_nowhere(a_form_token_spelling_zqx):
+def test_a_bill_whose_charges_are_marked_as_transfers_counts_nowhere(a_form_token_spelling_zqx):
     owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
     series, rows = confirmed_with_note(builder, account)
     # The live bill shows to the builder, and its charges to the other member.
@@ -194,8 +172,8 @@ def test_a_bill_kept_for_charges_marked_as_transfers_counts_nowhere(a_form_token
         mark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder, today=date(2027, 3, 1))
     refresh_recurring_series(owner)
-    assert_kept_inactive(series)
-    # No new missed-charge or other review alert for a bill kept this way.
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    # No new missed-charge or other review alert for the removed bill.
     assert [alert for alert in alerts_for(builder) if alert.pk not in raised_while_live] == []
 
     for person in (owner, builder):
@@ -204,21 +182,6 @@ def test_a_bill_kept_for_charges_marked_as_transfers_counts_nowhere(a_form_token
     page = signed_in(owner).get(reverse("recurring-review"))
     assert page.status_code == 200
     assert PAGE_MARKER not in page.content.lower()
-
-
-def test_a_bill_kept_for_marked_charges_takes_no_changes_by_hand():
-    owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
-    series, rows = confirmed_with_note(builder, account)
-    for row in rows:
-        mark_untracked_transfer(owner, row.pk)
-    refresh_recurring_series(builder)
-
-    with pytest.raises(PermissionDenied):
-        remove_recurring_member(builder, series.pk, rows[0].pk)
-    with pytest.raises(PermissionDenied):
-        set_recurring_series_kind(builder, series.pk, RecurringSeries.Kind.SUBSCRIPTION)
-    assert_kept_inactive(series)
-    assert RecurringSeries.objects.get(pk=series.pk).members.count() == 4
 
 
 def _lose_sight(sight_loss, owner, builder, account):
@@ -246,7 +209,7 @@ def assert_nothing_shown(builder, series):
         (Account.ShareMode.CO_OWNED, "builder_leaves"),
     ],
 )
-def test_a_bill_kept_for_marked_charges_shows_nothing_once_they_leave_sight(share_mode, sight_loss):
+def test_a_bill_whose_charges_were_marked_shows_nothing_once_they_leave_sight(share_mode, sight_loss):
     owner, builder, _household, account = household_account(share_mode)
     series, rows = confirmed_with_note(builder, account)
     for row in rows:
@@ -260,7 +223,7 @@ def test_a_bill_kept_for_marked_charges_shows_nothing_once_they_leave_sight(shar
     assert_nothing_shown(builder, series)
 
 
-def test_a_bill_kept_for_an_automatic_pair_shows_nothing_once_the_builder_leaves():
+def test_a_bill_whose_charges_were_paired_shows_nothing_once_the_builder_leaves():
     owner, builder, household, joint = household_account(Account.ShareMode.CO_OWNED)
     series, rows = confirmed_with_note(builder, joint)
     _pair_with_a_loan_account(owner, household, rows)
@@ -371,7 +334,7 @@ def test_a_refresh_keeps_the_name_the_member_typed(change):
 
 
 @pytest.mark.parametrize("sight_loss", ["unshare", "owner_leaves"])
-def test_a_bill_kept_for_marked_charges_shows_nothing_when_the_account_is_deleted_out_of_sight(sight_loss):
+def test_a_bill_whose_charges_were_marked_shows_nothing_when_the_account_is_deleted_out_of_sight(sight_loss):
     owner, builder, _household, account = household_account(Account.ShareMode.LENT)
     series, rows = confirmed_with_note(builder, account)
     for row in rows:
@@ -486,7 +449,7 @@ def _correct_amount(actor, row, amount):
 
 @pytest.mark.parametrize("step", ["refresh", "delete_account"])
 @pytest.mark.parametrize("amount", [Decimal("0.00"), Decimal("5.00")], ids=["zero", "positive"])
-def test_a_charge_corrected_to_no_charge_is_not_held(amount, step):
+def test_a_charge_corrected_to_no_charge_breaks_no_refresh_or_account_deletion(amount, step):
     owner, builder, lent = household_with_lent_account()
     series, _rows = confirmed_with_note(builder, lent)
     joint = make_account(
@@ -506,87 +469,9 @@ def test_a_charge_corrected_to_no_charge_is_not_held(amount, step):
         delete_account(owner, lent.pk)
         refresh_recurring_series(builder)
 
-    # The corrected row is no charge, so nothing holds the bill.
+    # The corrected row is no charge, so nothing keeps the bill.
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
     assert RecurringSeries.objects.filter(person=builder, typical_amount_minor__gte=0).count() == 0
-
-
-HOUSE_HELP = "Builder House Help"
-CANCELLED_AT = datetime(2026, 6, 1, tzinfo=UTC)
-
-
-def _irregular_bill_by_hand(builder, owner, joint, *, cancelled):
-    """Three charges of different merchants, dates and amounts: no chain detection can find."""
-    rows = [
-        make_transaction(owner, joint, transaction_date=day, amount_minor=minor, description=description)
-        for day, minor, description in (
-            (date(2026, 1, 3), -12000, "Synthetic Cleaner Alpha"),
-            (date(2026, 2, 20), -8500, "Synthetic Helper Beta"),
-            (date(2026, 4, 2), -15000, "Synthetic Help Gamma"),
-        )
-    ]
-    series = create_manual_series(builder, HOUSE_HELP, RecurringSeries.Cadence.MONTHLY, [row.pk for row in rows])
-    if cancelled:
-        RecurringSeries.objects.filter(pk=series.pk).update(cancelled_at=CANCELLED_AT)
-    return series, rows
-
-
-def assert_active_again(series, members, *, cancelled):
-    kept = RecurringSeries.objects.get(pk=series.pk)
-    assert (kept.status, kept.is_active, kept.display_name, kept.members.count(), kept.cancelled_at) == (
-        RecurringSeries.Status.CONFIRMED,
-        True,
-        HOUSE_HELP,
-        members,
-        CANCELLED_AT if cancelled else None,
-    )
-
-
-@pytest.mark.parametrize("cancelled", [False, True], ids=["running", "cancelled"])
-@pytest.mark.parametrize("change", ["mark_then_unmark", "pair_then_undo"])
-def test_a_bill_made_by_hand_with_no_chain_comes_back_when_its_charges_count_again(change, cancelled):
-    owner, builder, household, joint = household_account(Account.ShareMode.CO_OWNED)
-    series, rows = _irregular_bill_by_hand(builder, owner, joint, cancelled=cancelled)
-
-    if change == "mark_then_unmark":
-        for row in rows:
-            mark_untracked_transfer(owner, row.pk)
-    else:
-        pairs = _pair_with_a_loan_account(owner, household, rows)
-    refresh_recurring_series(builder)
-    kept = RecurringSeries.objects.get(pk=series.pk)
-    assert (kept.is_active, kept.members.count()) == (False, 3)
-
-    if change == "mark_then_unmark":
-        for row in rows:
-            unmark_untracked_transfer(owner, row.pk)
-    else:
-        for pair in pairs:
-            undo_transfer_pair(owner, pair.pk)
-    refresh_recurring_series(builder, only_if_changed=True)
-    refresh_recurring_series(builder)
-    assert_active_again(series, 3, cancelled=cancelled)
-
-
-def test_a_bill_made_by_hand_comes_back_while_one_of_its_charges_still_does_not_count():
-    owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
-    card = make_account(builder, name="Synthetic Builder Card")
-    shared = make_transaction(
-        owner, joint, transaction_date=date(2026, 1, 3), amount_minor=-12000, description="Synthetic Cleaner Alpha"
-    )
-    own = make_transaction(
-        builder, card, transaction_date=date(2026, 2, 20), amount_minor=-8500, description="Synthetic Helper Beta"
-    )
-    series = create_manual_series(builder, HOUSE_HELP, RecurringSeries.Cadence.MONTHLY, [shared.pk, own.pk])
-    mark_untracked_transfer(owner, shared.pk)
-    mark_untracked_transfer(builder, own.pk)
-    refresh_recurring_series(builder)
-    assert RecurringSeries.objects.get(pk=series.pk).is_active is False
-
-    unmark_untracked_transfer(owner, shared.pk)
-    refresh_recurring_series(builder)
-    # The own charge still does not count, so the bill runs on the shared one.
-    assert_active_again(series, 1, cancelled=False)
 
 
 def _mixed_bill(builder, account, *, description=NAME, amount_minor=AMOUNT_MINOR, own_charges=1):
@@ -616,14 +501,23 @@ def bill_values(series):
     )
 
 
+def own_bill_values(own):
+    """A mixed bill left with its own charges: everything it shows comes from them; the note is the member's."""
+    return (
+        RecurringSeries.Status.CONFIRMED, True, OWN_NAME, "synthetic own shop", OWN_MINOR, NOTE,
+        {row.pk for row in own},
+    )
+
+
 @pytest.mark.parametrize("own_charges", [1, 3], ids=["one_own_charge", "own_charges_forming_a_chain"])
 @pytest.mark.parametrize("share_mode", SHARE_MODES)
-def test_marking_the_shared_charges_of_a_mixed_bill_keeps_it_and_unmarking_restores_it(share_mode, own_charges):
+def test_marking_the_shared_charges_of_a_mixed_bill_names_it_from_its_own_and_unmarking_only_suggests_them(
+    share_mode, own_charges
+):
     owner, builder, _household, account = household_account(share_mode)
     series, rows, own = _mixed_bill(builder, account, own_charges=own_charges)
-    before = bill_values(series)
     # The usual amount follows the latest charges, so three own ones set it.
-    assert before == (
+    assert bill_values(series) == (
         RecurringSeries.Status.CONFIRMED, True, NAME, "synthetic zqx gym",
         AMOUNT_MINOR if own_charges == 1 else OWN_MINOR, NOTE, {row.pk for row in rows + own},
     )
@@ -631,107 +525,64 @@ def test_marking_the_shared_charges_of_a_mixed_bill_keeps_it_and_unmarking_resto
     for row in rows:
         mark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    # Still the same bill: the marked charges are held, not lost.
-    assert bill_values(series) == before
+    assert bill_values(series) == own_bill_values(own)
 
     for row in rows:
         unmark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    assert bill_values(series) == before
-    assert RecurringSeries.objects.filter(person=builder).count() == 1
+    # The bill stays as its own charges made it; the shared charges are only suggested.
+    assert bill_values(series) == own_bill_values(own)
+    assert_suggested_anew(builder)
 
 
 @pytest.mark.parametrize("joint_owner", ["owner", "builder"])
-def test_pairing_the_shared_charges_of_a_mixed_bill_keeps_it_and_undoing_restores_it(joint_owner):
+def test_pairing_the_shared_charges_of_a_mixed_bill_names_it_from_its_own_and_undoing_only_suggests_them(
+    joint_owner
+):
     owner, builder, household, joint = household_account(Account.ShareMode.CO_OWNED, owned_by=joint_owner)
-    series, rows, _own = _mixed_bill(builder, joint, description=LOAN_NAME, amount_minor=LOAN_MINOR)
-    before = bill_values(series)
+    series, rows, own = _mixed_bill(builder, joint, description=LOAN_NAME, amount_minor=LOAN_MINOR)
 
     pairs = _pair_with_a_loan_account(owner, household, rows)
     refresh_recurring_series(builder)
-    assert bill_values(series) == before
+    assert bill_values(series) == own_bill_values(own)
 
     for pair in pairs:
         undo_transfer_pair(owner, pair.pk)
     refresh_recurring_series(builder)
-    assert bill_values(series) == before
-    assert RecurringSeries.objects.filter(person=builder).count() == 1
+    assert bill_values(series) == own_bill_values(own)
+    assert_suggested_anew(builder, LOAN_NAME)
 
 
-def _bill_whose_latest_charge_is_held():
-    """A confirmed bill of 3 own charges and a later, dearer one on the other member's joint account.
-
-    The other member marks the joint charge as a transfer, so the bill holds it.
-    """
-    owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
-    card = make_account(builder, name="Synthetic Builder Card")
-    add_monthly_charges(builder, card, description=NAME, amount_minor=AMOUNT_MINOR, count=3)
-    latest = make_transaction(
-        owner, joint, transaction_date=date(2026, 4, 15), amount_minor=-5000, description=NAME
-    )
-    refresh_recurring_series(builder)
-    series = RecurringSeries.objects.get(person=builder, display_name=NAME)
-    confirm_recurring_series(builder, series.pk)
-    assert series.members.count() == 4
-    live = RecurringSeries.objects.get(pk=series.pk)
-    # While it counts, the joint charge is the bill's latest and a price change.
-    assert next_expected_date(live) == date(2026, 5, 15)
-    assert price_change(live) is not None
-
-    mark_untracked_transfer(owner, latest.pk)
-    refresh_recurring_series(builder)
-    held = RecurringSeries.objects.get(pk=series.pk)
-    assert (held.is_active, held.members.count(), held.members.filter(held=True).count()) == (True, 4, 1)
-    return builder, held
-
-
-def test_a_held_charge_moves_no_next_expected_date():
-    _builder, series = _bill_whose_latest_charge_is_held()
-    assert next_expected_date(series) == date(2026, 4, 15)
-
-
-def test_a_held_charge_is_no_price_change():
-    _builder, series = _bill_whose_latest_charge_is_held()
-    assert price_change(series) is None
-
-
-def test_a_held_charge_does_not_stand_in_for_a_missed_one():
-    builder, series = _bill_whose_latest_charge_is_held()
-    missed = missed_charge(series, builder, today=date(2026, 5, 1))
-    assert missed is not None
-    assert missed.expected_on == date(2026, 4, 15)
-
-
-HELD_EMPTYING = {
+MARKED_EMPTYING = {
     "owner_archives": lambda owner, builder, joint, rows: archive_account(owner, joint.pk),
     "owner_undoes_imports": lambda owner, builder, joint, rows: _undo_imports(owner, joint, rows),
     "builder_undoes_imports": lambda owner, builder, joint, rows: _undo_imports(builder, joint, rows),
 }
 
 
-def _held_bill_on_a_joint_account():
+def _marked_bill_on_a_joint_account():
     owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
     series, rows = confirmed_with_note(builder, joint)
     for row in rows:
         mark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    assert_kept_inactive(series)
+    assert_removed(series)
     return owner, builder, joint, series, rows
 
 
-@pytest.mark.parametrize("emptying", list(HELD_EMPTYING))
-def test_undoing_or_archiving_the_charges_a_bill_holds_removes_it_on_the_daily_refresh(emptying):
-    owner, builder, joint, series, rows = _held_bill_on_a_joint_account()
+@pytest.mark.parametrize("emptying", list(MARKED_EMPTYING))
+def test_undoing_or_archiving_marked_charges_leaves_no_bill_on_the_daily_refresh(emptying):
+    owner, builder, joint, series, rows = _marked_bill_on_a_joint_account()
 
-    HELD_EMPTYING[emptying](owner, builder, joint, rows)
+    MARKED_EMPTYING[emptying](owner, builder, joint, rows)
     refresh_recurring_series(builder, only_if_changed=True)
 
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
     assert_nothing_derived_left(builder, series, charges_in_sight=True)
 
 
-def test_reimporting_the_charges_a_held_bill_lost_only_suggests_it_again():
-    owner, builder, joint, series, rows = _held_bill_on_a_joint_account()
+def test_reimporting_marked_charges_only_suggests_the_bill_again():
+    owner, builder, joint, series, rows = _marked_bill_on_a_joint_account()
     _undo_imports(owner, joint, rows)
     for row in rows:
         make_transaction(
@@ -741,25 +592,7 @@ def test_reimporting_the_charges_a_held_bill_lost_only_suggests_it_again():
 
     refresh_recurring_series(builder, only_if_changed=True)
 
-    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
-    again = RecurringSeries.objects.get(person=builder, display_name=NAME)
-    assert (again.status, again.note, again.confirmed_at) == (RecurringSeries.Status.SUGGESTED, "", None)
-
-
-@pytest.mark.parametrize("sight_loss", ["unshare", "owner_leaves", "builder_leaves"])
-def test_the_daily_refresh_removes_a_held_bill_once_its_charges_leave_sight(sight_loss):
-    owner, builder, _household, account = household_account(Account.ShareMode.LENT)
-    series, rows = confirmed_with_note(builder, account)
-    for row in rows:
-        mark_untracked_transfer(owner, row.pk)
-    refresh_recurring_series(builder)
-    assert_kept_inactive(series)
-
-    _lose_sight(sight_loss, owner, builder, account)
-    refresh_recurring_series(builder, only_if_changed=True)
-
-    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
-    assert_nothing_shown(builder, series)
+    assert_only_suggested_again(series)
 
 
 def _import_the_bill(owner, joint):
@@ -777,7 +610,7 @@ def _import_the_bill(owner, joint):
     return list(Transaction.objects.filter(account=joint, status=Transaction.Status.ACTIVE).order_by("pk"))
 
 
-def test_reimporting_through_the_csv_import_only_suggests_a_held_bill_again():
+def test_reimporting_marked_charges_through_the_csv_import_only_suggests_the_bill_again():
     owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
     rows = _import_the_bill(owner, joint)
     refresh_recurring_series(builder)
@@ -787,7 +620,7 @@ def test_reimporting_through_the_csv_import_only_suggests_a_held_bill_again():
     for row in rows:
         mark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    assert_kept_inactive(series)
+    assert_removed(series)
 
     _undo_imports(owner, joint, rows)
     again = _import_the_bill(owner, joint)
@@ -795,9 +628,7 @@ def test_reimporting_through_the_csv_import_only_suggests_a_held_bill_again():
     assert not {row.pk for row in again} & {row.pk for row in rows}
     refresh_recurring_series(builder, only_if_changed=True)
 
-    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
-    suggested = RecurringSeries.objects.get(person=builder, display_name=NAME)
-    assert (suggested.status, suggested.note, suggested.confirmed_at) == (RecurringSeries.Status.SUGGESTED, "", None)
+    assert_only_suggested_again(series)
 
 
 def _derived_from_the_lost_charges(builder):
@@ -813,24 +644,22 @@ def _derived_from_the_lost_charges(builder):
 
 
 @pytest.mark.parametrize("sight_loss", ["unshare", "owner_leaves", "builder_leaves", "delete_after_unshare"])
-def test_a_mixed_bill_holding_marked_charges_shows_nothing_of_them_once_they_leave_sight(sight_loss):
+def test_a_mixed_bill_whose_shared_charges_were_marked_shows_nothing_of_them_once_they_leave_sight(sight_loss):
     owner, builder, _household, account = household_account(Account.ShareMode.LENT)
-    series, rows, _own = _mixed_bill(builder, account)
+    series, rows, own = _mixed_bill(builder, account)
     for row in rows:
         mark_untracked_transfer(owner, row.pk)
     refresh_recurring_series(builder)
-    assert RecurringSeries.objects.get(pk=series.pk).members.filter(held=True).count() == 4
+    assert bill_values(series) == own_bill_values(own)
 
     if sight_loss == "delete_after_unshare":
         unshare_account(owner, account.pk)
         delete_account(owner, account.pk)
     else:
         _lose_sight(sight_loss, owner, builder, account)
-    # Before any refresh the bill is hidden, and nothing of the lost charges shows.
+    # Before any refresh, nothing of the lost charges shows.
     assert _derived_from_the_lost_charges(builder) == []
     assert [value for value in recurring_review_values(builder) if NAME in value or "-43.21 USD" in value] == []
-    if sight_loss != "delete_after_unshare":
-        assert not RecurringSeries.objects.visible_to(builder).filter(pk=series.pk).exists()
 
     refresh_recurring_series(builder, only_if_changed=True)
     assert _derived_from_the_lost_charges(builder) == []
@@ -841,42 +670,3 @@ def test_a_mixed_bill_holding_marked_charges_shows_nothing_of_them_once_they_lea
         OWN_MINOR,
         1,
     )
-
-
-def test_removing_a_held_charge_by_hand_keeps_the_rest_of_a_mixed_bill():
-    owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
-    series, rows, own = _mixed_bill(builder, account)
-    for row in rows:
-        mark_untracked_transfer(owner, row.pk)
-    refresh_recurring_series(builder)
-
-    remove_recurring_member(builder, series.pk, rows[0].pk)
-    refresh_recurring_series(builder)
-
-    kept = RecurringSeries.objects.get(pk=series.pk)
-    assert (kept.is_active, kept.display_name, kept.note) == (True, NAME, NOTE)
-    assert set(kept.members.values_list("transaction_id", "held")) == {
-        *((row.pk, True) for row in rows[1:]), (own[0].pk, False)
-    }
-
-
-def test_removing_the_last_charge_that_counts_by_hand_leaves_a_held_bill_that_comes_back():
-    owner, builder, _household, account = household_account(Account.ShareMode.CO_OWNED)
-    series, rows, own = _mixed_bill(builder, account)
-    for row in rows:
-        mark_untracked_transfer(owner, row.pk)
-    refresh_recurring_series(builder)
-
-    page = signed_in(builder).post(
-        reverse("recurring-review"), {"series_id": series.pk, "action": "remove", "transaction_id": own[0].pk}
-    )
-    assert page.status_code == 302
-    # The page's refresh leaves the bill holding the marked charges, inactive.
-    assert_kept_inactive(series)
-    assert RecurringSeries.objects.get(pk=series.pk).members.filter(held=True).count() == 4
-    assert NAME not in {item.name for item in visible_projection_inputs(builder)}
-
-    for row in rows:
-        unmark_untracked_transfer(owner, row.pk)
-    refresh_recurring_series(builder)
-    assert_restored(series)
