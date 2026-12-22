@@ -248,6 +248,8 @@ def test_missed_card_keeps_mark_cancelled_in_view_and_cancels_the_series(open_pa
     account = Account.objects.get(name="Synthetic Checking")
     name = "Synthetic Gym Membership " + "X" * 120
     series = make_series(person, name=name, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-4500)
+    # No charge carries this name, so it stays only as one its member typed.
+    RecurringSeries.objects.filter(pk=series.pk).update(name_typed=True)
     today = timezone.localdate()
     for days_ago in (130, 100):
         add_member(
@@ -289,6 +291,8 @@ def test_missed_card_status_tags_wrap_inside_the_card_at_320_with_200_percent_te
     person = RecurringSeries.objects.filter(display_name__startswith="Synthetic Streaming Service").get().person
     account = make_account(person, name="Synthetic Gym Card")
     series = make_series(person, name="Synthetic Gym Membership", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-4500)
+    # No charge carries this name, so it stays only as one its member typed.
+    RecurringSeries.objects.filter(pk=series.pk).update(name_typed=True)
     today = timezone.localdate()
     for days_ago in (130, 100):
         posted = today - timedelta(days=days_ago)
