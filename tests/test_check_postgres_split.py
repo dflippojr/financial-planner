@@ -136,6 +136,13 @@ def test_shards_the_run_does_not_pass_are_refused(tmp_path):
         split.workflow_selections(text.replace(" --coverage-shard ${{ matrix.shard }}", ""))
 
 
+def test_a_fixed_shard_on_the_matrix_run_is_refused(tmp_path):
+    # Every matrix job would run the same half while the check collected the whole.
+    text = _workflow(tmp_path, SUITE, PROPERTY).read_text(encoding="utf-8")
+    with pytest.raises(SystemExit, match="fixed shard"):
+        split.workflow_selections(text.replace(" --durations=15", " --coverage-shard 1/2 --durations=15"))
+
+
 def test_a_shard_outside_the_matrix_is_refused():
     with pytest.raises(SystemExit, match="outside its matrix"):
         split.workflow_selections("      - run: python -m pytest tests -m migration --coverage-shard 1/2\n")

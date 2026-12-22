@@ -50,6 +50,8 @@ def matrix_selections(line, code):
     entries = matrix_entries(code)
     if not entries:
         raise SystemExit("postgres.yml uses ${{ matrix.markers }} but has no quoted markers: in its matrix")
+    if "--coverage-shard" in line.replace(MATRIX_SHARD, ""):
+        raise SystemExit(f"postgres.yml passes a fixed shard to every matrix job: {line.strip()}")
     if MATRIX_SHARD not in line:
         if any("shard" in entry for entry in entries):
             raise SystemExit(f"postgres.yml's matrix has shard: values its pytest run does not pass: {line.strip()}")
