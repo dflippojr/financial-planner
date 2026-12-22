@@ -7,12 +7,13 @@ transaction: same account, same amount, same day. That SimpleFIN row always
 imports and retires (archives) exactly one provisional row, so identical
 purchases match one for one (owner decision 1, 2026-12-15).
 
-Matching compares (day, amount) buckets and never descriptions, which differ
-between a bank's file and SimpleFIN. A file row is new only for the copies in
-its bucket beyond the active rows already standing for it: SimpleFIN rows,
-provisional rows and the file rows a failing link let a file supply before
-this rule (#743). So a file imported after SimpleFIN sent its rows, or
-reimported after its rows retired, adds nothing.
+Matching a file row with a SimpleFIN row compares (day, amount) buckets and
+never descriptions, which differ between a bank's file and SimpleFIN. Matching
+it with a row an earlier file stored compares the fingerprint too, as before
+the cut-over, so two files that each hold a different purchase of the same day
+and amount keep both (#999). A file row is new only for the copies beyond the
+active rows already standing for it. So a file imported after SimpleFIN sent
+its rows, or reimported after its rows retired, adds nothing.
 
 A provisional row still unmatched once SimpleFIN has sent a later-dated row on
 the account is overtaken: flagged for investigation and still counted
@@ -56,20 +57,25 @@ def _simplefin_rows(account):
     )
 
 
-def _standing_counts(account, cutover: date) -> Counter:
-    """Active rows on the account standing for a transaction on or after `cutover`, by (day, amount).
-
-    SimpleFIN rows by their date, provisional rows by their stored day, and
-    the older file rows a failing link let in (#743) by the day SimpleFIN
-    would date them.
-    """
-    counts = Counter(
+def _standing_simplefin_rows(account, cutover: date) -> Counter:
+    """The account's active SimpleFIN rows on or after `cutover`, by (day, amount)."""
+    return Counter(
         _simplefin_rows(account).filter(transaction_date__gte=cutover).values_list("transaction_date", "amount_minor")
     )
-    counts.update(
+
+
+def _standing_file_rows(account, cutover: date) -> Counter:
+    """The account's active file rows on or after `cutover`, by (day, fingerprint).
+
+    Provisional rows by their stored day, and the older file rows a failing
+    link let in (#743) by the day SimpleFIN would date them. SimpleFIN rows
+    are left out: they carry fingerprints as well, and one that shared a file
+    row's description would otherwise stand for two file rows.
+    """
+    counts = Counter(
         Transaction.objects.filter(
             account=account, status=Transaction.Status.ACTIVE, provisional_day__gte=cutover
-        ).values_list("provisional_day", "amount_minor")
+        ).values_list("provisional_day", "fingerprint")
     )
     # A card row posts on or after its transaction day; the day check below is exact.
     older = Transaction.objects.filter(
@@ -78,11 +84,11 @@ def _standing_counts(account, cutover: date) -> Counter:
         provisional_day__isnull=True,
         import_batch__source__in=FILE_IMPORT_SOURCES,
         transaction_date__gte=cutover - _POSTING_SLACK,
-    ).values_list("import_batch__source", "original_fields", "transaction_date", "amount_minor")
-    for source, original_fields, transaction_date, amount in older.iterator():
+    ).values_list("import_batch__source", "original_fields", "transaction_date", "fingerprint")
+    for source, original_fields, transaction_date, fingerprint in older.iterator():
         day = row_day(source, original_fields, transaction_date) if source in POSTED_DATE_MAPPINGS else transaction_date
         if day >= cutover:
-            counts[(day, amount)] += 1
+            counts[(day, fingerprint)] += 1
     return counts
 
 
@@ -120,22 +126,37 @@ def _gap_days(account, link, days) -> set[date]:
     return {day for day in candidates if any(start <= day <= end for start, end in ranges)}
 
 
-def classify_after_cutover(account, link, rows):
+def classify_after_cutover(account, link, rows, fingerprints):
     """{row number: "duplicate" | PROVISIONAL | GAP} for valid preview rows compared on or after the cut-over.
 
-    Within each (day, amount) bucket, the file's first copies are duplicates
-    of the active rows already standing for the bucket; the rest are new and
+    `fingerprints` maps each row number to the fingerprint the row would be
+    stored with. A row is a duplicate of a stored file row with its day and
+    fingerprint, or else of a SimpleFIN row with its day and amount; each
+    stored row stands for one row of the file. The rest are new and
     provisional, or gap rows on a gap day.
+
+    Every row is compared with the file rows before any is compared with
+    SimpleFIN's, so a SimpleFIN row is never spent on a row that a stored file
+    row already stands for, whatever the file's order.
     """
     if not rows:
         return {}
-    standing = _standing_counts(account, link.cutover_date)
+    file_rows = _standing_file_rows(account, link.cutover_date)
+    synced = _standing_simplefin_rows(account, link.cutover_date)
     gaps = _gap_days(account, link, {row.cutover_date for row in rows})
     result = {}
+    unmatched = []
     for row in rows:
+        key = (row.cutover_date, fingerprints[row.row_number])
+        if file_rows[key] > 0:
+            file_rows[key] -= 1
+            result[row.row_number] = "duplicate"
+        else:
+            unmatched.append(row)
+    for row in unmatched:
         bucket = (row.cutover_date, row.amount_minor)
-        if standing[bucket] > 0:
-            standing[bucket] -= 1
+        if synced[bucket] > 0:
+            synced[bucket] -= 1
             result[row.row_number] = "duplicate"
         else:
             result[row.row_number] = GAP if row.cutover_date in gaps else PROVISIONAL

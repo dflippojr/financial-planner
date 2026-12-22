@@ -8,7 +8,7 @@ from .access import require_person
 from .access import visible_rows
 from .audit_services import record
 from .households import current_household
-from .ledger_edits import CategoryBoundary, lock_owned_transactions
+from .ledger_edits import CategoryBoundary, category_ids_of, lock_owned_transactions
 from .lifecycle_services import lock_actor_household
 from .models import AuditEvent, Category, Transaction
 from .refund_links import apply_inherited_category, linked_refunds_for_originals
@@ -116,12 +116,13 @@ def assign_category(principal, transaction_id, category_id):
     if financial_transaction.category_source == Transaction.CategorySource.SPLIT:
         raise ValidationError(UNSPLIT_TO_CATEGORIZE)
     boundary = CategoryBoundary(person)
+    previous_category_ids = category_ids_of(locked)
     apply_manual_category(person, financial_transaction, category, boundary=boundary)
     for refund in linked_refunds:
         apply_inherited_category(person, by_id[refund.pk], category, boundary=boundary)
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    schedule_after_category_change([financial_transaction.pk], previous_category_ids=previous_category_ids)
     return financial_transaction
 
 

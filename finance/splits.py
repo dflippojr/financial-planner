@@ -11,7 +11,7 @@ from .access import require_person
 from .access import visible_rows
 from .category_services import assignable_categories
 from .ledger_counting import with_transfer_state
-from .ledger_edits import CategoryBoundary, lock_owned_transactions, record_text_history
+from .ledger_edits import CategoryBoundary, category_ids_of, lock_owned_transactions, record_text_history
 from .lifecycle_services import lock_actor_household
 from .models import RefundLink, Transaction, TransactionCorrectionHistory, TransactionSplit
 from .refund_links import (
@@ -215,7 +215,9 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
     refresh_household_transfer_pairs(person, [financial_transaction.pk])
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    # A split row can no longer pair as a transfer and an unsplit one can again,
+    # so other rows may start or stop counting: every category is checked.
+    schedule_after_category_change([financial_transaction.pk])
     return financial_transaction
 
 
@@ -272,7 +274,8 @@ def unsplit_transaction(principal, txn_id, category_id):
     refresh_household_transfer_pairs(person, [financial_transaction.pk])
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    # Every category, as in split_transaction.
+    schedule_after_category_change([financial_transaction.pk])
     return financial_transaction
 
 
@@ -308,6 +311,7 @@ def assign_split_part_category(principal, part_id, category_id):
     part = TransactionSplit.objects.select_for_update().get(pk=part.pk)
     boundary = CategoryBoundary(person)
     previous_label = _split_history_label(_parts_with_categories(parent), boundary)
+    previous_category_ids = category_ids_of([part, *refunds])
     part.category = category
     part.save(update_fields=("category", "updated_at"))
     new_label = _split_history_label(_parts_with_categories(parent), boundary)
@@ -324,5 +328,5 @@ def assign_split_part_category(principal, part_id, category_id):
             apply_inherited_category(person, refund, category, boundary=boundary)
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    schedule_after_category_change([parent.pk], previous_category_ids=previous_category_ids)
     return part
