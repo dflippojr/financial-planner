@@ -327,3 +327,15 @@ def test_a_typed_name_stays_while_the_merchant_and_amount_follow_the_kept_charge
     refresh_recurring_series(builder)
 
     assert _values(series) == ("Builder Fitness", JOINT_MERCHANT, JOINT_MINOR)
+
+
+def test_a_refresh_corrects_a_bill_that_lost_its_first_charges_earlier():
+    other, builder, joint, card = _world()
+    series, rows = _bill(builder, card, lambda: _joint_rows(other, joint, "one"))
+    # As an earlier version left it: the charges are gone, their values are not.
+    series.members.filter(transaction__in=rows).delete()
+    _mark(builder, card, series, rows)
+
+    refresh_recurring_series(builder)
+
+    assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
