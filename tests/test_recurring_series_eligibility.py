@@ -155,11 +155,16 @@ def test_an_automatic_pair_on_another_members_import_keeps_the_bill_and_undoing_
     )
 
 
+# The bill's name holds a space, which no form token can, so a random token
+# never matches it.
+PAGE_MARKER = NAME.lower().split(" ", 1)[1].encode()
+
+
 def _shown_to(person):
     """Where a live bill shows: the projection and the Recurring page."""
     page = signed_in(person).get(reverse("recurring-review"))
     assert page.status_code == 200
-    return (NAME in {item.name for item in visible_projection_inputs(person)}, b"zqx" in page.content.lower())
+    return (NAME in {item.name for item in visible_projection_inputs(person)}, PAGE_MARKER in page.content.lower())
 
 
 @pytest.fixture
@@ -187,7 +192,7 @@ def test_a_bill_kept_for_charges_marked_as_transfers_counts_nowhere(a_form_token
     # The other member never sees the builder's bill as a live household bill.
     page = signed_in(owner).get(reverse("recurring-review"))
     assert page.status_code == 200
-    assert b"zqx" not in page.content.lower()
+    assert PAGE_MARKER not in page.content.lower()
 
 
 def test_a_bill_kept_for_marked_charges_takes_no_changes_by_hand():
