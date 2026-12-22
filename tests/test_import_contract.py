@@ -101,7 +101,6 @@ PRIVATE_IMPORT_BASELINE = frozenset({
     "chat.cleanup_cards -> chat.proposals._Stale",
     "chat.cleanup_cards -> chat.proposals._card_items",
     "chat.cleanup_cards -> chat.proposals._category_by_name",
-    "chat.cleanup_cards -> chat.proposals._category_name",
     "chat.cleanup_cards -> chat.proposals._int_or_none",
     "chat.cleanup_cards -> chat.proposals._items_schema",
     "chat.cleanup_cards -> chat.proposals._raw_items",

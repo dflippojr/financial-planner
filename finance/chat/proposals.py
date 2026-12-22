@@ -38,6 +38,7 @@ from ..models import (
     Account,
     AuditEvent,
     Budget,
+    Category,
     PlannedItem,
     SavingsGoal,
     Tag,
@@ -304,14 +305,19 @@ def _propose_create_rule(person, args, conversation, turn):
     )
 
 
+def _budgets_in_force(person, scope):
+    """The active budgets of one scope that are the member's own or their current household's."""
+    query = Budget.objects.filter(status=Budget.Status.ACTIVE, scope=scope)
+    if scope == Budget.Scope.PRIVATE:
+        return query.filter(owner=person)
+    return query.filter(household=current_household(person))
+
+
 def _budget_for(person, scope, category, *, lock=False):
-    query = Budget.objects.filter(status=Budget.Status.ACTIVE, scope=scope, category=category)
+    query = _budgets_in_force(person, scope).filter(category=category)
     if lock:
         query = query.select_for_update()
-    if scope == Budget.Scope.PRIVATE:
-        return query.filter(owner=person).first()
-    household = current_household(person)
-    return query.filter(household=household).first()
+    return query.first()
 
 
 def _propose_set_budget(person, args, conversation, turn):
@@ -1174,19 +1180,48 @@ def card_for(person, proposal):
     return card
 
 
-def _category_name(person, category_id):
-    from ..models import Category
+def rows_by_pk(query, ids):
+    """{pk: row} for the rows of `query` among `ids`, in one query, or none when no id is usable.
 
-    row = Category.objects.visible_to(person).filter(pk=category_id).first()  # pyright: ignore[reportAttributeAccessIssue] - custom queryset method on the untyped as_manager() manager
-    return row.name if row else "an unavailable category"
+    `query` carries the member's visibility rules, so a hidden or removed row is simply absent.
+    A stored id can be the model's own text or a number no key can hold; it matches nothing.
+    """
+    usable = {pk for pk in ids if isinstance(pk, int) and not isinstance(pk, bool) and 0 < pk <= MAX_SIGNED_BIGINT}
+    return {row.pk: row for row in query.filter(pk__in=usable)} if usable else {}
+
+
+def category_names(person, ids):
+    """A lookup from category id to the name the member may see, read in one query."""
+    found = rows_by_pk(visible_rows(Category, person), ids)
+    return lambda pk: found[pk].name if pk in found else "an unavailable category"
+
+
+def _category_name(person, category_id):
+    return category_names(person, [category_id])(category_id)
+
+
+def _visible_card_rows(person, items):
+    return visible_rows(Transaction, person).filter(
+        pk__in=[item["id"] for item in items], account_id__in=visible_accounts(person).values("pk"))
+
+
+def _card_transactions(person, proposal, items, card):
+    """A transaction card's rows. A resolved card shows only how many the member can still see (#721)."""
+    card["result_count"] = (proposal.result or {}).get("count")
+    if not card["pending"]:
+        card["count"] = _visible_card_rows(person, items).count()
+        return
+    rows = _card_rows(person, items)
+    card["transactions"] = rows[:CARD_ROWS]
+    card["count"] = len(rows)
+    card["more"] = max(0, len(rows) - CARD_ROWS)
 
 
 def _card_rows(person, items):
     ids = [item["id"] for item in items]
     rows = {
         txn.pk: txn
-        for txn in Transaction.objects.visible_to(person)  # pyright: ignore[reportAttributeAccessIssue] - custom queryset method on the untyped as_manager() manager
-        .filter(pk__in=ids, account_id__in=visible_accounts(person).values("pk"))
+        for txn in _visible_card_rows(person, items)
         .annotate(_excluded=exclusion_exists_for(person))
         .select_related("account", "category")
     }
@@ -1194,21 +1229,13 @@ def _card_rows(person, items):
 
 
 def _card_set_category(person, proposal, payload, card):
-    rows = _card_rows(person, payload["items"])
     card["category_name"] = _category_name(person, payload["category_id"])
-    card["transactions"] = rows[:CARD_ROWS]
-    card["count"] = len(rows)
-    card["more"] = max(0, len(rows) - CARD_ROWS)
-    card["result_count"] = (proposal.result or {}).get("count")
+    _card_transactions(person, proposal, payload["items"], card)
 
 
 def _card_add_tags(person, proposal, payload, card):
-    rows = _card_rows(person, payload["items"])
     card["tag_names"] = payload["tags"]
-    card["transactions"] = rows[:CARD_ROWS]
-    card["count"] = len(rows)
-    card["more"] = max(0, len(rows) - CARD_ROWS)
-    card["result_count"] = (proposal.result or {}).get("count")
+    _card_transactions(person, proposal, payload["items"], card)
 
 
 def _card_create_rule(person, proposal, payload, card):
@@ -1293,21 +1320,30 @@ def _outcome_text(outcome):
     return f"Not applied: {outcome.get('message') or REFUSED}"
 
 
-def _card_items(person, proposal, payload, card, describe):
+def _card_items(person, proposal, payload, card, describer):
+    """Fill an item card. `describer(person, payload, items)` reads the rows the items name, one
+    query per table, and returns the function that describes one item from them.
+
+    A resolved card shows only its heading and status line (#721), so its rows are never read:
+    its count is the number of items it proposed, and its result count is what Apply stored.
+    """
+    items = payload.get("items") or []
+    card["count"] = len(items)
+    card["result_count"] = (proposal.result or {}).get("count")
+    card["item_rows"] = rows = []
+    if not card["pending"]:
+        return
+    describe = describer(person, payload, items)
     outcomes = (proposal.result or {}).get("items") or []
-    rows = []
-    for index, item in enumerate(payload.get("items") or []):
-        row = {"changes": [], "summary": "", "url": "", "unavailable": False, **describe(person, payload, item, card["pending"])}
+    for index, item in enumerate(items):
+        row = {"changes": [], "summary": "", "url": "", "unavailable": False, **describe(item)}
         row["index"] = index
         row["error"] = item.get("error")
         row["outcome"] = _outcome_text(outcomes[index]) if index < len(outcomes) else ""
         row["applied"] = index < len(outcomes) and outcomes[index].get("status") in _APPLIED_TEXT
-        row["selectable"] = card["pending"] and not row["error"] and not row["unavailable"]
+        row["selectable"] = not row["error"] and not row["unavailable"]
         rows.append(row)
-    card["item_rows"] = rows
-    card["count"] = len(rows)
-    card["result_count"] = (proposal.result or {}).get("count")
-    if card["pending"] and not any(row["selectable"] for row in rows):
+    if not any(row["selectable"] for row in rows):
         card["unavailable"] = True
 
 
@@ -1336,7 +1372,7 @@ _PLANNED_LABELS = (
 )
 
 
-def _planned_text(person, key, value):
+def _planned_text(category_name, key, value):
     if key == "amount_minor":
         return _money(value)
     if key == "kind":
@@ -1346,31 +1382,42 @@ def _planned_text(person, key, value):
     if key == "scope":
         return _choice_label(PlannedItem.Scope, value)
     if key == "category_id":
-        return _category_name(person, value) if value else "No category"
+        return category_name(value) if value else "No category"
     if key == "end_date":
         return _text(value) or "no end date"
     return _text(value) or "not set"
 
 
-def _describe_planned(person, _payload, item, pending):
+def _named_ids(items, key):
+    """The ids `key` holds in the items' proposed values and in the snapshots they were made against."""
+    return [(item.get(part) or {}).get(key) for item in items for part in ("values", "before")]
+
+
+def _planned_describer(person, _payload, items):
+    planned = rows_by_pk(_visible_planned(person), [item.get("id") for item in items])
+    show = partial(_planned_text, category_names(person, _named_ids(items, "category_id")))
+    return partial(_describe_planned, planned, show)
+
+
+def _describe_planned(planned, show, item):
     values = item.get("values") or {}
     name = _text(values.get("name"))[:150] or "Unnamed item"
     action = item.get("action")
     if action == "create":
         kind = values.get("kind") if values.get("kind") in PlannedItem.Kind.values else "item"
         parts = [
-            f"{_planned_text(person, 'amount_minor', values.get('amount_minor'))} "
-            f"{_planned_text(person, 'cadence', values.get('cadence')).lower()}",
-            f"from {_planned_text(person, 'start_date', values.get('start_date'))}",
+            f"{show('amount_minor', values.get('amount_minor'))} "
+            f"{show('cadence', values.get('cadence')).lower()}",
+            f"from {show('start_date', values.get('start_date'))}",
         ]
         if values.get("end_date"):
             parts.append(f"to {_text(values['end_date'])}")
         summary = " ".join(parts)
-        summary += f" · {_planned_text(person, 'category_id', values.get('category_id'))}"
-        summary += f" · {_planned_text(person, 'scope', values.get('scope'))}"
+        summary += f" · {show('category_id', values.get('category_id'))}"
+        summary += f" · {show('scope', values.get('scope'))}"
         return {"title": f"New {kind}: {name}", "summary": summary}
     verb = "End" if action == "end" else "Edit"
-    current = _visible_planned(person).filter(pk=item.get("id")).first() if item.get("id") else None
+    current = planned.get(item.get("id"))
     if current is None:
         # A row refused for an unknown target holds only the model's own text; a row that found
         # its target holds that target's snapshot, which is never shown once the target is hidden.
@@ -1379,20 +1426,20 @@ def _describe_planned(person, _payload, item, pending):
         return {"title": f"{verb} a planned item", "unavailable": True,
                 "summary": "This planned item is no longer available."}
     return _describe_edit(
-        f"{verb}: {current.name}", item, values, _planned_values(current), pending,
-        _PLANNED_LABELS, partial(_planned_text, person), reverse("planned-item-edit", args=[current.pk]),
+        f"{verb}: {current.name}", item, values, _planned_values(current),
+        _PLANNED_LABELS, show, reverse("planned-item-edit", args=[current.pk]),
     )
 
 
-def _describe_edit(title, item, values, current_values, pending, labels, show, url):
+def _describe_edit(title, item, values, current_values, labels, show, url):
     """Before → after from the snapshot the suggestion was made against.
 
-    The target is visible to the member now (callers check). A pending row whose target
-    changed since then is shown as such and cannot be ticked; Apply would refuse it anyway.
+    The target is visible to the member now (callers check). A row whose target changed
+    since then is shown as such and cannot be ticked; Apply would refuse it anyway.
     """
     before = item.get("before") or {}
     row = {"title": title, "changes": _change_rows(labels, before, values, show), "url": url}
-    if pending and current_values != before:
+    if current_values != before:
         row.update(unavailable=True, summary="This changed after the suggestion was made. Ask again for a fresh one.")
     return row
 
@@ -1403,7 +1450,7 @@ _GOAL_LABELS = (
 )
 
 
-def _goal_text(person, key, value):
+def _goal_text(goals, key, value):
     if key == "target_amount_minor":
         return _money(value)
     if key == "scope":
@@ -1415,15 +1462,21 @@ def _goal_text(person, key, value):
     if key == "depends_on_id":
         if value in (None, ""):
             return "nothing"
-        goal = _visible_goals(person).filter(pk=_int_or_none(value)).first()
+        goal = goals.get(_int_or_none(value))
         return goal.name if goal else "an unavailable goal"
     return _text(value) or "not set"
 
 
-def _describe_goal(person, _payload, item, pending):
+def _goals_describer(person, _payload, items):
+    # One read covers the goals the items adjust and the goals they are bought after.
+    after = [_int_or_none(value) for value in _named_ids(items, "depends_on_id")]
+    return partial(_describe_goal, rows_by_pk(_visible_goals(person), [*(item.get("id") for item in items), *after]))
+
+
+def _describe_goal(goals, item):
     values = item.get("values") or {}
     name = _text(values.get("name"))[:150] or "Unnamed goal"
-    show = partial(_goal_text, person)
+    show = partial(_goal_text, goals)
     if item.get("action") == "create":
         parts = [f"Target {show('target_amount_minor', values.get('target_amount_minor'))}"]
         if values.get("target_date"):
@@ -1434,60 +1487,67 @@ def _describe_goal(person, _payload, item, pending):
             parts.append(f"· after {show('depends_on_id', values['depends_on_id'])}")
         parts.append(f"· {show('scope', values.get('scope'))}")
         return {"title": f"New goal: {name}", "summary": " ".join(parts)}
-    current = _visible_goals(person).filter(pk=item.get("id")).first() if item.get("id") else None
+    current = goals.get(item.get("id"))
     if current is None:
         if item.get("error") and item.get("id") is None:
             return {"title": f"Adjust: {name}", "unavailable": True}
         return {"title": "Adjust a goal", "unavailable": True, "summary": "This goal is no longer available."}
     return _describe_edit(
-        f"Adjust: {current.name}", item, values, _goal_values(current), pending,
+        f"Adjust: {current.name}", item, values, _goal_values(current),
         _GOAL_LABELS, show, reverse("savings-goal-edit", args=[current.pk]),
     )
 
 
-def _describe_budget(person, payload, item, pending):
+def _budgets_describer(person, payload, items):
+    category_ids = [item.get("category_id") for item in items]
+    quoted = rows_by_pk(_visible_budgets(person), [item.get("budget_id") for item in items])
+    current = _budget_snapshots(person, payload, category_ids)
+    return partial(_describe_budget, category_names(person, category_ids), quoted, current)
+
+
+def _describe_budget(category_name, quoted, current, item):
+    """`quoted` are the budgets the card's amounts came from, `current` the ones in force now."""
     category_id = item.get("category_id")
-    title = _category_name(person, category_id) if category_id else (_text(item.get("label")) or "Unnamed category")
+    title = category_name(category_id) if category_id else (_text(item.get("label")) or "Unnamed category")
     amount = _money(item.get("amount_minor"))
     before = item.get("before_amount_minor")
     budget_id = item.get("budget_id")
-    if budget_id is not None and not _visible_budgets(person).filter(pk=budget_id).exists():
-        # Whatever the card's status, a budget the member can no longer see shows no stored amount.
+    if budget_id is not None and budget_id not in quoted:
+        # A budget the member can no longer see shows no stored amount.
         return {"title": title, "unavailable": True, "summary": "This budget is no longer available."}
     row = (
         {"title": title, "summary": f"New budget of {amount}"} if before is None
         else {"title": title, "changes": [{"label": "Amount", "before": _money(before), "after": amount}]}
     )
-    if item.get("error") or not pending:
+    if item.get("error"):
         return row
     if before == item.get("amount_minor"):
         return {"title": title, "unavailable": True, "summary": f"Already {amount}; nothing would change."}
-    if _budget_snapshot(person, payload, category_id) != (item.get("budget_id"), before):
+    if current.get(category_id, (None, None)) != (budget_id, before):
         row.update(unavailable=True, summary="This changed after the suggestion was made. Ask again for a fresh one.")
     return row
 
 
-def _budget_snapshot(person, payload, category_id):
-    """(budget id, amount for the card's month) as the member sees it now, or (None, None)."""
-    category = assignable_categories(person).filter(pk=category_id).first()
-    existing = _budget_for(person, payload.get("scope"), category) if category is not None else None
-    if existing is None:
-        return None, None
-    return existing.pk, amount_for(existing, parse_month(payload.get("month")))
+def _budget_snapshots(person, payload, category_ids):
+    """{category id: (budget id, amount for the card's month)} for the budgets the member has now."""
+    month = parse_month(payload.get("month"))
+    assignable = rows_by_pk(assignable_categories(person), category_ids)
+    budgets = _budgets_in_force(person, payload.get("scope")).filter(category_id__in=assignable).prefetch_related("amounts")
+    return {budget.category_id: (budget.pk, amount_for(budget, month)) for budget in budgets}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
 
 
 def _card_planned_items(person, proposal, payload, card):
     card["heading"] = "Planned items"
     card["page_url"] = reverse("planned-items")
     card["page_label"] = "Open planned items"
-    _card_items(person, proposal, payload, card, _describe_planned)
+    _card_items(person, proposal, payload, card, _planned_describer)
 
 
 def _card_savings_goals(person, proposal, payload, card):
     card["heading"] = "Savings goals"
     card["page_url"] = reverse("savings-goals")
     card["page_label"] = "Open savings goals"
-    _card_items(person, proposal, payload, card, _describe_goal)
+    _card_items(person, proposal, payload, card, _goals_describer)
 
 
 def _card_set_budgets(person, proposal, payload, card):
@@ -1496,7 +1556,7 @@ def _card_set_budgets(person, proposal, payload, card):
     card["heading"] = f"{scope} budgets for {month.strftime('%B %Y')}"
     card["page_url"] = f"{reverse('budgets')}?month={month.isoformat()[:7]}"
     card["page_label"] = "Open budgets"
-    _card_items(person, proposal, payload, card, _describe_budget)
+    _card_items(person, proposal, payload, card, _budgets_describer)
 
 
 _CARD_BUILDERS = {

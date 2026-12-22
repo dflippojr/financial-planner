@@ -546,24 +546,6 @@
   "count": 2
  },
  {
-  "file": "finance/import_due.py",
-  "rule": "reportAttributeAccessIssue",
-  "message": "Cannot access attribute \"household_id\" for class \"Account\"",
-  "count": 1
- },
- {
-  "file": "finance/import_due.py",
-  "rule": "reportAttributeAccessIssue",
-  "message": "Cannot access attribute \"last_covered\" for class \"Account\"",
-  "count": 2
- },
- {
-  "file": "finance/import_due.py",
-  "rule": "reportAttributeAccessIssue",
-  "message": "Cannot access attribute \"owner_id\" for class \"Account\"",
-  "count": 1
- },
- {
   "file": "finance/lifecycle_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"account_id\" for class \"AccountLink\"",

@@ -15,11 +15,12 @@ from __future__ import annotations
 import hashlib
 from datetime import date
 from decimal import Decimal
+from functools import partial
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.urls import reverse
 
-from ..access import DENIED
+from ..access import DENIED, visible_rows
 from ..ai.tools import visible_accounts
 from ..cash_flow import format_minor
 from .proposals import (
@@ -35,6 +36,7 @@ from .proposals import (
     _Stale,
     _store_items,
     _text,
+    rows_by_pk,
 )
 from ..forms.accounts import ManualBalanceForm
 from ..forms.common import BALANCE_RANGE_ERROR, MAX_BALANCE_MINOR
@@ -275,8 +277,9 @@ BALANCE_APPLIERS = {AiProposal.Kind.BALANCES: _apply_balance_row}
 
 
 # ---------------------------------------------------------------------------
-# Card: each row reads its account fresh as the member. An account the member can no
-# longer see shows a generic line, never the stored snapshot or the model's values.
+# Card: a pending card reads its accounts fresh as the member, and what is recorded on its
+# dates, one query each. An account the member can no longer see is not in what was read and
+# shows a generic line, never the stored snapshot or the model's values.
 # ---------------------------------------------------------------------------
 
 
@@ -308,7 +311,7 @@ def _new_summary(label, values, account):
     return " · ".join(parts)
 
 
-def _overwrite_changes(label, before, values, existing, pending):
+def _overwrite_changes(label, before, values, existing):
     changes = []
     if before.get("amount_minor") != values.get("amount_minor"):
         changes.append({"label": label, "before": _money(before.get("amount_minor")),
@@ -317,27 +320,40 @@ def _overwrite_changes(label, before, values, existing, pending):
         changes.append({"label": "Net contributions", "before": _money(before.get("net_contribution_minor")),
                         "after": _money(values.get("net_contribution_minor"))})
     note = values.get("note")
-    if note is not None and pending and existing is not None and existing.note != note:
+    if note is not None and existing is not None and existing.note != note:
         changes.append({"label": "Note", "before": existing.note or "no note", "after": note or "no note"})
     return changes
 
 
-def _pending_problem(account, item, snapshot_date):
+def _pending_problem(account, item, snapshot_date, existing, synced):
     """Why a pending row can no longer be ticked, or None. Apply would refuse it for the same reason."""
     if account.status != Account.Status.ACTIVE:
         return ACCOUNT_ARCHIVED
     if account.account_type != item.get("account_type") or snapshot_date is None:
         return CHANGED
-    if _synced_on(account, snapshot_date):
+    if synced:
         return SIMPLEFIN_DATE
-    if _manual_state(_manual_on(account, snapshot_date)) != item.get("before"):
+    if _manual_state(existing) != item.get("before"):
         return CHANGED
     return None
 
 
-def _describe_balance(person, _payload, item, pending):
-    account = (Account.objects.visible_to(person).filter(pk=item.get("id")).first()  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for every Account.objects.visible_to in the baseline
-               if item.get("id") else None)
+def _balances_describer(person, _payload, items):
+    accounts = rows_by_pk(visible_rows(Account, person), [item.get("id") for item in items])
+    dates = {day for item in items if (day := _snapshot_date(item.get("values") or {})) is not None}
+    recorded = {
+        (row.account_id, row.snapshot_date, row.source): row  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        for row in BalanceSnapshot.objects.filter(
+            account_id__in=accounts, snapshot_date__in=dates,
+            source__in=(BalanceSnapshot.Source.MANUAL, BalanceSnapshot.Source.SIMPLEFIN),
+        )
+    }
+    return partial(_describe_balance, accounts, recorded)
+
+
+def _describe_balance(accounts, recorded, item):
+    """`recorded` holds the balances on the card's dates by (account id, date, source)."""
+    account = accounts.get(item.get("id"))
     if account is None:
         return {"title": "Record a balance", "summary": "This account is not available.", "unavailable": True}
     values = item.get("values") or {}
@@ -346,18 +362,19 @@ def _describe_balance(person, _payload, item, pending):
     row = {"title": f"{account.name} · {_text(values.get('date')) or 'no date'}", "summary": "", "changes": [],
            "url": reverse("account-balances", args=[account.pk]) if account.status == Account.Status.ACTIVE else ""}
     before = item.get("before")
-    existing = _manual_on(account, snapshot_date) if pending and snapshot_date is not None else None
+    existing = recorded.get((account.pk, snapshot_date, BalanceSnapshot.Source.MANUAL))
     if before is None:
         row["summary"] = _new_summary(label, values, account)
     else:
         row["summary"] = REPLACES
-        row["changes"] = _overwrite_changes(label, before, values, existing, pending)
+        row["changes"] = _overwrite_changes(label, before, values, existing)
     if values.get("note") and not any(change["label"] == "Note" for change in row["changes"]):
         row["note"] = values["note"]
     if label == "Amount owed":
         row["summary"] = f"{row['summary']} {LIABILITY_SIGN}"
-    if pending and not item.get("error"):
-        problem = _pending_problem(account, item, snapshot_date)
+    if not item.get("error"):
+        synced = (account.pk, snapshot_date, BalanceSnapshot.Source.SIMPLEFIN) in recorded
+        problem = _pending_problem(account, item, snapshot_date, existing, synced)
         if problem is not None:
             row.update(summary=problem, unavailable=True)
     return row
@@ -367,7 +384,7 @@ def _card_balances(person, proposal, payload, card):
     card["heading"] = "Balances"
     card["page_url"] = reverse("net-worth")
     card["page_label"] = "Open net worth"
-    _card_items(person, proposal, payload, card, _describe_balance)
+    _card_items(person, proposal, payload, card, _balances_describer)
 
 
 BALANCE_CARD_BUILDERS = {AiProposal.Kind.BALANCES: _card_balances}
