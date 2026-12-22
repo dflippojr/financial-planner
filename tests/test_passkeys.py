@@ -135,6 +135,8 @@ def test_removing_the_last_passkey_turns_the_requirement_off():
     stamp_recent_auth(client)
     _register_passkey(client)
     client.post(reverse("passkey-require"), {"require_passkey": "on"})
+    # With the requirement on, removing the last passkey needs a passkey confirmation.
+    stamp_recent_auth(client, method="passkey")
     passkey_id = Passkey.objects.get().pk
 
     client.post(reverse("passkey-delete", args=(passkey_id,)))
@@ -219,7 +221,8 @@ def _outlive_the_pending_window(user, pending):
 def _sign_out_everywhere_else(user, pending):
     signed_in = Client()
     signed_in.force_login(user)
-    stamp_recent_auth(signed_in)
+    # The member requires a passkey, so the confirmation is a passkey one.
+    stamp_recent_auth(signed_in, method="passkey")
     signed_in.post(reverse("revoke-other-sessions"))
 
 

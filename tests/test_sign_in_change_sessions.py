@@ -103,6 +103,8 @@ def test_turning_off_or_repeating_the_passkey_requirement_leaves_other_sessions_
     stamp_recent_auth(here)
     _register_passkey(here)
     here.post(reverse("passkey-require"), {"require_passkey": "on"})
+    # With the requirement on, changing it needs a passkey confirmation.
+    stamp_recent_auth(here, method="passkey")
     here.get(reverse("account-settings"))
     there = Client()
     there.force_login(user)
@@ -285,6 +287,8 @@ def test_passkey_changes_with_no_other_session_show_no_sign_out_notice():
     person.refresh_from_db()
     assert person.require_passkey_after_password is True
     assert OTHERS_SIGNED_OUT not in _settings_html(here)
+    # With the requirement on, removing a passkey needs a passkey confirmation.
+    stamp_recent_auth(here, method="passkey")
 
     here.post(reverse("passkey-delete", args=(Passkey.objects.order_by("pk").first().pk,)))
     assert Passkey.objects.count() == 1

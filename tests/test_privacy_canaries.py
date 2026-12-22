@@ -4,6 +4,7 @@ from django.http import HttpResponse
 from django.urls import reverse
 
 from finance.export import write_export_zip
+from tests.helpers import stamp_recent_auth
 from tests.privacy_world import FORBIDDEN, UNCATEGORIZED_MINOR, build_report_world, money_forms, signed_in
 from tests.test_report_privacy_sweep import _fetch, _sweep_urls
 from tests.test_route_access_sweep import OUTSIDER_FORBIDDEN, _client, _leaks
@@ -27,7 +28,8 @@ def test_every_canary_is_searched_in_all_three_forms():
 def test_the_owner_sees_every_report_canary_amount_in_a_searched_form(db):
     """The forms match how the app renders these amounts, so a leaked one would be found."""
     world = build_report_world()
-    client = signed_in(world.owner)
+    # Freshly confirmed, so the year-end CSVs in the sweep download.
+    client = stamp_recent_auth(signed_in(world.owner))
     pages = "\n".join(_fetch(client, url, params) for url, params in _sweep_urls(client, world))
     unseen = [minor for minor in MINORS if str(minor) in FORBIDDEN and not any(f in pages for f in money_forms(minor))]
     assert not unseen, f"the owner's pages show none of these amounts' forms: {unseen}"

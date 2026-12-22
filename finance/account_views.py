@@ -243,6 +243,7 @@ def account_unshare(request, account_id):
 
 @post_only("account-list")
 @never_cache
+@requires_recent_auth("archive-account", form_url_name="account-list")
 def account_archive(request, account_id):
     _active_visible_account(request.user, account_id)
     service_or_404(lambda: archive_account(request.user, account_id))
