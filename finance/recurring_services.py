@@ -43,6 +43,7 @@ from .models import (
     AuditEvent,
     Membership,
     Person,
+    PlannedItem,
     RecurringExclusion,
     RecurringPriceAcknowledgement,
     RecurringSeries,
@@ -1609,6 +1610,17 @@ def remove_recurring_member(principal, series_id, transaction_id):
     if others:
         return _rederive_from_members(series, extra_reasons=(MANUAL_REASON,))
     return _recompute_series_from_members(series, extra_reasons=(MANUAL_REASON,))
+
+
+def planned_items_replacing(principal, series_id):
+    """Names of the planned items the member can see that stand in for one of their series."""
+    person = require_person(principal)
+    if not RecurringSeries.objects.visible_to(person).filter(pk=series_id).exists():
+        return []
+    return list(
+        visible_rows(PlannedItem, person).filter(replaces_series_id=series_id).order_by("name", "pk")
+        .values_list("name", flat=True)
+    )
 
 
 @transaction.atomic
