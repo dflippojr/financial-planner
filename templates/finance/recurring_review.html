@@ -3,6 +3,7 @@
 {% block title %}Recurring charges · Financial Planner{% endblock %}
 {% block content %}
 {% include "finance/_page_header.html" with title="Recurring charges" helper="Weekly to annual charges found in your transactions. Amounts in USD." more="Confirmed series feed the cash flow projection. Each one is a subscription or a bill: it starts as a subscription when most of its charges are in the Subscriptions category, and its menu changes it. Use a series' menu to see its charges and reasons, merge it into another series, add charges by hand or mark it cancelled." actions="finance/_recurring_header_actions.html" %}
+{% include "finance/_messages.html" %}
 {{ chart_data|json_script:"recurring-chart-data" }}
 {% if skipped_merchants %}
 <p class="mb-4 text-sm opacity-80" role="note">
