@@ -20,7 +20,7 @@ from django.urls import reverse
 from finance.account_locks import lock_account
 from finance.alert_services import alerts_for
 from finance.export import collect_export_tables
-from finance.lifecycle_services import delete_account, leave_household, lock_actor_household, unshare_account
+from finance.lifecycle_services import archive_account, delete_account, leave_household, lock_actor_household, unshare_account
 from finance.models import Account, RecurringSeries, Transaction, TransferPair
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_review import missed_charge, next_expected_date, price_change
@@ -43,6 +43,8 @@ from tests.test_recurring_emptied_series import (
     AMOUNT_MINOR,
     NAME,
     NOTE,
+    _undo_imports,
+    assert_nothing_derived_left,
     assert_nothing_left,
     confirmed_with_note,
     household_with_lent_account,
@@ -695,3 +697,47 @@ def test_a_held_charge_does_not_stand_in_for_a_missed_one():
     missed = missed_charge(series, builder, today=date(2026, 5, 1))
     assert missed is not None
     assert missed.expected_on == date(2026, 4, 15)
+
+
+HELD_EMPTYING = {
+    "owner_archives": lambda owner, builder, joint, rows: archive_account(owner, joint.pk),
+    "owner_undoes_imports": lambda owner, builder, joint, rows: _undo_imports(owner, joint, rows),
+    "builder_undoes_imports": lambda owner, builder, joint, rows: _undo_imports(builder, joint, rows),
+}
+
+
+def _held_bill_on_a_joint_account():
+    owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
+    series, rows = confirmed_with_note(builder, joint)
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    assert_kept_inactive(series)
+    return owner, builder, joint, series, rows
+
+
+@pytest.mark.parametrize("emptying", list(HELD_EMPTYING))
+def test_undoing_or_archiving_the_charges_a_bill_holds_removes_it_on_the_daily_refresh(emptying):
+    owner, builder, joint, series, rows = _held_bill_on_a_joint_account()
+
+    HELD_EMPTYING[emptying](owner, builder, joint, rows)
+    refresh_recurring_series(builder, only_if_changed=True)
+
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    assert_nothing_derived_left(builder, series, charges_in_sight=True)
+
+
+def test_reimporting_the_charges_a_held_bill_lost_only_suggests_it_again():
+    owner, builder, joint, series, rows = _held_bill_on_a_joint_account()
+    _undo_imports(owner, joint, rows)
+    for row in rows:
+        make_transaction(
+            owner, joint, transaction_date=row.transaction_date, amount_minor=row.amount_minor,
+            description=row.description, fingerprint=f"{row.pk:064x}",
+        )
+
+    refresh_recurring_series(builder, only_if_changed=True)
+
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    again = RecurringSeries.objects.get(person=builder, display_name=NAME)
+    assert (again.status, again.note, again.confirmed_at) == (RecurringSeries.Status.SUGGESTED, "", None)
