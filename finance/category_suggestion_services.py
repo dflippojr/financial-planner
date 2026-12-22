@@ -334,11 +334,11 @@ def _top_up_queued_job(job_pk, remaining):
         return rest, job
 
 
-def _current_suggestion_txn_ids(person, transaction_ids=None):
+def _current_suggestion_txn_ids(person, asked=None):
     rows = CategorySuggestion.objects.filter(member=person)
-    if transaction_ids is not None:
+    if asked is not None:
         # Loading every suggestion costs more with each past one, so a list of rows checks only those (#945).
-        rows = rows.filter(transaction_id__in=transaction_ids)
+        rows = rows.filter(transaction_id__in=asked)
     ids = []
     for row in rows.select_related("transaction"):
         if suggestion_is_current(row, row.transaction):

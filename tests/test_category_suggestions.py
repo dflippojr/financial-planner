@@ -659,7 +659,7 @@ def test_former_member_does_not_see_live_household_category_name_on_pending_sugg
 
 
 def _measure_loaded_rows(call):
-    """Run call; return its result, the rows of each model it built from the database, and its query count."""
+    """Run call; return its result, the instances of each model it created, and its query count."""
     loaded = {CategorySuggestion: 0, Transaction: 0}
 
     def count(sender, **_kwargs):
@@ -676,19 +676,23 @@ def _measure_loaded_rows(call):
     return result, loaded, len(queries)
 
 
+def _store_current_suggestion(person, txn, category):
+    return CategorySuggestion.objects.create(
+        member=person,
+        transaction=txn,
+        category=category,
+        provider="agent_harness",
+        backend="local",
+        snapshot_hash=snapshot_hash(txn),
+    )
+
+
 def _add_past_suggestions(person, account, category, start, count):
     for index in range(start, start + count):
         past = make_transaction(
             person, account, description=f"Synthetic past {index}", fingerprint=f"{index:064x}"
         )
-        CategorySuggestion.objects.create(
-            member=person,
-            transaction=past,
-            category=category,
-            provider="agent_harness",
-            backend="local",
-            snapshot_hash=snapshot_hash(past),
-        )
+        _store_current_suggestion(person, past, category)
 
 
 @pytest.mark.django_db
@@ -723,21 +727,12 @@ def test_eligibility_for_asked_rows_keeps_current_excluded_and_stale_eligible():
     current = make_transaction(person, private, description="Synthetic current", fingerprint="1" * 64)
     stale = make_transaction(person, private, description="Synthetic stale", fingerprint="2" * 64)
     shared_txn = make_transaction(person, shared, description="Synthetic shared", fingerprint="3" * 64)
-    CategorySuggestion.objects.create(
-        member=person, transaction=current, category=category, provider="agent_harness",
-        backend="local", snapshot_hash=snapshot_hash(current),
-    )
-    CategorySuggestion.objects.create(
-        member=person, transaction=stale, category=category, provider="agent_harness",
-        backend="local", snapshot_hash=snapshot_hash(stale),
-    )
+    _store_current_suggestion(person, current, category)
+    _store_current_suggestion(person, stale, category)
     # The member edits the stale row after its suggestion was stored, so the stored hash no longer matches.
     Transaction.objects.filter(pk=stale.pk).update(description="Synthetic stale, edited")
     # Another member's suggestion on a shared transaction does not cover it for this member.
-    CategorySuggestion.objects.create(
-        member=other, transaction=shared_txn, category=category, provider="agent_harness",
-        backend="local", snapshot_hash=snapshot_hash(shared_txn),
-    )
+    _store_current_suggestion(other, shared_txn, category)
     asked = [current.pk, stale.pk, shared_txn.pk]
 
     scoped = list(eligible_uncategorized(person, asked).values_list("pk", flat=True))
