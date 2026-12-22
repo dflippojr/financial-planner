@@ -741,3 +741,19 @@ def test_reimporting_the_charges_a_held_bill_lost_only_suggests_it_again():
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
     again = RecurringSeries.objects.get(person=builder, display_name=NAME)
     assert (again.status, again.note, again.confirmed_at) == (RecurringSeries.Status.SUGGESTED, "", None)
+
+
+@pytest.mark.parametrize("sight_loss", ["unshare", "owner_leaves", "builder_leaves"])
+def test_the_daily_refresh_removes_a_held_bill_once_its_charges_leave_sight(sight_loss):
+    owner, builder, _household, account = household_account(Account.ShareMode.LENT)
+    series, rows = confirmed_with_note(builder, account)
+    for row in rows:
+        mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    assert_kept_inactive(series)
+
+    _lose_sight(sight_loss, owner, builder, account)
+    refresh_recurring_series(builder, only_if_changed=True)
+
+    assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    assert_nothing_shown(builder, series)

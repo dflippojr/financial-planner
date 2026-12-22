@@ -701,6 +701,17 @@ def _inputs_signature(person):
     )
     for row in rows.iterator(chunk_size=5000):
         digest.update(repr(row).encode("utf-8"))
+    # Charges a series holds are no candidates, so undoing, archiving or
+    # losing sight of them would otherwise leave the series as it was.
+    held = (
+        RecurringSeriesMember.objects.filter(series__person=person, held=True)
+        .annotate(_visible=Exists(visible_rows(Transaction, person).filter(pk=OuterRef("transaction_id"))))
+        .order_by("pk")
+        .values_list("series_id", "transaction_id", "transaction__status", "transaction__amount_minor", "_visible")
+    )
+    digest.update(b"held")
+    for row in held.iterator(chunk_size=5000):
+        digest.update(repr(row).encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -1212,6 +1223,31 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids, eligible_ids, *, others_
         RecurringSeries.objects.filter(pk=series.pk).update(is_active=False)
 
 
+def _settle_lost_holds(confirmed, eligible_ids):
+    """Settle confirmed series that hold a charge now gone or out of sight, before detection.
+
+    Undoing or archiving the imports deletes such a bill, as for one that
+    never held its charges, so a reimport of the same charges only suggests
+    it again instead of finding the old bill by merchant. Returns the
+    confirmed series that are left.
+    """
+    held_by_series = defaultdict(set)
+    for series_id, transaction_id in RecurringSeriesMember.objects.filter(
+        series__in=confirmed, held=True
+    ).values_list("series_id", "transaction_id"):
+        held_by_series[series_id].add(transaction_id)
+    settle = []
+    for series in confirmed:
+        held = held_by_series.get(series.pk)
+        if held and held - eligible_ids - _held_charges(series.person, held, eligible_ids):
+            settle.append(series)
+    if not settle:
+        return confirmed
+    _reconcile_unmatched_confirmed(settle, set(), eligible_ids)
+    left = {series.pk: series for series in RecurringSeries.objects.filter(pk__in=[row.pk for row in settle])}
+    return [left.get(series.pk, series) for series in confirmed if series not in settle or series.pk in left]
+
+
 def _series_held_charges(series, transaction_ids, eligible_ids):
     """The charges among transaction_ids a confirmed series holds (see _held_charges).
 
@@ -1385,6 +1421,7 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
     open_by_fingerprint = {series.fingerprint: series for series in open_rows}
     rows_by_pk = {row.pk: row for row in candidates}
     eligible_ids = set(rows_by_pk)
+    confirmed = _settle_lost_holds(confirmed, eligible_ids)
     detected = _cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
