@@ -324,3 +324,43 @@ def test_marking_a_purchase_checks_a_former_members_refund():
         (former.pk, f"budget:{budget.pk}:{stamp}:{threshold}") for threshold in (90, 100)
     }
     assert alert_services.evaluate_active_budget_alerts() == []
+
+
+def _two_households():
+    owner, member, stranger = make_person("owner"), make_person("member"), make_person("stranger")
+    home, away = make_household(owner, member), make_household(stranger, name="Synthetic Other Household")
+    category = {household: household.categories.get(name="Groceries") for household in (home, away)}
+    budgets = [
+        budget_for(owner, category[home]), budget_for(member, category[home]),
+        budget_for(owner, category[home], scope=Budget.Scope.HOUSEHOLD),
+        budget_for(stranger, category[away]), budget_for(stranger, category[away], scope=Budget.Scope.HOUSEHOLD),
+    ]
+    return owner, member, stranger, home, away, budgets
+
+
+@pytest.mark.django_db
+def test_change_to_what_counts_checks_the_whole_household_and_no_other():
+    """It can re-pair rows on accounts the changed row does not name, so a private row reaches them all."""
+    owner, _member, _stranger, home, _away, budgets = _two_households()
+    txn = spend(owner, make_account(owner))
+    Transaction.objects.filter(pk=txn.pk).update(category=home.categories.get(name="Groceries"))
+
+    assert set(alert_services._budgets_affected_by([txn.pk], None)) == set(budgets[:3])
+    # A category move on the same private row reaches only the budget that counts it.
+    assert set(alert_services._budgets_affected_by([txn.pk], {None})) == {budgets[0]}
+
+
+@pytest.mark.django_db
+def test_daily_pass_still_checks_every_budget_of_every_household():
+    owner, member, stranger, home, away, budgets = _two_households()
+    for person, household in ((owner, home), (stranger, away)):
+        txn = spend(person, make_account(person, scope=Account.Scope.HOUSEHOLD, household=household), -9500)
+        Transaction.objects.filter(pk=txn.pk).update(category=household.categories.get(name="Groceries"))
+
+    alert_services.run_daily_alert_pass()
+
+    recipients = ([owner], [member], [owner, member], [stranger], [stranger])
+    assert set(Alert.objects.filter(kind=Alert.Kind.BUDGET).values_list("recipient_id", "dedupe_key")) == {
+        (person.pk, f"budget:{budget.pk}:{timezone.localdate():%Y-%m}:90")
+        for budget, people in zip(budgets, recipients, strict=True) for person in people
+    }
