@@ -64,10 +64,12 @@ def check(tmp_path, monkeypatch):
     return run
 
 
-def test_the_real_workflow_runs_property_tests_in_their_own_job_and_gate_needs_both():
-    # gate needs the caller job, which fails when either matrix job fails; fail-fast off lets both report.
+def test_the_real_workflow_shards_the_suite_beside_the_property_job_and_gate_needs_every_job():
+    # gate needs the caller job, which fails when any matrix job fails; fail-fast off lets all report.
     postgres = (ROOT / ".github/workflows/postgres.yml").read_text(encoding="utf-8")
-    assert split.workflow_selections(postgres) == [("migration", None), (SUITE, None), (PROPERTY, None)]
+    assert split.workflow_selections(postgres) == [
+        ("migration", None), (SUITE, "1/2"), (SUITE, "2/2"), (PROPERTY, "1/1"),
+    ]
     assert "      fail-fast: false\n" in postgres
     assert "        run: python scripts/check_postgres_split.py\n" in postgres
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
