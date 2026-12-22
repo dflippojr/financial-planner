@@ -367,6 +367,22 @@ def test_a_merged_bill_matched_by_the_other_merchants_chain_keeps_a_name_a_kept_
     _assert_a_second_refresh_changes_nothing(builder, target)
 
 
+def test_a_merged_bill_is_renamed_when_a_refresh_takes_the_last_charge_of_its_name_off_it():
+    _other, builder, _joint, card = _world()
+    target, rows = _bill(builder, card)
+    shop = _merge_shop_into(builder, card, target, days=(200, 170, 140))
+    _remove_by_hand(builder, card, target, rows[:3])
+    assert target.members.filter(transaction=rows[3]).exists()
+    assert _values(target)[:2] == (NAME, MERCHANT)
+
+    # Detection finds the shop's chain, and the last detected charge is outside it.
+    refresh_recurring_series(builder)
+
+    assert set(target.members.values_list("transaction_id", flat=True)) == {row.pk for row in shop}
+    assert _values(target) == (SHOP_NAME, "synthetic second shop", -4400)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
 @pytest.mark.parametrize("loss", list(LOSSES))
 def test_a_merged_bill_is_renamed_once_no_charge_it_keeps_carries_its_name(loss):
     _other, builder, _joint, card = _world()
