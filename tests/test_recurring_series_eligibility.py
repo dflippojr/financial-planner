@@ -21,6 +21,7 @@ from finance.lifecycle_services import delete_account, leave_household, unshare_
 from finance.models import Account, RecurringSeries, TransferPair
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_services import (
+    _display_name,
     add_recurring_members,
     create_manual_series,
     refresh_recurring_series,
@@ -31,6 +32,7 @@ from finance.transfer_pairing import refresh_transfer_pairs, undo_transfer_pair
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
 from tests.test_alerts import signed_in
 from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person, make_transaction
+from tests.test_recurring_emptied_series_upgrade import correct_description
 from tests.test_recurring_emptied_series import (
     AMOUNT_MINOR,
     NAME,
@@ -361,6 +363,11 @@ def test_a_bill_kept_for_marked_charges_shows_nothing_when_the_account_is_delete
     assert_nothing_shown(builder, series)
 
 
+def named_by_an_earlier_refresh(series, name):
+    """A series made by hand that a refresh named after a chain it found, before typed names were recorded."""
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=name, name_typed=False)
+
+
 @pytest.mark.parametrize("loss", ["unshare", "delete_shared_account", "remove_by_hand"])
 def test_a_series_made_by_hand_named_after_lost_charges_takes_its_name_from_those_it_keeps(loss):
     owner, builder, lent = household_with_lent_account()
@@ -372,8 +379,7 @@ def test_a_series_made_by_hand_named_after_lost_charges_takes_its_name_from_thos
     series = create_manual_series(
         builder, TYPED_NAME, RecurringSeries.Cadence.MONTHLY, [row.pk for row in rows] + [own.pk]
     )
-    # A refresh used to name a series made by hand after the chain it found.
-    RecurringSeries.objects.filter(pk=series.pk).update(display_name=NAME)
+    named_by_an_earlier_refresh(series, NAME)
 
     if loss == "unshare":
         unshare_account(owner, lent.pk)
@@ -393,3 +399,52 @@ def test_a_series_made_by_hand_named_after_lost_charges_takes_its_name_from_thos
             "synthetic own shop",
             OWN_MINOR,
         )
+
+
+LONG_NAME = "Synthetic Zqx Gym " + " ".join(f"Club{number:03d}" for number in range(40))
+
+
+@pytest.mark.parametrize("change", ["description_corrected", "description_over_200_characters"])
+def test_a_name_taken_from_another_members_charges_is_replaced_once_they_leave_sight(change):
+    owner, builder, lent = household_with_lent_account()
+    description = LONG_NAME if change == "description_over_200_characters" else NAME
+    rows = add_monthly_charges(owner, lent, description=description, amount_minor=AMOUNT_MINOR, count=2)
+    card = make_account(builder, name="Synthetic Builder Card")
+    own = add_monthly_charges(
+        builder, card, description=OWN_NAME, amount_minor=OWN_MINOR, count=3, start=date(2026, 3, 15)
+    )
+    series = create_manual_series(
+        builder, TYPED_NAME, RecurringSeries.Cadence.MONTHLY, [row.pk for row in rows + own]
+    )
+    # The name an earlier refresh took from the other member's charges.
+    named_by_an_earlier_refresh(series, _display_name(rows))
+    assert len(description) > 200 or RecurringSeries.objects.get(pk=series.pk).display_name == NAME
+    if change == "description_corrected":
+        for row in rows:
+            correct_description(owner, row, "Corrected Label")
+
+    unshare_account(owner, lent.pk)
+    refresh_recurring_series(builder)
+
+    found = [
+        (table, key, value)
+        for table, table_rows in collect_export_tables(builder).items()
+        for row in table_rows
+        for key, value in row.items()
+        if "zqx" in str(value).lower()
+    ]
+    assert found == []
+    assert RecurringSeries.objects.get(pk=series.pk).display_name == OWN_NAME
+
+
+def test_a_typed_name_that_matches_the_merchant_is_kept():
+    builder = make_person("builder")
+    make_household(builder)
+    card = make_account(builder, name="Synthetic Builder Card")
+    rows = add_monthly_charges(builder, card, description="Synthetic Util", amount_minor=-6000, count=4)
+    series = create_manual_series(builder, "SYNTHETIC UTIL", RecurringSeries.Cadence.MONTHLY, [row.pk for row in rows])
+
+    refresh_recurring_series(builder)
+
+    series.refresh_from_db()
+    assert series.display_name == "SYNTHETIC UTIL"
