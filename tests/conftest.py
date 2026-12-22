@@ -314,7 +314,7 @@ def pytest_addoption(parser):
     parser.addoption(
         "--coverage-shard",
         metavar="K/N",
-        help="run only shard K of N (1-based) of the selected tests; sonar.yml splits its coverage run this way",
+        help="run only shard K of N (1-based) of the selected tests; sonar.yml splits its coverage run and postgres.yml its suite this way",
     )
 
 
@@ -336,7 +336,8 @@ class _CoverageShard:
     test spreads each module, including the slow property tests that sit
     together, across all shards. scripts/check_coverage_shards.py proves from
     each shard's JUnit report that the shards together ran every selected
-    test exactly once.
+    test exactly once; scripts/check_postgres_split.py proves it for the
+    PostgreSQL suite's shards by collecting them (#1008).
     """
 
     def __init__(self, index, count):

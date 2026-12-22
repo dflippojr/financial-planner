@@ -7,6 +7,7 @@ finishes it. All data is synthetic.
 """
 import logging
 import threading
+import time
 from io import StringIO
 from datetime import date, timedelta
 from unittest.mock import patch
@@ -581,9 +582,32 @@ def skip_into(taker, rows):
     taker.save(update_fields=("skipped_duplicates",))
 
 
-def race(follow_up, other):
-    """Run follow_up() and other() on two connections; other() runs while follow_up() waits after its row read."""
+def wait_until_blocked_on_follow_up_lock(timeout=20):
+    """Return whether another connection came to wait for a follow-up lock before `timeout` seconds passed."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with connection.cursor() as cursor:
+            # objsubid 2 marks an advisory lock taken with two keys; classid is the first.
+            cursor.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 2"
+                " AND classid = %s AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+                [csv_services.FOLLOW_UP_LOCK_CLASS],
+            )
+            if cursor.fetchone()[0]:
+                return True
+        time.sleep(0.02)
+    return False
+
+
+def race(follow_up, other, *, other_blocks=False):
+    """Run follow_up() and other() on two connections; other() runs while follow_up() waits after its row read.
+
+    follow_up() goes on once other() returns. With other_blocks=True other()
+    cannot return before follow_up() commits, so follow_up() goes on once
+    other() waits for the follow-up lock, and the race fails if it never does.
+    """
     read, released = threading.Event(), threading.Event()
+    blocked = []
     racing = threading.current_thread
     follower = {}
     original = transfer_pairing.refresh_transfer_pairs
@@ -591,7 +615,10 @@ def race(follow_up, other):
     def gated(*args, **kwargs):
         if follower.get("thread") is racing() and not read.is_set():
             read.set()
-            released.wait(timeout=20)
+            if other_blocks:
+                blocked.append(wait_until_blocked_on_follow_up_lock())
+            else:
+                released.wait(timeout=20)
         return original(*args, **kwargs)
 
     errors = []
@@ -625,6 +652,7 @@ def race(follow_up, other):
             thread.join(timeout=60)
     assert errors == []
     assert not any(thread.is_alive() for thread in threads)
+    assert not other_blocks or blocked == [True], "the second run never waited for the follow-up lock"
 
 
 def assert_processed_once(person, rule_rows, plain_rows, untracked):
@@ -699,7 +727,7 @@ def test_race_two_follow_ups_on_one_batch(harness, untracked):  # noqa: F811
     rows = list(Transaction.objects.filter(import_batch=batch).order_by("pk"))
 
     race(lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=batch.pk)),
-         lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=batch.pk)))
+         lambda: categorize_imported_batch(person, ImportBatch.objects.get(pk=batch.pk)), other_blocks=True)
 
     assert_processed_once(person, rows[:1], rows[1:], untracked)
 
