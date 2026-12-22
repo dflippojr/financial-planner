@@ -195,6 +195,10 @@ def test_populated_database_migrates_to_head(start):
         assert new_apps.get_model("finance", "RecurringSeries").objects.filter(
             display_name=KEPT_SERIES_NAME, members__isnull=True
         ).exists()
+        # 0101 records no typed name: every existing series counts as named
+        # from its charges.
+        assert new_apps.get_model("finance", "RecurringSeries").objects.exists()
+        assert not new_apps.get_model("finance", "RecurringSeries").objects.filter(name_typed=True).exists()
         # 0098 (#954) marks every existing batch's follow-up finished, active
         # and archived alike, so the daily pass never reprocesses history.
         Batch = new_apps.get_model("finance", "ImportBatch")
