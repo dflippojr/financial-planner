@@ -51,9 +51,10 @@ def eligible_uncategorized(person, transaction_ids=None):
         .annotate(_excluded=exclusion_exists_for(person), _edit_excluded=editing_exclusion_exists_for(person))
         .filter(_edit_excluded=False)
     )
-    if transaction_ids is not None:
-        query = query.filter(pk__in=list(transaction_ids))
-    covered = _current_suggestion_txn_ids(person)
+    asked = None if transaction_ids is None else list(transaction_ids)
+    if asked is not None:
+        query = query.filter(pk__in=asked)
+    covered = _current_suggestion_txn_ids(person, asked)
     if covered:
         query = query.exclude(pk__in=covered)
     return query.order_by("pk")
@@ -333,10 +334,13 @@ def _top_up_queued_job(job_pk, remaining):
         return rest, job
 
 
-def _current_suggestion_txn_ids(person):
+def _current_suggestion_txn_ids(person, transaction_ids=None):
+    rows = CategorySuggestion.objects.filter(member=person)
+    if transaction_ids is not None:
+        # Loading every suggestion costs more with each past one, so a list of rows checks only those (#945).
+        rows = rows.filter(transaction_id__in=transaction_ids)
     ids = []
-    rows = CategorySuggestion.objects.filter(member=person).select_related("transaction")
-    for row in rows:
+    for row in rows.select_related("transaction"):
         if suggestion_is_current(row, row.transaction):
             ids.append(row.transaction_id)
     return ids
