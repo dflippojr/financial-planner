@@ -43,6 +43,10 @@ class RecurringSeries(models.Model):
     person = models.ForeignKey(Person, on_delete=models.PROTECT, related_name="recurring_series")
     merchant_key = models.CharField(max_length=200)
     display_name = models.CharField(max_length=200)
+    # True when the member typed display_name (a series made by hand). A typed
+    # name is never replaced; any other name is taken from the series' charges
+    # and follows them. Rows from before this flag count as named from charges.
+    name_typed = models.BooleanField(default=False)
     cadence = models.CharField(max_length=9, choices=Cadence)
     typical_amount_minor = models.BigIntegerField()
     currency = models.CharField(max_length=3, default="USD")
