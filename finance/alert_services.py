@@ -514,15 +514,18 @@ def _budgets_affected_by(transaction_ids, previous_category_ids):
     rows, in any category, so every budget of the households involved is included.
     When unsure this includes a budget; the daily pass is the only other check.
     """
-    named_rows = Q(pk__in=transaction_ids)
+    named_ids = set(transaction_ids)
     if previous_category_ids is None:
         # Marking a purchase as a transfer deletes its refund links, and the refunds stop
         # counting (#620), even one on the private account of a former household member.
         # A category move needs no lookup: a refund follows its purchase into the same
         # category, and only while everyone who sees the refund sees the purchase (#567).
+        # Read first, not as subqueries: PostgreSQL scans every transaction for an OR of those.
         for links in (RefundLink, DeletedRefundLink):
-            named_rows |= Q(pk__in=links.objects.filter(original_id__in=transaction_ids).values("refund_id"))
-    touched = Transaction.objects.filter(named_rows)
+            named_ids.update(
+                links.objects.filter(original_id__in=transaction_ids).values_list("refund_id", flat=True)
+            )
+    touched = Transaction.objects.filter(pk__in=named_ids)
     # Distinct, so a rule applied to thousands of rows reads a few.
     rows = list(touched.order_by().values_list(
         "account__scope", "account__owner_id", "account__household_id", "category_id", "category_source",

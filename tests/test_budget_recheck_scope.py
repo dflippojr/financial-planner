@@ -364,3 +364,31 @@ def test_daily_pass_still_checks_every_budget_of_every_household():
         (person.pk, f"budget:{budget.pk}:{timezone.localdate():%Y-%m}:90")
         for budget, people in zip(budgets, recipients, strict=True) for person in people
     }
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("refund_link", ["none", "live", "deleted"])
+def test_change_to_what_counts_reads_its_rows_by_primary_key(refund_link):
+    """Refund ids are read first: a subquery joined with OR made PostgreSQL scan every transaction."""
+    owner, member, _stranger, home, _away, budgets = _two_households()
+    purchase = spend(owner, make_account(owner, scope=Account.Scope.HOUSEHOLD, household=home), -7000)
+    rows = {purchase.pk}
+    if refund_link != "none":
+        refund = spend(member, make_account(member), 6000)
+        link_refund(member, refund.pk, purchase.pk)
+        rows.add(refund.pk)
+    if refund_link == "deleted":
+        mark_untracked_transfer(owner, purchase.pk)
+
+    with CaptureQueriesContext(connection) as queries:
+        affected = set(alert_services._budgets_affected_by([purchase.pk], None))
+
+    assert affected == set(budgets[:3])
+    reads = [query["sql"] for query in queries if 'FROM "finance_transaction"' in query["sql"]]
+    assert len(reads) == 1
+    where = reads[0].partition(" WHERE ")[2]
+    assert where.startswith('"finance_transaction"."id" IN (')
+    assert "SELECT" not in where and " OR " not in where
+    assert {int(pk) for pk in where.partition("IN (")[2].partition(")")[0].split(",")} == rows
+    # Live links, deleted links, the rows, the owners' households, the members, the budgets.
+    assert len(queries) <= 6
