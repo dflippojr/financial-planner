@@ -9,7 +9,7 @@ member's takes its name, merchant and amount from the ones it keeps, and a
 name the member typed is never replaced.
 """
 
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -502,3 +502,81 @@ def test_a_charge_corrected_to_no_charge_is_not_held(amount, step):
     # The corrected row is no charge, so nothing holds the bill.
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
     assert RecurringSeries.objects.filter(person=builder, typical_amount_minor__gte=0).count() == 0
+
+
+HOUSE_HELP = "Builder House Help"
+CANCELLED_AT = datetime(2026, 6, 1, tzinfo=UTC)
+
+
+def _irregular_bill_by_hand(builder, owner, joint, *, cancelled):
+    """Three charges of different merchants, dates and amounts: no chain detection can find."""
+    rows = [
+        make_transaction(owner, joint, transaction_date=day, amount_minor=minor, description=description)
+        for day, minor, description in (
+            (date(2026, 1, 3), -12000, "Synthetic Cleaner Alpha"),
+            (date(2026, 2, 20), -8500, "Synthetic Helper Beta"),
+            (date(2026, 4, 2), -15000, "Synthetic Help Gamma"),
+        )
+    ]
+    series = create_manual_series(builder, HOUSE_HELP, RecurringSeries.Cadence.MONTHLY, [row.pk for row in rows])
+    if cancelled:
+        RecurringSeries.objects.filter(pk=series.pk).update(cancelled_at=CANCELLED_AT)
+    return series, rows
+
+
+def assert_active_again(series, members, *, cancelled):
+    kept = RecurringSeries.objects.get(pk=series.pk)
+    assert (kept.status, kept.is_active, kept.display_name, kept.members.count(), kept.cancelled_at) == (
+        RecurringSeries.Status.CONFIRMED,
+        True,
+        HOUSE_HELP,
+        members,
+        CANCELLED_AT if cancelled else None,
+    )
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["running", "cancelled"])
+@pytest.mark.parametrize("change", ["mark_then_unmark", "pair_then_undo"])
+def test_a_bill_made_by_hand_with_no_chain_comes_back_when_its_charges_count_again(change, cancelled):
+    owner, builder, household, joint = household_account(Account.ShareMode.CO_OWNED)
+    series, rows = _irregular_bill_by_hand(builder, owner, joint, cancelled=cancelled)
+
+    if change == "mark_then_unmark":
+        for row in rows:
+            mark_untracked_transfer(owner, row.pk)
+    else:
+        pairs = _pair_with_a_loan_account(owner, household, rows)
+    refresh_recurring_series(builder)
+    kept = RecurringSeries.objects.get(pk=series.pk)
+    assert (kept.is_active, kept.members.count()) == (False, 3)
+
+    if change == "mark_then_unmark":
+        for row in rows:
+            unmark_untracked_transfer(owner, row.pk)
+    else:
+        for pair in pairs:
+            undo_transfer_pair(owner, pair.pk)
+    refresh_recurring_series(builder, only_if_changed=True)
+    refresh_recurring_series(builder)
+    assert_active_again(series, 3, cancelled=cancelled)
+
+
+def test_a_bill_made_by_hand_comes_back_while_one_of_its_charges_still_does_not_count():
+    owner, builder, _household, joint = household_account(Account.ShareMode.CO_OWNED)
+    card = make_account(builder, name="Synthetic Builder Card")
+    shared = make_transaction(
+        owner, joint, transaction_date=date(2026, 1, 3), amount_minor=-12000, description="Synthetic Cleaner Alpha"
+    )
+    own = make_transaction(
+        builder, card, transaction_date=date(2026, 2, 20), amount_minor=-8500, description="Synthetic Helper Beta"
+    )
+    series = create_manual_series(builder, HOUSE_HELP, RecurringSeries.Cadence.MONTHLY, [shared.pk, own.pk])
+    mark_untracked_transfer(owner, shared.pk)
+    mark_untracked_transfer(builder, own.pk)
+    refresh_recurring_series(builder)
+    assert RecurringSeries.objects.get(pk=series.pk).is_active is False
+
+    unmark_untracked_transfer(owner, shared.pk)
+    refresh_recurring_series(builder)
+    # The own charge still does not count, so the bill runs on the shared one.
+    assert_active_again(series, 1, cancelled=False)
