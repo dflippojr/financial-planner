@@ -239,7 +239,7 @@ def staging(tmp_path):
         yield tmp_path
 
 
-def _preview_page(owner, account):
+def _submit_file(owner, account, **fields):
     client = signed_in(owner)
     url = reverse("csv-import-preview", args=(account.pk,))
     token = client.post(url, {
@@ -249,8 +249,17 @@ def _preview_page(owner, account):
         "token": token, "date_column": "Date", "description_column": "Description",
         "date_format": "iso", "number_format": "dot_none", "amount_mode": "signed",
         "amount_column": "Amount", "debit_column": "", "credit_column": "", "currency_column": "",
-        "action": "preview",
-    })
+        **fields,
+    }, follow=True)
+
+
+def _preview_page(owner, account):
+    return _submit_file(owner, account, action="preview")
+
+
+def _commit_page(owner, account):
+    return _submit_file(owner, account, action="commit", source="huntington",
+                        date_range_start="2026-09-30", date_range_end="2026-10-08")
 
 
 @pytest.mark.django_db
@@ -275,3 +284,29 @@ def test_the_preview_for_a_healthy_link_labels_provisional_rows_without_a_failin
     assert "SimpleFIN has stopped supplying" not in page
     assert page.count("Provisional: replaced when SimpleFIN sends the matching transaction") == 2
     assert "Covered by SimpleFIN" not in page
+
+
+@pytest.mark.django_db
+def test_the_import_summary_counts_every_row_it_left_out(staging):
+    owner, checking, connection = _synced_checking()
+    _sync_payload(owner, connection, _read_with_bank_error())
+    # An earlier file supplied GAP ONE and a different purchase of GAP TWO's day and amount (#999).
+    earlier = b"Date,Description,Amount\n2026-10-06,SYN CSV GAP ONE,-3.00\n2026-10-08,SYN CSV OTHER SHOP,-4.00\n"
+    ledger.import_file(owner, checking, earlier, mapping=MAPPING, source=ImportBatch.Source.HUNTINGTON)
+
+    preview = _preview_page(owner, checking)
+
+    # SimpleFIN already sent the grocer row, and the earlier file holds GAP ONE.
+    assert [(row.description, row.overlap_status) for row in preview.context["preview"].rows] == [
+        ("SYN CSV BEFORE CUTOVER", "new"), ("SYN CSV GROCER", "duplicate"),
+        ("SYN CSV GAP ONE", "duplicate"), ("SYN CSV GAP TWO", "new"),
+    ]
+    assert "<strong>2</strong> duplicate" in preview.content.decode()
+
+    finished = _commit_page(owner, checking).content.decode()
+
+    assert "Import finished: <strong>2</strong> new" in finished
+    assert "<strong>2</strong> duplicate" in finished
+    stored = Transaction.objects.filter(account=checking, status=Transaction.Status.ACTIVE)
+    assert sorted(stored.filter(transaction_date=date(2026, 10, 8)).values_list("description", flat=True)) == [
+        "SYN CSV GAP TWO", "SYN CSV OTHER SHOP"]
