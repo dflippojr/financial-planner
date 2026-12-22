@@ -369,6 +369,118 @@ def test_a_merged_bill_matched_by_the_other_merchants_chain_keeps_a_name_a_kept_
     _assert_a_second_refresh_changes_nothing(builder, target)
 
 
+def _numbered(person, account, days, *, first=1000):
+    """Gym charges that each carry their own reference number, so only one can equal a bill's name."""
+    return [
+        _charge(person, account, _days_ago(ago), description=f"{NAME} {first + index}")
+        for index, ago in enumerate(days)
+    ]
+
+
+def _numbered_merged_bill(builder, first_account, second_account, lost, **merge):
+    """A merged bill of four numbered gym charges, the first `lost` on their own account, and three shop charges."""
+    days = (112, 82, 52, 22)
+    gym = _numbered(first_account.owner, first_account, days[:lost])
+    gym += _numbered(builder, second_account, days[lost:], first=1000 + lost)
+    refresh_recurring_series(builder)
+    target = RecurringSeries.objects.get(person=builder)
+    confirm_recurring_series(builder, target.pk)
+    _merge_shop_into(builder, second_account, target, **merge)
+    refresh_recurring_series(builder)
+    assert _values(target)[:2] == (f"{NAME} 1000", MERCHANT)
+    return target, gym
+
+
+def _remove_on_the_page(builder, _account, series, rows):
+    for row in rows:
+        # The page refreshes too, and can take a charge no chain holds off the bill first.
+        if series.members.filter(transaction=row).exists():
+            _post_remove(builder, series, row)
+
+
+@pytest.mark.parametrize("lost", [1, 3], ids=["chain_left", "no_chain_left"])
+@pytest.mark.parametrize("loss", ["page", "mark", "archive", "delete"])
+def test_a_merged_bill_with_numbered_charges_stays_with_its_merchant(loss, lost):
+    _other, builder, _joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    target, gym = _numbered_merged_bill(builder, card, second, lost)
+
+    lose = _remove_on_the_page if loss == "page" else LOSSES[loss]
+    lose(builder, card, target, gym[:lost])
+    if loss in ("page", "delete"):
+        assert _values(target)[:2] == (f"{NAME} {1000 + lost}", MERCHANT)
+    refresh_recurring_series(builder)
+
+    assert target.members.count() == 4 - lost + 3
+    assert _values(target)[:2] == (f"{NAME} {1000 + lost}", MERCHANT)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+    # Three later charges of the same merchant join it.
+    new = _numbered(builder, second, (-8, -38, -68), first=2000)
+    refresh_recurring_series(builder)
+    assert target.members.filter(transaction__in=new).count() == 3
+    assert _values(target)[1] == MERCHANT
+    assert _values(target)[0].startswith(NAME)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+def test_a_merged_bill_with_numbered_charges_stays_with_its_merchant_when_an_account_is_unshared():
+    other, builder, joint, card = _world()
+    lent = make_account(
+        other, name="Synthetic Other Lent", scope=Account.Scope.HOUSEHOLD, household=joint.household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    target, gym = _numbered_merged_bill(builder, lent, card, 1)
+
+    unshare_account(other, lent.pk)
+    refresh_recurring_series(builder)
+
+    assert not target.members.filter(transaction=gym[0]).exists()
+    assert _values(target)[:2] == (f"{NAME} 1001", MERCHANT)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+@pytest.mark.parametrize("loss", ["page", "mark", "archive", "delete"])
+def test_a_merged_bill_matched_by_the_other_merchants_chain_takes_a_new_name_from_its_own_merchant(loss):
+    _other, builder, _joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    target, gym = _numbered_merged_bill(builder, card, second, 4)
+    # Added by hand, so they stay on the bill though no chain runs through them.
+    kept = _numbered(builder, second, (333, 300), first=3000)
+    add_recurring_members(builder, target.pk, [row.pk for row in kept])
+
+    lose = _remove_on_the_page if loss == "page" else LOSSES[loss]
+    lose(builder, card, target, gym)
+    # The shop's charges now form the only chain.
+    for ago in (175, 145, 115, 85):
+        _charge(builder, second, _days_ago(ago), -4400, SHOP_NAME)
+    refresh_recurring_series(builder)
+
+    assert target.members.filter(transaction__description=SHOP_NAME).count() > 3
+    assert _values(target)[:2] == (f"{NAME} 3000", MERCHANT)
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
+@pytest.mark.parametrize("loss", list(LOSSES))
+def test_a_bill_takes_its_name_and_merchant_from_the_same_charges(loss):
+    _other, builder, _joint, card = _world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    target, rows = _bill(builder, card)
+    # Three charges of one shop, each written differently, and two of another written alike.
+    shop = [
+        _charge(builder, second, _days_ago(ago), -4400, f"Synthetic Ref Shop {1000 + index}")
+        for index, ago in enumerate((400, 290, 205))
+    ]
+    alike = [_charge(builder, second, _days_ago(ago), -4400, SHOP_NAME) for ago in (350, 240)]
+    add_recurring_members(builder, target.pk, [row.pk for row in shop + alike])
+
+    LOSSES[loss](builder, card, target, rows)
+    refresh_recurring_series(builder)
+
+    assert _values(target)[:2] == ("Synthetic Ref Shop 1000", "synthetic ref shop")
+    _assert_a_second_refresh_changes_nothing(builder, target)
+
+
 @pytest.mark.parametrize("days", [(400, 290, 205), (200, 170, 140)], ids=["no_shop_chain", "shop_chain"])
 def test_a_merge_and_the_refreshes_after_it_keep_the_name(days):
     _other, builder, _joint, card = _world()
