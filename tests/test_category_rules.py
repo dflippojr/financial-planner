@@ -1216,7 +1216,7 @@ def _recheck_calls(monkeypatch):
     import finance.rule_services as rule_services
 
     calls = []
-    monkeypatch.setattr(rule_services, "schedule_after_category_change", lambda: calls.append(True))
+    monkeypatch.setattr(rule_services, "schedule_after_category_change", lambda *_args, **_kwargs: calls.append(True))
     return calls
 
 

@@ -272,7 +272,7 @@ def transaction_edit(request, transaction_id):
             if budget_changed:
                 # Evaluate after both writes release their locks, using the
                 # refreshed transfer exclusions rather than the old pairs.
-                schedule_after_category_change()
+                schedule_after_category_change([financial_transaction.pk])
             return redirect("transaction-list")
     else:
         form = TransactionCorrectionForm.for_transaction(financial_transaction)

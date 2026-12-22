@@ -8,7 +8,7 @@ from django.utils import timezone
 from .access import DENIED
 from .category_services import apply_manual_category, assignable_categories
 from .ledger_counting import editing_exclusion_exists_for
-from .ledger_edits import CategoryBoundary, record_text_history
+from .ledger_edits import CategoryBoundary, category_ids_of, record_text_history
 from .refund_links import (
     apply_inherited_category,
     dropped_refund_links,
@@ -457,6 +457,7 @@ def apply_bulk_edit(
     refunds_by_original = _refunds_by_original(by_id, refunds)
     # Built after the locks: the category is written only if the member still sees it.
     boundary = CategoryBoundary(person)
+    previous_category_ids = category_ids_of(locked) if action == ACTION_CATEGORY else None
     snapshots = []
     operation_id = uuid.uuid4()
     with origin(AuditEvent.Source.BULK, correlation_id=operation_id, per_row=False):
@@ -489,7 +490,9 @@ def apply_bulk_edit(
     if action in SPENDING_ACTIONS:
         from finance.alert_services import schedule_after_category_change
 
-        schedule_after_category_change()
+        schedule_after_category_change(
+            [txn.pk for txn in eligible], previous_category_ids=previous_category_ids,
+        )
     return preview, undo
 
 
@@ -557,6 +560,7 @@ def undo_bulk_edit(principal, undo_id):
                     or refund.category_id != purchase.category_id
                 ):
                     raise ValidationError(CHANGED_SINCE)
+    replaced_category_ids = category_ids_of(locked) if action == ACTION_CATEGORY else None
     with origin(AuditEvent.Source.BULK, correlation_id=record.pk, per_row=False):
         with track_deleted_refund_counting(ids, person):
             for item in rows:
@@ -605,5 +609,5 @@ def undo_bulk_edit(principal, undo_id):
     if action in SPENDING_ACTIONS:
         from finance.alert_services import schedule_after_category_change
 
-        schedule_after_category_change()
+        schedule_after_category_change(ids, previous_category_ids=replaced_category_ids)
     return record

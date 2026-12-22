@@ -13,7 +13,7 @@ from .alert_services import schedule_after_category_change
 from .category_services import assignable_categories, ensure_household_categories
 from .households import current_household
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
-from .ledger_edits import CategoryBoundary
+from .ledger_edits import CategoryBoundary, category_ids_of
 from .refund_links import (
     drop_refund_links_to_originals,
     refunds_following_each,
@@ -771,7 +771,10 @@ def apply_rule(principal, rule_id, *, previewed_version=None):
     preview = _winning_rows(list(_matching_queryset(person, rule).order_by("pk")), rule)
     if not preview:
         return None, 0
-    locked = _still_eligible(person, _lock_transactions(person, preview), untracked=rule.marks_untracked_transfer)
+    # Linked refunds included: they follow their original out of their own category.
+    rows = _lock_transactions(person, preview)
+    previous_category_ids = category_ids_of(rows)
+    locked = _still_eligible(person, rows, untracked=rule.marks_untracked_transfer)
     # Re-read the rule once rows are locked: a save that committed meanwhile
     # must not leave the old category applied under the updated rule.
     person, rule = _rule_or_404(principal, rule_id)
@@ -781,7 +784,11 @@ def apply_rule(principal, rule_id, *, previewed_version=None):
         application, skipped_manual = _apply_to_locked(person, rule, locked)
     if application is not None:
         # Budget alerts recheck on commit, as after every other category change (#798).
-        schedule_after_category_change()
+        # A rule that marks transfers changes what counts, not the category.
+        schedule_after_category_change(
+            [txn.pk for txn in locked],
+            previous_category_ids=None if rule.marks_untracked_transfer else previous_category_ids,
+        )
     return application, skipped_manual
 
 
@@ -998,6 +1005,10 @@ def reverse_application(principal, application_id):
         person,
     )
     pending = _PendingReversal(person, CategoryBoundary(person))
+    # Removing an untracked-transfer mark changes what counts, not the category.
+    previous_category_ids = (
+        None if any(entry.marked_untracked for entry in live) else category_ids_of(locked)
+    )
     restored = 0
     skipped_manual = 0
     with origin(per_row=False):
@@ -1053,7 +1064,9 @@ def reverse_application(principal, application_id):
             record(person, AuditEvent.Action.RULE_REVERSED, AuditEvent.TargetType.RULE, application.rule_id,
                    audience={"private_owner": person}, metadata=reversal)
     if restored:
-        schedule_after_category_change()
+        schedule_after_category_change(
+            [entry.transaction_id for entry in live], previous_category_ids=previous_category_ids,
+        )
     return ReverseResult(restored=restored, skipped_manual=skipped_manual)
 
 
