@@ -14,6 +14,11 @@
       <span class="chat-thinking" data-chat-thinking hidden aria-hidden="true"><span></span><span></span><span></span></span>
       <p class="whitespace-pre-wrap" data-chat-turn-body>Thinking… refresh to see the answer.</p>
     </div>
+    {# Shown by chat-turn.js only when the conversation is gone (#951). A POST: a GET to the chat page reopens the newest conversation. #}
+    <form method="post" action="{% url 'chat-new' %}" class="mt-2" data-chat-gone-link hidden>
+      {% csrf_token %}
+      <button type="submit" class="btn btn-sm min-h-11">Start a new conversation</button>
+    </form>
     {% elif item.role == "assistant" %}
     {{ item.content|chat_markdown_html }}
     {% else %}

@@ -255,6 +255,7 @@ def test_category_suggestions_wait_while_parked_and_show_it(harness, monkeypatch
     # The hold ends: the job runs on its normal schedule and the notice goes away.
     state.parked = False
     state.model_state = "ready"
+    state.session_answer = '{"suggestions": []}'
     process_due_jobs(now=job.next_attempt_at)
     job.refresh_from_db()
     assert job.status == AiJob.Status.SUCCEEDED
