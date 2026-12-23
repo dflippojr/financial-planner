@@ -127,7 +127,8 @@ def history_page(reader, charge):
     response = signed_in(reader).get(reverse("transaction-edit", args=[charge.pk]))
     assert response.status_code == 200
     page = response.content.decode()
-    return page.split("Correction history</h2>")[1] if "Correction history</h2>" in page else ""
+    # Only the list: the rest of the page holds random tokens.
+    return page.split("Correction history</h2>")[1].split("</ol>")[0] if "Correction history</h2>" in page else ""
 
 
 def add_line(home, series, charge):
@@ -379,6 +380,106 @@ def test_the_export_of_a_joint_charge_has_no_personal_bill_name(home):
     assert any(SHOP in cell for cell in cells(home.other))
     assert not any(BILL in cell for cell in cells(home.other))
     assert any(BILL in cell for cell in cells(home.owner))
+
+
+# --- A bill's own note that reads like a source -----------------------------------------
+
+OWN_NOTES = (SPLIT, "Plan (recurring: monthly)", "Plan (rule: x) y", "Plan (rule: x) (recurring: y) z")
+
+
+def shared_line(home, note, name=BILL):
+    """A joint bill's line on its first charge."""
+    series, rows = home.bill(home.joint)
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=name)
+    set_recurring_series_note(home.owner, series.pk, note)
+    apply_note(home.owner, series)
+    return RecurringSeries.objects.filter(pk=series.pk), rows[0]
+
+
+@pytest.mark.parametrize("on_bill", (True, False), ids=("on the bill", "taken off the bill"))
+@pytest.mark.parametrize("name", (BILL, f"{BILL} (recurring: North", f"{BILL} (rule: Q3"))
+@pytest.mark.parametrize("note", OWN_NOTES)
+def test_a_shared_bills_own_note_text_is_kept(home, note, name, on_bill):
+    bill, charge = shared_line(home, note, name)
+    if not on_bill:
+        RecurringSeriesMember.objects.filter(transaction=charge).delete()
+
+    for reader in (home.owner, home.other):
+        assert f"{note} (recurring: {name})</li>" in history_page(reader, charge)
+
+
+@pytest.mark.parametrize("note", OWN_NOTES)
+def test_a_renamed_shared_bills_new_name_follows_its_own_note_text(home, note):
+    bill, charge = shared_line(home, note)
+    bill.update(display_name="Synthetic Pool")
+
+    assert f"{note} (recurring: Synthetic Pool)</li>" in history_page(home.other, charge)
+    assert f"{note} (recurring: {BILL})</li>" in history_page(home.owner, charge)
+
+
+@pytest.mark.parametrize("note", OWN_NOTES)
+@pytest.mark.parametrize("since", ("hidden", "deleted", "renamed and given another note"))
+def test_a_note_that_reads_like_a_source_is_cut_at_the_first_one_when_no_bill_fits(home, note, since):
+    bill, charge = shared_line(home, note)
+    if since == "hidden":
+        add_recurring_members(home.owner, bill.get().pk, [home.charge(home.card).pk])
+        bill.update(display_name=BILL)
+    elif since == "deleted":
+        bill.delete()
+    else:
+        bill.update(display_name="Synthetic Pool", note="Another note")
+
+    page = history_page(home.other, charge)
+    # Only a line that can be read in one way takes the new name without the bill's note.
+    assert f"{note.split(' (recurring: ')[0]} (recurring bill)</li>" in page
+    assert BILL not in page
+    assert "Synthetic Pool" not in page
+
+
+@pytest.mark.parametrize("on_bill", (True, False), ids=("on a shared bill", "on no bill"))
+@pytest.mark.parametrize("since", ("unchanged", "renamed", "deleted"))
+def test_a_bill_whose_name_ends_like_a_shared_bills_stays_unnamed(home, since, on_bill):
+    hidden, _rows = home.bill(home.card)
+    shared, _rows = home.bill(home.joint, "Synthetic Pool")
+    charge = home.charge(home.joint)
+    if on_bill:
+        add_recurring_members(home.owner, shared.pk, [charge.pk])
+    RecurringSeries.objects.filter(pk=shared.pk).update(display_name="Synthetic Pool", note="Pool note")
+    bill = RecurringSeries.objects.filter(pk=hidden.pk)
+    bill.update(display_name=f"{BILL} (recurring: Synthetic Pool")
+    add_line(home, bill.get(), charge)
+    if since == "renamed":
+        bill.update(display_name="Synthetic Shop")
+    elif since == "deleted":
+        bill.delete()
+
+    assert BILL not in history_page(home.other, charge)
+
+
+@pytest.mark.parametrize("note", (NOTE, *OWN_NOTES))
+def test_a_shared_bill_is_named_beside_a_personal_one_of_the_same_name(home, note):
+    _bill, charge = shared_line(home, note)
+    own = [home.charge(home.card, date(2025, month, 1)) for month in (6, 7)]
+    create_manual_series(home.owner, BILL, "monthly", [row.pk for row in own])
+
+    assert f"{note} (recurring: {BILL})</li>" in history_page(home.other, charge)
+
+
+@pytest.mark.parametrize("renamed", (False, True), ids=("name kept", "renamed"))
+@pytest.mark.parametrize("status", ("confirmed", "suggested", "dismissed"))
+@pytest.mark.parametrize("same_name", (True, False), ids=("same name", "longer name"))
+@pytest.mark.parametrize("note", (OWN_NOTES[0], OWN_NOTES[3]))
+def test_a_shared_bills_line_reads_the_same_beside_a_personal_bill(home, note, same_name, status, renamed):
+    shared, charge = shared_line(home, note)
+    own = [home.charge(home.card, date(2025, month, 1)) for month in (6, 7)]
+    personal = create_manual_series(home.owner, "Synthetic Own", "monthly", [row.pk for row in own])
+    longer = f"{note} (recurring: {BILL}".split(" (recurring: ", 1)[1]
+    RecurringSeries.objects.filter(pk=personal.pk).update(display_name=BILL if same_name else longer, status=status)
+    if renamed:
+        shared.update(display_name="Synthetic Pool")
+
+    name = "Synthetic Pool" if renamed else BILL
+    assert f"{note} (recurring: {name})</li>" in history_page(home.other, charge)
 
 
 # --- Lines a categorization rule added --------------------------------------------------
@@ -682,9 +783,9 @@ def test_lines_full_of_sources_keep_the_queries_small(home):
     TransactionCorrectionHistory.objects.bulk_create([
         TransactionCorrectionHistory(
             transaction=charge, actor=home.owner, field_name=TransactionCorrectionHistory.Field.NOTE,
-            new_description=f"{number} (recurring: b{' (rule: a' * 215})",
+            new_description=f"{number} (recurring: b{marker * 150})",
         )
-        for number in range(20)
+        for number in range(10) for marker in (" (recurring: b", " (rule: a")
     ])
     entries = list(TransactionCorrectionHistory.objects.filter(transaction=charge).select_related("actor"))
 

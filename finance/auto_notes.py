@@ -19,6 +19,7 @@ import hashlib
 import uuid
 from collections import defaultdict
 from datetime import timedelta
+from typing import NamedTuple
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q
@@ -84,92 +85,81 @@ def bills_shared_with(person, bill_ids):
     return set(shared.filter(pk__in=bill_ids).values_list("pk", flat=True))
 
 
-def _added_by_rules(person, others):
-    """The ids of the (entry, note) pairs in `others` whose line a categorization rule added.
+def _written_by_rules(person, others):
+    """The ids of the (entry, note) pairs in `others` whose exact line a categorization rule writes.
 
-    A line that reads like a rule's can also come from a bill whose name reads
-    like a rule's source, so it counts as a rule's only when
-    - a rule of this household or of the entry's actor, last saved before the
-      entry was made, writes exactly this line,
-    - the text that rule matches does not itself read like a bill's source, and
-    - the app finds no bill that could have added it: no bill of the actor's
-      with a fitting name that `person` cannot see, and no line in the charge's
-      note that such a bill adds.
+    Only a rule of this household or of the entry's actor counts, last saved
+    before the entry was made. The text it matches must not itself read like a
+    bill's source.
     """
-    unsure = [(entry, note) for entry, note in others if note.rule_splits]
-    if not unsure:
-        return set()
+    longest = CategoryRule._meta.get_field("description_contains").max_length
+    matched = {text for _entry, note in others for _line, text in note.rule_splits if len(text) <= longest}
     households = Membership.objects.filter(person=person, ended_at__isnull=True).values("household_id")
     members = Membership.objects.filter(
         household_id__in=households, ended_at__isnull=True, person__isnull=False
     ).values("person_id")
-    actor_ids = {entry.actor_id for entry, _note in unsure}
-    longest = CategoryRule._meta.get_field("description_contains").max_length
-    matched = {text for _entry, note in unsure for _line, text in note.rule_splits if len(text) <= longest}
-    unchanged_since = defaultdict(list)
+    actor_ids = {entry.actor_id for entry, _note in others}
+    last_saved = defaultdict(list)
     for text, contains, updated_at in CategoryRule.objects.filter(
         Q(owner_household_id__in=households) | Q(owner_person_id__in=members) | Q(owner_person_id__in=actor_ids),
         description_contains__in=matched,
     ).exclude(note="").values_list("note", "description_contains", "updated_at"):
-        unchanged_since[f"{text}{rule_source_text(contains)}"].append(updated_at)
-    fitting = [
-        (entry, note) for entry, note in unsure
-        if any(updated_at < entry.recorded_at for updated_at in unchanged_since.get(note.line, ()))
-    ]
-    if not fitting:
-        return set()
-    bills = list(RecurringSeries.objects.filter(
-        person_id__in=actor_ids,
-        display_name__in={name for _entry, note in fitting for _text, name in note.bill_splits},
-    ).values_list("pk", "person_id", "display_name"))
-    visible = bills_shared_with(person, [pk for pk, _owner_id, _name in bills])
-    hidden = {(owner_id, name) for pk, owner_id, name in bills if pk not in visible}
-    charge_notes = dict(
-        Transaction.objects.filter(pk__in={entry.transaction_id for entry, _note in fitting}).values_list("pk", "note")
-    )
+        last_saved[f"{text}{rule_source_text(contains)}"].append(updated_at)
     return {
-        entry.pk for entry, note in fitting
-        if not any(
-            (entry.actor_id, name) in hidden or has_line(charge_notes.get(entry.transaction_id), text)
-            for text, name in note.bill_splits
-        )
+        entry.pk for entry, note in others
+        if any(updated_at < entry.recorded_at for updated_at in last_saved.get(note.line, ()))
     }
+
+
+class _Bill(NamedTuple):
+    pk: int
+    person_id: int
+    display_name: str
+    note: str
+    status: str
 
 
 def _bills_behind(others):
-    """For each (entry, note) pair, by entry id, the bills that may have added the line, as {bill id: name now}."""
-    bills = RecurringSeries.objects.filter(
-        person_id__in={entry.actor_id for entry, _note in others}, status=RecurringSeries.Status.CONFIRMED,
-    )
-    # By owner and the charge the bill holds, or the name it has.
-    holding, named = defaultdict(dict), defaultdict(set)
-    for owner_id, charge_id, bill_id, name in RecurringSeriesMember.objects.filter(
-        transaction_id__in={entry.transaction_id for entry, _note in others}, series__in=bills,
-    ).values_list("series__person_id", "transaction_id", "series_id", "series__display_name"):
-        holding[owner_id, charge_id][bill_id] = name
-    for owner_id, bill_id, name in bills.filter(
-        display_name__in={name for _entry, note in others for name in note.bill_names}
-    ).values_list("person_id", "pk", "display_name"):
-        named[owner_id, name].add(bill_id)
-    return {
-        entry.pk: holding.get((entry.actor_id, entry.transaction_id)) or {
-            bill_id: name for name in note.bill_names for bill_id in named.get((entry.actor_id, name), ())
-        }
-        for entry, note in others
-    }
+    """The bills that can have added the lines of the (entry, note) pairs: (holding, named).
+
+    Both hold lists of bills: `holding` the confirmed ones by owner and charge,
+    `named` those of any status by owner and present name.
+    """
+    longest = RecurringSeries._meta.get_field("display_name").max_length
+    names = {name for _entry, note in others for _text, name in note.bill_splits if len(name) <= longest}
+    bills = RecurringSeries.objects.filter(person_id__in={entry.actor_id for entry, _note in others})
+    holding, named = defaultdict(list), defaultdict(list)
+    for charge_id, *row in RecurringSeriesMember.objects.filter(
+        transaction_id__in={entry.transaction_id for entry, _note in others},
+        series__in=bills.filter(status=RecurringSeries.Status.CONFIRMED),
+    ).order_by("series__display_name", "series_id").values_list(
+        "transaction_id", *(f"series__{field}" for field in _Bill._fields)
+    ):
+        bill = _Bill(*row)
+        holding[bill.person_id, charge_id].append(bill)
+    for row in bills.filter(display_name__in=names).order_by("display_name", "pk").values_list(*_Bill._fields):
+        bill = _Bill(*row)
+        named[bill.person_id, bill.display_name].append(bill)
+    return holding, named
 
 
 def name_recurring_sources(entries, principal):
     """The correction-history entries as a list, each naming its recurring bill if the reader can see that bill.
 
     A bill adds its note as its owner, so the member who made the entry sees
-    the name as recorded. Another reader sees the name the bill has now, when
-    `shared_with` gives them the bill. An entry stores no bill id, so its bill
-    is the confirmed one of that owner's that holds the charge; a charge on
-    none is matched by the recorded name. If the reader cannot see every bill
-    that matches, the entry stays unnamed. A line that a categorization rule
-    added is shown as recorded (`_added_by_rules`); one that only might be a
-    rule's names a bill only if the bill still has the recorded name.
+    the line as recorded. An entry stores no source, so for another reader the
+    line is compared with what its actor has now, and every way to read it counts:
+
+    - A line that a rule writes (`_written_by_rules`) is shown as recorded when
+      the app finds no bill that could have added it: none of a fitting name
+      that the reader cannot see, and no line in the charge's note that such a
+      bill adds.
+    - Otherwise its bill is the confirmed one that holds the charge, or for a
+      charge on none the one with a recorded name. When the reader can see
+      every such bill, `RecurringNote.named` puts the name it has now in its
+      place. The bill's present note helps to find that place.
+
+    Any other line stays unnamed.
     """
     entries = list(entries)
     person = person_for(principal)
@@ -184,16 +174,25 @@ def name_recurring_sources(entries, principal):
             others.append((entry, note))
     if not others:
         return entries
-    from_rules = _added_by_rules(person, others)
-    matches = _bills_behind(others)
-    visible = bills_shared_with(person, {pk for match in matches.values() for pk in match})
+    by_rules = _written_by_rules(person, others)
+    charge_notes = dict(Transaction.objects.filter(
+        pk__in={entry.transaction_id for entry, _note in others if entry.pk in by_rules}
+    ).values_list("pk", "note"))
+    holding, named = _bills_behind(others)
+    visible = bills_shared_with(person, {bill.pk for bills in (*holding.values(), *named.values()) for bill in bills})
     for entry, note in others:
-        match = matches[entry.pk]
-        names = sorted(match.values()) if match.keys() <= visible else []
-        if entry.pk in from_rules or note.bill_names & set(names):
+        texts, names = map(set, zip(*note.bill_splits, strict=True))
+        fitting = [bill for name in sorted(names) for bill in named.get((entry.actor_id, name), ())]
+        hidden_fits = any(bill.pk not in visible for bill in fitting)
+        has_bills_line = any(has_line(charge_notes.get(entry.transaction_id), text) for text in texts)
+        if entry.pk in by_rules and not hidden_fits and not has_bills_line:
             entry.new_value_for_reader = entry.new_description
-        elif names and not note.reads_like_a_rules:
-            entry.new_value_for_reader = note.shown(names[0])
+            continue
+        bills = holding.get((entry.actor_id, entry.transaction_id)) or [
+            bill for bill in fitting if bill.status == RecurringSeries.Status.CONFIRMED
+        ]
+        if all(bill.pk in visible for bill in bills):
+            entry.new_value_for_reader = note.named([(bill.display_name, bill.note) for bill in bills])
     return entries
 
 

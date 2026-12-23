@@ -29,22 +29,18 @@ def _splits(line, opening):
 
 
 class RecurringNote(NamedTuple):
-    """A recorded note value, split around the bill that added its last line.
+    """A recorded note value whose last line a recurring bill can have added.
 
-    `line` is that last line without `ending`. Its text alone does not always
-    say what added it: a rule's note can contain " (recurring: ", and a bill's
-    name " (rule: ". A bill's name can also end like a chat card's ending, so
-    the bill's side is read with and without `ending`.
+    `before` is the earlier note with its line break, `line` the added line,
+    `ending` a chat card's. The line's text alone does not always say what
+    added it, or where the note stops: a note can contain " (recurring: " or
+    " (rule: ", and so can a bill's name. A bill's name can also end like a
+    chat card's ending, so the bill's side is read with and without `ending`.
     """
 
-    text: str
-    bill_name: str
-    ending: str
+    before: str
     line: str
-
-    @property
-    def reads_like_a_rules(self):
-        return _RULE in self.line
+    ending: str
 
     @property
     def rule_splits(self):
@@ -53,35 +49,40 @@ class RecurringNote(NamedTuple):
 
     @property
     def bill_splits(self):
-        """The (note, bill name) pairs of a bill."""
+        """The (note, bill name) pairs of a bill, the shortest note first."""
         lines = {self.line, f"{self.line}{self.ending}"}
-        return [split for line in lines for split in _splits(line, _NAMED)]
+        return sorted((split for line in lines for split in _splits(line, _NAMED)), key=lambda split: len(split[0]))
 
-    @property
-    def bill_names(self):
-        """`bill_name`, and the name that includes `ending`."""
-        return {self.bill_name, f"{self.bill_name}){self.ending}"[:-1]}
+    def unnamed(self):
+        """Cut at the first " (recurring: ", so no part of a bill's name is taken for the member's own text."""
+        return f"{self.before}{self.line[:self.line.index(_NAMED)]}{_UNNAMED}{self.ending}"
 
-    def shown(self, bill_name=None):
-        source = _UNNAMED if bill_name is None else recurring_source_text(bill_name)
-        return f"{self.text}{source}{self.ending}"
+    def named(self, bills):
+        """The value with the name one of `bills` has now, or None when that bill's place in the line is not certain.
+
+        `bills` are (name, note) pairs. A bill fits a split of the line when it
+        has that name, or when it has that note and so was renamed since. Its
+        name alone fits only the shortest note, which `unnamed` shows as well.
+        A renamed bill without that note fits a line that has only one split.
+        """
+        splits = self.bill_splits
+        shortest = splits[0][0]
+        for name, note in bills:
+            if any(split == (note, name) or split == (shortest, name) for split in splits):
+                return f"{self.before}{self.line}{self.ending}"
+        only = splits[-1][0] == shortest and _RULE not in self.line
+        for name, note in bills:
+            for text, recorded_name in splits:
+                if (text == note or only) and _RULE not in recorded_name:
+                    return f"{self.before}{text}{recurring_source_text(name)}{self.ending}"
+        return None
 
 
 def split_recurring_note(previous, new):
-    """The recorded value as a RecurringNote, or None when no recurring bill can have added its last line.
-
-    The line is what follows the previous note. When it could be split in more
-    than one place, the first is used, so no part of a bill's name is taken for
-    the member's own text.
-    """
-    line_start = 0
-    if previous:
-        if not new.startswith(f"{previous}\n"):
-            return None
-        line_start = len(previous) + 1
+    """The recorded value as a RecurringNote, or None when no recurring bill can have added its last line."""
+    before = f"{previous}\n" if previous else ""
     ending = VIA_CHAT if new.endswith(f"){VIA_CHAT}") else ""
-    body = new.removesuffix(ending)
-    source_start = body.find(_NAMED, line_start)
-    if source_start < 0 or not body.endswith(")"):
+    line = new.removeprefix(before).removesuffix(ending)
+    if not new.startswith(before) or _NAMED not in line or not line.endswith(")"):
         return None
-    return RecurringNote(body[:source_start], body[source_start + len(_NAMED):-1], ending, body[line_start:])
+    return RecurringNote(before, line, ending)

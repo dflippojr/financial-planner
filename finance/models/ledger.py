@@ -351,7 +351,7 @@ class TransactionCorrectionHistory(models.Model):
 
     @property
     def recurring_note(self):
-        """The new value split around the recurring bill that added its last line, or None."""
+        """The new value if a recurring bill can have added its last line, or None."""
         if self.field_name != self.Field.NOTE:
             return None
         return split_recurring_note(self.previous_description, self.new_description)
@@ -431,7 +431,7 @@ class TransactionCorrectionHistory(models.Model):
             return self.new_value_for_reader
         recurring_note = self.recurring_note
         if recurring_note is not None:
-            return recurring_note.shown()
+            return recurring_note.unnamed()
         if self.field_name in (
             self.Field.DESCRIPTION,
             self.Field.CATEGORY,
