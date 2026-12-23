@@ -22,6 +22,7 @@ from finance.recurring_services import (
     add_recurring_members,
     confirm_recurring_series,
     create_manual_series,
+    dismiss_recurring_series,
     keep_cancelled_recurring_series,
     merge_recurring_series,
     refresh_recurring_series,
@@ -712,3 +713,176 @@ def test_a_bill_is_renamed_when_charges_with_corrected_descriptions_leave_its_sc
     unshare_account(builder, lent.pk)
     refresh_recurring_series(builder)
     _assert_joint_values_only(other)
+
+
+SHOP_MERCHANT = "synthetic second shop"
+# The other member's charge that a bill loses is its latest, 22 days ago.
+CANCELLED_DAYS_AGO = 40
+
+
+def _keep_cancelled(builder, series):
+    cancelled = datetime.combine(_days_ago(CANCELLED_DAYS_AGO), datetime.min.time())
+    RecurringSeries.objects.filter(pk=series.pk).update(cancelled_at=timezone.make_aware(cancelled))
+    keep_cancelled_recurring_series(builder, series.pk)
+
+
+# How a bill loses one charge of another member's account.
+OTHERS_LOSSES = {
+    "page": lambda other, builder, series, row: _post_remove(builder, series, row),
+    "keep_cancelled": lambda other, builder, series, row: _keep_cancelled(builder, series),
+    "mark": lambda other, builder, series, row: mark_untracked_transfer(other, row.pk),
+    "archive": lambda other, builder, series, row: archive_account(other, row.account_id),
+    "delete": lambda other, builder, series, row: delete_account(other, row.account_id),
+    "unshare": lambda other, builder, series, row: unshare_account(other, row.account_id),
+}
+every_others_loss = pytest.mark.parametrize("loss", list(OTHERS_LOSSES))
+
+
+def _lent_world():
+    """The other member, the builder, an account the other member lends and the builder's own card."""
+    other, builder, joint, card = _world()
+    lent = make_account(
+        other, name="Synthetic Other Lent", scope=Account.Scope.HOUSEHOLD, household=joint.household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    return other, builder, lent, card
+
+
+def _hand_made_bill(builder, rows, *, name=NAME, merchant=MERCHANT):
+    """A bill of exactly rows whose name counts as taken from its charges."""
+    bill = create_manual_series(builder, "Synthetic Bill", "monthly", [row.pk for row in rows])
+    RecurringSeries.objects.filter(pk=bill.pk).update(name_typed=False, display_name=name, merchant_key=merchant)
+    return bill
+
+
+def _lose_and_check(loss, other, builder, bill, lost, name, merchant):
+    """The bill has the name right after the loss, or after the refresh that takes the charge off, and keeps it."""
+    OTHERS_LOSSES[loss](other, builder, bill, lost)
+    if loss in ("page", "keep_cancelled", "delete"):
+        assert _values(bill)[:2] == (name, merchant)
+    refresh_recurring_series(builder)
+    assert not bill.members.filter(transaction=lost.pk).exists()
+    assert _values(bill)[:2] == (name, merchant)
+    _assert_a_second_refresh_changes_nothing(builder, bill)
+
+
+@pytest.mark.parametrize("loss", ["page", "mark", "archive", "delete"])
+def test_a_matching_chain_names_a_merged_bill_that_loses_a_joint_charge(loss):
+    other, builder, joint, card = _world()
+    first = _charge(other, joint, _days_ago(112))
+    gym = [_charge(builder, card, _days_ago(ago)) for ago in (82, 52, 22)]
+    refresh_recurring_series(builder)
+    bill = RecurringSeries.objects.get(person=builder)
+    confirm_recurring_series(builder, bill.pk)
+    _merge_shop_into(builder, card, bill)
+    refresh_recurring_series(builder)
+    assert _values(bill) == (NAME, MERCHANT, AMOUNT_MINOR)
+
+    if loss == "page":
+        _post_remove(builder, bill, first)
+    elif loss == "mark":
+        mark_untracked_transfer(other, first.pk)
+    elif loss == "archive":
+        archive_account(other, joint.pk)
+    else:
+        delete_account(other, joint.pk)
+    refresh_recurring_series(builder)
+
+    # Three gym charges, 30 days apart, are still on the bill.
+    assert bill.members.filter(transaction__in=gym).count() == 3
+    assert _values(bill)[:2] == (NAME, MERCHANT)
+
+
+@pytest.mark.parametrize(
+    "shop_days",
+    [(400, 290, 205), (230, 200, 170), (260, 230, 200, 170), (290, 260, 230, 200, 170)],
+    ids=["no_shop_chain", "as_long", "longer", "much_longer"],
+)
+@every_others_loss
+def test_a_chain_of_its_own_merchant_names_a_merged_bill_however_long_the_other_chain_is(loss, shop_days):
+    other, builder, lent, card = _lent_world()
+    gym = [_charge(builder, card, _days_ago(ago)) for ago in (112, 82, 52)]
+    lost = _charge(other, lent, _days_ago(22))
+    refresh_recurring_series(builder)
+    bill = RecurringSeries.objects.get(person=builder)
+    confirm_recurring_series(builder, bill.pk)
+    shop = _merge_shop_into(builder, card, bill, days=shop_days)
+    refresh_recurring_series(builder)
+    assert _values(bill)[:2] == (NAME, MERCHANT)
+
+    _lose_and_check(loss, other, builder, bill, lost, NAME, MERCHANT)
+
+    assert bill.members.count() == len(gym) + len(shop)
+    assert _stored(bill)["cadence"] == RecurringSeries.Cadence.MONTHLY
+
+
+@every_others_loss
+def test_two_charges_of_its_own_merchant_on_schedule_name_a_bill_without_a_longer_chain(loss):
+    other, builder, lent, card = _lent_world()
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (82, 52)]
+    rows += [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in (400, 290, 205)]
+    lost = _charge(other, lent, _days_ago(22), JOINT_MINOR, JOINT_NAME)
+    bill = _hand_made_bill(builder, [*rows, lost])
+
+    _lose_and_check(loss, other, builder, bill, lost, NAME, MERCHANT)
+
+
+@every_others_loss
+def test_the_longest_chain_names_a_bill_that_keeps_no_charge_of_its_own_merchant(loss):
+    other, builder, lent, card = _lent_world()
+    # A third shop has the most charges, but they form no chain.
+    rows = [_charge(builder, card, _days_ago(ago), -900, "Synthetic Third Shop") for ago in (700, 641, 590, 551, 505)]
+    rows += [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in (230, 200, 170, 140)]
+    rows += [_charge(builder, card, _days_ago(ago), JOINT_MINOR, JOINT_NAME) for ago in (440, 410, 380)]
+    lost = _charge(other, lent, _days_ago(22))
+    bill = _hand_made_bill(builder, [*rows, lost])
+
+    _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
+
+
+@every_others_loss
+def test_the_most_common_merchant_names_a_bill_with_no_chain(loss):
+    other, builder, lent, card = _lent_world()
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (330, 71)]
+    rows += [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in (400, 290, 205)]
+    lost = _charge(other, lent, _days_ago(22))
+    bill = _hand_made_bill(builder, [*rows, lost])
+
+    _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
+
+
+@pytest.mark.parametrize("dismissed", [False, True])
+@every_others_loss
+def test_the_longest_matching_chain_names_a_bill_next_to_a_dismissed_run(loss, dismissed):
+    other, builder, lent, card = _lent_world()
+    if dismissed:
+        for ago in (262, 232, 202, 172):
+            _charge(builder, card, _days_ago(ago))
+        refresh_recurring_series(builder)
+        dismiss_recurring_series(builder, RecurringSeries.objects.get(person=builder).pk)
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (112, 82)]
+    rows += [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in (300, 270, 240)]
+    lost = _charge(other, lent, _days_ago(5), JOINT_MINOR, JOINT_NAME)
+    bill = _hand_made_bill(builder, [*rows, lost])
+
+    # Two charges are only a possible chain; the shop's three are a full one.
+    _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
+    assert bill.members.count() == 5
+
+
+def test_the_longest_chain_gives_a_bill_its_spelling_next_to_a_dismissed_run():
+    _other, builder, _joint, card = _world()
+    for ago in (262, 232, 202, 172):
+        _charge(builder, card, _days_ago(ago))
+    refresh_recurring_series(builder)
+    dismiss_recurring_series(builder, RecurringSeries.objects.get(person=builder).pk)
+    # One merchant, spelled two ways at two prices: two charges after the dismissed run, and three.
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (112, 82)]
+    rows += [_charge(builder, card, _days_ago(ago), -9900, NAME.upper()) for ago in (75, 45, 15)]
+    bill = _hand_made_bill(builder, rows)
+
+    refresh_recurring_series(builder)
+
+    assert bill.members.count() == 5
+    assert _values(bill)[:2] == (NAME.upper(), MERCHANT)
+    _assert_a_second_refresh_changes_nothing(builder, bill)
