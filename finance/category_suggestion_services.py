@@ -412,18 +412,21 @@ def _parse_suggestions(answer):
 
 def _extract_json(answer):
     text = (answer or "").strip()
-    # A closed Markdown fence around the whole answer is not part of it.
-    fenced = re.fullmatch(r"```\w*(.*)```", text, flags=re.DOTALL)
-    payload = _load_json(fenced.group(1) if fenced else text)
+    payload = _load_json(text)
     if payload is not None:
         return payload
+    # The content of one closed Markdown fence is the answer, wherever the fence stands.
+    parts = re.split(r"`{3,}", text)
+    if len(parts) == 3:
+        payload = _load_json(re.sub(r"^\w+", "", parts[1]))
+        if payload is not None:
+            return payload
     match = re.search(r"(\{.*\}|\[.*\])", text, flags=re.DOTALL)
     if not match:
         return None
     payload = _load_json(match.group(1))
     if isinstance(payload, list) and not any(isinstance(item, dict) for item in payload):
         # Brackets in prose, or the empty list of a cut-off object, are not a suggestions list.
-        # Only for a list found inside other text: a list that is the whole answer is readable.
         return None
     return payload
 
