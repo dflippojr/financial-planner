@@ -6,6 +6,7 @@ from playwright.sync_api import expect
 from finance.ai_services import set_defaults, set_offer_local_chat
 from finance.chat_services import delete_conversation, send_message
 from tests.browser_support import browser, page_session  # noqa: F401
+from tests.test_ai_popover_layout import open_popover, popover_session, stored  # noqa: F401
 from tests.test_chat import harness  # noqa: F401
 from tests.test_chat_markdown_layout import _member
 
@@ -23,8 +24,11 @@ MAX_STATUS_POLLS = 90
     ids=["phone", "desktop"],
 )
 def test_pending_turn_whose_conversation_is_gone_stops_waiting(
-    page_session, harness, viewport, scheme
-):  # noqa: F811
+    page_session,  # noqa: F811
+    harness,  # noqa: F811
+    viewport,
+    scheme,
+):
     _state, url = harness
     context, page = page_session(viewport, scheme, "/")
     try:
@@ -84,5 +88,25 @@ def test_local_model_status_polling_stops_after_its_bound(page_session, harness)
         assert len(status_requests) == polls, (
             "status polling continued after it stopped"
         )
+    finally:
+        context.close()
+
+
+def test_popover_pending_turn_whose_conversation_is_gone_closes_as_before(
+    popover_session,  # noqa: F811
+):
+    context, page, person = popover_session()
+    try:
+        page.clock.install()
+        open_popover(page)
+        page.locator("#ai-popover textarea").fill("Synthetic income question")
+        page.locator("#ai-popover-form").get_by_role("button", name="Send").click()
+        expect(page.locator("#ai-popover [data-chat-turn-url]")).to_have_count(1)
+        delete_conversation(person, stored(page)["conversationId"])
+        page.clock.fast_forward(2000)  # the turn's poll now answers 404
+        expect(page.locator("#ai-popover")).to_be_hidden()
+        expect(page.locator("#ai-popover [data-chat-turn-url]")).to_have_count(0)
+        expect(page.locator("[data-pop-status]")).to_have_text(GONE)
+        assert stored(page) is None  # unavailable() clears the saved conversation
     finally:
         context.close()

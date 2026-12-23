@@ -14,6 +14,8 @@
       <span class="chat-thinking" data-chat-thinking hidden aria-hidden="true"><span></span><span></span><span></span></span>
       <p class="whitespace-pre-wrap" data-chat-turn-body>Thinking… refresh to see the answer.</p>
     </div>
+    {# Shown by chat-turn.js only when the conversation is gone (#951). #}
+    <a class="link" href="{% url 'chat' %}" data-chat-gone-link hidden>Start a new conversation</a>
     {% elif item.role == "assistant" %}
     {{ item.content|chat_markdown_html }}
     {% else %}
