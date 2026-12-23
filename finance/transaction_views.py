@@ -16,6 +16,7 @@ from .access import first_message
 from .access import service_or_404
 from .access import visible_rows
 from .alert_services import schedule_after_category_change
+from .auto_notes import name_recurring_sources
 from .post_only import post_only
 from .transaction_services import correct_transaction
 from .forms import (
@@ -322,11 +323,12 @@ def render_transaction_edit(
                 initial={"original": request.GET.get("original")},
             )
         selected_original = refund_form.fields["original"].queryset.select_related("account").first()  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField's queryset; pyright types form fields as the base Field
-    correction_history = (
+    correction_history = name_recurring_sources(
         visible_rows(TransactionCorrectionHistory, request.user)
         .filter(transaction=financial_transaction)
         .select_related("actor")
-        .order_by("-recorded_at", "-pk")
+        .order_by("-recorded_at", "-pk"),
+        request.user,
     )
     splits = list(financial_transaction.splits.select_related("category").order_by("position"))
     part_forms = []
