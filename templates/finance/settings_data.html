@@ -54,7 +54,7 @@
 <p class="mb-6 text-sm">No mismatched periods.</p>
 {% endif %}
 {% endif %}
-<form method="post" action="{% url 'account-export' %}" class="mb-4">
+<form method="post" action="{% url 'account-export' %}" data-no-submit-guard class="mb-4">
   {% csrf_token %}
   <button type="submit" class="btn btn-outline">Export data</button>
 </form>

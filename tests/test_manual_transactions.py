@@ -507,8 +507,8 @@ class _FormScan(HTMLParser):
 
 
 @pytest.mark.django_db
-def test_add_form_opts_in_to_the_shared_double_submit_guard():
-    # #800: static/js/page-actions.js refuses a second submit only on forms with data-pending-label.
+def test_add_form_sets_its_own_label_for_the_shared_double_submit_guard():
+    # static/js/page-actions.js guards every POST form (#960); this one replaces the default label (#800).
     owner = make_person("owner")
     make_account(owner)
     scan = _FormScan()
