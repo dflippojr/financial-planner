@@ -90,14 +90,14 @@
 
   // The conversation is gone (deleted, expired or removed): stop the wait and say so in the turn
   // (#951). The popover listens for chat:gone and clears its thread; the full page has no listener,
-  // so the turn itself must end here. The new-conversation link is server-rendered hidden.
+  // so the turn itself must end here. The new-conversation form is server-rendered hidden.
   function markGone(article) {
     var body = article.querySelector("[data-chat-turn-body]");
     var dots = article.querySelector("[data-chat-thinking]");
-    var link = article.querySelector("[data-chat-gone-link]");
+    var restart = article.querySelector("[data-chat-gone-link]");
     if (body) body.textContent = GONE_TEXT;
-    if (dots) dots.hidden = true;
-    if (link) link.hidden = false;
+    if (dots) dots.remove();
+    if (restart) restart.hidden = false;
     article.removeAttribute("data-chat-turn-url");
     article.removeAttribute("aria-busy");
     article.dispatchEvent(new CustomEvent("chat:gone", {bubbles: true}));

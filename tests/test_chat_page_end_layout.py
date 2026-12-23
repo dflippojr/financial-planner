@@ -1,5 +1,7 @@
 """The full chat page ends a turn whose conversation is gone (#951), and local model polling is bounded."""
 
+import re
+
 import pytest
 from playwright.sync_api import expect
 
@@ -34,6 +36,8 @@ def test_pending_turn_whose_conversation_is_gone_stops_waiting(
     try:
         person = _member(url)
         conversation = send_message(person, "How did spending go?")
+        # Another conversation the restart must not reopen: a GET to the chat page would show it.
+        other = send_message(person, "A different question", start_new=True)
         page.goto(page.url.split("?")[0].rstrip("/") + f"/chat/?c={conversation.pk}")
         page.locator("main [data-chat-turn-url] [data-chat-thinking]").wait_for(
             state="visible"
@@ -44,9 +48,12 @@ def test_pending_turn_whose_conversation_is_gone_stops_waiting(
         expect(page.locator("main [data-chat-turn-body]")).to_have_text(GONE)
         expect(page.locator("main [data-chat-thinking]")).to_be_hidden()
         expect(page.locator("main article[aria-busy]")).to_have_count(0)
-        expect(
-            page.get_by_role("link", name="Start a new conversation")
-        ).to_be_visible()
+        restart = page.get_by_role("button", name="Start a new conversation")
+        expect(restart).to_be_visible()
+        restart.click()
+        page.wait_for_url(re.compile(r"/chat/\?c=\d+$"))
+        started = int(page.url.rsplit("c=", 1)[1])
+        assert started not in (conversation.pk, other.pk), "the restart reopened an older conversation"
     finally:
         context.close()
 
