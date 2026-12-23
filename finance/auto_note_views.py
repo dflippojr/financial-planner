@@ -14,6 +14,7 @@ from .bulk_edit_views import active_bulk_undo
 from .forms import AutoNoteForm
 from .recurring_services import (
     apply_recurring_note_to_existing,
+    note_goes_to_new_charges,
     note_version,
     recurring_note_page,
     set_recurring_series_note,
@@ -40,7 +41,7 @@ def note_undo_for(request, target):
 @require_http_methods(["GET", "POST"])
 @never_cache
 def recurring_note(request, series_id):
-    series, rows, left_out = service_or_404(lambda: recurring_note_page(request.user, series_id))
+    series, rows, left_out, save_again = service_or_404(lambda: recurring_note_page(request.user, series_id))
     form = AutoNoteForm(initial={"note": series.note})
     error = None
     if request.method == "POST":
@@ -49,11 +50,12 @@ def recurring_note(request, series_id):
             form = AutoNoteForm(request.POST)
             if form.is_valid():
                 try:
-                    service_or_404(lambda: set_recurring_series_note(request.user, series_id, form.cleaned_data["note"]))
+                    saved = service_or_404(lambda: set_recurring_series_note(request.user, series_id, form.cleaned_data["note"]))
                 except ValidationError as exc:
                     form.add_error("note", first_message(exc, "The note could not be saved."))
                 else:
-                    messages.success(request, "Note saved. New charges in this series will get it.")
+                    promise = " New charges in this series will get it." if note_goes_to_new_charges(saved) else ""
+                    messages.success(request, f"Note saved.{promise}")
                     return redirect("recurring-note", series_id=series_id)
         elif action == "apply":
             try:
@@ -63,7 +65,7 @@ def recurring_note(request, series_id):
                 ))
             except ValidationError as exc:
                 error = first_message(exc, "The note could not be added.")
-                series, rows, left_out = service_or_404(lambda: recurring_note_page(request.user, series_id))
+                series, rows, left_out, save_again = service_or_404(lambda: recurring_note_page(request.user, series_id))
             else:
                 remember_note_undo(request, f"recurring:{series_id}", undo, len(changed))
                 return redirect("recurring-note", series_id=series_id)
@@ -74,6 +76,7 @@ def recurring_note(request, series_id):
         "form": form,
         "rows": rows,
         "left_out": left_out,
+        "save_again": save_again,
         "preview_token": preview_token(rows),
         "note_version": note_version(series),
         "apply_error": error,
