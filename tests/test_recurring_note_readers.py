@@ -2,7 +2,8 @@
 
 A history line that a recurring bill added names the bill to its owner and to
 every reader who can see the bill; for anyone else it says "(recurring bill)".
-That is decided when the history is read. A bill's note is copied to a charge
+That is decided when the history is read. A line that a categorization rule
+added keeps its own text and "(rule: ...)" source. A bill's note is copied to a charge
 only when everyone who can see the charge can see the bill.
 """
 
@@ -10,11 +11,19 @@ from datetime import date
 
 import pytest
 from django.core.exceptions import ValidationError
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from finance.auto_notes import NOTE_PREVIEW_CHANGED, append_note_lines, preview_token
+from finance.auto_notes import NOTE_PREVIEW_CHANGED, append_note_lines, name_recurring_sources, preview_token
 from finance.export import collect_export_tables
-from finance.models import Account, RecurringSeries, RecurringSeriesMember, Transaction, TransactionCorrectionHistory
+from finance.models import (
+    Account,
+    RecurringSeries,
+    RecurringSeriesMember,
+    Transaction,
+    TransactionCorrectionHistory,
+)
 from finance.recurring_services import (
     add_recurring_members,
     apply_recurring_note_to_existing,
@@ -27,7 +36,14 @@ from finance.recurring_services import (
     remove_recurring_member,
     set_recurring_series_note,
 )
+from finance.rule_services import (
+    apply_enabled_rules_to_transactions,
+    apply_rule,
+    apply_rule_note_to_existing,
+    rule_note_matches,
+)
 from tests.test_alerts import signed_in
+from tests.test_auto_notes import _rule
 from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person, make_transaction
 
 pytestmark = pytest.mark.django_db
@@ -37,6 +53,8 @@ SHOP = "Synthetic Shop"
 NOTE = "Family plan"
 NAMED = f"{NOTE} (recurring: {BILL})"
 UNNAMED = f"{NOTE} (recurring bill)"
+SPLIT = "Split (recurring: monthly) with Sam"
+RULE_LIKE = f"{BILL} (rule: Q3"
 JOINS = ("by hand", "by detection", "by merge", "on request")
 
 
@@ -358,3 +376,169 @@ def test_the_export_of_a_joint_charge_has_no_personal_bill_name(home):
     assert any(SHOP in cell for cell in cells(home.other))
     assert not any(BILL in cell for cell in cells(home.other))
     assert any(BILL in cell for cell in cells(home.owner))
+
+
+# --- Lines a categorization rule added --------------------------------------------------
+
+
+def add_rule_line(home, contains=SHOP, note=SPLIT, **kwargs):
+    """The owner's rule, its note added to the charges it matches."""
+    rule = _rule(home.owner, home.joint.household, contains=contains, note=note, **kwargs)
+    apply_rule_note_to_existing(
+        home.owner, rule.pk, previewed_version=rule.updated_at.isoformat(),
+        expected_token=preview_token(rule_note_matches(home.owner, rule)),
+    )
+    return rule
+
+
+def rule_like_line(home):
+    """A joint charge with a line from the owner's personal bill, whose name reads like a rule's source."""
+    series, _rows = home.bill(home.card)
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=RULE_LIKE)
+    series.refresh_from_db()
+    charge = home.charge(home.joint)
+    add_line(home, series, charge)
+    return series, charge
+
+
+@pytest.mark.parametrize("owner_kind", ("personal", "household"))
+@pytest.mark.parametrize("on_bill", (False, True), ids=("on no bill", "on a shared bill"))
+def test_a_rules_line_keeps_its_text_and_source(home, on_bill, owner_kind):
+    charge = home.bill(home.joint)[1][0] if on_bill else home.charge(home.joint)
+    contains = BILL if on_bill else SHOP
+    add_rule_line(home, contains, owner_kind=owner_kind)
+
+    for reader in (home.other, home.owner):
+        assert f"{SPLIT} (rule: {contains})" in history_page(reader, charge)
+
+
+def test_a_rules_line_on_a_charge_another_member_imported_keeps_its_source(home):
+    rule = _rule(home.owner, home.joint.household, contains=SHOP, note=SPLIT)
+    apply_rule(home.owner, rule.pk)
+    charge = home.charge(home.joint)
+
+    apply_enabled_rules_to_transactions(home.other, [charge])
+
+    for reader in (home.other, home.owner):
+        assert f"{SPLIT} (rule: {SHOP})" in history_page(reader, charge)
+
+
+def test_a_rules_line_a_chat_card_added_keeps_both_endings(home):
+    charge = home.charge(home.joint)
+    add_rule_line(home)
+    entry = TransactionCorrectionHistory.objects.get(transaction=charge)
+    entry.new_description += " (via chat suggestion)"
+    entry.save()
+
+    assert f"{SPLIT} (rule: {SHOP}) (via chat suggestion)" in history_page(home.other, charge)
+
+
+@pytest.mark.parametrize("rule_first", (True, False))
+def test_a_rules_line_and_a_bills_line_on_one_charge_each_keep_their_source(home, rule_first):
+    series, rows = home.bill(home.joint)
+    set_recurring_series_note(home.owner, series.pk, NOTE)
+    if rule_first:
+        add_rule_line(home, BILL)
+        apply_note(home.owner, series)
+    else:
+        apply_note(home.owner, series)
+        add_rule_line(home, BILL)
+
+    page = history_page(home.other, rows[0])
+    assert NAMED in page
+    assert f"{SPLIT} (rule: {BILL})" in page
+
+    add_recurring_members(home.owner, series.pk, [home.charge(home.card).pk])
+    page = history_page(home.other, rows[0])
+    assert UNNAMED in page
+    assert NAMED not in page
+    assert f"{SPLIT} (rule: {BILL})" in page
+
+
+@pytest.mark.parametrize("since", ("edited", "deleted"))
+@pytest.mark.parametrize("on_bill", (False, True), ids=("on no bill", "on a shared bill"))
+def test_a_line_whose_rule_changed_since_names_no_bill(home, on_bill, since):
+    charge = home.bill(home.joint)[1][0] if on_bill else home.charge(home.joint)
+    contains = BILL if on_bill else SHOP
+    rule = add_rule_line(home, contains)
+    if since == "edited":
+        _rule(home.owner, home.joint.household, rule_id=rule.pk, contains=contains, note="Another note")
+    else:
+        rule.delete()
+
+    page = history_page(home.other, charge)
+    assert "Split (recurring bill)" in page
+    assert "(recurring: " not in page
+    assert f"{SPLIT} (rule: {contains})" in history_page(home.owner, charge)
+
+
+# --- A bill whose name reads like a rule's source ---------------------------------------
+
+
+@pytest.mark.parametrize("fitting_rule", (False, True), ids=("no rule", "a rule with the same text"))
+@pytest.mark.parametrize("since", ("unchanged", "renamed", "deleted"))
+def test_a_bill_named_like_a_rule_stays_unnamed_to_other_readers(home, since, fitting_rule):
+    if fitting_rule:
+        _rule(home.owner, home.joint.household, contains="Q3", note=f"{NOTE} (recurring: {BILL}")
+    series, charge = rule_like_line(home)
+    if since == "renamed":
+        RecurringSeries.objects.filter(pk=series.pk).update(display_name="Synthetic Pool")
+    elif since == "deleted":
+        series.delete()
+
+    page = history_page(home.other, charge)
+    assert UNNAMED in page
+    assert BILL not in page
+    assert "Q3" not in page
+    assert f"{NOTE} (recurring: {RULE_LIKE})" in history_page(home.owner, charge)
+
+
+def test_a_bill_named_like_a_rule_stays_unnamed_when_the_charges_note_is_edited(home):
+    _rule(home.owner, home.joint.household, contains="Q3", note=f"{NOTE} (recurring: {BILL}")
+    _series, charge = rule_like_line(home)
+    Transaction.objects.filter(pk=charge.pk).update(note="")
+
+    assert UNNAMED in history_page(home.other, charge)
+    assert BILL not in history_page(home.other, charge)
+
+
+def test_a_rule_written_after_the_entry_does_not_change_its_wording(home):
+    series, charge = rule_like_line(home)
+    series.delete()
+    Transaction.objects.filter(pk=charge.pk).update(note="")
+    _rule(home.other, home.joint.household, contains="Q3", note=f"{NOTE} (recurring: {BILL}", owner_kind="household")
+
+    assert UNNAMED in history_page(home.other, charge)
+    assert BILL not in history_page(home.other, charge)
+
+
+def test_a_shared_bill_named_like_a_rule_is_named_while_it_has_that_name(home):
+    series, rows = home.bill(home.joint)
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=RULE_LIKE)
+    set_recurring_series_note(home.owner, series.pk, NOTE)
+    apply_note(home.owner, series)
+    assert f"{NOTE} (recurring: {RULE_LIKE})" in history_page(home.other, rows[0])
+
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=BILL)
+    assert UNNAMED in history_page(home.other, rows[0])
+
+
+def test_more_entries_need_no_more_queries(home):
+    series, rows = home.bill(home.joint)
+    set_recurring_series_note(home.owner, series.pk, NOTE)
+    apply_note(home.owner, series)
+    rules = [add_rule_line(home, BILL)]
+
+    def read():
+        entries = TransactionCorrectionHistory.objects.filter(transaction=rows[0]).select_related("actor")
+        with CaptureQueriesContext(connection) as queries:
+            shown = [entry.new_display for entry in name_recurring_sources(entries, home.other)]
+        return len(queries), shown
+
+    before, _shown = read()
+    for number in range(2, 5):
+        rules.append(add_rule_line(home, BILL, note=f"{SPLIT} {number}", priority=-number))
+    after, shown = read()
+
+    assert sum(" (rule: " in value.rsplit("\n")[-1] for value in shown) == len(rules)
+    assert after == before
