@@ -11,8 +11,10 @@ from django.utils import timezone
 
 from finance.models import Account, PlannedItem, RecurringSeries
 from finance.planning_services import save_planned_item
+from finance.recurring_services import create_manual_series
+from finance.untracked_transfers import mark_untracked_transfer
 from tests.test_alerts import signed_in
-from tests.test_recurring import make_account, make_household, make_person
+from tests.test_recurring import make_account, make_household, make_person, make_transaction
 from tests.test_recurring_emptied_series import confirmed_with_note
 
 pytestmark = pytest.mark.django_db
@@ -122,5 +124,61 @@ def test_the_notice_never_names_another_members_private_planned_item():
     page = _remove_every_charge(builder, series, rows)
 
     assert not RecurringSeries.objects.filter(pk=series.pk).exists()
+    assert NOTICE not in page.content
+    assert PLAN_NAME.encode() not in page.content
+
+
+@pytest.mark.parametrize("counted", [True, False], ids=["both_count", "neither_counts"])
+@pytest.mark.parametrize("planned", ["source", "target", "both"])
+def test_a_merge_says_which_planned_items_no_longer_replace_a_bill(planned, counted):
+    owner, builder, target, rows = _bill_on("joint")
+    shop = [
+        make_transaction(
+            owner, rows[0].account, transaction_date=date(2026, month, 3), amount_minor=-777,
+            description="Synthetic Shop",
+        )
+        for month in (1, 3, 8)
+    ]
+    source = create_manual_series(builder, "Synthetic Source", "monthly", [row.pk for row in shop])
+    items = {}
+    for side, series in (("source", source), ("target", target)):
+        if planned in (side, "both"):
+            items[side] = _plan(builder, series)
+            PlannedItem.objects.filter(pk=items[side].pk).update(name=f"Synthetic {side} plan")
+    if not counted:
+        for row in [*rows, *shop]:
+            mark_untracked_transfer(owner, row.pk)
+
+    page = _post(signed_in(builder), source, "merge", target_id=target.pk)
+
+    assert page.status_code == 200
+    assert RecurringSeries.objects.filter(pk=target.pk).exists() is counted
+    # The merged bill is gone; the one it went into goes only when no charge counts.
+    lost = {side for side in items if side == "source" or not counted}
+    for side, item in items.items():
+        item.refresh_from_db()
+        assert item.replaces_series_id == (None if side in lost else target.pk)
+    assert page.content.count(NOTICE) == len(lost)
+    for side in ("source", "target"):
+        assert (f"Synthetic {side} plan".encode() in page.content) is (side in lost)
+    assert (b"merged into another" in page.content) is ("source" in lost)
+
+
+def test_a_merge_never_names_another_members_private_planned_item():
+    owner, builder, target, rows = _bill_on("joint")
+    row = make_transaction(
+        owner, rows[0].account, transaction_date=date(2026, 3, 3), amount_minor=-777, description="Synthetic Shop"
+    )
+    second = make_transaction(
+        owner, rows[0].account, transaction_date=date(2026, 8, 3), amount_minor=-777, description="Synthetic Shop"
+    )
+    source = create_manual_series(builder, "Synthetic Source", "monthly", [row.pk, second.pk])
+    item = _plan(owner, None)
+    PlannedItem.objects.filter(pk=item.pk).update(replaces_series=source)
+
+    page = _post(signed_in(builder), source, "merge", target_id=target.pk)
+
+    assert page.status_code == 200
+    assert not RecurringSeries.objects.filter(pk=source.pk).exists()
     assert NOTICE not in page.content
     assert PLAN_NAME.encode() not in page.content

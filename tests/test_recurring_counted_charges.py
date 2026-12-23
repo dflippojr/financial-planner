@@ -14,12 +14,23 @@ from django.utils import timezone
 
 from finance import recurring_services
 from finance.alert_services import run_daily_alert_pass
-from finance.models import Account, PlannedItem, RecurringSeries, Transaction, TransactionCorrectionHistory
+from finance.lifecycle_services import unshare_account
+from finance.models import (
+    Account,
+    PlannedItem,
+    RecurringPriceAcknowledgement,
+    RecurringSeries,
+    Transaction,
+    TransactionCorrectionHistory,
+)
 from finance.recurring_services import (
     add_recurring_members,
     confirm_recurring_series,
     create_manual_series,
+    dismiss_price_change,
     refresh_recurring_series,
+    remove_recurring_member,
+    set_recurring_series_kind,
     set_recurring_series_note,
 )
 from finance.untracked_transfers import mark_untracked_transfer
@@ -292,3 +303,150 @@ def test_a_charge_corrected_while_a_refresh_waits_for_the_household_is_dropped(m
     refresh_recurring_series(person)
 
     _assert_on(series, [extra], SHOP_MINOR)
+
+
+def _lent_shop_bill():
+    """Another member's lent account, and the builder's bill of its charges with a note, a kind and a dismissed price."""
+    owner, builder = make_person("owner"), make_person("builder")
+    household = make_household(owner, builder)
+    lent = make_account(
+        owner, name="Synthetic Lent", scope=Account.Scope.HOUSEHOLD, household=household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    shop = [_shop_charge(owner, lent, date(2026, month, 3)) for month in (1, 3, 8)]
+    source = create_manual_series(builder, "Synthetic Source", "monthly", [row.pk for row in shop])
+    set_recurring_series_note(builder, source.pk, "Synthetic source note")
+    set_recurring_series_kind(builder, source.pk, RecurringSeries.Kind.SUBSCRIPTION)
+    dismiss_price_change(builder, source.pk)
+    return owner, builder, shop, source
+
+
+def _own_gym_suggestion(builder):
+    card = make_account(builder, name="Synthetic Builder Card")
+    rows = add_monthly_charges(builder, card, description=GYM, amount_minor=GYM_MINOR, count=4)
+    refresh_recurring_series(builder)
+    return rows, RecurringSeries.objects.get(person=builder, display_name=GYM)
+
+
+def _assert_took_nothing(target):
+    target.refresh_from_db()
+    assert (target.note, target.note_updated_at, target.kind_set_at) == ("", None, None)
+    assert not RecurringPriceAcknowledgement.objects.filter(series=target).exists()
+
+
+@every_uncounted
+@pytest.mark.parametrize("target_counts", [True, False], ids=["target_counts", "neither_counts"])
+def test_a_merge_takes_nothing_from_a_bill_with_no_charge_that_counts(target_counts, uncount):
+    owner, builder, shop, source = _lent_shop_bill()
+    rows, target = _own_gym_suggestion(builder)
+    confirm_recurring_series(builder, target.pk)
+    for row in shop:
+        uncount(owner, row)
+    if not target_counts:
+        for row in rows:
+            uncount(builder, row)
+
+    page = _post(signed_in(builder), source, "merge", target_id=target.pk)
+
+    assert page.status_code == 200
+    assert not RecurringSeries.objects.filter(pk=source.pk).exists()
+    _assert_took_nothing(target)
+    assert target.display_name == GYM
+    if target_counts:
+        _assert_on(target, rows, GYM_MINOR)
+    else:
+        assert target.is_active is False
+
+
+def test_a_suggestion_stays_one_when_the_bill_merged_into_it_has_no_charge_that_counts():
+    owner, builder, shop, source = _lent_shop_bill()
+    rows, target = _own_gym_suggestion(builder)
+    for row in shop:
+        _to_transfer(owner, row)
+
+    page = _post(signed_in(builder), source, "merge", target_id=target.pk)
+
+    assert page.status_code == 200
+    _assert_took_nothing(target)
+    _assert_on(target, rows, GYM_MINOR)
+    assert (target.status, target.confirmed_at) == (RecurringSeries.Status.SUGGESTED, None)
+
+
+def test_a_charge_corrected_while_a_bill_is_recomputed_never_gives_it_an_amount_of_zero(monkeypatch):
+    # No household, so nothing makes the correction wait for the change to the bill.
+    person = make_person("solo")
+    card = make_account(person, name="Synthetic Solo Card")
+    rows = add_monthly_charges(person, card, description=GYM, amount_minor=GYM_MINOR, count=4)
+    series = create_manual_series(person, GYM, "monthly", [row.pk for row in rows])
+    _to_zero(person, rows[0])
+    judge = recurring_services._others_charges
+
+    def judge_then_correct(*args):
+        # Called once the charges that count are known.
+        Transaction.objects.filter(pk__in=[row.pk for row in rows[2:]]).update(amount_minor=0)
+        return judge(*args)
+
+    monkeypatch.setattr(recurring_services, "_others_charges", judge_then_correct)
+    remove_recurring_member(person, series.pk, rows[1].pk)
+
+    _assert_on(series, rows[2:], GYM_MINOR)
+    refresh_recurring_series(person, only_if_changed=True)
+    series.refresh_from_db()
+    assert series.is_active is False
+
+
+def _while_a_refresh_waits(monkeypatch, change):
+    """Run change once, just before the next household lock is taken."""
+    real_lock = recurring_services.lock_actor_household
+    pending = [change]
+
+    def change_then_lock(actor):
+        if pending:
+            pending.pop()()
+        return real_lock(actor)
+
+    monkeypatch.setattr(recurring_services, "lock_actor_household", change_then_lock)
+
+
+def test_a_charge_corrected_while_a_refresh_waits_is_not_in_a_new_suggestion(monkeypatch):
+    person = make_person("builder")
+    make_household(person)
+    card = make_account(person, name="Synthetic Builder Card")
+    rows = add_monthly_charges(person, card, description=GYM, amount_minor=GYM_MINOR, count=4)
+    _while_a_refresh_waits(monkeypatch, lambda: Transaction.objects.filter(pk=rows[0].pk).update(amount_minor=0))
+
+    refresh_recurring_series(person)
+
+    assert not RecurringSeries.objects.exists()
+    # The next one sees the change and suggests the charges that count.
+    refresh_recurring_series(person, only_if_changed=True)
+    _assert_on(RecurringSeries.objects.get(person=person), rows[1:], GYM_MINOR)
+
+
+def test_an_account_unshared_while_a_refresh_waits_gives_no_new_suggestion(monkeypatch):
+    owner, builder = make_person("owner"), make_person("builder")
+    household = make_household(owner, builder)
+    lent = make_account(
+        owner, name="Synthetic Lent", scope=Account.Scope.HOUSEHOLD, household=household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    add_monthly_charges(owner, lent, description=GYM, amount_minor=GYM_MINOR, count=4)
+    _while_a_refresh_waits(monkeypatch, lambda: unshare_account(owner, lent.pk))
+
+    refresh_recurring_series(builder)
+
+    assert not RecurringSeries.objects.filter(person=builder).exists()
+
+
+def test_a_charge_corrected_while_a_refresh_waits_does_not_join_a_bill_or_get_its_note(monkeypatch):
+    person, card, rows, series = _bill()
+    set_recurring_series_note(person, series.pk, "Synthetic note")
+    joining = make_transaction(
+        person, card, transaction_date=date(2026, 5, 15), amount_minor=GYM_MINOR, description=GYM
+    )
+    _while_a_refresh_waits(monkeypatch, lambda: Transaction.objects.filter(pk=joining.pk).update(amount_minor=0))
+
+    refresh_recurring_series(person)
+
+    _assert_on(series, rows, GYM_MINOR)
+    assert Transaction.objects.get(pk=joining.pk).note == ""

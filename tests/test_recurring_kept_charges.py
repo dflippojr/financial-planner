@@ -16,7 +16,7 @@ from django.utils import timezone
 from finance.alert_ntfy import fake_transport, send_run_ntfy
 from finance.alert_services import alerts_for, settings_for
 from finance.lifecycle_services import archive_account, delete_account, share_account, unshare_account
-from finance.models import Account, RecurringSeries, Transaction
+from finance.models import Account, RecurringSeries, RecurringSeriesMember, Transaction
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_services import (
     add_recurring_members,
@@ -749,9 +749,11 @@ def _lent_world():
 
 
 def _hand_made_bill(builder, rows, *, name=NAME, merchant=MERCHANT):
-    """A bill of exactly rows whose name counts as taken from its charges."""
+    """A bill of exactly rows whose name and cadence count as taken from its charges, as on a merged bill."""
     bill = create_manual_series(builder, "Synthetic Bill", "monthly", [row.pk for row in rows])
-    RecurringSeries.objects.filter(pk=bill.pk).update(name_typed=False, display_name=name, merchant_key=merchant)
+    RecurringSeries.objects.filter(pk=bill.pk).update(
+        name_typed=False, display_name=name, merchant_key=merchant, reasons=[]
+    )
     return bill
 
 
@@ -898,3 +900,122 @@ def test_the_chain_that_names_a_bill_gives_it_its_cadence(loss):
     _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
 
     assert _stored(bill)["cadence"] == RecurringSeries.Cadence.BIWEEKLY
+
+
+@every_others_loss
+def test_two_charges_never_change_a_bills_cadence(loss):
+    other, builder, lent, card = _lent_world()
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (59, 52)]
+    lost = _charge(other, lent, _days_ago(22))
+    bill = _hand_made_bill(builder, [*rows, lost])
+
+    _lose_and_check(loss, other, builder, bill, lost, NAME, MERCHANT)
+
+    assert _stored(bill)["cadence"] == RecurringSeries.Cadence.MONTHLY
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["name_typed", "stored_before_the_name_record"])
+@every_others_loss
+def test_a_bill_made_by_hand_keeps_the_cadence_its_member_chose(loss, typed):
+    other, builder, lent, card = _lent_world()
+    rows = [_charge(builder, card, _days_ago(ago)) for ago in (112, 82, 52)]
+    lost = _charge(other, lent, _days_ago(22))
+    bill = create_manual_series(builder, NAME, "quarterly", [row.pk for row in [*rows, lost]])
+    RecurringSeries.objects.filter(pk=bill.pk).update(name_typed=typed)
+
+    _lose_and_check(loss, other, builder, bill, lost, NAME, MERCHANT)
+
+    assert _stored(bill)["cadence"] == RecurringSeries.Cadence.QUARTERLY
+
+
+@every_others_loss
+def test_a_bill_is_named_only_from_the_charges_it_holds(loss):
+    other, builder, lent, card = _lent_world()
+    # Another bill holds the three earlier gym charges; one more is on this bill.
+    earlier = [_charge(builder, card, _days_ago(ago)) for ago in (142, 112, 82)]
+    _hand_made_bill(builder, earlier)
+    rows = [_charge(builder, card, _days_ago(52))]
+    rows += [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in (400, 333)]
+    lost = _charge(other, lent, _days_ago(22))
+    bill = _hand_made_bill(builder, [*rows, lost])
+
+    # One gym charge is no chain here, so the most common merchant names the bill.
+    _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
+
+
+def _irregular_shop_and_gym(builder, account):
+    """One gym charge and two of the shop, none of them on a schedule."""
+    rows = [_charge(builder, account, _days_ago(ago), -4400, SHOP_NAME) for ago in (400, 333)]
+    return [_charge(builder, account, _days_ago(71)), *rows]
+
+
+def test_adding_a_charge_names_a_bill_anew_after_a_joint_charge_stopped_counting():
+    other, builder, lent, card = _lent_world()
+    kept = _irregular_shop_and_gym(builder, card)
+    lost = _charge(other, lent, _days_ago(22))
+    bill = _hand_made_bill(builder, [*kept, lost])
+    added = _charge(builder, card, _days_ago(205), -4400, SHOP_NAME)
+    mark_untracked_transfer(other, lost.pk)
+
+    add_recurring_members(builder, bill.pk, [added.pk])
+
+    assert set(bill.members.values_list("transaction_id", flat=True)) == {row.pk for row in [*kept, added]}
+    assert _values(bill)[:2] == (SHOP_NAME, SHOP_MERCHANT)
+
+
+def _gym_suggestion_with_charges_added_by_hand(charger, account, builder, card):
+    """A suggestion of four gym charges on account, then given charges of the builder's card by hand."""
+    gym = [_charge(charger, account, _days_ago(ago)) for ago in (112, 82, 52, 22)]
+    refresh_recurring_series(builder)
+    suggestion = RecurringSeries.objects.get(person=builder)
+    kept = _irregular_shop_and_gym(builder, card)
+    add_recurring_members(builder, suggestion.pk, [row.pk for row in kept])
+    assert _values(suggestion)[:2] == (NAME, MERCHANT)
+    return gym, kept, suggestion
+
+
+def test_a_suggestion_is_named_anew_when_joint_charges_stop_counting():
+    other, builder, lent, card = _lent_world()
+    gym, kept, suggestion = _gym_suggestion_with_charges_added_by_hand(other, lent, builder, card)
+    for row in gym:
+        mark_untracked_transfer(other, row.pk)
+
+    refresh_recurring_series(builder)
+
+    assert set(suggestion.members.values_list("transaction_id", flat=True)) == {row.pk for row in kept}
+    assert _values(suggestion)[:2] == (SHOP_NAME, SHOP_MERCHANT)
+
+
+def test_a_suggestion_is_named_anew_when_an_own_account_is_deleted():
+    _other, builder, _lent, card = _lent_world()
+    second = make_account(builder, name="Synthetic Builder Second")
+    _gym, kept, suggestion = _gym_suggestion_with_charges_added_by_hand(builder, second, builder, card)
+
+    delete_account(builder, second.pk)
+
+    assert set(suggestion.members.values_list("transaction_id", flat=True)) == {row.pk for row in kept}
+    assert _values(suggestion)[:2] == (SHOP_NAME, SHOP_MERCHANT)
+
+
+@pytest.mark.parametrize("holder", ["other", "builder"])
+def test_a_bill_whose_charges_another_bill_holds_goes_unless_they_were_the_owners_own(holder):
+    other, builder, lent, card = _lent_world()
+    person, account = (other, lent) if holder == "other" else (builder, card)
+    gym = [_charge(person, account, _days_ago(ago)) for ago in (112, 82, 52, 22)]
+    refresh_recurring_series(builder)
+    first = RecurringSeries.objects.get(person=builder)
+    confirm_recurring_series(builder, first.pk)
+    placeholder = _irregular_shop_and_gym(builder, card)
+    second = _hand_made_bill(builder, placeholder, name=SHOP_NAME, merchant=SHOP_MERCHANT)
+    # Two bills holding one charge: not made by any action, but such rows can be stored.
+    second.members.all().delete()
+    RecurringSeriesMember.objects.create(series=second, transaction=gym[0])
+
+    refresh_recurring_series(builder)
+
+    assert first.members.count() == 4
+    if holder == "other":
+        assert not RecurringSeries.objects.filter(pk=second.pk).exists()
+    else:
+        second.refresh_from_db()
+        assert (second.is_active, second.members.count()) == (False, 0)
