@@ -450,3 +450,102 @@ def test_a_charge_corrected_while_a_refresh_waits_does_not_join_a_bill_or_get_it
 
     _assert_on(series, rows, GYM_MINOR)
     assert Transaction.objects.get(pk=joining.pk).note == ""
+
+
+def _notes(rows):
+    return set(Transaction.objects.filter(pk__in=[row.pk for row in rows]).values_list("note", flat=True))
+
+
+def _home():
+    """The other member, the builder, their joint account and the builder's private card."""
+    other, builder = make_person("other"), make_person("builder")
+    household = make_household(other, builder)
+    joint = make_account(
+        other, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household,
+        share_mode=Account.ShareMode.CO_OWNED,
+    )
+    return other, builder, joint, make_account(builder, name="Synthetic Builder Card")
+
+
+def _noted_bill(builder, account):
+    """A bill of four gym charges, then its note."""
+    rows = add_monthly_charges(builder, account, description=GYM, amount_minor=GYM_MINOR, count=4)
+    series = create_manual_series(builder, GYM, "monthly", [row.pk for row in rows])
+    set_recurring_series_note(builder, series.pk, "Synthetic note")
+    return rows, series
+
+
+held_on = pytest.mark.parametrize("held_on,note", [("card", ""), ("joint", "Synthetic note")])
+
+
+@held_on
+@every_uncounted
+def test_adding_joint_charges_judges_the_note_by_every_charge_the_bill_had(uncount, held_on, note):
+    other, builder, joint, card = _home()
+    rows, series = _noted_bill(builder, card if held_on == "card" else joint)
+    added = [_shop_charge(other, joint, date(2026, month, 3)) for month in (1, 3, 8)]
+    for row in rows:
+        uncount(builder, row)
+
+    page = _post(signed_in(builder), series, "add", transaction_id=[row.pk for row in added])
+
+    assert page.status_code == 200
+    _assert_on(series, added, SHOP_MINOR)
+    assert _notes(added) == {note}
+
+
+@held_on
+@every_uncounted
+def test_merging_joint_charges_into_a_bill_judges_the_note_by_every_charge_it_had(uncount, held_on, note):
+    other, builder, joint, card = _home()
+    rows, target = _noted_bill(builder, card if held_on == "card" else joint)
+    shop = [_shop_charge(other, joint, date(2026, month, 3)) for month in (1, 3, 8)]
+    source = create_manual_series(builder, SHOP, "monthly", [row.pk for row in shop])
+    for row in rows:
+        uncount(builder, row)
+
+    page = _post(signed_in(builder), source, "merge", target_id=target.pk)
+
+    assert page.status_code == 200
+    _assert_on(target, shop, SHOP_MINOR)
+    assert _notes(shop) == {note}
+
+
+@every_uncounted
+def test_a_merged_bills_note_is_judged_by_every_charge_that_bill_had(uncount):
+    other, builder, joint, card = _home()
+    rows, source = _noted_bill(builder, card)
+    shop = [_shop_charge(other, joint, date(2026, month, 3)) for month in (1, 3, 8)]
+    # The source has a private charge, so the joint ones join it without its note.
+    add_recurring_members(builder, source.pk, [row.pk for row in shop])
+    later = [_shop_charge(other, joint, date(2026, month, 20)) for month in (2, 5)]
+    target = create_manual_series(builder, SHOP, "monthly", [row.pk for row in later])
+    assert _notes(shop) == {""}
+    for row in rows:
+        uncount(builder, row)
+
+    page = _post(signed_in(builder), source, "merge", target_id=target.pk)
+
+    assert page.status_code == 200
+    _assert_on(target, [*shop, *later], SHOP_MINOR)
+    assert target.note == "Synthetic note"
+    assert _notes([*shop, *later]) == {""}
+
+
+def test_joint_charges_merged_into_a_suggestion_get_the_note_of_a_joint_bill():
+    other, builder, joint, _card = _home()
+    rows = add_monthly_charges(builder, joint, description=GYM, amount_minor=GYM_MINOR, count=4)
+    refresh_recurring_series(builder)
+    target = RecurringSeries.objects.get(person=builder)
+    first = [_shop_charge(other, joint, date(2026, month, 3)) for month in (1, 3)]
+    source = create_manual_series(builder, SHOP, "monthly", [row.pk for row in first])
+    set_recurring_series_note(builder, source.pk, "Synthetic note")
+    # Imported after the note, and on the bill since before the note could be copied.
+    late = _shop_charge(other, joint, date(2026, 8, 3))
+    source.members.create(transaction=late)
+
+    page = _post(signed_in(builder), source, "merge", target_id=target.pk)
+
+    assert page.status_code == 200
+    assert _notes([late]) == {"Synthetic note"}
+    assert _notes([*rows, *first]) == {""}
