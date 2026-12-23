@@ -37,7 +37,9 @@ UNREADABLE = {
     "fenced bare list cut off before the closing fence": "```json\n[]",
     "closed fence around a cut-off object": '```json\n{"suggestions":[]\n```',
     "fenced prose with a bracketed number": f"```\nSee row [3] for {CANARY}.\n```",
-    "prose before a fenced empty list": f"{CANARY}:\n```json\n[]\n```",
+    "prose before a fence cut off after an empty list": f"{CANARY}:\n```json\n[]",
+    "prose before a closed fence around a cut-off object": f'{CANARY}:\n```json\n{{"suggestions":[]\n```',
+    "prose after a closed fence around a cut-off object": f'```json\n{{"suggestions":[]\n```\n{CANARY}',
     "no suggestions list": json.dumps({"note": CANARY}),
     "suggestions is text": json.dumps({"suggestions": CANARY}),
     "suggestions is an object": json.dumps({"suggestions": {"transaction_id": 1, "category_id": 2}}),
@@ -140,7 +142,17 @@ def test_a_readable_answer_on_the_retry_succeeds(queued):
     ids=["empty list", "only unsure", "unknown categories", "only unusable rows", "bare empty list",
          "bare unusable values"],
 )
-@pytest.mark.parametrize("wrap", ["%s", "```json\n%s\n```", "\n```\n%s\n```\n"], ids=["plain", "json fence", "fence"])
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        "%s",
+        "```json\n%s\n```",
+        "\n```\n%s\n```\n",
+        "Here are my suggestions:\n```json\n%s\n```",
+        "```json\n%s\n```\nNothing else fits.",
+    ],
+    ids=["plain", "json fence", "fence", "sentence before", "sentence after"],
+)
 def test_readable_answer_that_suggests_nothing_succeeds(queued, suggestions, wrap):
     state, job, rows, _category = queued
     state.session_answer = wrap % json.dumps(suggestions([row.pk for row in rows]))
