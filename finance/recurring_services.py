@@ -902,13 +902,14 @@ def _apply_detection(series, detected, *, preserve_identity=False):
     series._member_transaction_ids = None
 
 
-def _note_joined_charges(actor, series, transaction_ids):
+def _note_joined_charges(actor, series, transaction_ids, *, had_ids=()):
     """Add a confirmed series' note to charges that just joined it (#684).
 
     Only charges imported after the note was last set get it, so a refresh that
     absorbs an older charge, a merge, or adding an old charge by hand never
     changes a past note; the series' note page adds it to those on confirm.
-    Charges `_without_note` names are left out.
+    Charges `_without_note` names are left out; had_ids are the charges the
+    series, and one merged into it, had before the change that added these.
     """
     if not transaction_ids or not series.note or series.note_updated_at is None:
         return
@@ -919,16 +920,18 @@ def _note_joined_charges(actor, series, transaction_ids):
         .filter(pk__in=transaction_ids, status=Transaction.Status.ACTIVE, created_at__gte=series.note_updated_at)
         .order_by("pk")
     )
-    left_out = _without_note(series, rows)
+    left_out = _without_note(series, rows, had_ids=had_ids)
     append_note_lines(
         actor, [(txn, series.note, recurring_source(series)) for txn in rows if txn.pk not in left_out]
     )
 
 
-def _without_note(series, rows):
+def _without_note(series, rows, *, had_ids=()):
     """The ids among `rows` that do not get the series' note: another household member sees the charge, not the bill.
 
-    Judged from the stored members, so callers add a joining charge first.
+    Judged from the stored members, so callers add a joining charge first, and
+    from had_ids, charges that may be off the bill since: the note was written
+    for a bill that had them, so a member must be able to see those too.
     """
     ids = [txn.pk for txn in rows]
     if not ids:
@@ -939,9 +942,14 @@ def _without_note(series, rows):
         memberships__household_id__in=households, memberships__ended_at__isnull=True
     ).exclude(pk=person.pk)
     left_out = set()
+    had = set(had_ids)
     for other in others:
-        seen = set(visible_rows(Transaction, other).filter(pk__in=ids).values_list("pk", flat=True))
-        if seen - left_out and not bills_shared_with(other, [series.pk]):
+        visible = visible_rows(Transaction, other)
+        seen = set(visible.filter(pk__in=ids).values_list("pk", flat=True))
+        if not seen - left_out:
+            continue
+        in_household = visible.filter(pk__in=had, account__scope=Account.Scope.HOUSEHOLD)
+        if in_household.count() < len(had) or not bills_shared_with(other, [series.pk]):
             left_out |= seen
     return left_out
 
@@ -1621,6 +1629,7 @@ def merge_recurring_series(principal, source_id, target_id):
     source, target = _lock_visible_series_rows(person, (source_id, target_id))
     if not _is_grouping_series(source) or not _is_grouping_series(target):
         raise PermissionDenied(DENIED)
+    had_ids = _charge_ids(source) | _charge_ids(target)
     # Only charges that count are merged.
     source_kept, _others = _drop_uncounted(source)
     _kept, others = _drop_uncounted(target)
@@ -1647,7 +1656,7 @@ def merge_recurring_series(principal, source_id, target_id):
     settled = _settle_series(target, others=others, extra_reasons=(MANUAL_REASON,))
     if settled is not None:
         # After settling, so the note names the series as it is now.
-        _note_joined_charges(person, target, joined)
+        _note_joined_charges(person, target, joined, had_ids=had_ids)
     return settled
 
 
@@ -1700,6 +1709,7 @@ def add_recurring_members(principal, series_id, transaction_ids):
         raise PermissionDenied(DENIED)
     eligible = {txn.pk for txn in grouping_candidate_transactions(person)}
     claimed = _active_member_transaction_ids(person, exclude_series_id=series.pk)
+    had_ids = _charge_ids(series)
     _kept, others = _drop_uncounted(series)
     already = set(series.members.values_list("transaction_id", flat=True))
     for pk in requested:
@@ -1720,7 +1730,7 @@ def add_recurring_members(principal, series_id, transaction_ids):
         _record_series(person, AuditEvent.Action.RECURRING_ADDED, series, row_count=len(added))
     _settle_series(series, others=others, extra_reasons=(MANUAL_REASON,))
     # After settling, so the note names the series as it is now.
-    _note_joined_charges(person, series, added)
+    _note_joined_charges(person, series, added, had_ids=had_ids)
     return series
 
 
