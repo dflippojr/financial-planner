@@ -69,9 +69,10 @@ class CategoryRuleForm(forms.Form):
         max_length=AUTO_NOTE_MAX_CHARS,
         label="Note for new transactions",
         help_text=(
-            "Optional. One line added below the note of each new transaction this rule applies to, "
-            "visible to everyone who can see that transaction. Existing transactions get it only "
-            "when you add it to them from the rule's page."
+            "Optional. One line added below the note of each new transaction this rule applies to. "
+            "A household rule's note is visible to everyone who can see that transaction; a personal "
+            "rule's note goes only to transactions no other household member can see. Existing "
+            "transactions get it only when you add it to them from the rule's page."
         ),
     )
 
