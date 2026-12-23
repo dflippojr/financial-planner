@@ -421,6 +421,7 @@ def _extract_json(answer):
     payload = _load_json(match.group(1))
     if isinstance(payload, list) and not any(isinstance(item, dict) for item in payload):
         # Brackets in prose, or the empty list of a cut-off object, are not a suggestions list.
+        # Only for a list found inside other text: a whole answer that is a list is readable.
         return None
     return payload
 

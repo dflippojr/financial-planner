@@ -35,6 +35,7 @@ UNREADABLE = {
     "suggestions is null": json.dumps({"suggestions": None}),
     "a bare JSON value": json.dumps(CANARY),
     "an integer past the digit limit": '{"suggestions":[{"transaction_id":' + "9" * 5000 + ',"category_id":2}]}',
+    "nesting past the parser's limit": "[" * 100_000 + "]" * 100_000,
 }
 
 
