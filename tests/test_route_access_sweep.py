@@ -31,6 +31,7 @@ from collections.abc import Callable
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.db.models import Model
 from django.urls import URLPattern, URLResolver, get_resolver, resolve, reverse
 from django.utils import timezone
@@ -465,6 +466,7 @@ OBJECT_ROUTES = {
         post_only=True,
         body={"category": BodyProbe(_own_txn, lambda s, own: {"category": s.category.pk}, HOUSEHOLD, REDIRECTED)},
     ),
+    "transaction-confirm-gap": ObjectRoute(_txn, post_only=True, body_reason=_PATH_ONLY),
     "transaction-split": ObjectRoute(
         _txn,
         data=lambda s: {"part_count": "2"},
@@ -768,7 +770,11 @@ PAGE_ROUTES = {
     ),
     "year-end": PageRoute(query=("scope",), baseline=("year",), owner_canary=True),
     "year-end-csv": PageRoute(
-        query=("scope",), baseline=("year",), kwargs=tuple({"section": section} for section in CSV_SECTIONS)
+        query=("scope",),
+        baseline=("year",),
+        kwargs=tuple({"section": section} for section in CSV_SECTIONS),
+        form=(),
+        post_reason="downloads the signed-in member's own year-end report; the body names no object",
     ),
     "budgets": PageRoute(
         baseline=("month",),
@@ -1333,13 +1339,34 @@ def _personal_rows(side):
     )
 
 
+@pytest.fixture(scope="module")
+def world_rows(django_db_setup, django_db_blocker):
+    """The sweep's rows, written once per module (#846) in a transaction rolled back after its last test.
+
+    Seeding took about a fifth of a second for each of the sweep's thousand tests. Each test still
+    starts from exactly these rows: its own transaction is a savepoint inside this one, so whatever it
+    writes is rolled back before the next test. Nothing here is a file, a setting or a patch; `world`
+    adds those for each test.
+    """
+    with django_db_blocker.unblock(), transaction.atomic():
+        yield _seed_world()
+        transaction.set_rollback(True)
+
+
 @pytest.fixture
-def world(db, settings, tmp_path, monkeypatch):
+def world(db, world_rows, settings, tmp_path, monkeypatch):
     settings.RECEIPTS_DIR = str(tmp_path)
     # Every connection lists one synthetic SimpleFIN account, and a sync never leaves the test.
     remote = {"id": REMOTE_ID, "name": "SYN remote", "institution": "", "type": "", "currency": "USD"}
     monkeypatch.setattr("finance.simplefin_views.load_remote_accounts", lambda connection: ([remote], []))
     monkeypatch.setattr("finance.simplefin_views.sync_connection", lambda *args: {"result": "SYN synced"})
+    # A fresh copy of each receipt file, since a test may delete one and a rollback cannot restore it.
+    for side in world_rows.sides.values():
+        (tmp_path / side.receipt.stored_name).write_bytes(PNG)
+    return world_rows
+
+
+def _seed_world():
     base = build_report_world()
     owner, household, when = base.owner, base.household, base.when
     outsider = make_person("outsider")
@@ -1379,7 +1406,6 @@ def world(db, settings, tmp_path, monkeypatch):
     shared = _side_rows(owner, household, shared_account, shared_card, HOUSEHOLD_CANARY, SHARED_MINOR, when, 200)
     tag = Tag.objects.create(household=household, name="SYN trip")
     for side in (private, shared):
-        (tmp_path / side.receipt.stored_name).write_bytes(PNG)
         TransactionTag.objects.create(transaction=side.txn, tag=tag)
         side.tag = tag
     _personal_rows(private)
@@ -1678,13 +1704,20 @@ def test_pages_do_not_leak_through_ids_in_the_query(world, name, kwargs, who):
     requester = getattr(world, who)
     client = _client(requester)
     url = reverse(name, kwargs=kwargs)
+    # A post-only page answers a GET with a redirect and an empty body. When it
+    # reads scoping parameters, its probes go as POST data and must reach the
+    # page, or the leak check reads nothing. A post-only page that reads none
+    # is an action, probed by its form below.
+    post_only = bool(route.query or route.baseline) and hasattr(resolve(url).func, POST_ONLY_ATTR)
+    send, method = (client.post, "POST") if post_only else (client.get, "GET")
     for query in _probes(world, route):
-        response = client.get(url, query)
-        if route.form is not None and response.status_code == 405:
+        response = send(url, query)
+        if not post_only and route.form is not None and response.status_code == 405:
             break
-        assert response.status_code in PAGE_ANSWERS, f"GET {url} {query} answered {response.status_code}"
+        answers = (200,) if post_only else PAGE_ANSWERS
+        assert response.status_code in answers, f"{method} {url} {query} answered {response.status_code}"
         leaked = _leaks(response, forbidden)
-        assert not leaked, f"GET {url} {query} leaked {leaked}"
+        assert not leaked, f"{method} {url} {query} leaked {leaked}"
     if route.form is None:
         return
     data = {**route.extra, **{param: _probe_value(world, param) for param in route.form}}

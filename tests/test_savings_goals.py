@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
@@ -539,3 +539,141 @@ def test_percent_reads_100_only_once_the_goal_is_reached(current_minor, percent)
     progress = goal_progress(owner.user, goal, today=date(2026, 2, 15))
 
     assert progress.percent == percent
+
+
+# -- #853: service validation errors re-render the form; past-due cards show what is left --
+
+SERVICE_ERROR = "Synthetic service check failed."
+
+
+def _goal_post(name="Service checked goal"):
+    return {
+        "name": name,
+        "target_amount": "500.00",
+        "target_date": "2026-12-31",
+        "scope": "private",
+        "linked_account": "",
+        "manual_amount": "",
+        "manual_amount_date": "",
+    }
+
+
+def _raise(exc):
+    def raiser(*args, **kwargs):
+        raise exc
+
+    return raiser
+
+
+@pytest.mark.django_db
+def test_add_goal_service_validation_error_rerenders_the_form(monkeypatch):
+    owner = make_person("owner")
+    make_household(owner)
+    monkeypatch.setattr("finance.savings_goal_views.save_savings_goal", _raise(ValidationError(SERVICE_ERROR)))
+
+    response = signed_in(owner).post(reverse("savings-goals"), _goal_post())
+
+    assert response.status_code == 200
+    assert SERVICE_ERROR in response.content.decode()
+    assert not SavingsGoal.objects.filter(name="Service checked goal").exists()
+
+
+@pytest.mark.django_db
+def test_edit_goal_service_validation_error_rerenders_the_form(monkeypatch):
+    owner = make_person("owner")
+    make_household(owner)
+    goal = make_goal(owner, name="Original name", target_amount_minor=100_000)
+    monkeypatch.setattr("finance.savings_goal_views.save_savings_goal", _raise(ValidationError(SERVICE_ERROR)))
+
+    response = signed_in(owner).post(reverse("savings-goal-edit", args=[goal.pk]), _goal_post("Renamed"))
+
+    assert response.status_code == 200
+    assert SERVICE_ERROR in response.content.decode()
+    goal.refresh_from_db()
+    assert goal.name == "Original name"
+    assert goal.target_amount_minor == 100_000
+
+
+@pytest.mark.django_db
+def test_edit_goal_service_error_after_save_rolls_back_and_rerenders(monkeypatch):
+    # The real save path: the service writes the goal, then fails inside its transaction.
+    owner = make_person("owner")
+    make_household(owner)
+    goal = make_goal(owner, name="Original name", target_amount_minor=100_000)
+    monkeypatch.setattr("finance.savings_goal_services.record", _raise(ValidationError(SERVICE_ERROR)))
+
+    response = signed_in(owner).post(reverse("savings-goal-edit", args=[goal.pk]), _goal_post("Renamed"))
+
+    assert response.status_code == 200
+    assert SERVICE_ERROR in response.content.decode()
+    goal.refresh_from_db()
+    assert goal.name == "Original name"
+    assert goal.target_amount_minor == 100_000
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("view", ["savings-goals", "savings-goal-edit"])
+def test_service_permission_denied_still_returns_404(monkeypatch, view):
+    owner = make_person("owner")
+    make_household(owner)
+    goal = make_goal(owner, name="Original name")
+    monkeypatch.setattr("finance.savings_goal_views.save_savings_goal", _raise(PermissionDenied("denied")))
+    url = reverse(view, args=[goal.pk]) if view == "savings-goal-edit" else reverse(view)
+
+    response = signed_in(owner).post(url, _goal_post())
+
+    assert response.status_code == 404
+
+
+@pytest.mark.django_db
+def test_another_members_private_goal_edit_still_returns_404():
+    owner = make_person("owner")
+    other = make_person("other")
+    make_household(owner, other)
+    goal = make_goal(owner, name="Owner private goal")
+    client = signed_in(other)
+
+    assert client.get(reverse("savings-goal-edit", args=[goal.pk])).status_code == 404
+    assert client.post(reverse("savings-goal-edit", args=[goal.pk]), _goal_post("Hijacked")).status_code == 404
+    goal.refresh_from_db()
+    assert goal.name == "Owner private goal"
+
+
+@pytest.mark.django_db
+def test_past_due_goal_card_shows_remaining_without_a_monthly_amount():
+    owner = make_person("owner")
+    make_household(owner)
+    make_goal(
+        owner,
+        name="Overdue goal",
+        target_amount_minor=100_000,
+        target_date=date(2020, 1, 1),
+        manual_amount_minor=10_000,
+        manual_amount_date=date(2019, 12, 1),
+    )
+
+    html = signed_in(owner).get(reverse("savings-goals")).content.decode()
+
+    assert "Past due" in html
+    assert "$900.00 remaining" in html
+    assert "/month" not in html
+
+
+@pytest.mark.django_db
+def test_completed_past_due_goal_card_is_unchanged():
+    owner = make_person("owner")
+    make_household(owner)
+    make_goal(
+        owner,
+        name="Closed goal",
+        target_amount_minor=100_000,
+        target_date=date(2020, 1, 1),
+        manual_amount_minor=10_000,
+        manual_amount_date=date(2019, 12, 1),
+        completed_at=timezone.now(),
+    )
+
+    html = signed_in(owner).get(reverse("savings-goals")).content.decode()
+
+    assert "Complete" in html
+    assert "remaining" not in html

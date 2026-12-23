@@ -12,6 +12,7 @@ import time
 import pytest
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
+from django.db.models import F
 
 from tests.migration_fixtures import builder
 
@@ -24,6 +25,10 @@ START_POINTS = {
 DELETED_ALERT_KINDS = ("recurring_price", "recurring_missed")
 # 0076 deletes chat that may have quoted a row its member no longer sees (#569).
 DELETED_CHAT_MEMBER = "Synthetic Drew"
+# 0101 deletes a confirmed recurring series with no charges when no account of
+# its owner's holds its merchant, and keeps one emptied of their own charges.
+DELETED_SERIES_NAME = "Synthetic emptied"
+KEPT_SERIES_NAME = "Synthetic kept gym"
 # 0060 appends the restorations it makes to the correction history.
 APPEND_ONLY = {"finance_transactioncorrectionhistory"}
 # Money columns a migration drops after copying their values elsewhere. Each
@@ -148,6 +153,16 @@ def test_populated_database_migrates_to_head(start):
             conversation__in=chats
         ).count()
         assert deleted_chats > 0
+        deleted_rows = old_apps.get_model("finance", "RecurringSeries").objects.filter(
+            display_name=DELETED_SERIES_NAME, status="confirmed", members__isnull=True
+        )
+        deleted_series = deleted_rows.count()
+        deleted_series_minor = sum(deleted_rows.values_list("typical_amount_minor", flat=True))
+        assert deleted_series > 0
+        # Its usual amount leaves the series' money total with it.
+        series_money = "finance_recurringseries.typical_amount_minor"
+        ((series_count, series_sum),) = money[series_money]
+        money = dict(money, **{series_money: [(series_count - deleted_series, series_sum - deleted_series_minor)]})
         # 0079 (#642) must leave every rule's category as it was.
         rule_categories = dict(old_apps.get_model("finance", "CategoryRule").objects.values_list("pk", "category_id"))
         assert rule_categories
@@ -160,7 +175,8 @@ def test_populated_database_migrates_to_head(start):
         after = _counts()
         expected = dict(counts, finance_alert=counts["finance_alert"] - deleted_alerts,
                         finance_aiconversation=counts["finance_aiconversation"] - deleted_chats,
-                        finance_aiconversationmessage=counts["finance_aiconversationmessage"] - deleted_chat_messages)
+                        finance_aiconversationmessage=counts["finance_aiconversationmessage"] - deleted_chat_messages,
+                        finance_recurringseries=counts["finance_recurringseries"] - deleted_series)
         for table, count in expected.items():
             if table in APPEND_ONLY:
                 assert after[table] >= count, table
@@ -173,6 +189,22 @@ def test_populated_database_migrates_to_head(start):
             refund_original_id__isnull=False
         ).exists()
         assert {key: _total(target) for key, target in MOVED_MONEY.items()} == moved
+        assert not new_apps.get_model("finance", "RecurringSeries").objects.filter(
+            display_name=DELETED_SERIES_NAME
+        ).exists()
+        assert new_apps.get_model("finance", "RecurringSeries").objects.filter(
+            display_name=KEPT_SERIES_NAME, members__isnull=True
+        ).exists()
+        # 0102 records no typed name: every existing series counts as named
+        # from its charges.
+        assert new_apps.get_model("finance", "RecurringSeries").objects.exists()
+        assert not new_apps.get_model("finance", "RecurringSeries").objects.filter(name_typed=True).exists()
+        # 0098 (#954) marks every existing batch's follow-up finished, active
+        # and archived alike, so the daily pass never reprocesses history.
+        Batch = new_apps.get_model("finance", "ImportBatch")
+        assert Batch.objects.filter(status="archived").exists()
+        assert not Batch.objects.filter(followup_finished_at__isnull=True).exists()
+        assert not Batch.objects.exclude(followup_finished_at=F("imported_at")).exists()
 
         became = _became_not_null(old_apps, new_apps)
         assert became, "expected at least one column to become NOT NULL after the start"
@@ -198,6 +230,18 @@ def test_populated_database_migrates_to_head(start):
         Person = new_apps.get_model("finance", "Person")
         assert Person.objects.filter(privacy_policy_dismissed_version__isnull=False).count() == 1
         assert not new_apps.get_model("finance", "Budget").objects.filter(rollover_started_month__year__lt=2000).exists()
+        # 0097 (#859): confirmed series get the default kind from their charges' dominant
+        # category; no series is marked as a member's choice, and others stay bills.
+        Series = new_apps.get_model("finance", "RecurringSeries")
+        assert dict(Series.objects.values_list("display_name", "kind")) == {
+            "Synthetic streaming": "bill",
+            "Synthetic software": "subscription",
+            "Synthetic gym": "bill",
+            "Synthetic box": "bill",
+            # 0101 keeps this one: its owner's own card holds its merchant.
+            "Synthetic kept gym": "bill",
+        }
+        assert not Series.objects.filter(kind_set_at__isnull=False).exists()
         # Conversations from before #569 record every household plan and budget their member could see.
         quoted = {
             row.member.display_name: (row.used_planned_item_ids, row.used_budget_ids)

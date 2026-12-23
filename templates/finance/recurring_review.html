@@ -2,28 +2,42 @@
 {% load ui %}
 {% block title %}Recurring charges · Financial Planner{% endblock %}
 {% block content %}
-{% include "finance/_page_header.html" with title="Recurring charges" helper="Weekly to annual charges found in your transactions. Amounts in USD." more="Confirmed series feed the cash flow projection. Use a series' menu to see its charges and reasons, merge it into another series, add charges by hand or mark it cancelled." actions="finance/_recurring_header_actions.html" %}
+{% include "finance/_page_header.html" with title="Recurring charges" helper="Weekly to annual charges found in your transactions. Amounts in USD." more="Confirmed series feed the cash flow projection. Each one is a subscription or a bill: it starts as a subscription when most of its charges are in the Subscriptions category, and its menu changes it. Use a series' menu to see its charges and reasons, merge it into another series, add charges by hand or mark it cancelled." actions="finance/_recurring_header_actions.html" %}
+{% include "finance/_messages.html" %}
 {{ chart_data|json_script:"recurring-chart-data" }}
 {% if skipped_merchants %}
 <p class="mb-4 text-sm opacity-80" role="note">
   Left out of detection because they have too many charges to check: {{ skipped_merchants|join:", " }}. Group their charges by hand if one is a subscription.
 </p>
 {% endif %}
-<section aria-label="Confirmed totals" class="mb-6 grid grid-cols-2 gap-4 rounded-box border border-base-300 bg-base-100 p-4 sm:p-5">
+<section aria-label="Confirmed totals" class="key-figures mb-6 grid grid-cols-2 gap-4 app-card p-4 sm:p-5">
   <div class="flex min-w-0 flex-col gap-1">
     <h2 class="text-sm font-semibold opacity-80">Confirmed monthly total</h2>
-    <p class="text-2xl font-bold sm:text-3xl">{% include "finance/_amount.html" with value=monthly_display tone="out" %}</p>
+    <p class="key-amount text-2xl font-bold sm:text-3xl" style="--key-chars: {{ monthly_display|amount_text:"out"|length }}">{% include "finance/_amount.html" with value=monthly_display tone="out" %}</p>
+    <dl class="text-sm" data-kind-totals="monthly">
+      {% for kind in kind_totals %}<div class="flex flex-wrap justify-between gap-x-3"><dt class="opacity-80">{{ kind.label }}</dt><dd class="font-semibold">{% include "finance/_amount.html" with value=kind.monthly_display tone="out" %}</dd></div>{% endfor %}
+    </dl>
   </div>
   <div class="flex min-w-0 flex-col gap-1 border-l border-base-300 pl-4 sm:pl-5">
     <h2 class="text-sm font-semibold opacity-80">Confirmed annual total</h2>
-    <p class="text-2xl font-bold sm:text-3xl">{% include "finance/_amount.html" with value=annual_display tone="out" %}</p>
+    <p class="key-amount text-2xl font-bold sm:text-3xl" style="--key-chars: {{ annual_display|amount_text:"out"|length }}">{% include "finance/_amount.html" with value=annual_display tone="out" %}</p>
+    <dl class="text-sm" data-kind-totals="annual">
+      {% for kind in kind_totals %}<div class="flex flex-wrap justify-between gap-x-3"><dt class="opacity-80">{{ kind.label }}</dt><dd class="font-semibold">{% include "finance/_amount.html" with value=kind.annual_display tone="out" %}</dd></div>{% endfor %}
+    </dl>
   </div>
 </section>
 <div class="page-columns wrap-anywhere">
   <div class="flex flex-col gap-6">
-    <section aria-labelledby="recurring-confirmed" class="rounded-box border border-base-300 bg-base-100">
+    <section aria-labelledby="recurring-confirmed" class="app-card">
       <h2 id="recurring-confirmed" class="px-4 pt-4 text-lg font-semibold sm:px-5">Confirmed</h2>
-      {% ai_tile "recurring" has_data=confirmed  %}
+      {% ai_tile "recurring" has_data=has_confirmed  %}
+      {% if has_confirmed %}
+      <nav aria-label="Show subscriptions or bills" class="mx-4 mt-2 flex flex-wrap gap-1 sm:mx-5">
+        {% for option in kind_options %}
+        <a class="btn btn-sm max-md:min-h-11 {% if option.current %}btn-neutral{% else %}btn-ghost{% endif %}" href="{{ option.url }}"{% if option.current %} aria-current="true"{% endif %}>{{ option.label }} ({{ option.count }})</a>
+        {% endfor %}
+      </nav>
+      {% endif %}
       {% if confirmed %}
       <table class="table">
         <thead>
@@ -41,7 +55,9 @@
           <tr id="series-{{ series.pk }}">
             <td class="sm:pl-5">
               <span class="font-semibold">{{ series.display_name }}</span>
-              <span class="block text-sm opacity-80"><span class="md:hidden">{{ series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=series.amount_display tone="" %} · </span>{{ series.members.all|length }} charge{{ series.members.all|length|pluralize }} · {{ series.get_confidence_display|lower }} confidence</span>
+              <span class="block text-sm opacity-80"><span class="md:hidden">{{ series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=series.amount_display tone="" %} · <span class="whitespace-nowrap">annual {% include "finance/_amount.html" with value=series.annual_display tone="out" %}</span> · </span>{{ series.members.all|length }} charge{{ series.members.all|length|pluralize }} · {{ series.get_confidence_display|lower }} confidence</span>
+              {% include "finance/_recurring_kind_label.html" %}
+              {% with next=series.next_charge %}<span class="block text-sm" data-next-charge>{% if next.state == "missed" %}{% include "finance/_status.html" with word="Missed" %} expected {{ next.expected_on }}, not seen{% elif next.state == "due" %}Due, expected {{ next.expected_on }}{% elif next.expected_on %}Next charge {{ next.expected_on }}{% else %}Next charge —{% endif %}</span>{% endwith %}
             </td>
             <td class="whitespace-nowrap max-md:hidden">{{ series.get_cadence_display }}</td>
             <td class="whitespace-nowrap text-right max-md:hidden">{% include "finance/_amount.html" with value=series.amount_display tone="" %}</td>
@@ -53,12 +69,14 @@
         {% endfor %}
         </tbody>
       </table>
+      {% elif has_confirmed %}
+      <p class="px-4 pb-4 pt-3 opacity-80 sm:px-5">No confirmed {% if kind_filter == "subscription" %}subscriptions{% else %}bills{% endif %}. The totals above still count every confirmed series.</p>
       {% else %}
       <p class="px-4 pb-4 pt-1 opacity-80 sm:px-5">No confirmed recurring charges.</p>
       {% endif %}
     </section>
 
-    <section aria-labelledby="recurring-suggestions" class="rounded-box border border-base-300 bg-base-100">
+    <section aria-labelledby="recurring-suggestions" class="app-card">
       <h2 id="recurring-suggestions" class="px-4 pt-4 text-lg font-semibold sm:px-5">Suggestions{% if suggestions %} <span class="font-normal opacity-80">· {{ suggestions|length }} found</span>{% endif %}</h2>
       {% if suggestions %}
       <table class="table">
@@ -106,7 +124,7 @@
       {% endif %}
     </section>
 
-    <section aria-labelledby="recurring-cancelled" class="rounded-box border border-base-300 bg-base-100">
+    <section aria-labelledby="recurring-cancelled" class="app-card">
       <h2 id="recurring-cancelled" class="px-4 pt-4 text-lg font-semibold sm:px-5">Cancelled</h2>
       {% if cancelled_series %}
       <table class="table">
@@ -122,7 +140,7 @@
         <tbody>
         {% for item in cancelled_series %}
           <tr>
-            <td class="sm:pl-5"><span class="font-semibold">{{ item.series.display_name }}</span><span class="block text-sm opacity-80 md:hidden">{{ item.series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</span></td>
+            <td class="sm:pl-5"><span class="font-semibold">{{ item.series.display_name }}</span><span class="block text-sm opacity-80 md:hidden">{{ item.series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</span>{% include "finance/_recurring_kind_label.html" with series=item.series %}</td>
             <td class="whitespace-nowrap max-md:hidden">{{ item.series.get_cadence_display }}</td>
             <td class="whitespace-nowrap text-right max-md:hidden">{% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</td>
             <td>{% if item.resumed %}{% include "finance/_status.html" with word="May have resumed" %}{% else %}Cancelled{% endif %}</td>
@@ -143,7 +161,7 @@
       {% if price_changes or missed_charges %}
       <ul class="flex flex-col gap-2">
         {% for item in price_changes %}
-        <li class="flex items-start gap-3 rounded-box border border-warning bg-base-100 px-4 py-3">
+        <li class="flex items-start gap-3 app-card border-warning px-4 py-3">
           <span class="min-w-0 flex-1">
             <span class="block font-semibold">{% include "finance/_status.html" with word="Price change" %} {{ item.series.display_name }}</span>
             <span class="block text-sm opacity-80">Usual price {% include "finance/_amount.html" with value=item.previous_display tone="out" %}, charged {% include "finance/_amount.html" with value=item.new_display tone="out" %} on {{ item.charge_date }}</span>
@@ -158,18 +176,14 @@
         </li>
         {% endfor %}
         {% for item in missed_charges %}
-        <li class="flex flex-col gap-1 rounded-box border border-warning bg-base-100 px-4 py-3">
-          <span class="font-semibold">{% include "finance/_status.html" with word="Missed" %} {{ item.series.display_name }}</span>
-          <span class="text-sm opacity-80">Expected {{ item.expected_on }}, not seen · {% include "finance/_amount.html" with value=item.amount_display tone="" %}</span>
-          <span class="text-sm">{% if item.missing_import %}{% include "finance/_status.html" with word="Missing import" %}{% else %}Import present{% endif %}</span>
-        </li>
+        {% include "finance/_recurring_missed_card.html" %}
         {% endfor %}
       </ul>
       {% else %}
       <p class="px-1 opacity-80">No price changes over {{ price_change_percent }}% and no missed charges.</p>
       {% endif %}
     </section>
-    <section aria-labelledby="recurring-upcoming" class="rounded-box border border-base-300 bg-base-100 px-4 py-3">
+    <section aria-labelledby="recurring-upcoming" class="app-card px-4 py-3">
       <h2 id="recurring-upcoming" class="font-semibold">Upcoming · next 30 days</h2>
       {% if upcoming %}
       <ul>

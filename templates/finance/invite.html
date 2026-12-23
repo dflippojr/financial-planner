@@ -12,7 +12,7 @@
 <h3 class="mb-2 font-semibold">Invite a household member</h3>
 {% if invitation_code %}
 <div role="status" class="alert alert-info mb-4">Share this one-time code securely. It expires in {{ invitation_ttl_hours }} hours and will not be shown again.</div>
-<div class="card bg-base-200 mb-6">
+<div class="card app-card bg-base-200 mb-6">
   <div class="card-body">
     <pre id="invitation-code" class="font-mono text-lg">{{ invitation_code }}</pre>
     <button type="button" class="btn btn-outline btn-sm w-fit" data-copy-target="invitation-code">Copy code</button>

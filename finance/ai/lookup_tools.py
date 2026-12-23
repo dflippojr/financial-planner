@@ -22,11 +22,12 @@ from .tools import (
     _account_ids,
     _ai_scope,
     _figure,
-    _parse_date,
     _scope,
     _visible_account,
     ai_nameable_categories,
     household_consent_complete,
+    parse_tool_date,
+    refuses_bad_input,
     visible_accounts,
 )
 from .types import ToolResult, ToolSpec
@@ -499,8 +500,12 @@ def cash_flow_what_if(person, args):
     if not scope and not include_household:
         # As the other report links do while consent is incomplete, so Home shows the same projection.
         scope = Account.Scope.PRIVATE
-    inputs = visible_projection_inputs(person, scope=scope, accounts=accounts, include_household=include_household)
-    if not include_household and _input_keys(inputs) != _input_keys(visible_projection_inputs(person, scope=scope)):
+    inputs = visible_projection_inputs(
+        person, today=today, scope=scope, accounts=accounts, include_household=include_household
+    )
+    if not include_household and _input_keys(inputs) != _input_keys(
+        visible_projection_inputs(person, today=today, scope=scope)
+    ):
         # Home's private view would count a recurring series that also charges a
         # shared account; its totals could not be cited, and quoting them would
         # reach household charges, so the what-if waits for consent.
@@ -635,6 +640,7 @@ def list_rules(person, args):
 # Balance history
 
 
+@refuses_bad_input
 def balance_history(person, args):
     if args.get("account_id") is None and not args.get("account_name"):
         return ToolResult(text="Give account_id or account_name.", ok=False)
@@ -646,8 +652,8 @@ def balance_history(person, args):
             # Only an active account has a Balances page that shows every recorded balance.
             return ToolResult(text=ARCHIVED_HISTORY, ok=False)
         return ToolResult(text=error, ok=False)
-    date_from = _parse_date(args.get("date_from"), None)
-    date_to = _parse_date(args.get("date_to"), None)
+    date_from = parse_tool_date(args, "date_from", None)
+    date_to = parse_tool_date(args, "date_to", None)
     query = BalanceSnapshot.objects.filter(account=account)
     if date_from:
         query = query.filter(snapshot_date__gte=date_from)

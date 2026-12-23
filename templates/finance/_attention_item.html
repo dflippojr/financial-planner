@@ -1,5 +1,5 @@
 {% comment %}A Needs attention row on Home (issue #329): an icon, the title in words, and a detail.{% endcomment %}
-<a href="{{ item.url }}" class="flex min-h-14 items-center gap-3 rounded-box border border-base-300 bg-base-100 px-4 py-2 hover:bg-base-200">
+<a href="{{ item.url }}" class="flex min-h-14 items-center gap-3 app-card px-4 py-2 hover:bg-base-200">
   <span aria-hidden="true" class="flex size-8 flex-none items-center justify-center rounded-full {% if item.icon == 'warning' %}bg-warning/25{% else %}bg-primary/15{% endif %}">
     <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       {% if item.icon == "warning" %}<path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>

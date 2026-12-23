@@ -113,23 +113,48 @@ def with_transfer_state(principal, financial_transaction):
     return financial_transaction
 
 
-def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=None, q=None):
+def _household_only(person, accounts):
+    """Whether no account in `accounts` that `person` can see is outside household scope.
+
+    Read from the Account objects when every item is one: a private account is
+    visible only to its owner (`visible_to`), and an invisible one is dropped
+    from the totals. None when an item is a bare id. Deciding this in Python
+    lets the totals query carry one form of the exclusion rule rather than a
+    CASE over both, whose SQL took most of each call's time to compile (#884).
+    """
+    if not all(isinstance(item, Account) for item in accounts):
+        return None
+    return not any(
+        item.scope == Account.Scope.PRIVATE and item.owner_id == person.pk for item in accounts
+    )
+
+
+def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=None, q=None, exclude=None):
     """Visible, countable cash-flow rows: no transfer legs, with a refund flag.
 
     A selection of household accounts only is a household-scope calculation,
     so transfer pairs are judged by their household legs (`exclusion_exists_for`).
     Optional `q` keeps the rows the transaction list's search matches, and
-    narrows the visible set like `tag`; it never widens it.
+    narrows the visible set like `tag`; it never widens it. Optional `exclude`
+    (transaction ids, or a query of them) leaves those rows out, together with
+    every refund linked to one of them, so a refund of a left-out charge cannot
+    reduce what remains. It only narrows.
     """
     person = require_person(principal)
     visible_accounts = visible_rows(Account, person)
-    is_transfer_leg = exclusion_exists_for(person)
     links = RefundLink.objects.filter(refund_id=OuterRef("pk"))
     # A link dropped for this person only (#570) is theirs alone, like the pair that dropped it.
     is_refund = Exists(links.exclude(pk__in=RefundLinkDrop.objects.filter(person=person).values("link_id")))
+    household_only = False
     if accounts is not None:
+        accounts = list(accounts)
         visible_accounts = visible_accounts.filter(pk__in=[getattr(item, "pk", item) for item in accounts])
-        # Decided inside the query so totals cost no extra round trip.
+        household_only = _household_only(person, accounts)
+    is_transfer_leg = exclusion_exists_for(person, household_only=household_only is True)
+    if household_only:
+        is_refund = Exists(links)
+    elif household_only is None:
+        # Bare ids: decided inside the query so totals cost no extra round trip.
         not_household_only = Exists(visible_accounts.exclude(scope=Account.Scope.HOUSEHOLD))
         is_transfer_leg = Case(
             When(not_household_only, then=is_transfer_leg),
@@ -154,19 +179,23 @@ def _totals_base(principal, *, date_from=None, date_to=None, accounts=None, tag=
         transactions = transactions.filter(transaction_date__gte=date_from)
     if date_to:
         transactions = transactions.filter(transaction_date__lte=date_to)
-    return transactions.annotate(
-        _is_transfer_leg=is_transfer_leg,
+    if exclude is not None:
+        transactions = transactions.exclude(pk__in=exclude).exclude(refund_link__original_id__in=exclude)
+    # The exclusion rule is only filtered on, never read, so it is an alias: an
+    # annotation would also select it, and an aggregate over these rows would
+    # then carry the whole rule twice (#893).
+    return transactions.alias(_is_transfer_leg=is_transfer_leg).filter(_is_transfer_leg=False).annotate(
         _is_refund=is_refund,
-    ).filter(_is_transfer_leg=False)
+    )
 
 
-def spending_account_ids(principal, *, date_from, date_to, accounts=None):
+def spending_account_ids(principal, *, date_from, date_to, accounts=None, exclude=None):
     """Accounts holding a row that `income_and_spending_by_window` counts as spending in the range.
 
     The same rows as the totals: no transfer legs or untracked transfers, and a
-    refund counts wherever it sits.
+    refund counts wherever it sits. `exclude` is as for `_totals_base`.
     """
-    base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts)
+    base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts, exclude=exclude)
     rows = base.filter(Q(_is_refund=True) | Q(amount_minor__lt=0)).order_by()
     return set(rows.values_list("account_id", flat=True).distinct())
 
@@ -183,7 +212,7 @@ def _income_spending_sums():
     }
 
 
-def income_and_spending_totals(principal, *, date_from=None, date_to=None, accounts=None, tag=None):
+def income_and_spending_totals(principal, *, date_from=None, date_to=None, accounts=None, tag=None, by_category=False):
     """Access-filtered income and spending for later cash-flow views.
 
     Transfers are excluded only when both legs are visible, and, when every
@@ -195,6 +224,12 @@ def income_and_spending_totals(principal, *, date_from=None, date_to=None, accou
     ids the viewer cannot see are dropped rather than queried. Optional `tag`
     narrows the already-visible set and never widens it.
 
+    `spending_by_category_id` and `income_by_category_id` are filled only with
+    `by_category=True`; otherwise they are None, so a caller that forgot to ask
+    fails loudly rather than reading an empty map. Most callers read only the
+    totals, and the category sums cost two more queries, each carrying the whole
+    exclusion rule (#893).
+
     Computed with grouped SQL aggregates; no transaction is built as an object.
     """
     base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts, tag=tag)
@@ -202,9 +237,13 @@ def income_and_spending_totals(principal, *, date_from=None, date_to=None, accou
     income = sums["income"]
     spending = sums["spending"]
 
-    by_category = _category_sums(base)
-    spending_by_category = {cat: spend for (_, cat), (_, spend, _, spend_rows) in by_category.items() if spend_rows}
-    income_by_category = {cat: inc for (_, cat), (inc, _, inc_rows, _) in by_category.items() if inc_rows}
+    spending_by_category = income_by_category = None
+    if by_category:
+        category_sums = _category_sums(base)
+        spending_by_category = {
+            cat: spend for (_, cat), (_, spend, _, spend_rows) in category_sums.items() if spend_rows
+        }
+        income_by_category = {cat: inc for (_, cat), (inc, _, inc_rows, _) in category_sums.items() if inc_rows}
     return SimpleNamespace(
         income_minor=income,
         spending_minor=spending,
@@ -233,15 +272,27 @@ def _category_sums(base, windows=None):
         entry[2] += income_rows
         entry[3] += spending_rows
 
-    plain = whole.exclude(split_rows).annotate(bucket=_bucket(windows, "transaction_date"))
-    for row in plain.values("bucket", "category_id").annotate(
+    # Split rows with parts are grouped apart rather than excluded, so this one
+    # query also says whether the parts query below has anything to read. Most
+    # ranges hold no split row, and then it is skipped (#893).
+    plain = whole.annotate(
+        bucket=_bucket(windows, "transaction_date"),
+        _split=ExpressionWrapper(split_rows, output_field=BooleanField()),
+    )
+    any_split = False
+    for row in plain.values("bucket", "category_id", "_split").annotate(
         income=Coalesce(Sum("amount_minor", filter=Q(_is_refund=False, amount_minor__gt=0)), 0),
         spending=Coalesce(Sum(-F("amount_minor"), filter=Q(_is_refund=False, amount_minor__lt=0)), 0)
         + Coalesce(Sum(-F("amount_minor"), filter=Q(_is_refund=True)), 0),
         income_rows=Count("pk", filter=Q(_is_refund=False, amount_minor__gt=0)),
         spending_rows=Count("pk", filter=Q(_is_refund=True) | Q(amount_minor__lt=0)),
     ):
+        if row["_split"]:
+            any_split = True
+            continue
         add(row["bucket"], row["category_id"], row["income"], row["spending"], row["income_rows"], row["spending_rows"])
+    if not any_split:
+        return {key: tuple(value) for key, value in sums.items() if key[0] >= 0}
     parts = TransactionSplit.objects.filter(transaction_id__in=whole.filter(split_rows).values("pk"))
     for row in (
         parts.annotate(bucket=_bucket(windows, "transaction__transaction_date"))
@@ -316,12 +367,13 @@ def income_and_spending_by_tag(principal, tags, *, date_from=None, date_to=None,
     return {tag_id: grouped.get(tag_id, (0, 0)) for tag_id in wanted}
 
 
-def income_and_spending_by_window(principal, windows, *, accounts=None, tag=None, q=None):
+def income_and_spending_by_window(principal, windows, *, accounts=None, tag=None, q=None, exclude=None):
     """Income and spending for each `(start, end)` window in one grouped query.
 
     Windows must not overlap. Returns one `(income_minor, spending_minor)` pair
     per window, in order, with zeros for windows that have no activity. Optional
-    `q` counts only the rows the transaction list's search matches.
+    `q` counts only the rows the transaction list's search matches. Optional
+    `exclude` leaves out those rows and the refunds linked to them (`_totals_base`).
     """
     windows = list(windows)
     if not windows:
@@ -333,6 +385,7 @@ def income_and_spending_by_window(principal, windows, *, accounts=None, tag=None
         accounts=accounts,
         tag=tag,
         q=q,
+        exclude=exclude,
     )
     bucket = Case(
         *(

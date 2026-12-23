@@ -1,0 +1,288 @@
+"""Provisional file rows on or after a transactions-mode SimpleFIN cut-over (#923).
+
+A file row dated on or after the cut-over, by the day SimpleFIN would date it
+(a card export's posted day), imports as provisional instead of being refused.
+It counts in every total like any other row until SimpleFIN sends the same
+transaction: same account, same amount, same day. That SimpleFIN row always
+imports and retires (archives) exactly one provisional row, so identical
+purchases match one for one (owner decision 1, 2026-12-15).
+
+Matching a file row with a SimpleFIN row compares (day, amount) buckets and
+never descriptions, which differ between a bank's file and SimpleFIN. Matching
+it with a row an earlier file stored compares the fingerprint too, as before
+the cut-over, so two files that each hold a different purchase of the same day
+and amount keep both (#999). A file row is new only for the copies beyond the
+active rows already standing for it. So a file imported after SimpleFIN sent
+its rows, or reimported after its rows retired, adds nothing.
+
+A provisional row still unmatched once SimpleFIN has sent a later-dated row on
+the account is overtaken: flagged for investigation and still counted
+(decision 2). The flag is read, never stored, so undoing a SimpleFIN batch
+clears it. A gap row is one whose day SimpleFIN batches already cover with no
+SimpleFIN row, before SimpleFIN's latest row (decision 4); it carries a stored
+needs-confirmation flag the member clears (recording when). Gap rows have
+their own flag and are left out of the overtaken one, before and after they
+are confirmed. Confirming does not stop a later match from retiring the row.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import date, timedelta
+
+from django.core.exceptions import PermissionDenied
+from django.db import transaction
+from django.db.models import Max
+from django.utils import timezone
+
+from finance.access import DENIED, require_person, visible_rows
+from finance.account_locks import lock_account
+from finance.audit_services import record
+from finance.csv_import.parser import GAP, PROVISIONAL
+from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
+from finance.lifecycle_services import lock_actor_household
+from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
+from finance.transfer_pairing import revalidate_pairs_for_leg_ids
+from finance.models import Account, AuditEvent, ImportBatch, Receipt, Transaction, TransactionTag
+from finance.simplefin_file_days import FILE_IMPORT_SOURCES, row_day
+
+# How far before the cut-over an older file row's transaction date may fall
+# while it still posted on or after it: longer than any statement cycle.
+_POSTING_SLACK = timedelta(days=62)
+
+
+def _simplefin_rows(account):
+    return Transaction.objects.filter(
+        account=account, status=Transaction.Status.ACTIVE, import_batch__source=ImportBatch.Source.SIMPLEFIN
+    )
+
+
+def _standing_simplefin_rows(account, cutover: date) -> Counter:
+    """The account's active SimpleFIN rows on or after `cutover`, by (day, amount)."""
+    return Counter(
+        _simplefin_rows(account).filter(transaction_date__gte=cutover).values_list("transaction_date", "amount_minor")
+    )
+
+
+def _standing_file_rows(account, cutover: date) -> Counter:
+    """The account's active file rows on or after `cutover`, by (day, fingerprint).
+
+    Provisional rows by their stored day, and the older file rows a failing
+    link let in (#743) by the day SimpleFIN would date them. SimpleFIN rows
+    are left out: they carry fingerprints as well, and one that shared a file
+    row's description would otherwise stand for two file rows.
+    """
+    counts = Counter(
+        Transaction.objects.filter(
+            account=account, status=Transaction.Status.ACTIVE, provisional_day__gte=cutover
+        ).values_list("provisional_day", "fingerprint")
+    )
+    # A card row posts on or after its transaction day; the day check below is exact.
+    older = Transaction.objects.filter(
+        account=account,
+        status=Transaction.Status.ACTIVE,
+        provisional_day__isnull=True,
+        import_batch__source__in=FILE_IMPORT_SOURCES,
+        transaction_date__gte=cutover - _POSTING_SLACK,
+    ).values_list("import_batch__source", "original_fields", "transaction_date", "fingerprint")
+    for source, original_fields, transaction_date, fingerprint in older.iterator():
+        day = row_day(source, original_fields, transaction_date) if source in POSTED_DATE_MAPPINGS else transaction_date
+        if day >= cutover:
+            counts[(day, fingerprint)] += 1
+    return counts
+
+
+def _gap_days(account, link, days) -> set[date]:
+    """The days among `days` SimpleFIN already covered without sending a row (decision 4).
+
+    A day is a gap when an active batch of the link covers it, SimpleFIN sent
+    no row dated that day, and SimpleFIN has sent a row dated after it: later
+    data arrived, so this day's will not.
+    """
+    if not days:
+        return set()
+    synced = _simplefin_rows(account)
+    latest = synced.aggregate(day=Max("transaction_date"))["day"]
+    if latest is None:
+        return set()
+    candidates = {day for day in days if day < latest}
+    if not candidates:
+        return set()
+    with_rows = set(synced.filter(transaction_date__in=candidates).values_list("transaction_date", flat=True))
+    candidates -= with_rows
+    if not candidates:
+        return set()
+    ranges = list(
+        ImportBatch.objects.filter(
+            account=account,
+            source=ImportBatch.Source.SIMPLEFIN,
+            simplefin_account_id=link.simplefin_account_id,
+            status=ImportBatch.Status.ACTIVE,
+            archived_at__isnull=True,
+            date_range_start__lte=max(candidates),
+            date_range_end__gte=min(candidates),
+        ).values_list("date_range_start", "date_range_end")
+    )
+    return {day for day in candidates if any(start <= day <= end for start, end in ranges)}
+
+
+def classify_after_cutover(account, link, rows, fingerprints):
+    """{row number: "duplicate" | PROVISIONAL | GAP} for valid preview rows compared on or after the cut-over.
+
+    `fingerprints` maps each row number to the fingerprint the row would be
+    stored with. A row is a duplicate of a stored file row with its day and
+    fingerprint, or else of a SimpleFIN row with its day and amount; each
+    stored row stands for one row of the file. The rest are new and
+    provisional, or gap rows on a gap day.
+
+    Every row is compared with the file rows before any is compared with
+    SimpleFIN's, so a SimpleFIN row is never spent on a row that a stored file
+    row already stands for, whatever the file's order.
+    """
+    if not rows:
+        return {}
+    file_rows = _standing_file_rows(account, link.cutover_date)
+    synced = _standing_simplefin_rows(account, link.cutover_date)
+    gaps = _gap_days(account, link, {row.cutover_date for row in rows})
+    result = {}
+    unmatched = []
+    for row in rows:
+        key = (row.cutover_date, fingerprints[row.row_number])
+        if file_rows[key] > 0:
+            file_rows[key] -= 1
+            result[row.row_number] = "duplicate"
+        else:
+            unmatched.append(row)
+    for row in unmatched:
+        bucket = (row.cutover_date, row.amount_minor)
+        if synced[bucket] > 0:
+            synced[bucket] -= 1
+            result[row.row_number] = "duplicate"
+        else:
+            result[row.row_number] = GAP if row.cutover_date in gaps else PROVISIONAL
+    return result
+
+
+def retire_matched_provisional_rows(person, account, synced_rows):
+    """Archive one active provisional row for each new SimpleFIN row with the same day and amount.
+
+    `synced_rows` are this sync's new rows on `account`, already saved. The
+    oldest provisional row in a bucket retires first. Returns the retired
+    rows' ids. The sync holds the refund-dependency locks of the account, the
+    lock order every archive takes.
+    """
+    wanted = defaultdict(list)
+    for row in synced_rows:
+        wanted[(row.transaction_date, row.amount_minor)].append(row.pk)
+    if not wanted:
+        return []
+    candidates = defaultdict(list)
+    for pk, day, amount in (
+        Transaction.objects.select_for_update()
+        .filter(
+            account=account,
+            status=Transaction.Status.ACTIVE,
+            provisional_day__in={day for day, _amount in wanted},
+            amount_minor__in={amount for _day, amount in wanted},
+        )
+        .order_by("pk")
+        .values_list("pk", "provisional_day", "amount_minor")
+    ):
+        candidates[(day, amount)].append(pk)
+    pairs = [
+        (provisional, synced)
+        for bucket, synced_ids in wanted.items()
+        for provisional, synced in zip(candidates.get(bucket, ()), synced_ids, strict=False)
+    ]
+    if not pairs:
+        return []
+    retired_ids = [provisional for provisional, _synced in pairs]
+    _archive_retired(person, pairs, retired_ids)
+    # One event per sync and account; the rows name their SimpleFIN row in retired_by.
+    record(person, AuditEvent.Action.RECORD_ARCHIVED, AuditEvent.TargetType.ACCOUNT, account.pk,
+           audience={"account": account}, metadata={"row_count": len(retired_ids)}, verified=True)
+    return retired_ids
+
+
+def _archive_retired(person, pairs, retired_ids):
+    """Archive the retired rows the way undo archives a batch's rows, each pointing at its SimpleFIN row."""
+    now = timezone.now()
+    _carry_member_work(pairs)
+    with track_deleted_refund_counting(retired_ids, person):
+        for provisional, synced in pairs:
+            Transaction.objects.filter(pk=provisional, status=Transaction.Status.ACTIVE).update(
+                status=Transaction.Status.ARCHIVED, archived_at=now, retired_by_id=synced, updated_at=now
+            )
+        drop_refund_links_to_originals(retired_ids, person)
+    revalidate_pairs_for_leg_ids(person, retired_ids)
+
+
+def _carry_member_work(pairs):
+    """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
+
+    Receipts move. A hand-set category, a note, tags and an untracked-transfer
+    mark are copied, so totals by category and budgets do not shift when the
+    row retires. A split, a refund link and a transfer pair are not carried:
+    the retired row's links are dropped as undo drops them.
+    """
+    provisional = {
+        row.pk: row
+        for row in Transaction.objects.select_related("category").filter(pk__in=[pk for pk, _synced in pairs])
+    }
+    synced_rows = {row.pk: row for row in Transaction.objects.filter(pk__in=[pk for _p, pk in pairs])}
+    tags = defaultdict(list)
+    for transaction_id, tag_id in TransactionTag.objects.filter(
+        transaction_id__in=provisional
+    ).values_list("transaction_id", "tag_id"):
+        tags[transaction_id].append(tag_id)
+    for provisional_id, synced_id in pairs:
+        old, new = provisional[provisional_id], synced_rows[synced_id]
+        fields = []
+        if old.category_source == Transaction.CategorySource.MANUAL and old.category is not None:
+            new.category, new.category_source = old.category, Transaction.CategorySource.MANUAL
+            fields += ["category", "category_source"]
+        if old.note and not new.note:
+            new.note = old.note
+            fields.append("note")
+        if old.untracked_transfer and new.kind != Transaction.Kind.INVESTMENT_ACTIVITY:
+            new.untracked_transfer = True
+            fields.append("untracked_transfer")
+        if fields:
+            new.save(update_fields=(*fields, "updated_at"))
+        TransactionTag.objects.bulk_create(
+            [TransactionTag(transaction_id=synced_id, tag_id=tag_id) for tag_id in tags[provisional_id]],
+            ignore_conflicts=True,
+        )
+        Receipt.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
+
+
+@transaction.atomic
+def confirm_gap_row(principal, transaction_id):
+    """Clear a gap row's needs-confirmation flag; it stays provisional and can still retire. A no-op for any other row.
+
+    Any member who can see the row's account may confirm it, as they may edit it.
+    """
+    person = require_person(principal)
+    lock_actor_household(person)
+    account_id = (
+        visible_rows(Transaction, person).filter(pk=transaction_id).values_list("account_id", flat=True).first()
+    )
+    if account_id is None:
+        raise PermissionDenied(DENIED)
+    account = lock_account(account_id, queryset=visible_rows(Account, person))
+    if account is None:
+        raise PermissionDenied(DENIED)
+    row = Transaction.objects.select_for_update().filter(
+        pk=transaction_id, account=account, status=Transaction.Status.ACTIVE
+    ).first()
+    if row is None:
+        raise PermissionDenied(DENIED)
+    if not row.needs_gap_confirmation:
+        # Already confirmed, or never a gap row: nothing to change.
+        return row
+    row.needs_gap_confirmation = False
+    row.gap_confirmed_at = timezone.now()
+    row.save(update_fields=("needs_gap_confirmation", "gap_confirmed_at", "updated_at"))
+    record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.TRANSACTION, row.pk,
+           audience={"account": account}, fields=("gap_confirmation",), verified=True)
+    return row

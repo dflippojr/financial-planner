@@ -13,7 +13,7 @@ xfail(strict=True) with that bug's number and its shrunk counterexample.
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 
 import pytest
@@ -23,12 +23,14 @@ from django.utils import timezone
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from finance.bills_calendar import build_month, calendar_inputs
+from finance.bills_calendar import build_month, calendar_inputs_and_ended
 from finance.budget_services import budget_coverage, save_budget
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit
 from finance.cash_flow import (
     cash_flow_report,
+    format_minor,
     selected_accounts,
+    spending_by_category_key_by_window,
     spending_by_category_report,
     spending_chart_data,
 )
@@ -54,7 +56,12 @@ from finance.monthly_review import review_for_viewer
 from finance.months import add_months, month_end
 from finance.net_worth import net_worth_report
 from finance.rule_services import apply_rule, save_category_rule
-from finance.planning_services import projected_months_for, save_planned_item, visible_projection_inputs
+from finance.planning_services import (
+    projected_months_for,
+    projection_inputs_and_ended,
+    save_planned_item,
+)
+from finance.savings_goal_plan import build_funding_plan
 from finance.savings_goal_services import goal_progress
 from finance.untracked_transfers import mark_untracked_transfer
 from finance.snapshot_services import record_manual_snapshot
@@ -436,6 +443,26 @@ def test_cash_flow_months_agree_with_totals_the_review_and_the_ledger_in_every_s
 
         review = review_for_viewer(viewer, case.review_month, today=TODAY)
         assert _review_totals(review) == _report_by_month(viewer, "")[case.review_month]
+        for scope, keys in SCOPE_ACCOUNTS.items():
+            _check_everyday_baseline(viewer, scope, [row for where, row in case.rows if where in keys])
+
+
+def _check_everyday_baseline(person, scope, rows):
+    """The funding plan's everyday baseline is the ledger's spending over the months it names (#962).
+
+    With no planned item or confirmed series nothing is already counted, so the
+    baseline is the scope's average spending over its months, the newest of the
+    last three complete months, and each projected month's surplus is minus it.
+    """
+    plan = build_funding_plan(person, today=TODAY, scope=scope, horizon=3)
+    complete = [start for start, _end in _months(date(2026, 7, 1))]
+    assert plan.everyday_months == complete[len(complete) - len(plan.everyday_months):]
+    if not plan.everyday_months:
+        assert plan.everyday_minor is None
+        return
+    spending = sum(_period_sums(rows, start, month_end(start)).spending for start in plan.everyday_months)
+    assert plan.everyday_minor == max(0, spending // len(plan.everyday_months))
+    assert [month.surplus_display for month in plan.months] == [format_minor(-plan.everyday_minor)] * 3
 
 
 @st.composite
@@ -654,6 +681,109 @@ def test_recurring_monthly_total_is_the_annual_total_over_twelve_on_every_view(c
         assert (year_end.monthly_minor, year_end.annual_minor) == expected
 
 
+
+# Two members (#862): year-end counts each household bill once, as the Recurring page does.
+# A household bill may be confirmed by the viewer, by the other member only, by both, or
+# twice by the viewer; a private one only by the viewer. Every copy of a bill shares its
+# charge, status and cancellation.
+
+# Each copy also stores a kind (#859), subscription or bill, and whether a member chose it
+# (a rank, later choices higher) or it is the default (no rank). A bill has one kind: the
+# latest choice among its copies, or the oldest copy's default.
+
+BILL_HOLDERS = (("viewer",), ("other",), ("viewer", "other"), ("viewer", "viewer"))
+KINDS = (RecurringSeries.Kind.SUBSCRIPTION, RecurringSeries.Kind.BILL)
+KIND_CHOICE_BASE = datetime(2026, 9, 1, tzinfo=UTC)
+
+
+@st.composite
+def household_bill_cases(draw):
+    cases = draw(recurring_cases())
+    bills = []
+    for case in cases:
+        holders = draw(st.sampled_from(BILL_HOLDERS)) if case.shared else ("viewer",)
+        ranks = draw(st.permutations(range(len(holders))))
+        kinds = tuple(
+            (draw(st.sampled_from(KINDS)), rank if draw(st.booleans()) else None)
+            for rank in ranks
+        )
+        bills.append((case, holders, kinds))
+    return tuple(bills)
+
+
+def _one_kind(kinds):
+    """The bill's kind from its copies' (kind, choice rank), stated without the app's resolver."""
+    chosen = [(rank, kind) for kind, rank in kinds if rank is not None]
+    return max(chosen)[1] if chosen else kinds[0][0]
+
+
+@given(household_bill_cases())
+def test_year_end_recurring_totals_equal_the_recurring_page_with_each_household_bill_once(cases):
+    with ledger.isolated():
+        viewer = ledger.make_member("viewer")
+        other = ledger.make_member("other")
+        household = ledger.make_household(viewer, other)
+        accounts = {
+            False: ledger.make_account(viewer, Account.Type.CHECKING, name="Synthetic Private"),
+            True: ledger.make_account(viewer, Account.Type.CHECKING, name="Synthetic Joint", household=household),
+        }
+        charges = [(case.shared, _row(i, date(2026, 9, 2), case.typical_minor, "BILL")) for i, (case, _, _) in enumerate(cases)]
+        for shared, account in accounts.items():
+            ledger.import_rows(viewer, account, HUNTINGTON, [row for where, row in charges if where == shared])
+        pks = _rows_by_description(list(accounts.values()))
+        people = {"viewer": viewer, "other": other}
+        for (case, holders, kinds), (_shared, row) in zip(cases, charges, strict=True):
+            charge = ledger.active_rows(list(accounts.values())).get(pk=pks[row.payee])
+            for copy, (holder, (kind, rank)) in enumerate(zip(holders, kinds, strict=True)):
+                series = make_series(
+                    people[holder], name=row.payee, cadence=case.cadence, typical_minor=case.typical_minor,
+                    fingerprint=f"{holder}-{copy}-{row.payee}", cancelled_at=timezone.now() if case.cancelled else None,
+                )
+                RecurringSeries.objects.filter(pk=series.pk).update(
+                    status=case.status, kind=kind,
+                    kind_set_at=None if rank is None else KIND_CHOICE_BASE + timedelta(hours=rank),
+                )
+                add_member(series, charge)
+
+        def annual(shared=None, kind=None):
+            return sum(
+                abs(case.typical_minor) * PER_YEAR[case.cadence]
+                for case, _, kinds in cases
+                if case.counted and shared in (None, case.shared) and kind in (None, _one_kind(kinds))
+            )
+
+        def totals(report):
+            return report.monthly_minor, report.annual_minor
+
+        def expected(shared=None):
+            return _annual_over_twelve(annual(shared)), annual(shared)
+
+        # Year-end before the page: loading the page refreshes the viewer's series.
+        assert totals(year_end_report(viewer, year=2026, scope="", today=TODAY).recurring) == expected()
+        client = Client()
+        client.force_login(viewer.user)
+        page = client.get(reverse("recurring-review"))
+        assert (page.context["monthly_minor"], page.context["annual_minor"]) == expected()
+        # Subscriptions and bills (#859): each bill counts once under its one kind, and
+        # the two kinds add up to the totals above, monthly and annual.
+        subscriptions, bills = ((row["monthly_minor"], row["annual_minor"]) for row in page.context["kind_totals"])
+        assert subscriptions == (
+            _annual_over_twelve(annual(kind=RecurringSeries.Kind.SUBSCRIPTION)),
+            annual(kind=RecurringSeries.Kind.SUBSCRIPTION),
+        )
+        assert bills[1] == annual(kind=RecurringSeries.Kind.BILL)
+        assert (subscriptions[0] + bills[0], subscriptions[1] + bills[1]) == expected()
+        # Every listed row shows its bill's one kind; a series is named after its charge, N<index>.
+        for series in page.context["confirmed"]:
+            assert series.bill_kind == _one_kind(cases[int(series.display_name.rsplit("N", 1)[-1])][2])
+        after = year_end_report(viewer, year=2026, scope="", today=TODAY).recurring
+        assert totals(after) == expected()
+        # One row per counted bill: the rows, as the CSV exports them, add up to the total.
+        assert sum(row.annual_minor for row in after.rows) == annual()
+        assert totals(year_end_report(viewer, year=2026, scope="household", today=TODAY).recurring) == expected(True)
+        assert totals(year_end_report(viewer, year=2026, scope="private", today=TODAY).recurring) == expected(False)
+
+
 # 5. Projection: each planned occurrence counts once, and day 0 is the latest actual balance.
 
 PLAN_CADENCES = (
@@ -780,6 +910,7 @@ class Bill:
     amount_minor: int
     confirmed_by: tuple  # members who confirmed their own copy
     replaced_by: str | None  # the member whose household plan replaces their copy
+    ended: bool = False  # last charged in February, so it may have ended by TODAY (#975)
 
 
 @st.composite
@@ -789,7 +920,7 @@ def bill_cases(draw):
     bills = []
     for size in sizes[:count]:
         confirmed = tuple(sorted(draw(st.sets(st.sampled_from(("owner", "member")), min_size=1))))
-        bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed))))
+        bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed)), draw(st.booleans())))
     plan_days = tuple(draw(st.integers(1, 28)) for _ in bills)
     return tuple(bills), tuple(sizes[count:]), plan_days
 
@@ -808,7 +939,7 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
             mine = {}
             for who in bill.confirmed_by:
                 first = make_confirmed_series(people[who], name, joint, amount_minor=bill.amount_minor,
-                                              same_charges_as=first)
+                                              months=(1, 2) if bill.ended else (7, 8, 9), same_charges_as=first)
                 mine[who] = first
             copies.append(mine)
             if bill.replaced_by is not None:
@@ -819,22 +950,29 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
 
         def expected(viewer, scope):
             # A replaced bill is its plan; any other bill counts once, and a
-            # combined view holds only the viewer's own copies.
+            # combined view holds only the viewer's own copies. A bill that may
+            # have ended is left out and counted as such, once (#975).
             names = Counter()
+            ended = 0
             for index, bill in enumerate(bills):
                 if index in plans:
                     names[(f"Synthetic Plan N{index}", plan_sizes[index])] += 1
                 elif scope == HOUSEHOLD or viewer in bill.confirmed_by:
-                    names[(f"Synthetic Bill N{index}", bill.amount_minor)] += 1
-            return names
+                    if bill.ended:
+                        ended += 1
+                    else:
+                        names[(f"Synthetic Bill N{index}", bill.amount_minor)] += 1
+            return names, ended
 
         for viewer, person in people.items():
             for scope in ("", HOUSEHOLD):
-                want = expected(viewer, scope)
-                inputs = visible_projection_inputs(person, scope=scope)
+                want, ended = expected(viewer, scope)
+                inputs, left_out = projection_inputs_and_ended(person, today=TODAY, scope=scope)
                 assert Counter((item.name, item.amount_minor) for item in inputs) == want
-                calendar = calendar_inputs(person, scope=scope, today=TODAY)
+                assert left_out == ended
+                calendar, calendar_left_out = calendar_inputs_and_ended(person, scope=scope, today=TODAY)
                 assert Counter((item.name, item.amount_minor) for item in calendar) == want
+                assert calendar_left_out == ended
                 for month in projected_months_for(person, today=TODAY, horizon=3, scope=scope):
                     seen = Counter((c.name, c.amount_minor // c.occurrence_count) for c in month.contributions)
                     assert seen == want, month.start
@@ -875,7 +1013,9 @@ def _household_views(person):
     spending = spending_by_category_report(person, date_from=FIRST_MONTH, date_to=LAST_DAY, scope=HOUSEHOLD)
     worth = net_worth_report(person, date_from=FIRST_MONTH, date_to=TODAY, scope=HOUSEHOLD, today=TODAY)
     projection = projected_months_for(person, today=TODAY, horizon=3, scope=HOUSEHOLD)
+    plan = build_funding_plan(person, today=TODAY, scope=HOUSEHOLD, horizon=3)
     return {
+        "funding_plan": (plan.everyday_minor, plan.everyday_months, [m.surplus_display for m in plan.months]),
         "cash_flow": [(p.start, p.income_minor, p.spending_minor) for p in cash.periods],
         "spending": sorted((row.name, row.spending_minor, row.percent_display) for row in spending.rows),
         "net_worth": [(p.end, p.net_minor) for p in worth.periods],
@@ -1006,6 +1146,12 @@ def test_rows_marked_as_untracked_transfers_leave_every_view_in_every_scope(data
                 assert by_month[first] == _month_totals(viewer, scope, first, last) == _period_sums(counted, first, last)
             spending = spending_by_category_report(viewer, date_from=FIRST_MONTH, date_to=LAST_DAY, scope=scope)
             assert spending.total_spending_minor == _period_sums(counted, FIRST_MONTH, LAST_DAY).spending
+            # The unusual-spending baseline reads months by key in one query (#884): its months add up to
+            # the report's rows for the whole range, key by key.
+            by_key = Counter()
+            for month in spending_by_category_key_by_window(viewer, list(_months()), accounts=spending.accounts):
+                by_key.update(month)
+            assert dict(by_key) == {row.key: row.spending_minor for row in spending.rows}
         assert _report_by_month(people["other"], HOUSEHOLD) == _report_by_month(viewer, HOUSEHOLD)
         review = review_for_viewer(viewer, case.review_month, today=TODAY)
         assert _review_totals(review) == _report_by_month(viewer, "")[case.review_month]

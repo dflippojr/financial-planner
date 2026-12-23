@@ -93,9 +93,11 @@ class _OneRequestAtATime:
         self._lock = threading.Lock()
         self._owner = None
 
-    def acquire(self):
-        self._lock.acquire()
+    def acquire(self, timeout=-1):
+        if not self._lock.acquire(timeout=timeout):
+            return False
         self._owner = threading.get_ident()
+        return True
 
     def release(self):
         # Only the request thread that took the lock compares equal here.
@@ -123,6 +125,33 @@ class _OneRequestAtATime:
         return OneRequestAtATimeHandler
 
 
+# How long a transactional test's flush waits for the live-server request in flight. Requests
+# answer in well under a second; this only bounds a request that never ends.
+FLUSH_WAIT_SECONDS = 60
+
+
+def _flush_after_requests(gate, fixture_teardown):
+    """Wrap TransactionTestCase._fixture_teardown, the flush, to run while no request does.
+
+    A browser test closes its pages before teardown, but the live server can still be answering a
+    request one of them sent. The flush uses the test thread's own connection to the shared-cache
+    database (see live_requests_paused), so a table that request is reading fails the flush at once
+    with "database table is locked", the test's rows stay behind and the next test's seed fails
+    (#877). Holding the gate waits for that request to finish and keeps the next one out until the
+    tables are empty.
+    """
+
+    def flush_after_requests(self):
+        if not gate.acquire(timeout=FLUSH_WAIT_SECONDS):
+            pytest.fail(f"A live-server request ran over {FLUSH_WAIT_SECONDS}s, so the database was not flushed (#877)")
+        try:
+            fixture_teardown(self)
+        finally:
+            gate.release()
+
+    return flush_after_requests
+
+
 @pytest.fixture(scope="session")
 def live_server(live_server):
     # With in-memory SQLite, pytest-django hands the connection it finds at start-up to every request
@@ -130,13 +159,22 @@ def live_server(live_server):
     # poll opens one) corrupt its savepoint bookkeeping, and since an in-memory connection is never
     # closed, every later live-server test on that xdist worker failed (#653). Serialize them.
     live_server.request_gate = None
-    if live_server.thread.connections_override:
-        gate = _OneRequestAtATime()
-        server = live_server.thread.httpd
-        server.RequestHandlerClass = gate.wrap_handler(server.RequestHandlerClass)
-        server.set_app(gate.wrap_app(server.get_app()))
-        live_server.request_gate = gate
-    return live_server
+    if not live_server.thread.connections_override:
+        yield live_server
+        return
+    from django.test import TransactionTestCase
+
+    gate = _OneRequestAtATime()
+    server = live_server.thread.httpd
+    server.RequestHandlerClass = gate.wrap_handler(server.RequestHandlerClass)
+    server.set_app(gate.wrap_app(server.get_app()))
+    live_server.request_gate = gate
+    fixture_teardown = TransactionTestCase._fixture_teardown
+    TransactionTestCase._fixture_teardown = _flush_after_requests(gate, fixture_teardown)
+    try:
+        yield live_server
+    finally:
+        TransactionTestCase._fixture_teardown = fixture_teardown
 
 
 @pytest.fixture
@@ -276,7 +314,7 @@ def pytest_addoption(parser):
     parser.addoption(
         "--coverage-shard",
         metavar="K/N",
-        help="run only shard K of N (1-based) of the selected tests; sonar.yml splits its coverage run this way",
+        help="run only shard K of N (1-based) of the selected tests; sonar.yml splits its coverage run and postgres.yml its suite this way",
     )
 
 
@@ -298,7 +336,8 @@ class _CoverageShard:
     test spreads each module, including the slow property tests that sit
     together, across all shards. scripts/check_coverage_shards.py proves from
     each shard's JUnit report that the shards together ran every selected
-    test exactly once.
+    test exactly once; scripts/check_postgres_split.py proves it for the
+    PostgreSQL suite's shards by collecting them (#1008).
     """
 
     def __init__(self, index, count):

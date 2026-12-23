@@ -27,6 +27,8 @@ CHANGED_FIELDS = frozenset({
     "untracked_transfer",
     # Sinking funds (#670): field names only, never amounts.
     "fund", "planned_item", "assigned",
+    # A provisional file row's gap flag cleared by the member (#923).
+    "gap_confirmation",
 })
 METADATA_INT_KEYS = frozenset({
     "batch_id", "new_count", "duplicate_count", "invalid_count", "row_count", "history_id",

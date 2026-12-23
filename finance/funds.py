@@ -16,7 +16,8 @@ from django.db.models import Sum
 
 from .access import visible_rows
 from .models import Account, BalanceSnapshot, FundEntry, PlannedItem, SavingsGoal
-from .net_worth import signed_balance_minor, source_rank_expression
+from .balance_history import source_rank_expression
+from .net_worth import signed_balance_minor
 from .projection import occurrence_dates
 
 # Cash accounts that can be split into funds.

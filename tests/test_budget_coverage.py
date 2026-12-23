@@ -294,3 +294,13 @@ def _report_total(principal, window, scope):
     return spending_by_category_report(
         principal, date_from=window[0], date_to=window[1], scope=scope
     ).total_spending_minor
+
+
+@pytest.mark.django_db
+def test_category_budget_effective_next_month_leaves_this_months_spending_in_the_gap():
+    """#851: a category budget covers spending only from its first amount."""
+    owner, _member, _household, groceries, _dining, _transportation = _ledger()
+    add_budget(owner, category=groceries, amount_minor=10_000, month=date(2026, 2, 1))
+    coverage = budget_coverage(owner.user, MONTH)
+    assert coverage.budgeted_minor == 0
+    assert {row.name: row.spending_minor for row in coverage.gap_rows}["Groceries"] == 5000 - 700 + 4000

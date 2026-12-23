@@ -27,6 +27,7 @@ from tests.test_route_access_sweep import (
     _ledger,
     _route_views,
     world,  # noqa: F401  (pytest fixture)
+    world_rows,  # noqa: F401  (pytest fixture that world uses)
 )
 
 # A sample value for each path converter of a route that names no object. The
@@ -132,7 +133,8 @@ def test_a_post_without_a_csrf_token_is_still_refused(world, key, pattern):  # n
 
 @pytest.mark.django_db
 def test_the_guard_prefers_a_safe_next_and_refuses_other_methods():
-    client = signed_in(make_person("owner"))
+    # Not "owner": the module's world rows, which already hold one, may still be in place (#846).
+    client = signed_in(make_person("guard-member"))
     url = reverse("account-sort")
     response = client.get(url)
     assert response.status_code == 302 and response["Location"] == reverse("account-list")
@@ -147,7 +149,7 @@ def test_the_guard_prefers_a_safe_next_and_refuses_other_methods():
 
 @pytest.mark.django_db
 def test_a_get_on_sign_out_keeps_the_member_signed_in():
-    client = signed_in(make_person("owner"))
+    client = signed_in(make_person("sign-out-member"))
     response = client.get(reverse("logout"))
     assert response.status_code == 302 and response["Location"] == reverse("home")
     assert client.get(reverse("home")).status_code == 200

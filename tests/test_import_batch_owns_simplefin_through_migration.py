@@ -4,8 +4,8 @@ Migration 0092 only adds the nullable `ImportBatch.owns_simplefin_through`.
 A file batch imported before it, even one whose range and rows reach past a
 cut-over (which the superseded ledger-derived rule would have counted), must
 come through NULL, so neither ownership reader gives it any day and a later
-sync still supplies those days. A file imported after the upgrade while the
-link is failing stores its boundary. Rolling back to 0091 keeps every batch
+sync still supplies those days. A gap file stored the way imports did after
+0092 and before #923 (which stopped new imports owning days) keeps its boundary. Rolling back to 0091 keeps every batch
 and transaction. All data is synthetic.
 """
 
@@ -84,15 +84,15 @@ def test_a_batch_from_before_0092_owns_no_days_and_rollback_keeps_every_row():
         executor = MigrationExecutor(connection)
         executor.migrate(latest)
 
-        # A file imported after the upgrade while the link is failing stores its date.
+        # A gap file stored as imports did between 0092 and #923 keeps its date.
         owner = Person.objects.get(pk=owner_id)
         account = Account.objects.get(pk=account_id)
         sf_connection = ledger.link_simplefin(owner, account, NEW_CUTOVER)
         ledger.sync(owner, sf_connection, [("a", Row(date(2026, 10, 8), -1100, "SYN SF COFFEE", "", ""))])
-        from tests.test_simplefin_file_owned_days import _fail, _import_file
+        from tests.test_simplefin_file_owned_days import _fail, _legacy_gap_file
 
         _fail(owner, sf_connection)
-        gap = _import_file(owner, account, (
+        gap = _legacy_gap_file(owner, account, (
             b"Date,Description,Amount\n"
             b"2026-10-10,SYN CSV GAP ONE,-3.00\n"
             b"2026-10-12,SYN CSV GAP TWO,-4.00\n"

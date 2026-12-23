@@ -1,9 +1,10 @@
 {% comment %}
 Status as an icon plus a word (issue #328), so colour is never the only signal.
 Pass word (Over, Unread, Missing import, Projected) and optionally icon: warning (default),
-unread or projected. The surrounding element sets the colour.
+unread or projected. Pass wrap=True to let the word wrap in a narrow card (#850); otherwise it stays on one line.
+The surrounding element sets the colour.
 {% endcomment %}
-<span class="status-tag">
+<span class="status-tag{% if wrap %} status-tag-wrap{% endif %}">
   <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
     {% if icon == "unread" %}<circle cx="12" cy="12" r="4" fill="currentColor"/>
     {% elif icon == "projected" %}<circle cx="12" cy="12" r="8" stroke-dasharray="3 3"/>

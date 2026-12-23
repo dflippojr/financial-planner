@@ -37,6 +37,7 @@ from .cash_flow import (
 )
 from .planning_services import cash_flow_with_projection, visible_projection_inputs
 from .budget_services import dashboard_budget_summary
+from .templatetags.ui import amount_text
 from .context_processors import navigation
 from .alert_services import unread_alert_count
 from .import_due import due_import_accounts, import_due_link, last_covered_display
@@ -121,6 +122,11 @@ def _scenario_choice_querysets(principal, inputs):
 
 
 
+def _plain_amount(display):
+    """A money display as the home card shows it: "$140.00", with no plus sign."""
+    return amount_text(display).removeprefix("+")
+
+
 def _home_attention_items(principal, budget_summary, *, today):
     """Phone "Needs attention" rows: unread alerts, budgets over or near their limit, then imports due."""
     items = []
@@ -135,10 +141,9 @@ def _home_attention_items(principal, budget_summary, *, today):
             )
         )
     for card in budget_summary.attention_cards:
-        if card.over_budget:
-            title, detail = f"{card.name} is over budget", f"{card.spent_display} of {card.amount_display}"
-        else:
-            title, detail = f"{card.name} is close to its limit", f"{card.spent_display} of {card.amount_display}"
+        # Spent of the month's available total, the base the over flag uses (#866).
+        detail = f"{_plain_amount(card.spent_display)} of {_plain_amount(card.available_display)}"
+        title = f"{card.name} is over budget" if card.over_budget else f"{card.name} is close to its limit"
         items.append(SimpleNamespace(title=title, detail=detail, url=reverse("budgets"), icon="warning"))
     for account in due_import_accounts(visible_rows(Account, principal), today=today):
         items.append(
@@ -303,7 +308,7 @@ def home(request):
     changes = list(parse_scenario_tokens(request.GET))
     inputs_for_form = ()
     if date_from is not None:
-        inputs_for_form = visible_projection_inputs(request.user, account=account, scope=scope)  # pyright: ignore[reportArgumentType] - None when the filter form is invalid (see _spending_filter_state)
+        inputs_for_form = visible_projection_inputs(request.user, today=today, account=account, scope=scope)  # pyright: ignore[reportArgumentType] - None when the filter form is invalid (see _spending_filter_state)
         changes = list(visible_scenario_changes(changes, inputs_for_form))
     planned_qs, series_qs = _scenario_choice_querysets(request.user, inputs_for_form)
     scenario_form = ScenarioChangeForm(

@@ -812,7 +812,7 @@ def _series_inputs(person):
 
     return [
         item
-        for item in visible_projection_inputs(person, scope=Account.Scope.HOUSEHOLD)
+        for item in visible_projection_inputs(person, today=TODAY, scope=Account.Scope.HOUSEHOLD)
         if item.source == "series"
     ]
 
@@ -966,7 +966,7 @@ def test_a_single_account_plan_keeps_a_bill_whose_latest_payment_moved_to_that_a
     new_account = make_account(owner, name="Synthetic New Joint", scope=Account.Scope.HOUSEHOLD, household=_household())
     make_transaction(owner, new_account, transaction_date=date(2026, 10, 12), amount_minor=-6000, description="Synthetic Internet")
 
-    inputs = visible_projection_inputs(member, account=new_account, scope=Account.Scope.HOUSEHOLD)
+    inputs = visible_projection_inputs(member, today=TODAY, account=new_account, scope=Account.Scope.HOUSEHOLD)
 
     assert [(item.source_id, item.start) for item in inputs if item.source == "series"] == [(series.pk, date(2026, 11, 12))]
 
@@ -1526,3 +1526,363 @@ def test_merging_keeps_each_members_latest_dismissal_when_both_series_had_one():
     assert sorted(RecurringPriceAcknowledgement.objects.values_list("person_id", "series_id", "transaction_id")) == sorted(
         [(member.pk, target.pk, newer.transaction_id), (owner.pk, target.pk, newer.transaction_id)]
     )
+
+
+def _confirmed_row(html, series):
+    start = html.index(f'<tr id="series-{series.pk}">')
+    return html[start:html.index("</tr>", start)]
+
+
+def _upcoming_section(html):
+    start = html.index('aria-labelledby="recurring-upcoming"')
+    return html[start:html.index("</section>", start)]
+
+
+@pytest.mark.django_db
+@patch("finance.recurring_views.timezone.localdate", return_value=TODAY)
+@patch("finance.recurring_services.timezone.localdate", return_value=TODAY)
+def test_confirmed_rows_show_the_next_charge_date_past_the_upcoming_horizon(_refresh_today, _view_today):
+    from django.template.defaultfilters import date as date_filter
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    rows = {}
+    for name, cadence, last_on in (
+        ("Synthetic Annual Renewal", RecurringSeries.Cadence.ANNUAL, date(2025, 12, 10)),
+        ("Synthetic Monthly Stream", RecurringSeries.Cadence.MONTHLY, date(2026, 9, 15)),
+        ("Synthetic Late Gym", RecurringSeries.Cadence.MONTHLY, date(2026, 9, 1)),
+        ("Synthetic Lost Club", RecurringSeries.Cadence.MONTHLY, date(2026, 8, 1)),
+    ):
+        rows[name] = make_series(owner, name=name, cadence=cadence)
+        add_member(rows[name], make_transaction(owner, account, transaction_date=last_on, description=name))
+    # A charge so late that the next one would fall past the end of the calendar: no expected date.
+    rows["Synthetic Empty"] = make_series(owner, name="Synthetic Empty", cadence=RecurringSeries.Cadence.ANNUAL)
+    add_member(
+        rows["Synthetic Empty"],
+        make_transaction(owner, account, transaction_date=date(9999, 6, 1), description="Synthetic Empty"),
+    )
+
+    client = Client()
+    client.force_login(owner.user)
+    html = client.get(reverse("recurring-review")).content.decode()
+    upcoming = _upcoming_section(html)
+
+    annual = _confirmed_row(html, rows["Synthetic Annual Renewal"])
+    assert f"Next charge {date_filter(date(2026, 12, 10))}" in annual  # 68 days out
+    assert "Synthetic Annual Renewal" not in upcoming
+    monthly = _confirmed_row(html, rows["Synthetic Monthly Stream"])
+    assert f"Next charge {date_filter(date(2026, 10, 15))}" in monthly
+    assert "Synthetic Monthly Stream" in upcoming
+    assert "Next charge —" in _confirmed_row(html, rows["Synthetic Empty"])
+    # Late inside the tolerance reads as due, as in Upcoming; past it, as missed.
+    assert f"Due, expected {date_filter(date(2026, 10, 1))}" in _confirmed_row(html, rows["Synthetic Late Gym"])
+    lost = _confirmed_row(html, rows["Synthetic Lost Club"])
+    assert "Missed" in lost and f"expected {date_filter(date(2026, 9, 1))}" in lost
+    assert "Next charge" not in lost
+    # Phones read the annual cost on the stacked line; the Annual column is hidden there.
+    flat = " ".join(annual.split())
+    assert f"annual {render_amount(rows['Synthetic Annual Renewal'].annual_display)}" in flat
+
+
+def render_amount(display):
+    from django.template.loader import render_to_string
+
+    return " ".join(render_to_string("finance/_amount.html", {"value": display, "tone": "out"}).split())
+
+
+@pytest.mark.django_db
+@patch("finance.recurring_views.timezone.localdate", return_value=TODAY)
+@patch("finance.recurring_services.timezone.localdate", return_value=TODAY)
+def test_a_shared_bill_row_shows_the_date_the_upcoming_list_uses(_refresh, _view):
+    _owner, member, _outsider, series = _shared_bill()
+    client = Client()
+    client.force_login(member.user)
+    page = client.get(reverse("recurring-review"))
+    [item] = page.context["upcoming"]
+    assert item.series.pk == series.pk
+    [row] = page.context["confirmed"]
+    assert row.next_charge.expected_on == item.expected_on == date(2026, 10, 12)
+    assert "Next charge Oct. 12, 2026" in _confirmed_row(page.content.decode(), series)
+
+
+def _needs_attention(page):
+    html = page.content.decode()
+    return html[html.index('id="recurring-attention"'):html.index('id="recurring-upcoming"')]
+
+
+def _cancel_button(series):
+    return f'aria-label="Mark cancelled: {series.display_name}"'
+
+
+def _post_cancel(person, series):
+    client = Client()
+    client.force_login(person.user)
+    return client.post(reverse("recurring-review"), {"series_id": series.pk, "action": "cancel"})
+
+
+@pytest.mark.django_db
+def test_a_missed_card_offers_mark_cancelled_and_cancelling_drops_it_from_missed_and_totals():
+    owner, member, _outsider, series = _shared_bill()
+    late = date(2026, 11, 20)  # September's charge was the last; October 12 never came.
+
+    for viewer in (owner, member):
+        page = _page(viewer, today=late)
+        assert [item.series.pk for item in page.context["missed_charges"]] == [series.pk]
+        assert page.context["monthly_minor"] > 0
+        card = _needs_attention(page)
+        assert _cancel_button(series) in card
+        assert f'name="series_id" value="{series.pk}"' in card
+        assert 'name="action" value="cancel"' in card
+
+    assert _post_cancel(member, series).status_code == 302
+    series.refresh_from_db()
+    assert series.cancelled_at is not None
+
+    after = _page(member, today=late)
+    assert after.context["missed_charges"] == []
+    assert after.context["monthly_minor"] == 0
+    assert after.context["annual_minor"] == 0
+    assert _cancel_button(series) not in _needs_attention(after)
+    # The same undo as the row menu: the series waits in Cancelled with Undo cancel.
+    assert [item.series.pk for item in after.context["cancelled_series"]] == [series.pk]
+    assert 'name="action" value="undo_cancel"' in after.content.decode()
+
+
+@pytest.mark.django_db
+def test_a_missed_card_hides_mark_cancelled_from_a_member_who_may_not_cancel_the_series():
+    owner, member, _outsider, shared_series = _shared_bill()
+    # A series holding a private charge stays with its owner (#335).
+    private = make_account(owner, name="Owner Private")
+    mixed = make_series(owner, name="Synthetic Mixed", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-3000)
+    add_member(mixed, make_transaction(owner, private, transaction_date=date(2026, 8, 20), amount_minor=-3000, description="Synthetic Mixed"))
+    add_member(mixed, make_transaction(owner, shared_series.members.first().transaction.account, transaction_date=date(2026, 9, 20), amount_minor=-3000, description="Synthetic Mixed"))
+    late = date(2026, 11, 25)
+
+    owner_page = _page(owner, today=late)
+    assert mixed.pk in [item.series.pk for item in owner_page.context["missed_charges"]]
+    assert _cancel_button(mixed) in _needs_attention(owner_page)
+
+    member_page = _page(member, today=late)
+    assert [item.series.pk for item in member_page.context["missed_charges"]] == [shared_series.pk]
+    assert _cancel_button(shared_series) in _needs_attention(member_page)
+    assert _cancel_button(mixed) not in member_page.content.decode()
+    assert f'name="series_id" value="{mixed.pk}"' not in member_page.content.decode()
+    assert _post_cancel(member, mixed).status_code == 404
+    mixed.refresh_from_db()
+    assert mixed.cancelled_at is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("days_overdue", "ended"), [(35, False), (59, False), (60, True), (70, True)])
+def test_a_monthly_series_two_periods_overdue_may_have_ended(days_overdue, ended):
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    series = make_series(owner, name="Synthetic Stream", cadence=RecurringSeries.Cadence.MONTHLY)
+    add_member(series, make_transaction(owner, account, transaction_date=date(2026, 8, 15), description="Synthetic Stream"))
+    expected = date(2026, 9, 15)
+    today = expected + timedelta(days=days_overdue)
+
+    missed = missed_charge(series, owner, today=today)
+    assert missed is not None
+    assert missed.expected_on == expected
+    assert missed.may_have_ended is ended
+
+    card = _needs_attention(_page(owner, today=today))
+    assert "Expected Sept. 15, 2026, not seen" in card
+    assert ("May have ended" in card) is ended
+
+
+@pytest.mark.django_db
+def test_a_missed_card_for_a_series_the_viewer_may_not_cancel_renders_without_the_cancel_form():
+    from django.template.loader import render_to_string
+    from django.test import RequestFactory
+
+    from finance.recurring_review import cancellable_series_ids
+
+    owner, member, _outsider, shared_series = _shared_bill()
+    # The Recurring page never lists a series its viewer may not cancel, so
+    # render the card itself for one: a series holding a private charge (#335).
+    private = make_account(owner, name="Owner Private")
+    mixed = make_series(owner, name="Synthetic Mixed", cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-3000)
+    add_member(mixed, make_transaction(owner, private, transaction_date=date(2026, 8, 20), amount_minor=-3000, description="Synthetic Mixed"))
+    item = missed_charge(mixed, owner, today=date(2026, 11, 25))
+    assert item is not None and item.may_have_ended
+
+    def card(viewer):
+        request = RequestFactory().get("/recurring/")
+        request.user = viewer.user
+        context = {"item": item, "cancellable_ids": cancellable_series_ids(viewer, [mixed, shared_series])}
+        return render_to_string("finance/_recurring_missed_card.html", context, request=request)
+
+    for_owner = card(owner)
+    assert "Synthetic Mixed" in for_owner
+    assert _cancel_button(mixed) in for_owner
+    assert 'name="action" value="cancel"' in for_owner
+
+    for_member = card(member)
+    assert "Synthetic Mixed" in for_member
+    assert "May have ended" in for_member
+    assert "<form" not in for_member
+    assert _cancel_button(mixed) not in for_member
+    assert cancellable_series_ids(member, [mixed, shared_series]) == {shared_series.pk}
+
+
+# A missed charge on an import-only account waits for the month's import (#964).
+
+STREAMING = "Synthetic Streaming"
+MONTH_ENDS = {8: date(2026, 8, 31), 9: date(2026, 9, 30), 10: date(2026, 10, 31), 11: date(2026, 11, 30)}
+BEFORE_IMPORT = date(2026, 11, 14)  # November 3 is missed; November is not imported yet.
+AFTER_IMPORT = date(2026, 12, 2)
+
+
+def _imported_months(owner, account, series_list):
+    """August to October charges, each imported with a statement for its month."""
+    for month in (8, 9, 10):
+        txn = make_transaction(
+            owner, account, transaction_date=date(2026, month, 3), amount_minor=-1500, description=STREAMING,
+            range_start=date(2026, month, 1), range_end=MONTH_ENDS[month],
+        )
+        for series in series_list:
+            add_member(series, txn)
+    return txn
+
+
+def _import_statement(owner, account, start, end, **fields):
+    """A statement for start..end that holds no charge for the bill."""
+    return ImportBatch.objects.create(
+        account=account, imported_by=owner, source_file_sha256=sha256(f"{account.pk}-{start}-{end}".encode()).hexdigest(),
+        date_range_start=start, date_range_end=end, **{"source": ImportBatch.Source.HUNTINGTON, **fields},
+    )
+
+
+def _missed_alerts():
+    return sorted(Alert.objects.filter(kind=Alert.Kind.RECURRING_MISSED).values_list("recipient_id", "dedupe_key"))
+
+
+def _link(owner, account, mode):
+    from finance.models import AccountLink, SimpleFinConnection
+
+    connection = SimpleFinConnection.objects.create(owner=owner, encrypted_access_url=b"synthetic")
+    return AccountLink.objects.create(
+        connection=connection, account=account, simplefin_account_id="CON-1:sf-synthetic",
+        cutover_date=date(2026, 8, 1), mode=mode,
+    )
+
+
+@pytest.mark.django_db
+def test_no_missed_alert_while_the_expected_month_is_not_imported():
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == []
+
+
+@pytest.mark.django_db
+def test_a_statement_covering_the_expected_date_without_the_charge_raises_the_alert_once():
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    _import_statement(owner, account, date(2026, 11, 1), MONTH_ENDS[11])
+    _raise_review_alerts(owner, today=AFTER_IMPORT)
+    _raise_review_alerts(owner, today=AFTER_IMPORT + timedelta(days=1))
+
+    assert _missed_alerts() == [(owner.pk, f"recurring:{series.pk}:missed:2026-11-03")]
+    assert Alert.objects.get(kind=Alert.Kind.RECURRING_MISSED).title == (
+        f"{STREAMING} was expected on 2026-11-03 and was not seen"
+    )
+
+
+@pytest.mark.django_db
+def test_a_shared_bill_waits_for_the_import_and_then_alerts_each_member_once():
+    owner = make_person("owner")
+    member = make_person("member")
+    household = make_household(owner, member)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    copy = make_series(member, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    latest = _imported_months(owner, shared, [series, copy])
+
+    _run_both_passes(owner, member, BEFORE_IMPORT)
+    assert _missed_alerts() == []
+
+    _import_statement(member, shared, date(2026, 11, 1), MONTH_ENDS[11])
+    _run_both_passes(owner, member, AFTER_IMPORT)
+    _run_both_passes(owner, member, AFTER_IMPORT + timedelta(days=1))
+
+    key = f"recurring:bill:{latest.pk}:missed:2026-11-03"
+    assert _missed_alerts() == sorted([(owner.pk, key), (member.pk, key)])
+
+
+@pytest.mark.django_db
+def test_a_balances_only_link_does_not_count_as_the_months_import():
+    """Its sync batches run through today with no transactions, as import-due reads them (#428)."""
+    from finance.models import AccountLink
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    link = _link(owner, account, AccountLink.Mode.BALANCES_ONLY)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    _import_statement(
+        owner, account, date(2026, 8, 1), BEFORE_IMPORT,
+        source=ImportBatch.Source.SIMPLEFIN, simplefin_account_id=link.simplefin_account_id,
+    )
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == []
+
+
+@pytest.mark.django_db
+def test_a_synced_account_alerts_as_before_even_when_its_sync_is_behind():
+    from finance.models import AccountLink
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    link = _link(owner, account, AccountLink.Mode.TRANSACTIONS)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    # Sync-shaped batches: SimpleFIN, the link's remote id, ending October 31.
+    ImportBatch.objects.filter(account=account).update(
+        source=ImportBatch.Source.SIMPLEFIN, simplefin_account_id=link.simplefin_account_id
+    )
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == [(owner.pk, f"recurring:{series.pk}:missed:2026-11-03")]
+
+
+@pytest.mark.django_db
+def test_an_account_never_imported_from_a_statement_alerts_as_before():
+    """Import-due never prompts for it, so the alert is the only signal."""
+    from finance.recurring_services import _raise_review_alerts
+
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    series = make_series(owner, name=STREAMING, cadence=RecurringSeries.Cadence.MONTHLY, typical_minor=-1500)
+    _imported_months(owner, account, [series])
+    ImportBatch.objects.filter(account=account).update(source=ImportBatch.Source.MANUAL)
+
+    _raise_review_alerts(owner, today=BEFORE_IMPORT)
+
+    assert _missed_alerts() == [(owner.pk, f"recurring:{series.pk}:missed:2026-11-03")]

@@ -3,7 +3,7 @@
 {% block content %}
 {% include "finance/_page_header.html" with title="Debt payoff planner" helper="Estimates from your recorded balances and APR, not financial advice or verified facts. Amounts in USD." more="Payoff months and interest are estimates from the balances and APR you recorded. They are not financial advice or verified facts." %}
 <form method="get" class="page-columns mb-6">
-<section class="card bg-base-100 shadow-sm" aria-labelledby="debts-heading">
+<section class="card app-card" aria-labelledby="debts-heading">
   <div class="card-body">
     <h2 id="debts-heading" class="card-title text-base">Debts to include</h2>
     {% if plan.catalog %}
@@ -51,7 +51,7 @@
     {% endif %}
   </div>
 </section>
-<section class="page-side card bg-base-100 shadow-sm" aria-labelledby="strategy-heading">
+<section class="page-side card app-card" aria-labelledby="strategy-heading">
   <div class="card-body">
     <h2 id="strategy-heading" class="card-title text-base">Strategy and extra payment</h2>
     {% include "finance/_form_fields.html" with form=form %}
@@ -99,12 +99,12 @@
 {{ plan.chart_data|json_script:"debt-payoff-chart-data" }}
 <figure class="mb-6">
   <figcaption class="mb-2 font-medium">Estimated remaining balance and interest by month</figcaption>
-  <div class="h-72 w-full rounded-box bg-base-100 p-2 shadow">
+  <div class="h-72 w-full app-card p-2">
     <canvas id="debt-payoff-chart" data-chart="debt-payoff" data-chart-payload="debt-payoff-chart-data" role="img" aria-label="Line chart of remaining debt with monthly interest bars. The table below lists the same numbers."></canvas>
   </div>
 </figure>
 <div class="grid items-start gap-4 *:min-w-0 xl:grid-cols-2">
-<section class="card bg-base-100 shadow-sm" aria-labelledby="payoff-by-debt-heading">
+<section class="card app-card" aria-labelledby="payoff-by-debt-heading">
   <div class="card-body">
     <h2 id="payoff-by-debt-heading" class="card-title text-base">Payoff by debt</h2>
     <div class="overflow-x-auto">
@@ -127,7 +127,7 @@
     </div>
   </div>
 </section>
-<section class="card bg-base-100 shadow-sm" aria-labelledby="month-by-month-heading">
+<section class="card app-card" aria-labelledby="month-by-month-heading">
   <div class="card-body">
     <h2 id="month-by-month-heading" class="card-title text-base">Month by month</h2>
     <div class="overflow-x-auto">

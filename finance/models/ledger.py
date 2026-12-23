@@ -1,6 +1,7 @@
 import uuid
 from ..input_limits import MAX_DESCRIPTION_CHARS
 from ..money_display import format_minor
+from ..note_sources import split_recurring_note
 
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import models
@@ -73,6 +74,21 @@ class Transaction(ArchivableModel):
     # the row, so it holds for every viewer; left out of income and spending
     # through `exclusion_exists_for`, like a marked transfer pair.
     untracked_transfer = models.BooleanField(default=False)
+    # A file row on or after a transactions-mode SimpleFIN cut-over (#923): the
+    # day SimpleFIN would date it (a card export's posted day). Null for every
+    # other row. It counts like any row until a SimpleFIN row with the same
+    # account, amount and day arrives and retires it.
+    provisional_day = models.DateField(null=True, blank=True)
+    # A provisional row on a day SimpleFIN already covered but sent nothing for
+    # (#923, decision 4); the member clears it once they confirm the row.
+    needs_gap_confirmation = models.BooleanField(default=False)
+    # When a member confirmed this gap row; it is not flagged again as unmatched.
+    gap_confirmed_at = models.DateTimeField(null=True, blank=True)
+    # The SimpleFIN row that retired this provisional row; set as it is archived.
+    # SET_NULL: deleting an account hard-deletes both rows in one pass.
+    retired_by = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="retired_provisional_rows"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -91,6 +107,9 @@ class Transaction(ArchivableModel):
             models.Index(fields=("amount_minor", "transaction_date"),
                          condition=Q(status="active"), name="txn_transfer_candidate_idx"),
             models.Index(fields=("account", "source_transaction_id"), name="txn_account_source_id_idx"),
+            models.Index(fields=("account", "provisional_day", "amount_minor"),
+                         condition=Q(status="active", provisional_day__isnull=False),
+                         name="txn_active_provisional_idx"),
         ]
         constraints = [
             models.CheckConstraint(condition=Q(currency="USD"), name="transaction_currency_usd"),
@@ -107,6 +126,14 @@ class Transaction(ArchivableModel):
             models.CheckConstraint(
                 condition=Q(untracked_transfer=False) | ~Q(kind="investment_activity"),
                 name="transaction_untracked_not_investment",
+            ),
+            models.CheckConstraint(
+                condition=Q(needs_gap_confirmation=False) | Q(provisional_day__isnull=False),
+                name="transaction_gap_flag_provisional",
+            ),
+            models.CheckConstraint(
+                condition=Q(retired_by__isnull=True) | Q(provisional_day__isnull=False, status="archived"),
+                name="transaction_retired_provisional_archived",
             ),
             models.CheckConstraint(
                 condition=(
@@ -318,6 +345,17 @@ class TransactionCorrectionHistory(models.Model):
     def actor_label(self):
         return actor_display_name(self.actor)
 
+    # The new value as one reader sees it, set by auto_notes.name_recurring_sources.
+    # Until then new_display leaves out the name of a recurring bill.
+    new_value_for_reader = None
+
+    @property
+    def recurring_note(self):
+        """The new value if a recurring bill can have added its last line, or None."""
+        if self.field_name != self.Field.NOTE:
+            return None
+        return split_recurring_note(self.previous_description, self.new_description)
+
     class Meta:
         indexes = [
             models.Index(fields=("transaction", "recorded_at"), name="txn_corr_hist_txn_time_idx"),
@@ -389,6 +427,11 @@ class TransactionCorrectionHistory(models.Model):
     def new_display(self):
         if self.field_name == self.Field.TRANSACTION_DATE:
             return str(self.new_date)
+        if self.new_value_for_reader is not None:
+            return self.new_value_for_reader
+        recurring_note = self.recurring_note
+        if recurring_note is not None:
+            return recurring_note.unnamed()
         if self.field_name in (
             self.Field.DESCRIPTION,
             self.Field.CATEGORY,
@@ -473,6 +516,59 @@ class TransferPair(models.Model):
     @property
     def is_active_exclusion(self):
         return self.status in (self.Status.AUTO_MARKED, self.Status.CONFIRMED)
+
+    # Presentation for the Transfers page (#917). Both legs are on the pair, so these read no more rows.
+    @property
+    def from_leg(self):
+        """The leg money left: the debit, or leg_a when neither leg is negative."""
+        return self.leg_b if self.leg_b.amount_minor < 0 <= self.leg_a.amount_minor else self.leg_a
+
+    @property
+    def to_leg(self):
+        return self.leg_a if self.from_leg is self.leg_b else self.leg_b
+
+    @property
+    def amount_moved_display(self):
+        """The amount that moved, unsigned, in the debit leg's currency ("1,234.56 USD")."""
+        leg = self.from_leg
+        return format_minor(abs(leg.amount_minor), leg.currency)
+
+    @property
+    def evidence_summary(self):
+        """A short summary from the legs themselves, not the stored reasons: "Exact amount, 2 days apart"."""
+        exact = (
+            abs(self.leg_a.amount_minor) == abs(self.leg_b.amount_minor)
+            and self.leg_a.currency == self.leg_b.currency
+        )
+        days = abs((self.leg_a.transaction_date - self.leg_b.transaction_date).days)
+        when = "same day" if days == 0 else f"{days} day{'' if days == 1 else 's'} apart"
+        return f"{'Exact amount' if exact else 'Amounts differ'}, {when}"
+
+    @property
+    def first_date(self):
+        return min(self.leg_a.transaction_date, self.leg_b.transaction_date)
+
+    @property
+    def last_date(self):
+        return max(self.leg_a.transaction_date, self.leg_b.transaction_date)
+
+    @property
+    def dates_display(self):
+        """Both leg dates, compactly: "Dec 1", "Dec 1\u20134" or "Nov 29 \u2013 Dec 2", with the year unless it is this year."""
+        first, last = self.first_date, self.last_date
+        year = "" if first.year == last.year == timezone.localdate().year else f", {last.year}"
+        if first == last:
+            return f"{first:%b} {first.day}{year}"
+        if (first.year, first.month) == (last.year, last.month):
+            return f"{first:%b} {first.day}\N{EN DASH}{last.day}{year}"
+        if first.year == last.year:
+            return f"{first:%b} {first.day} \N{EN DASH} {last:%b} {last.day}{year}"
+        return f"{first:%b} {first.day}, {first.year} \N{EN DASH} {last:%b} {last.day}, {last.year}"
+
+    @property
+    def month(self):
+        """The month the pair is listed under on the Transfers page: that of its later leg."""
+        return self.last_date.replace(day=1)
 
 
 class TransactionSplit(models.Model):

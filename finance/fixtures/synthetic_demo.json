@@ -91,7 +91,8 @@
       "source_file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "date_range_start": "2026-01-01",
       "date_range_end": "2026-01-31",
-      "imported_at": "2026-02-01T12:00:00Z"
+      "imported_at": "2026-02-01T12:00:00Z",
+      "followup_finished_at": "2026-02-01T12:00:00Z"
     }
   },
   {
@@ -106,7 +107,8 @@
       "source_file_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "date_range_start": "2026-01-01",
       "date_range_end": "2026-01-31",
-      "imported_at": "2026-02-01T12:05:00Z"
+      "imported_at": "2026-02-01T12:05:00Z",
+      "followup_finished_at": "2026-02-01T12:05:00Z"
     }
   },
   {

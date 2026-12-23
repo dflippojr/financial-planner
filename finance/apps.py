@@ -30,15 +30,9 @@ def record_google_connected(sender, request, sociallogin, **kwargs):
     # as part of creating the member and is covered by its own events.
     if sociallogin.state.get("process") != "connect":
         return
-    from django.db import transaction
+    from .google_auth import record_google_connection
 
-    from .audit_services import append_event
-    from .models import AuditEvent, Person
-
-    person = Person.objects.filter(user_id=sociallogin.user.pk).first()
-    if person is not None:
-        with transaction.atomic():
-            append_event(action=AuditEvent.Action.GOOGLE_CONNECTED, actor=person, target_id=person.pk)
+    record_google_connection(sociallogin.user, request)
 
 
 class FinanceConfig(AppConfig):

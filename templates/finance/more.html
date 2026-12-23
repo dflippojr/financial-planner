@@ -13,7 +13,7 @@
   <ul class="grid grid-cols-3 gap-2 sm:grid-cols-4" data-more-group="{{ group.key }}">
     {% for item in group.items %}
     <li>
-      <a href="{{ item.url }}" class="relative flex h-18 flex-col items-center justify-center gap-1 rounded-box border border-base-300 bg-base-100 px-1 text-center text-sm font-medium leading-tight"{% if item.unread %} aria-label="{{ item.label }}, {{ item.unread }} unread"{% endif %}>
+      <a href="{{ item.url }}" class="relative flex h-18 flex-col items-center justify-center gap-1 app-card px-1 text-center text-sm font-medium leading-tight"{% if item.unread %} aria-label="{{ item.label }}, {{ item.unread }} unread"{% endif %}>
         {{ item.label }}
         {% if item.unread %}<span class="badge badge-primary badge-sm" aria-hidden="true">{{ item.unread }}</span>{% endif %}
       </a>
@@ -24,7 +24,7 @@
 {% endfor %}
 <section aria-labelledby="more-account" class="mb-4">
   <h2 id="more-account" class="sr-only">Account</h2>
-  <ul class="rounded-box border border-base-300 bg-base-100 px-3">
+  <ul class="app-card px-3">
     <li class="border-b border-base-300">
       <a href="{% url 'account-settings' %}" class="flex min-h-12 items-center">Settings</a>
     </li>

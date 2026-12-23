@@ -82,6 +82,13 @@ def amount_text(display, tone=""):
 
 
 @register.filter
+def amount_unsigned(display):
+    """A money display string as amount_text shows it, without the sign: "$1,240.00" (#917)."""
+    text = amount_text(display)
+    return text[1:] if text[:1] in ("+", MINUS_SIGN) else text
+
+
+@register.filter
 def amount_tone_class(display, tone=""):
     # Spending is neutral text: the explicit sign, not colour, says which way money moved.
     if tone == "out":
@@ -200,7 +207,8 @@ BEAD_IGNORED_FIELDS = {
     "cash-flow-totals": ("grouping", "horizon"),
     "home-budgets": ("date_from", "date_to", "account", "scope", "grouping", "horizon", "tag"),
     "spending-categories": ("grouping",),
-    "transaction-totals": ("q", "category", "amount_min", "amount_max", "has_note", "is_split", "set_by"),
+    "transaction-totals": ("q", "category", "amount_min", "amount_max", "has_note", "is_split", "set_by",
+                           "provisional"),
 }
 
 

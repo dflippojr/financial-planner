@@ -42,6 +42,7 @@ SAVED_FILTER_QUERY_KEYS = frozenset(
         "has_note",
         "is_split",
         "set_by",
+        "provisional",
     )
 )
 

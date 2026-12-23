@@ -6,27 +6,27 @@ or Unarchive, posting to the same views the card's buttons used.
 {% if card.share_of_account %}<li><a href="{% url 'savings-goal-fund' card.goal.pk %}">Fund and history</a></li>{% endif %}
 <li>
   {% if card.completed %}
-  <form method="post" action="{% url 'savings-goal-reopen' card.goal.pk %}">
+  <form method="post" action="{% url 'savings-goal-reopen' card.goal.pk %}" class="row-menu-form">
     {% csrf_token %}
-    <button type="submit" class="w-full text-left">Reopen</button>
+    <button type="submit">Reopen</button>
   </form>
   {% else %}
-  <form method="post" action="{% url 'savings-goal-complete' card.goal.pk %}">
+  <form method="post" action="{% url 'savings-goal-complete' card.goal.pk %}" class="row-menu-form">
     {% csrf_token %}
-    <button type="submit" class="w-full text-left">Mark complete</button>
+    <button type="submit">Mark complete</button>
   </form>
   {% endif %}
 </li>
 <li>
   {% if card.archived %}
-  <form method="post" action="{% url 'savings-goal-unarchive' card.goal.pk %}">
+  <form method="post" action="{% url 'savings-goal-unarchive' card.goal.pk %}" class="row-menu-form">
     {% csrf_token %}
-    <button type="submit" class="w-full text-left">Unarchive</button>
+    <button type="submit">Unarchive</button>
   </form>
   {% else %}
-  <form method="post" action="{% url 'savings-goal-archive' card.goal.pk %}">
+  <form method="post" action="{% url 'savings-goal-archive' card.goal.pk %}" class="row-menu-form">
     {% csrf_token %}
-    <button type="submit" class="w-full text-left">Archive</button>
+    <button type="submit">Archive</button>
   </form>
   {% endif %}
 </li>

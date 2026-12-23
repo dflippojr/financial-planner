@@ -1,4 +1,6 @@
+import re
 from datetime import date, timedelta
+from fractions import Fraction
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -55,6 +57,30 @@ def parse_month(raw, *, today=None):
                add_months(month_start(today), BUDGET_FUTURE_MONTHS))
 
 
+BUDGET_MONTH_FORMAT_ERROR = "Enter the effective month as YYYY-MM."
+_TYPED_MONTH = re.compile(r"[0-9]{4}-[0-9]{2}(?:-[0-9]{2})?")
+
+
+def parse_budget_month(raw):
+    """Parse a typed YYYY-MM or YYYY-MM-DD month into a date, or raise.
+
+    A bare YYYY-MM gives day 1; a full date keeps its typed day. Callers that
+    store a budget month pass the result through validate_budget_month, which
+    normalizes it to the first of the month.
+
+    Unlike parse_month, which serves lenient URL parameters, this never swaps in
+    another month: anything that is not a real month is a ValidationError.
+    """
+    text = str(raw or "").strip()
+    if not _TYPED_MONTH.fullmatch(text):
+        raise ValidationError(BUDGET_MONTH_FORMAT_ERROR)
+    parts = [int(part) for part in text.split("-")]
+    try:
+        return date(parts[0], parts[1], parts[2] if len(parts) == 3 else 1)
+    except ValueError as exc:
+        raise ValidationError(BUDGET_MONTH_FORMAT_ERROR) from exc
+
+
 def report_scope_for(budget):
     if budget.scope == Budget.Scope.HOUSEHOLD:
         return Account.Scope.HOUSEHOLD
@@ -73,6 +99,30 @@ def amount_for(budget, month):
         .first()
     )
     return 0 if row is None else row.amount_minor
+
+
+def first_effective_month(budget):
+    """The month of a budget's earliest amount, or None if it has none.
+
+    A budget counts only from this month (#851): earlier months neither show
+    it, cover spending with it, alert on it nor carry rollover from it.
+    """
+    cached = getattr(budget, "_prefetched_objects_cache", {}).get("amounts")
+    if cached is not None:
+        return min((row.effective_month for row in cached), default=None)
+    if budget.pk is None:
+        return None
+    return (
+        BudgetAmount.objects.filter(budget=budget)
+        .order_by("effective_month")
+        .values_list("effective_month", flat=True)
+        .first()
+    )
+
+
+def budget_started(budget, month):
+    first = first_effective_month(budget)
+    return first is not None and first <= month_start(month)
 
 
 def _spent_from_report(budget, report):
@@ -132,6 +182,9 @@ def carry_start_month(budget, month):
         return None
     start = max(month_start(budget.rollover_started_month), BUDGET_MONTH_FLOOR,
                 add_months(month_start(month), -MAX_CARRY_MONTHS))
+    first = first_effective_month(budget)
+    if first is not None and first > start:
+        start = first
     reset = last_reset_month(budget, month)
     if reset is not None and reset > start:
         start = reset
@@ -184,6 +237,13 @@ def budget_label(budget, visible_category_ids):
     return budget.category.name
 
 
+def spent_percent(spent_minor, available_minor):
+    """Whole percent of the month's allowance spent, 0 to 100: one rule for every budget view."""
+    if available_minor > 0:
+        return min(100, max(0, round((spent_minor / available_minor) * 100)))
+    return 100 if spent_minor > 0 else 0
+
+
 def progress_for(budget, month, reports, visible_category_ids):
     amount_minor = amount_for(budget, month)
     spent_minor = _spent_from_report(budget, reports[month_start(month)])
@@ -191,12 +251,7 @@ def progress_for(budget, month, reports, visible_category_ids):
     available_minor = amount_minor + carry_minor if budget.rollover_enabled else amount_minor
     remaining_minor = available_minor - spent_minor
     over_by_minor = max(-remaining_minor, 0)
-    if available_minor > 0:
-        percent = min(100, max(0, round((spent_minor / available_minor) * 100)))
-    elif spent_minor > 0:
-        percent = 100
-    else:
-        percent = 0
+    percent = spent_percent(spent_minor, available_minor)
     name = budget_label(budget, visible_category_ids)
     return SimpleNamespace(
         budget=budget,
@@ -208,6 +263,7 @@ def progress_for(budget, month, reports, visible_category_ids):
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
         available_minor=available_minor,
+        available_display=format_minor(available_minor),
         remaining_minor=remaining_minor,
         remaining_display=format_minor(remaining_minor),
         over_budget=over_by_minor > 0,
@@ -262,7 +318,8 @@ def month_budget_cards(principal, month, *, include_archived=False, accounts=Non
     if not include_household:
         person = _person(principal, check_authenticated=False)
         budgets = budgets.filter(scope=Budget.Scope.PRIVATE, owner=person)
-    budgets = list(budgets.order_by("scope", "category__name", "pk"))
+    budgets = [budget for budget in budgets.order_by("scope", "category__name", "pk")
+               if budget_started(budget, month)]
     by_scope = {}
     for budget in budgets:
         by_scope.setdefault(report_scope_for(budget), []).append(budget)
@@ -312,7 +369,10 @@ def budget_coverage(principal, month, *, scope=""):
     budgets = (
         visible_rows(Budget, principal)
         .filter(status=Budget.Status.ACTIVE, category__isnull=False)
+        # A budget covers spending only from its first amount (#851).
+        .filter(amounts__effective_month__lte=month)
         .select_related("category")
+        .distinct()
     )
     private_keys = set()
     household_keys = set()
@@ -386,14 +446,27 @@ def dashboard_budget_summary(principal, *, today=None):
     cards = month_budget_cards(principal, month)
     over_count = sum(1 for card in cards if card.over_budget)
     remaining_count = len(cards) - over_count
-    spent_minor = sum(card.spent_minor for card in cards if card.budget.category_id is None)
-    amount_minor = sum(card.amount_minor for card in cards if card.budget.category_id is None)
-    overall = next((card for card in cards if card.budget.category_id is None), None)
-    if overall is None and cards:
-        spent_minor = sum(card.spent_minor for card in cards)
-        amount_minor = sum(card.available_minor for card in cards)
-    # Phone home shows the few budgets that need a look first: over, then closest to the limit.
-    top_cards = sorted(cards, key=lambda card: (not card.over_budget, -card.percent, card.name.lower()))
+    overall_cards = [card for card in cards if card.budget.category_id is None]
+    # One meter per overall budget, never a sum: a private budget already counts
+    # household accounts, so adding a household one would count them twice.
+    meters = [
+        _budget_meter(card.spent_minor, card.available_minor, today, carry_minor=card.carry_minor,
+                      label=f"{card.budget.get_scope_display()} overall", scope=card.budget.scope)
+        for card in overall_cards
+    ]
+    if not meters and cards:
+        # The fallback (#847): spending within category budgets against their sum, each
+        # category once (#866). A private budget already measures household accounts, so
+        # where both scopes budget a category the private one counts, as coverage does (#725).
+        counted = _one_budget_per_category(cards)
+        over_category_count = sum(1 for card in counted if card.over_budget)
+        meters = [_budget_meter(sum(card.spent_minor for card in counted),
+                                sum(card.available_minor for card in counted), today,
+                                label="This month", caption="Sum of category budgets", fallback=True,
+                                over_category_count=over_category_count)]
+    # Phone home shows the few budgets that need a look first: over, the furthest over
+    # for their size first (#866), then closest to the limit.
+    top_cards = sorted(cards, key=_attention_order)
     return SimpleNamespace(
         month=month,
         cards=cards,
@@ -402,11 +475,78 @@ def dashboard_budget_summary(principal, *, today=None):
         count=len(cards),
         over_count=over_count,
         remaining_count=remaining_count,
-        overall=overall,
+        meters=meters,
+    )
+
+
+def _one_budget_per_category(cards):
+    """Category budget cards with one per category: the private budget where both scopes have one."""
+    private_categories = {card.budget.category_id for card in cards if card.budget.scope == Budget.Scope.PRIVATE}
+    return [
+        card for card in cards
+        if card.budget.category_id is not None
+        and (card.budget.scope == Budget.Scope.PRIVATE or card.budget.category_id not in private_categories)
+    ]
+
+
+def _attention_order(card):
+    """Over budget first, by over-by over the available total, largest first; a card with
+    nothing (or less) available and any spending ranks above every finite ratio. Then the
+    rest by percent spent; ties by name."""
+    if card.over_budget:
+        if card.available_minor <= 0:
+            return (0, 0, 0, card.name.lower())
+        return (0, 1, -Fraction(card.over_by_minor, card.available_minor), card.name.lower())
+    return (1, 0, -card.percent, card.name.lower())
+
+
+def _budget_meter(spent_minor, available_minor, today, *, label, carry_minor=0, scope="", caption="",
+                  fallback=False, over_category_count=0):
+    """One home "this month" meter (#847): spent of the month's total, with the pace to date.
+
+    The total is available_minor, what the month allows (the amount plus any rollover
+    carry): the base the Budgets page measures percent, left and over by against, so
+    "of", the bar, the percent and "over by" always agree. Pace uses it too: expected
+    spend to date is total x day of month / days in month, in whole minor units.
+    """
+    days = month_end(today).day
+    remaining_minor = available_minor - spent_minor
+    over_by_minor = max(-remaining_minor, 0)
+    percent = spent_percent(spent_minor, available_minor)
+    pace_minor = available_minor * today.day // days
+    pace_delta_minor = spent_minor - pace_minor
+    if pace_delta_minor > 0:
+        pace_state = "over"
+    elif pace_delta_minor < 0:
+        pace_state = "under"
+    else:
+        pace_state = "on"
+    return SimpleNamespace(
+        label=label,
+        scope=scope,
+        caption=caption,
+        fallback=fallback,
+        over_category_count=over_category_count,
         spent_minor=spent_minor,
         spent_display=format_minor(spent_minor),
-        amount_minor=amount_minor,
-        amount_display=format_minor(amount_minor),
+        amount_minor=available_minor,
+        amount_display=format_minor(available_minor),
+        carry_minor=carry_minor,
+        carry_display=format_minor(abs(carry_minor)),
+        remaining_minor=remaining_minor,
+        remaining_display=format_minor(remaining_minor),
+        over_budget=over_by_minor > 0,
+        over_by_minor=over_by_minor,
+        over_by_display=format_minor(over_by_minor),
+        percent=percent,
+        day=today.day,
+        days_in_month=days,
+        pace_minor=pace_minor,
+        pace_display=format_minor(pace_minor),
+        pace_percent=round(today.day * 100 / days, 1),
+        pace_state=pace_state,
+        pace_delta_minor=abs(pace_delta_minor),
+        pace_delta_display=format_minor(abs(pace_delta_minor)),
     )
 
 
@@ -553,7 +693,9 @@ def set_budget_rollover(principal, budget, enabled, *, month):
         turning_on = not budget.rollover_enabled
         budget.rollover_enabled = True
         if budget.rollover_started_month is None:
-            budget.rollover_started_month = month
+            # Never before the first amount, so no carry builds from months it did not exist (#851).
+            first = first_effective_month(budget)
+            budget.rollover_started_month = month if first is None else max(month, first)
         if turning_on:
             budget.rollover_enabled_at = _new_rollover_period_start(budget)
     else:

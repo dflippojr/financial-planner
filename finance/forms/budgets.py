@@ -13,7 +13,7 @@ from ..models import (
     Category,
 )
 from .common import AMOUNT_RANGE_ERROR, MAX_SIGNED_BIGINT
-from ..budget_services import parse_month
+from ..budget_services import parse_budget_month, validate_budget_month
 from ..access import visible_rows
 
 
@@ -63,8 +63,9 @@ class BudgetForm(forms.Form):
         return amount
 
     def clean_effective_month(self):
-
-        return parse_month(self.cleaned_data["effective_month"])
+        # Strict on purpose: a mistyped month is a field error, not a save to another month.
+        # parse_month stays lenient for URL parameters only.
+        return validate_budget_month(parse_budget_month(self.cleaned_data["effective_month"]))
 
     def save_payload(self):
         payload = {

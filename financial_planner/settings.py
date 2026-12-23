@@ -124,6 +124,9 @@ else:
             "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
             "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
             "PORT": os.environ.get("POSTGRES_PORT", "5432"),
+            # libpq fails a connection attempt that cannot complete within this
+            # many seconds, instead of waiting on the OS default (issue #909).
+            "OPTIONS": {"connect_timeout": 5},
         }
     }
 
@@ -254,6 +257,26 @@ LOGIN_BLOCK_SECONDS = int(os.environ.get("LOGIN_BLOCK_SECONDS", "900"))
 # buy unlimited guesses. The block ends with its window to keep any lockout short.
 LOGIN_USERNAME_FAILURE_LIMIT = int(os.environ.get("LOGIN_USERNAME_FAILURE_LIMIT", "20"))
 LOGIN_USERNAME_FAILURE_WINDOW_SECONDS = int(os.environ.get("LOGIN_USERNAME_FAILURE_WINDOW_SECONDS", "900"))
+
+
+def _optional_int(name):
+    value = os.environ.get(name, "").strip()
+    return int(value) if value else None
+
+
+# The confirmation step (/reauth/ and passkey confirmations) and account
+# recovery count failures on counters of their own, so failed sign-ins can't
+# block them. Each limit left unset uses the matching LOGIN_ value.
+REAUTH_FAILURE_LIMIT = _optional_int("REAUTH_FAILURE_LIMIT")
+REAUTH_FAILURE_WINDOW_SECONDS = _optional_int("REAUTH_FAILURE_WINDOW_SECONDS")
+REAUTH_BLOCK_SECONDS = _optional_int("REAUTH_BLOCK_SECONDS")
+REAUTH_USERNAME_FAILURE_LIMIT = _optional_int("REAUTH_USERNAME_FAILURE_LIMIT")
+REAUTH_USERNAME_FAILURE_WINDOW_SECONDS = _optional_int("REAUTH_USERNAME_FAILURE_WINDOW_SECONDS")
+RECOVERY_FAILURE_LIMIT = _optional_int("RECOVERY_FAILURE_LIMIT")
+RECOVERY_FAILURE_WINDOW_SECONDS = _optional_int("RECOVERY_FAILURE_WINDOW_SECONDS")
+RECOVERY_BLOCK_SECONDS = _optional_int("RECOVERY_BLOCK_SECONDS")
+RECOVERY_USERNAME_FAILURE_LIMIT = _optional_int("RECOVERY_USERNAME_FAILURE_LIMIT")
+RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS = _optional_int("RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS")
 PASSKEY_PENDING_MAX_AGE_SECONDS = int(os.environ.get("PASSKEY_PENDING_MAX_AGE_SECONDS", "300"))
 REAUTH_WINDOW_SECONDS = int(os.environ.get("REAUTH_WINDOW_SECONDS", "600"))
 GOOGLE_REAUTH_MAX_AGE_SECONDS = int(os.environ.get("GOOGLE_REAUTH_MAX_AGE_SECONDS", "300"))

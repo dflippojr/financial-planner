@@ -294,6 +294,11 @@ urlpatterns = [
     ),
     path("transactions/<int:transaction_id>/note-tags/", transaction_views.transaction_note_tags, name="transaction-note-tags"),
     path("transactions/<int:transaction_id>/category/", transaction_views.transaction_categorize, name="transaction-categorize"),
+    path(
+        "transactions/<int:transaction_id>/confirm-gap/",
+        transaction_views.transaction_confirm_gap,
+        name="transaction-confirm-gap",
+    ),
     path("transactions/<int:transaction_id>/split/", transaction_views.transaction_split, name="transaction-split"),
     path("transactions/<int:transaction_id>/unsplit/", transaction_views.transaction_unsplit, name="transaction-unsplit"),
     path(

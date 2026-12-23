@@ -6,7 +6,8 @@
   document.querySelectorAll("[data-ai-bead]").forEach(function (bead) {
     const tile = bead.closest("section, article, figure");
     if (!tile) return;
-    tile.classList.add("ai-tile");
+    // The bead rides the tile border, so from lg up the tile is drawn as a shared card (#863).
+    tile.classList.add("ai-tile", "lg:app-card");
     let frame = null;
     let hiding = null;
     let pointerX = 0;

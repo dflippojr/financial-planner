@@ -334,6 +334,17 @@ class ImportBatch(ArchivableModel):
         default=dict, null=True, blank=True, validators=(validate_json_object,)
     )
     imported_at = models.DateTimeField(auto_now_add=True)
+    # When the follow-up after a file import or manual entry finished (#954):
+    # transfer matching, rules, suggestions and alerts. Set in the follow-up's
+    # own transaction. Null means it has not finished yet, so the next import
+    # into the account or the daily pass runs it. A SimpleFIN batch is set when
+    # created: its follow-up runs inside the sync transaction.
+    followup_finished_at = models.DateTimeField(null=True, blank=True)
+    # While followup_finished_at is null: the ids of the rows the follow-up still
+    # owes, or null for every row of the batch. Undo sets it when it moves rows
+    # that never had a follow-up into a batch that had finished its own (#954),
+    # so the repair reaches those rows only.
+    followup_pending_ids = models.JSONField(null=True, blank=True)
     saved_csv_mapping = models.ForeignKey(
         SavedCsvMapping,
         on_delete=models.PROTECT,

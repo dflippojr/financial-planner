@@ -10,7 +10,7 @@
   {% include "finance/_fund_account_panel.html" with position=position %}
 </div>
 <aside class="page-side" aria-label="Reduce funds">
-  <section class="card border border-base-300 bg-base-100" aria-labelledby="reduce-heading">
+  <section class="card app-card" aria-labelledby="reduce-heading">
     <div class="card-body">
       <h2 id="reduce-heading" class="card-title text-base">Take money out</h2>
       {% if position.shortfall_minor > 0 %}

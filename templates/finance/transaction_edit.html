@@ -1,10 +1,29 @@
 {% extends "finance/base.html" %}
-{% load static %}
+{% load static ui %}
 {% block title %}Correct transaction · Financial Planner{% endblock %}
 {% block content %}
 <h1 class="mb-4 text-2xl font-bold">Correct transaction</h1>
 {% include "finance/_messages.html" %}
 <p class="mb-4 opacity-80">{{ transaction.account.name }} · {{ transaction.import_batch.get_source_display }} · {{ transaction.currency }}</p>
+{% if transaction.provisional_day %}
+<div role="status" class="alert {% if transaction.needs_gap_confirmation or provisional_overtaken %}alert-warning{% else %}alert-info{% endif %} mb-6 max-w-2xl flex flex-wrap">
+  <div class="min-w-0">
+    <p><strong>Provisional.</strong> This file row counts in every total until SimpleFIN sends the matching
+      transaction (same amount, {{ transaction.provisional_day|date:"Y-m-d" }}), which replaces it.</p>
+    {% if transaction.needs_gap_confirmation %}
+    <p class="mt-1">SimpleFIN covered {{ transaction.provisional_day|date:"Y-m-d" }} but sent no transaction for it. Confirm the row if it is real.</p>
+    {% elif provisional_overtaken %}
+    <p class="mt-1">Not matched: SimpleFIN has sent later transactions on this account without this one. Check whether it is real or a duplicate.</p>
+    {% endif %}
+  </div>
+  {% if transaction.needs_gap_confirmation %}
+  <form method="post" action="{% url 'transaction-confirm-gap' transaction.pk %}">
+    {% csrf_token %}
+    <button type="submit" class="btn btn-sm min-h-11">Confirm this row</button>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
 {% if is_split %}
 <h2 class="mb-3 text-xl font-semibold">Split parts</h2>
 <ul class="mb-6 space-y-3">
@@ -12,7 +31,7 @@
   <li>
     <form method="post" action="{% url 'transaction-split-part-category' transaction.pk part.pk %}" class="flex flex-wrap items-end gap-3">
       {% csrf_token %}
-      <p class="mb-0">{{ part.amount_display }}</p>
+      <p class="mb-0">{{ part.amount_display|amount_text }}</p>
       {% include "finance/_form_fields.html" with form=part_form %}
       <button type="submit" class="btn btn-primary">Save part category</button>
     </form>
@@ -134,12 +153,12 @@
 <p class="mb-3 text-sm">Up to 25 matching purchases, newest first. Refine the search to find an older purchase.</p>
 <ul class="mb-4 space-y-2">
   {% for purchase in refund_results %}
-  <li><a class="link" href="{% url 'transaction-edit' transaction.pk %}?original={{ purchase.pk }}">{{ purchase.transaction_date }} · {{ purchase.description }} · {{ purchase.amount_display }} {{ purchase.currency }} · {{ purchase.account.name }}</a></li>
+  <li><a class="link" href="{% url 'transaction-edit' transaction.pk %}?original={{ purchase.pk }}">{{ purchase.transaction_date }} · {{ purchase.description }} · {{ purchase.amount_display|amount_text }} · {{ purchase.account.name }}</a></li>
   {% empty %}<li>No matching purchases.</li>{% endfor %}
 </ul>
 {% endif %}
 {% if selected_original %}
-<p class="mb-3">Selected purchase: {{ selected_original.transaction_date }} · {{ selected_original.description }} · {{ selected_original.amount_display }} {{ selected_original.currency }} · {{ selected_original.account.name }}</p>
+<p class="mb-3">Selected purchase: {{ selected_original.transaction_date }} · {{ selected_original.description }} · {{ selected_original.amount_display|amount_text }} · {{ selected_original.account.name }}</p>
 {% endif %}
 {% if selected_original or refund_form.is_bound %}
 <form method="post" action="{% url 'transaction-link-refund' transaction.pk %}" class="mb-8 max-w-lg">
@@ -155,7 +174,7 @@
 <h2 class="mb-3 text-xl font-semibold">Correction history</h2>
 <ol class="list-decimal pl-6">
   {% for entry in correction_history %}
-  <li>{{ entry.recorded_at }} · {{ entry.actor_label }} · {{ entry.get_field_name_display }}: {{ entry.previous_display }} → {{ entry.new_display }}</li>
+  <li>{{ entry.recorded_at }} · {{ entry.actor_label }} · {{ entry.get_field_name_display }}: {% if entry.field_name == "amount_minor" %}{{ entry.previous_display|amount_text }} → {{ entry.new_display|amount_text }}{% else %}{{ entry.previous_display }} → {{ entry.new_display }}{% endif %}</li>
   {% endfor %}
 </ol>
 {% endif %}

@@ -12,7 +12,7 @@
 </p>
 
 {% if not connection %}
-<section class="card bg-base-100 shadow-sm mb-6 max-w-lg">
+<section class="card app-card mb-6 max-w-lg">
   <div class="card-body">
     <h2 class="card-title">Connect SimpleFIN</h2>
     <form method="post">
@@ -24,7 +24,7 @@
   </div>
 </section>
 {% else %}
-<section class="card bg-base-100 shadow-sm mb-6">
+<section class="card app-card mb-6">
   <div class="card-body">
     <h2 class="card-title">SimpleFIN</h2>
     {% if connection.last_sync_result %}
@@ -59,7 +59,7 @@
   </div>
 </section>
 
-<section class="card bg-base-100 shadow-sm mb-6" aria-labelledby="simplefin-banks-heading">
+<section class="card app-card mb-6" aria-labelledby="simplefin-banks-heading">
   <div class="card-body" id="simplefin-flow"
        data-csrf="{{ csrf_token }}"
        data-start-url="{% url 'simplefin-flow-start' %}"
@@ -116,7 +116,7 @@
 </section>
 
 {% if rows %}
-<section class="card bg-base-100 shadow-sm mb-6">
+<section class="card app-card mb-6">
   <div class="card-body">
     <h2 class="card-title">SimpleFIN accounts</h2>
     <p class="text-sm opacity-80 mb-4">
@@ -198,7 +198,7 @@
 {% endif %}
 
 {% if orphans %}
-<section class="card bg-base-100 shadow-sm mb-6" aria-labelledby="simplefin-orphans-heading">
+<section class="card app-card mb-6" aria-labelledby="simplefin-orphans-heading">
   <div class="card-body">
     <h2 class="card-title" id="simplefin-orphans-heading">No longer reported by SimpleFIN</h2>
     <p class="text-sm opacity-80 max-w-2xl">

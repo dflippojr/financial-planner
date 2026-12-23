@@ -7,6 +7,7 @@ from django import forms
 from django.core.exceptions import ValidationError
 
 from ..money_input import MoneyField
+from ..templatetags.ui import amount_text
 
 from ..models import (
     Category,
@@ -15,6 +16,7 @@ from ..models import (
     TransactionSplit,
 )
 from ..ledger_counting import editing_exclusion_exists_for
+from ..ledger_edits import CategoryBoundary
 from ..refund_links import REFUND_LINK_RULE, SPLIT_PART_MISMATCH
 from ..refund_links import SPLIT_PART_REQUIRED
 from ..category_services import assignable_categories
@@ -56,6 +58,14 @@ def refund_candidates(principal, refund):
 
 
 
+def _split_part_label(boundary):
+    """Each split part's choice label: its category as the member may read it, then its amount.
+
+    The amount uses the shared money format, as on the rest of the page; __str__ keeps the raw display.
+    """
+    return lambda part: f"{boundary.label(part.category)} {amount_text(part.amount_display)}"
+
+
 class RefundLinkForm(forms.Form):
     original = forms.ModelChoiceField(
         queryset=Transaction.objects.none(), required=True, label="Original purchase", widget=forms.HiddenInput
@@ -84,6 +94,7 @@ class RefundLinkForm(forms.Form):
             .order_by("position")
         )
         self.fields["original_part"].error_messages["invalid_choice"] = SPLIT_PART_MISMATCH
+        self.fields["original_part"].label_from_instance = _split_part_label(CategoryBoundary(principal))  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
 
     def clean(self):
         cleaned = super().clean()
@@ -169,7 +180,7 @@ class SplitTransactionForm(forms.Form):
                         break
             self.fields[name] = forms.ChoiceField(
                 choices=choices,
-                label=f"Refund on {refund.transaction_date} ({refund.amount_display})",
+                label=f"Refund on {refund.transaction_date} ({amount_text(refund.amount_display)})",
                 initial=initial,
             )
             self.refund_fields.append(name)

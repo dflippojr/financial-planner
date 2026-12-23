@@ -1,8 +1,10 @@
 """Recurring series: create and review."""
 
 
+from django.contrib import messages
 from django.http import Http404
 from django.shortcuts import redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
@@ -22,18 +24,25 @@ from .recurring_services import (
     cancel_recurring_series,
     confirm_resume_recurring_series,
     confirm_recurring_series,
-    confirmed_totals_once_per_bill,
+    kind_totals_once_per_bill,
     dismiss_price_change,
     dismiss_recurring_series,
     keep_cancelled_recurring_series,
     list_addable_transactions,
     merge_recurring_series,
+    planned_items_replacing,
     refresh_recurring_series,
+    set_recurring_series_kind,
     remove_recurring_member,
     household_review,
     undo_cancel_recurring_series,
 )
-from .recurring_review import build_recurring_review, price_change_percent_for
+from .recurring_review import (
+    build_recurring_review,
+    cancellable_series_ids,
+    next_charge,
+    price_change_percent_for,
+)
 from .cash_flow import (
     format_minor,
 )
@@ -64,22 +73,43 @@ def _recurring_chart_data(confirmed, monthly_minor, annual_minor, monthly_displa
 
 
 
+def _notice_unreplaced_planned_items(request, series_id, planned_names, reason="removed with its last charge"):
+    """Tell the member when an action removed a bill while planned items stood in for it."""
+    if not planned_names or RecurringSeries.objects.filter(pk=series_id).exists():
+        return
+    for name in planned_names:
+        messages.info(
+            request,
+            f"The planned item \u201c{name}\u201d no longer replaces a bill: the bill was {reason}. "
+            "Edit the planned item to choose another.",
+        )
+
+
 def _handle_recurring_post(request):
     try:
         series_id = int(request.POST.get("series_id", "0"))
     except (TypeError, ValueError) as exc:
         raise Http404 from exc
     action = request.POST.get("action")
+    # The bill an action can empty; a merge can empty its target.
+    emptied_id = series_id
+    if action == "merge":
+        try:
+            emptied_id = int(request.POST.get("target_id", "0"))
+        except (TypeError, ValueError) as exc:
+            raise Http404 from exc
+    # Read before the action: removing a bill clears the planned items' link.
+    planned_names = (
+        planned_items_replacing(request.user, emptied_id) if action in ("remove", "keep_cancelled", "merge") else []
+    )
+    # A merge always deletes its source.
+    merged_names = planned_items_replacing(request.user, series_id) if action == "merge" else []
     if action == "confirm":
         service_or_404(lambda: confirm_recurring_series(request.user, series_id))
     elif action == "dismiss":
         service_or_404(lambda: dismiss_recurring_series(request.user, series_id))
     elif action == "merge":
-        try:
-            target_id = int(request.POST.get("target_id", "0"))
-        except (TypeError, ValueError) as exc:
-            raise Http404 from exc
-        service_or_404(lambda: merge_recurring_series(request.user, series_id, target_id))
+        service_or_404(lambda: merge_recurring_series(request.user, series_id, emptied_id))
     elif action == "remove":
         try:
             transaction_id = int(request.POST.get("transaction_id", "0"))
@@ -102,11 +132,20 @@ def _handle_recurring_post(request):
         service_or_404(lambda: confirm_resume_recurring_series(request.user, series_id))
     elif action == "keep_cancelled":
         service_or_404(lambda: keep_cancelled_recurring_series(request.user, series_id))
+    elif action == "set_kind":
+        kind = request.POST.get("kind", "")
+        service_or_404(lambda: set_recurring_series_kind(request.user, series_id, kind))
     elif action == "dismiss_price":
         service_or_404(lambda: dismiss_price_change(request.user, series_id))
     else:
         raise Http404
+    _notice_unreplaced_planned_items(request, series_id, merged_names, reason="merged into another")
+    _notice_unreplaced_planned_items(request, emptied_id, planned_names)
     service_or_404(lambda: refresh_recurring_series(request.user))
+    shown = request.POST.get("shown_kind", "")
+    if shown in RecurringSeries.Kind.values:
+        # Keep the kind filter the member was looking at.
+        return redirect(f"{reverse('recurring-review')}?kind={shown}")
     return redirect("recurring-review")
 
 
@@ -164,6 +203,29 @@ def recurring_create(request):
 
 
 
+_KIND_FILTER_LABELS = (
+    ("", "All"),
+    (RecurringSeries.Kind.SUBSCRIPTION, "Subscriptions"),
+    (RecurringSeries.Kind.BILL, "Bills"),
+)
+
+
+def _kind_filter(raw_kind, confirmed):
+    """(the chosen kind or "" for all, the filter links with a count each, the series to list)."""
+    chosen = raw_kind if raw_kind in RecurringSeries.Kind.values else ""
+    base = reverse("recurring-review")
+    options = [
+        {
+            "label": label,
+            "url": f"{base}?kind={kind}" if kind else base,
+            "current": kind == chosen,
+            "count": sum(1 for series in confirmed if not kind or series.bill_kind == kind),
+        }
+        for kind, label in _KIND_FILTER_LABELS
+    ]
+    return chosen, options, [series for series in confirmed if not chosen or series.bill_kind == chosen]
+
+
 def _recurring_merge_selection(raw_merge, grouping_series):
     if raw_merge is None:
         return None, []
@@ -202,11 +264,33 @@ def recurring_review(request):
         for series in visible
         if series.status in (RecurringSeries.Status.POSSIBLE, RecurringSeries.Status.SUGGESTED)
     ]
-    monthly_minor, annual_minor = confirmed_totals_once_per_bill(confirmed, review)
+    totals = kind_totals_once_per_bill(confirmed, review)
+    monthly_minor, annual_minor = totals.monthly_minor, totals.annual_minor
     confirmed.sort(key=lambda series: (-series.monthly_minor, series.display_name, series.pk))
+    for series in visible:
+        # Every confirmed series the page lists, active or cancelled, shows and
+        # changes its household bill's one kind, whichever copy the row is (#859).
+        if series.status == RecurringSeries.Status.CONFIRMED:
+            series.bill_kind = review.kind_of(series)
+            series.bill_kind_label = RecurringSeries.Kind(series.bill_kind).label
+    # The filter narrows the list only; every total and the chart keep all confirmed series.
+    kind_filter, kind_options, listed = _kind_filter(request.GET.get("kind", ""), confirmed)
     currency = confirmed[0].currency if confirmed else "USD"
     monthly_display = _money_display(monthly_minor, currency)
     annual_display = _money_display(annual_minor, currency)
+    kind_totals = [
+        {
+            "label": label,
+            "monthly_minor": monthly,
+            "annual_minor": annual,
+            "monthly_display": _money_display(monthly, currency),
+            "annual_display": _money_display(annual, currency),
+        }
+        for label, monthly, annual in (
+            ("Subscriptions", totals.subscription_monthly_minor, totals.subscription_annual_minor),
+            ("Bills", totals.bill_monthly_minor, totals.bill_annual_minor),
+        )
+    ]
     grouping_series = [
         series
         for series in own
@@ -233,6 +317,9 @@ def recurring_review(request):
     upcoming, price_change_rows, missed, cancelled = build_recurring_review(
         request.user, visible, today=today
     )
+    for series in confirmed:
+        series.next_charge = next_charge(series, today=today)
+    cancellable_ids = cancellable_series_ids(request.user, [item.series for item in missed])
     return render(
         request,
         "finance/recurring_review.html",
@@ -241,11 +328,16 @@ def recurring_review(request):
             "skipped_merchants": Person.objects.values_list("recurring_skipped_merchants", flat=True).get(
                 pk=request.user.person.pk
             ),
-            "confirmed": confirmed,
+            "confirmed": listed,
+            "has_confirmed": bool(confirmed),
+            "kind_filter": kind_filter,
+            "kind_options": kind_options,
+            "kind_totals": kind_totals,
             "upcoming": upcoming,
             "price_changes": price_change_rows,
             "price_change_percent": price_change_percent_for(request.user),
             "missed_charges": missed,
+            "cancellable_ids": cancellable_ids,
             "cancelled_series": cancelled,
             "monthly_display": monthly_display,
             "annual_display": annual_display,

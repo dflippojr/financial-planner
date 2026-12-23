@@ -20,7 +20,7 @@ range_to and filter_form from the page.
     <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
     Filters
   </summary>
-  <form method="get" class="mt-2 flex flex-wrap items-end gap-x-3 rounded-box border border-base-300 bg-base-100 p-4">
+  <form method="get" class="mt-2 flex flex-wrap items-end gap-x-3 app-card p-4">
     {% include "finance/_form_fields.html" with form=filter_form %}
     {% if keep_tab %}<input type="hidden" name="tab" value="{{ keep_tab }}">{% endif %}
     <div class="mb-3 flex flex-wrap gap-2">

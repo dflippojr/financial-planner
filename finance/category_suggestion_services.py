@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import replace
 from urllib.parse import urlencode
 
 from django.core.exceptions import PermissionDenied
@@ -16,7 +17,7 @@ from .input_limits import MAX_DESCRIPTION_CHARS, MAX_PROMPT_CHARS, MAX_PROMPT_LI
 from .ai.jobs import enqueue_jobs, parked_notice
 from .ai.services import member_has_ai, resolve_ai, run_structured
 from .ai.tools import ai_nameable_categories, visible_accounts
-from .ai.types import ProviderResult
+from .ai.types import PROVIDER_ERROR, ProviderResult
 from .lifecycle_services import lock_actor_household
 from .access import DENIED, require_person
 from .category_services import assign_category, assignable_categories
@@ -51,9 +52,10 @@ def eligible_uncategorized(person, transaction_ids=None):
         .annotate(_excluded=exclusion_exists_for(person), _edit_excluded=editing_exclusion_exists_for(person))
         .filter(_edit_excluded=False)
     )
-    if transaction_ids is not None:
-        query = query.filter(pk__in=list(transaction_ids))
-    covered = _current_suggestion_txn_ids(person)
+    asked = None if transaction_ids is None else list(transaction_ids)
+    if asked is not None:
+        query = query.filter(pk__in=asked)
+    covered = _current_suggestion_txn_ids(person, asked)
     if covered:
         query = query.exclude(pk__in=covered)
     return query.order_by("pk")
@@ -239,12 +241,17 @@ def run_category_suggestion_job(person, job, *, backend, session_id="", on_sessi
     )
     if not result.ok:
         return result
+    suggested = _parse_suggestions(result.answer)
+    if suggested is None:
+        # A failed attempt under the job's budget (#946). Returned, not raised: an exception
+        # would keep the finished session and poll the same answer again.
+        return replace(result, ok=False, answer=None, failure_code=PROVIDER_ERROR, session_open=False)
     allowed = {item.pk for item in categories}
     by_id = {txn.pk: txn for txn in txns}
     connection, resolved_backend = resolve_ai(person, use_chat=False, requested_backend=backend)
     provider = connection.kind if connection else "agent_harness"
     chosen = backend or resolved_backend
-    for txn_id, category_id in _parse_suggestions(result.answer):
+    for txn_id, category_id in suggested:
         txn = by_id.get(txn_id)
         if txn is None or category_id not in allowed:
             continue
@@ -333,10 +340,13 @@ def _top_up_queued_job(job_pk, remaining):
         return rest, job
 
 
-def _current_suggestion_txn_ids(person):
+def _current_suggestion_txn_ids(person, asked=None):
+    rows = CategorySuggestion.objects.filter(member=person)
+    if asked is not None:
+        # Loading every suggestion costs more with each past one, so a list of rows checks only those (#945).
+        rows = rows.filter(transaction_id__in=asked)
     ids = []
-    rows = CategorySuggestion.objects.filter(member=person).select_related("transaction")
-    for row in rows:
+    for row in rows.select_related("transaction"):
         if suggestion_is_current(row, row.transaction):
             ids.append(row.transaction_id)
     return ids
@@ -378,14 +388,11 @@ def _build_prompt(txns, categories):
 
 
 def _parse_suggestions(answer):
+    """The usable (transaction id, category id) pairs, or None when the answer has no suggestions list."""
     payload = _extract_json(answer)
-    if payload is None:
-        return []
-    rows = payload
-    if isinstance(payload, dict):
-        rows = payload.get("suggestions")
+    rows = payload.get("suggestions") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
-        return []
+        return None
     parsed = []
     for item in rows:
         if not isinstance(item, dict):
@@ -405,25 +412,36 @@ def _parse_suggestions(answer):
 
 def _extract_json(answer):
     text = (answer or "").strip()
-    if not text:
-        return None
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+    payload = _load_json(text)
+    if payload is not None:
+        return payload
+    # The content of one closed Markdown fence is the answer, wherever the fence stands.
+    parts = re.split(r"`{3,}", text)
+    if len(parts) == 3:
+        payload = _load_json(re.sub(r"^\w+", "", parts[1]))
+        if payload is not None:
+            return payload
     match = re.search(r"(\{.*\}|\[.*\])", text, flags=re.DOTALL)
     if not match:
         return None
+    payload = _load_json(match.group(1))
+    if isinstance(payload, list) and not any(isinstance(item, dict) for item in payload):
+        # Brackets in prose, or the empty list of a cut-off object, are not a suggestions list.
+        return None
+    return payload
+
+
+def _load_json(text):
     try:
-        return json.loads(match.group(1))
-    except json.JSONDecodeError:
+        return json.loads(text)
+    except (ValueError, RecursionError):  # JSONDecodeError, integer digit limit, deep nesting
         return None
 
 
 def _as_int(value):
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: JSON Infinity
         return None
 
 

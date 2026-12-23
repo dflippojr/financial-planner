@@ -1,4 +1,5 @@
 from datetime import date
+import re
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,6 +24,7 @@ from finance.models import (
     RecurringSeriesMember,
     SavingsGoal,
     Transaction,
+    TransferPair,
 )
 from finance.bills_calendar import calendar_inputs
 from finance.refund_links import link_refund
@@ -34,7 +36,9 @@ from finance.savings_goal_plan import (
     ON_TIME,
     build_funding_plan,
     fill_goals,
+    months_label,
     order_goals,
+    plan_account_ids,
     set_savings_buffer,
     target_check,
 )
@@ -239,15 +243,18 @@ def test_default_buffer_is_one_month_of_average_spending_and_zero_removes_it():
     household = make_household(owner)
     monthly_surplus(owner, 300_000, 200_000)
     add_spending(owner, make_account(owner), [7, 8, 9], 90_000)
-    make_goal(owner, "Laptop", 300_000, priority=1)
+    make_goal(owner, "Laptop", 30_000, priority=1)
 
     default_plan = build_funding_plan(owner.user, today=TODAY)
     set_savings_buffer(owner.user, 0)
     no_buffer_plan = build_funding_plan(owner.user, today=TODAY)
 
     assert default_plan.buffer_minor == 90_000 and default_plan.buffer_source == "default"
-    # 900.00 is set aside first, so 3,000.00 takes four months instead of three.
-    assert month_label(default_plan.rows[0]) == "2027-02"
+    # The same spending is also the everyday baseline (#962): July to September
+    # average 900.00, so the surplus is 1,000.00 - 900.00 = 100.00 a month. The 900.00 buffer takes nine months
+    # (November to July), so 300.00 is funded in October 2027 instead of January.
+    assert default_plan.everyday_minor == 90_000
+    assert month_label(default_plan.rows[0]) == "2027-10"
     assert no_buffer_plan.buffer_minor == 0 and no_buffer_plan.buffer_source == "household"
     assert month_label(no_buffer_plan.rows[0]) == "2027-01"
     household.refresh_from_db()
@@ -495,7 +502,7 @@ def make_confirmed_series(person, name, account, *, months=(7, 8, 9), amount_min
 def household_series_names(principal):
     return sorted(
         item.name
-        for item in visible_projection_inputs(principal, scope="household")
+        for item in visible_projection_inputs(principal, today=TODAY, scope="household")
         if item.source == "series"
     )
 
@@ -557,7 +564,7 @@ def test_private_account_series_never_reach_a_household_projection():
     assert summary(build_funding_plan(owner.user, today=TODAY, scope="household")) == before
     assert not any(
         item.source == "series"
-        for item in visible_projection_inputs(member.user, scope="household")
+        for item in visible_projection_inputs(member.user, today=TODAY, scope="household")
     )
 
 
@@ -569,7 +576,7 @@ def test_household_bills_calendar_and_projection_match_for_every_member():
 
     def view(person):
         return (
-            [(row.name, row.amount_minor, row.start) for row in calendar_inputs(person.user, scope="household")],
+            [(row.name, row.amount_minor, row.start) for row in calendar_inputs(person.user, today=TODAY, scope="household")],
             [(m.start, m.income_minor, m.spending_minor) for m in projected_months_for(person.user, today=TODAY, scope="household")],
         )
 
@@ -585,8 +592,8 @@ def test_household_projection_keeps_two_distinct_bills_from_the_same_merchant():
     make_confirmed_series(owner, "Synthetic Insurance", shared, amount_minor=90_000)
     make_confirmed_series(member, "Synthetic Insurance", shared, amount_minor=40_000)
 
-    owner_items = [i for i in visible_projection_inputs(owner.user, scope="household") if i.source == "series"]
-    member_items = [i for i in visible_projection_inputs(member.user, scope="household") if i.source == "series"]
+    owner_items = [i for i in visible_projection_inputs(owner.user, today=TODAY, scope="household") if i.source == "series"]
+    member_items = [i for i in visible_projection_inputs(member.user, today=TODAY, scope="household") if i.source == "series"]
 
     assert sorted(i.amount_minor for i in owner_items) == [40_000, 40_000, 90_000]
     assert [i.amount_minor for i in owner_items] == [i.amount_minor for i in member_items]
@@ -606,7 +613,7 @@ def test_a_planned_item_replacing_a_bill_still_replaces_it_after_the_replaced_se
     RecurringSeries.objects.filter(pk=owner_series.pk).update(cancelled_at=timezone.now())
 
     for person in (owner, member):
-        names = [i.name for i in visible_projection_inputs(person.user, scope="household")]
+        names = [i.name for i in visible_projection_inputs(person.user, today=TODAY, scope="household")]
         assert "Synthetic Electric" not in names
         assert "Synthetic Electric plan" in names
 
@@ -630,7 +637,7 @@ def test_a_household_bill_that_moved_between_accounts_survives_a_single_account_
 
     for person in (owner, member):
         names = [
-            i.name for i in visible_projection_inputs(person.user, account=new_account, scope="household") if i.source == "series"
+            i.name for i in visible_projection_inputs(person.user, today=TODAY, account=new_account, scope="household") if i.source == "series"
         ]
         assert names == ["Synthetic Electric"]
 
@@ -894,7 +901,7 @@ def test_household_projection_counts_a_bill_once_when_histories_chain_through_a_
     )
 
     for person in (owner, member):
-        items = [i for i in visible_projection_inputs(person.user, scope="household") if i.source == "series"]
+        items = [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household") if i.source == "series"]
         assert len(items) == 1
 
 
@@ -905,7 +912,7 @@ def test_a_combined_view_of_only_household_accounts_keeps_the_viewers_own_series
     make_confirmed_series(owner, "Synthetic Electric", shared)
     accounts = Account.objects.visible_to(member.user).filter(scope=Account.Scope.HOUSEHOLD)
 
-    items = visible_projection_inputs(member.user, accounts=accounts)
+    items = visible_projection_inputs(member.user, today=TODAY, accounts=accounts)
 
     assert [i for i in items if i.source == "series"] == []
 
@@ -919,7 +926,7 @@ def test_household_projection_counts_one_bill_when_members_series_use_different_
     RecurringSeries.objects.filter(pk=renamed.pk).update(cadence=RecurringSeries.Cadence.QUARTERLY)
 
     for person in (owner, member):
-        items = [i for i in visible_projection_inputs(person.user, scope="household") if i.source == "series"]
+        items = [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household") if i.source == "series"]
         assert len(items) == 1
 
 
@@ -933,7 +940,7 @@ def test_calendar_links_another_members_household_bill_to_its_latest_charge():
     latest = series.members.order_by("transaction__transaction_date").last().transaction
 
     def bill_url(person):
-        (row,) = [r for r in calendar_inputs(person.user, scope="household") if r.name == "Synthetic Electric"]
+        (row,) = [r for r in calendar_inputs(person.user, today=TODAY, scope="household") if r.name == "Synthetic Electric"]
         return _item_url(row)
 
     assert bill_url(owner) == f"{reverse('recurring-review')}#series-{series.pk}"
@@ -957,7 +964,7 @@ def test_a_cancelled_series_still_links_the_histories_it_bridges():
     RecurringSeries.objects.filter(pk=bridge.pk).update(cancelled_at=timezone.now())
 
     for person in (owner, member):
-        items = [i for i in visible_projection_inputs(person.user, scope="household") if i.source == "series"]
+        items = [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household") if i.source == "series"]
         assert len(items) == 1
 
 
@@ -974,15 +981,16 @@ def test_a_series_touching_a_private_account_never_bridges_household_bills():
     owner, member, household = household_fixture()
     shared = Account.objects.get(name="Synthetic Joint")
     private_account = make_account(owner, name=SECRET_ACCOUNT)
-    first = make_confirmed_series(owner, "Synthetic Insurance", shared, months=(1, 2, 3), amount_minor=40_000)
+    # Both still charge recently enough to project (#975); only a bridge could merge them.
+    first = make_confirmed_series(owner, "Synthetic Insurance", shared, months=(6, 7, 8), amount_minor=40_000)
     second = make_confirmed_series(member, "Synthetic Insurance", shared, months=(7, 8, 9), amount_minor=90_000)
     mixed = make_confirmed_series(owner, "Synthetic Mixed", private_account, months=(5,))
     link_charges(mixed, first, second)
-    before = sorted(i.amount_minor for i in visible_projection_inputs(member.user, scope="household") if i.source == "series")
+    before = sorted(i.amount_minor for i in visible_projection_inputs(member.user, today=TODAY, scope="household") if i.source == "series")
 
     assert before == [40_000, 90_000]
     assert before == sorted(
-        i.amount_minor for i in visible_projection_inputs(owner.user, scope="household") if i.source == "series"
+        i.amount_minor for i in visible_projection_inputs(owner.user, today=TODAY, scope="household") if i.source == "series"
     )
 
 
@@ -1002,7 +1010,7 @@ def test_a_replacement_reaches_the_whole_bill_through_cancelled_bridges():
     )
 
     for person in (owner, member):
-        names = [i.name for i in visible_projection_inputs(person.user, scope="household")]
+        names = [i.name for i in visible_projection_inputs(person.user, today=TODAY, scope="household")]
         assert "Synthetic Electric" not in names
         assert "Synthetic Electric plan" in names
 
@@ -1018,7 +1026,7 @@ def test_single_account_household_view_picks_the_series_with_the_current_price()
 
     for person in (owner, member):
         items = [
-            i for i in visible_projection_inputs(person.user, account=account_a, scope="household")
+            i for i in visible_projection_inputs(person.user, today=TODAY, account=account_a, scope="household")
             if i.source == "series"
         ]
         assert [i.amount_minor for i in items] == [350_000]
@@ -1041,7 +1049,7 @@ def add_charge(series, account, on, amount_minor, *, number):
 
 
 def household_series_inputs(person, **kwargs):
-    return [i for i in visible_projection_inputs(person.user, scope="household", **kwargs) if i.source == "series"]
+    return [i for i in visible_projection_inputs(person.user, today=TODAY, scope="household", **kwargs) if i.source == "series"]
 
 
 @pytest.mark.django_db
@@ -1147,3 +1155,256 @@ def test_fill_goals_treats_a_negative_buffer_as_none():
     funded, months = fill_goals([(1, 1_100)], [1_000, 1_000], -100)
     assert months[0].held_minor == 0 and months[0].available_minor == 1_000
     assert funded == {1: 1}
+
+
+@pytest.mark.django_db
+def test_plan_page_shows_amounts_in_the_shared_money_format():
+    # #857: remaining, target, buffer, surplus, held and available used to print "2,000.00 USD".
+    owner = make_person("owner")
+    make_household(owner)
+    monthly_surplus(owner, 300_000, 200_000)
+    make_goal(owner, "Laptop", 200_000, priority=1)
+
+    with patch("finance.savings_goal_plan_views.timezone.localdate", return_value=TODAY):
+        body = signed_in(owner).get(reverse("savings-goal-plan")).content.decode()
+
+    assert "$2,000.00 <span" in body
+    assert "of $2,000.00</span>" in body
+    assert "Safety buffer: $" in body
+    assert '<td class="tabular-nums">$1,000.00</td>' in body
+    assert re.search(r"\d USD", body) is None
+
+
+# -- everyday-spending baseline (#962) ----------------------------------------
+
+
+def spend(owner, account, on, amount_minor, *, description="Synthetic groceries"):
+    return make_transaction(owner, account, transaction_date=on, amount_minor=-amount_minor, description=description)
+
+
+def card_spending(owner, account, amount_minor, *, months=(7, 8, 9)):
+    """Ordinary card purchases on the first of each month, so each month is covered from its start."""
+    return [spend(owner, account, date(2026, month, 1), amount_minor) for month in months]
+
+
+@pytest.mark.django_db
+def test_surplus_subtracts_everyday_spending_and_moves_the_funding_date_later():
+    owner = make_person("owner")
+    make_household(owner)
+    set_savings_buffer(owner.user, 0)
+    checking = make_account(owner)
+    card = make_account(owner, name="Synthetic Card", account_type=Account.Type.CREDIT_CARD)
+    plan_item(owner, "Synthetic pay", PlannedItem.Kind.INCOME, 500_000)
+    plan_item(owner, "Synthetic rent", PlannedItem.Kind.EXPENSE, 100_000)
+    make_confirmed_series(owner, "Synthetic Power", checking, amount_minor=50_000)
+    card_spending(owner, card, 60_000)
+    make_goal(owner, "Car", 1_050_000, priority=1)
+
+    plan = build_funding_plan(owner.user, today=TODAY)
+
+    # 5,000 in, 1,000 planned, 500 recurring: 3,500 before the baseline. The
+    # recurring charges sit in the same months as the card purchases but are
+    # already counted, so the baseline is the card spending alone.
+    assert [month.surplus_display for month in plan.months][:2] == ["2,900.00 USD", "2,900.00 USD"]
+    # 3 x 3,500 = 10,500 funded the goal in January; 3 x 2,900 = 8,700 falls
+    # short, so it is funded in February.
+    assert month_label(plan.rows[0]) == "2027-02"
+    assert plan.everyday_minor == 60_000
+    assert plan.everyday_months == [date(2026, 7, 1), date(2026, 8, 1), date(2026, 9, 1)]
+
+
+@pytest.mark.django_db
+def test_charges_of_a_series_a_planned_item_replaces_are_not_counted_twice():
+    owner = make_person("owner")
+    make_household(owner)
+    set_savings_buffer(owner.user, 0)
+    checking = make_account(owner)
+    rent = make_confirmed_series(owner, "Synthetic Rent", checking, amount_minor=150_000)
+    plan_item(owner, "Synthetic pay", PlannedItem.Kind.INCOME, 500_000)
+    replacement = plan_item(owner, "New rent", PlannedItem.Kind.EXPENSE, 160_000)
+    replacement.replaces_series = rent
+    replacement.save()
+    card_spending(owner, checking, 40_000)
+
+    plan = build_funding_plan(owner.user, today=TODAY)
+
+    # The old rent charges stand behind the planned item, so only the 400.00 of
+    # card spending is everyday: 5,000 - 1,600 - 400 = 3,000.
+    assert plan.everyday_minor == 40_000
+    assert plan.months[0].surplus_display == "3,000.00 USD"
+
+
+def make_pair(left, right, kind=TransferPair.Kind.TRANSFER):
+    first, second = (left, right) if left.pk < right.pk else (right, left)
+    return TransferPair.objects.create(
+        leg_a=first, leg_b=second, status=TransferPair.Status.CONFIRMED, kind=kind,
+        confidence=TransferPair.Confidence.HIGH, reasons=["synthetic"],
+    )
+
+
+@pytest.mark.django_db
+def test_transfers_refunds_and_untracked_rows_stay_out_of_the_baseline():
+    owner = make_person("owner")
+    make_household(owner)
+    checking = make_account(owner)
+    card = make_account(owner, name="Synthetic Card", account_type=Account.Type.CREDIT_CARD)
+    card_spending(owner, card, 60_000)
+    # A card payment between the member's own accounts.
+    payment = spend(owner, checking, date(2026, 8, 5), 40_000, description="Synthetic card payment")
+    received = make_transaction(
+        owner, card, transaction_date=date(2026, 8, 5), amount_minor=40_000, description="Synthetic payment thanks"
+    )
+    make_pair(payment, received, TransferPair.Kind.CARD_PAYMENT)
+    # A transfer to an account the app does not track.
+    untracked = spend(owner, checking, date(2026, 8, 6), 70_000, description="Synthetic brokerage transfer")
+    Transaction.objects.filter(pk=untracked.pk).update(untracked_transfer=True)
+    # A purchase refunded in full nets to nothing.
+    jacket = spend(owner, card, date(2026, 8, 7), 25_000, description="Synthetic jacket")
+    returned = make_transaction(
+        owner, card, transaction_date=date(2026, 8, 20), amount_minor=25_000, description="Synthetic jacket return"
+    )
+    link_refund(owner, returned.pk, jacket.pk)
+    # A refund of a recurring charge leaves with the charge; it must not shrink everyday spending.
+    power = make_confirmed_series(owner, "Synthetic Power", checking, amount_minor=50_000)
+    credit = make_transaction(
+        owner, checking, transaction_date=date(2026, 9, 25), amount_minor=50_000, description="Synthetic power credit"
+    )
+    link_refund(owner, credit.pk, power.members.order_by("transaction__transaction_date").last().transaction_id)
+
+    plan = build_funding_plan(owner.user, today=TODAY)
+
+    assert plan.everyday_minor == 60_000
+
+
+@pytest.mark.django_db
+def test_baseline_reads_only_the_rows_each_plan_scope_can_see():
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    card_spending(owner, shared, 30_000)
+    card_spending(owner, make_account(owner, name="Owner Card"), 60_000)
+    card_spending(partner, make_account(partner, name="Partner Card"), 90_000)
+
+    def baseline(person, scope=""):
+        return build_funding_plan(person.user, today=TODAY, scope=scope).everyday_minor
+
+    assert baseline(owner) == 90_000
+    assert baseline(partner) == 120_000
+    assert baseline(owner, SavingsGoal.Scope.PRIVATE) == 60_000
+    assert baseline(partner, SavingsGoal.Scope.PRIVATE) == 90_000
+    assert baseline(owner, SavingsGoal.Scope.HOUSEHOLD) == baseline(partner, SavingsGoal.Scope.HOUSEHOLD) == 30_000
+
+
+def history_from(owner, account, start, rows):
+    batch = ImportBatch.objects.create(
+        account=account,
+        imported_by=owner,
+        source=ImportBatch.Source.HUNTINGTON,
+        source_file_sha256="d" * 64,
+        date_range_start=start,
+        date_range_end=date(2026, 9, 30),
+    )
+    for index, (on, amount_minor) in enumerate(rows):
+        Transaction.objects.create(
+            account=account, import_batch=batch, transaction_date=on, amount_minor=-amount_minor,
+            description="Synthetic spend", kind=Transaction.Kind.CASH_FLOW, source_row_number=index + 2,
+            fingerprint=sha256(f"history-{account.pk}-{index}".encode()).hexdigest(),
+            original_fields={"Synthetic Amount": str(-amount_minor)},
+        )
+
+
+@pytest.mark.django_db
+def test_baseline_averages_only_the_months_the_imported_history_covers():
+    owner = make_person("owner")
+    history_from(owner, make_account(owner), date(2026, 8, 1), [(date(2026, 8, 3), 40_000), (date(2026, 9, 3), 80_000)])
+
+    plan = build_funding_plan(owner.user, today=TODAY)
+
+    assert plan.everyday_months == [date(2026, 8, 1), date(2026, 9, 1)]
+    assert plan.everyday_minor == 60_000
+    assert plan.everyday_months_label == "August to September 2026"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("start", [None, date(2026, 9, 15)], ids=["no-history", "partial-month"])
+def test_no_complete_month_says_the_baseline_could_not_be_computed(start):
+    owner = make_person("owner")
+    make_household(owner)
+    monthly_surplus(owner, 300_000, 200_000)
+    make_goal(owner, "Laptop", 200_000, priority=1)
+    if start is not None:
+        history_from(owner, make_account(owner), start, [(date(2026, 9, 20), 90_000)])
+
+    plan = build_funding_plan(owner.user, today=TODAY)
+    with patch("finance.savings_goal_plan_views.timezone.localdate", return_value=TODAY):
+        body = signed_in(owner).get(reverse("savings-goal-plan")).content.decode()
+
+    assert plan.everyday_minor is None and plan.everyday_months == []
+    # Not silently zero: the surplus is left as it was, and the page says the dates may be early.
+    assert plan.months[0].surplus_display == "1,000.00 USD"
+    note = re.search(r'<p id="plan-everyday-note"[^>]*>(.*?)</p>', body, re.S).group(1)
+    assumption = re.search(r'<li id="plan-everyday-assumption">(.*?)</li>', body, re.S).group(1)
+    assert "could not be computed" in note and "may be early" in note
+    assert "could not be computed" in assumption and "may be early" in assumption
+
+
+@pytest.mark.django_db
+def test_page_shows_the_baseline_amount_and_months_near_the_dates_and_in_the_assumptions():
+    owner = make_person("owner")
+    make_household(owner)
+    monthly_surplus(owner, 300_000, 100_000)
+    card_spending(owner, make_account(owner, name="Synthetic Card"), 60_000)
+    make_goal(owner, "Laptop", 200_000, priority=1)
+
+    with patch("finance.savings_goal_plan_views.timezone.localdate", return_value=TODAY):
+        body = signed_in(owner).get(reverse("savings-goal-plan")).content.decode()
+
+    note = re.search(r'<p id="plan-everyday-note"[^>]*>(.*?)</p>', body, re.S).group(1)
+    assumption = re.search(r'<li id="plan-everyday-assumption">(.*?)</li>', body, re.S).group(1)
+    assert "Everyday spending: about $600.00 a month, from July to September 2026." in note
+    assert "Everyday spending: about $600.00 a month, the average over July to September 2026" in assumption
+    assert "not a planned item or a confirmed recurring charge" in assumption
+    assert "could not be computed" not in body
+
+
+@pytest.mark.django_db
+def test_plan_accounts_include_the_accounts_behind_the_baseline_whatever_the_buffer():
+    owner = make_person("owner")
+    make_household(owner)
+    set_savings_buffer(owner.user, 0)
+    # Checking holds the earliest import, so it alone sets the history start.
+    checking = make_account(owner)
+    history_from(owner, checking, date(2026, 1, 1), [])
+    card = make_account(owner, name="Synthetic Card")
+    card_spending(owner, card, 60_000)
+    Account.objects.filter(pk=card.pk).update(status=Account.Status.ARCHIVED, archived_at=timezone.now())
+
+    plan = build_funding_plan(owner.user, today=TODAY)
+
+    assert plan.everyday_minor == 60_000
+    assert plan.everyday_history_account_id == checking.pk
+    assert card.pk in plan_account_ids(owner.user, plan)
+
+
+@pytest.mark.django_db
+def test_every_members_copy_of_a_projected_household_bill_stays_out_of_the_baseline():
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    shared = make_account(owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    card_spending(owner, shared, 30_000)
+    mine = make_confirmed_series(owner, "Synthetic Water", shared, months=(7, 8), amount_minor=50_000)
+    # The partner's copy shares the August charge and holds a September charge of its own.
+    theirs = make_confirmed_series(partner, "Synthetic Water", shared, months=(9,), amount_minor=50_000)
+    RecurringSeriesMember.objects.create(
+        series=theirs, transaction=mine.members.order_by("transaction__transaction_date").last().transaction
+    )
+
+    for person in (owner, partner):
+        for scope in ("", SavingsGoal.Scope.HOUSEHOLD):
+            assert build_funding_plan(person.user, today=TODAY, scope=scope).everyday_minor == 30_000, (person, scope)
+
+
+def test_months_label_reads_one_month_a_range_and_a_range_across_years():
+    assert months_label([]) == ""
+    assert months_label([date(2026, 9, 1)]) == "September 2026"
+    assert months_label([date(2026, 11, 1), date(2026, 12, 1), date(2027, 1, 1)]) == "November 2026 to January 2027"

@@ -6,7 +6,7 @@ the thread keeps one narrow column.
 {% endcomment %}
 {% if composer_fixed %}
 <div class="lg:grid lg:grid-cols-[260px_minmax(0,1fr)] lg:items-start lg:gap-6">
-<nav aria-label="Conversations" class="mb-4 {% if not conversations %}max-lg:hidden {% endif %}lg:mb-0 lg:flex lg:flex-col lg:gap-2 lg:rounded-box lg:border lg:border-base-300 lg:bg-base-100 lg:p-3">
+<nav aria-label="Conversations" class="mb-4 {% if not conversations %}max-lg:hidden {% endif %}lg:mb-0 lg:flex lg:flex-col lg:gap-2 lg:app-card lg:p-3">
   <form method="post" action="{% url 'chat-new' %}" class="hidden lg:block">
     {% csrf_token %}
     <button type="submit" class="btn btn-sm w-full">
@@ -39,7 +39,7 @@ the thread keeps one narrow column.
   </form>
   {% endif %}
 </nav>
-<section aria-label="{% if conversation %}{{ conversation.title|default:"Conversation" }}{% else %}Conversation{% endif %}" class="lg:flex lg:min-h-[70vh] lg:flex-col lg:rounded-box lg:border lg:border-base-300 lg:bg-base-100">
+<section aria-label="{% if conversation %}{{ conversation.title|default:"Conversation" }}{% else %}Conversation{% endif %}" class="lg:flex lg:min-h-[70vh] lg:flex-col lg:app-card">
 <div class="hidden lg:flex lg:items-center lg:justify-between lg:gap-3 lg:border-b lg:border-base-300 lg:px-6 lg:py-3">
   <h2 class="font-semibold">{% if conversation %}{{ conversation.title|default:"Conversation" }}{% else %}New conversation{% endif %}</h2>
   <span class="text-sm">{{ chat_backend_label }}</span>

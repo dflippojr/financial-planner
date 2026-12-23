@@ -124,7 +124,7 @@ def test_category_rows_sum_to_cash_flow_spending_and_keep_helper_totals():
     assign_category(owner, grocery_tx.pk, groceries.pk)
     assign_category(owner, dining_tx.pk, dining.pk)
     date_from, date_to = date(2026, 1, 1), date(2026, 1, 31)
-    expected = income_and_spending_totals(owner, date_from=date_from, date_to=date_to)
+    expected = income_and_spending_totals(owner, date_from=date_from, date_to=date_to, by_category=True)
     cash_flow = cash_flow_report(owner, date_from=date_from, date_to=date_to, today=date(2026, 2, 1))
     report = spending_by_category_report(owner, date_from=date_from, date_to=date_to)
 

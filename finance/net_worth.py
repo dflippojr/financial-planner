@@ -1,11 +1,11 @@
+from datetime import date
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
-from django.db.models import Case, IntegerField, Value, When
 from django.urls import reverse
 from django.utils import timezone
 
-from .balance_history import SOURCE_RANK, indexed_histories, last_on_or_before
+from .balance_history import indexed_histories, last_on_or_before
 from .cash_flow import (
     GROUPING_MONTH,
     MAX_REPORT_PERIODS,
@@ -17,19 +17,11 @@ from .cash_flow import (
     selected_accounts,
 )
 from .models import Account, BalanceSnapshot
+from .staleness import anchors_for, is_stale, stale_count_label
 
 CARRIED_FORWARD = "carried forward"
 
 PROTOCOL_SIGN_SOURCES = (BalanceSnapshot.Source.SIMPLEFIN, BalanceSnapshot.Source.CALCULATED)
-
-
-def source_rank_expression():
-    """SOURCE_RANK as a database expression, for ordering a snapshot queryset."""
-    return Case(
-        *(When(source=source, then=Value(rank)) for source, rank in SOURCE_RANK.items()),
-        default=Value(0),
-        output_field=IntegerField(),
-    )
 
 
 def contribution_parts(account_type, source, amount_minor):
@@ -71,6 +63,8 @@ def _account_month_row(account, snapshot, window):
         carried_forward=carried,
         is_calculated=calculated,
         is_estimate=account.is_physical_asset(),
+        # Set on the latest month's rows only, by _mark_stale (#860).
+        is_stale=False,
     )
 
 
@@ -113,6 +107,7 @@ def _month_period(window, accounts, indexed, today):
         assets_display=format_minor(assets),
         liabilities_display=format_minor(liabilities),
         net_display=format_minor(net),
+        has_balances=bool(rows),
         omitted_untracked=omitted,
         carried_forward=sum(1 for row in rows if row.carried_forward),
         calculated=sum(1 for row in rows if row.is_calculated),
@@ -177,10 +172,39 @@ def _delta(current_minor, previous_minor, versus):
     )
 
 
-def _summary(periods):
-    current_net = periods[-1].net_minor if periods else 0
-    previous_net = periods[-2].net_minor if len(periods) > 1 else None
-    first_net = periods[0].net_minor if periods else None
+def _baseline_net(as_of, accounts, indexed, today):
+    """Net worth as of a day just before a period, or None when no account had a balance (#854).
+
+    Unknown is never zero: a day on which no counted account had a snapshot is
+    no baseline, so a change from it shows as missing rather than from 0.00.
+    """
+    if as_of is None:
+        return None
+    calendar_start = as_of.replace(day=1)
+    window = SimpleNamespace(
+        grouping=GROUPING_MONTH,
+        calendar_start=calendar_start,
+        calendar_end=as_of,
+        start=calendar_start,
+        end=as_of,
+    )
+    period = _month_period(window, accounts, indexed, today)
+    return period.net_minor if period.has_balances else None
+
+
+def _day_before(day):
+    return None if day <= date.min else day - date.resolution
+
+
+def _summary(periods, *, date_from, accounts, indexed, today):
+    if not periods:
+        current_net = 0
+        previous_net = first_net = None
+    else:
+        current_net = periods[-1].net_minor
+        month_start = periods[-1].start.replace(day=1)
+        previous_net = _baseline_net(_day_before(month_start), accounts, indexed, today)
+        first_net = _baseline_net(_day_before(date_from), accounts, indexed, today)
     return SimpleNamespace(
         net_minor=current_net,
         net_display=format_minor(current_net),
@@ -194,19 +218,49 @@ def net_worth_report(principal, *, date_from, date_to, scope="", today=None, acc
         raise ValueError("Too many periods for one report.")
     today = today or timezone.localdate()
     windows = list(iter_period_windows(date_from, date_to, GROUPING_MONTH))
-    accounts = [
+    candidates = selected_accounts(principal, scope=scope, accounts=accounts)
+    accounts = [account for account in candidates if any(counts_on(account, window.end) for window in windows)]
+    # The change baselines fall before the range, where an account archived
+    # inside it still counted, as on year-end's opening balance.
+    baseline_days = [_day_before(date_from)]
+    if windows:
+        baseline_days.append(_day_before(windows[-1].calendar_start))
+    in_range = {account.pk for account in accounts}
+    summary_accounts = [
         account
-        for account in selected_accounts(principal, scope=scope, accounts=accounts)
-        if any(counts_on(account, window.end) for window in windows)
+        for account in candidates
+        if account.pk in in_range or any(day and counts_on(account, day) for day in baseline_days)
     ]
-    indexed = indexed_histories(principal, accounts, date_to)
+    indexed = indexed_histories(principal, summary_accounts, date_to)
     periods = [_month_period(window, accounts, indexed, today) for window in windows]
+    stale = _mark_stale(periods[-1].accounts, today) if periods else 0
+    summary = _summary(periods, date_from=date_from, accounts=summary_accounts, indexed=indexed, today=today)
+    summary.stale_count = stale
+    summary.stale_note = stale_count_label(stale)
     return SimpleNamespace(
         accounts=accounts,
         periods=periods,
         has_snapshots=any(indexed[account.pk][0] for account in accounts),
-        summary=_summary(periods),
+        # Every account the summary's changes may draw on, for access tracking (#854).
+        summary_accounts=summary_accounts,
+        summary=summary,
     )
+
+
+def _mark_stale(rows, today):
+    """Flag each stale balance among the latest month's rows against today; returns how many (#860).
+
+    These rows are the current net worth figure and the By account panel. A
+    calculated row follows its anchor, looked up only when such a row is shown.
+    """
+    calculated_ids = [row.account_id for row in rows if row.is_calculated]
+    anchors = anchors_for(calculated_ids) if calculated_ids else {}
+    for row in rows:
+        anchor_source, anchor_date = anchors.get(row.account_id, (None, None))
+        row.is_stale = is_stale(
+            row.source, row.snapshot_date, today, anchor_source=anchor_source, anchor_date=anchor_date
+        )
+    return sum(1 for row in rows if row.is_stale)
 
 
 def _account_chart_row(row):

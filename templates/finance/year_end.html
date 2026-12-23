@@ -21,7 +21,7 @@
   <p><strong>Generated:</strong> {{ report.generated_at|date:"Y-m-d H:i T" }}</p>
 </header>
 
-<section class="card mb-4 bg-base-100 shadow-sm" aria-labelledby="year-totals-heading">
+<section class="card app-card mb-4" aria-labelledby="year-totals-heading">
   <div class="card-body">
     <h2 id="year-totals-heading" class="sr-only">Year totals</h2>
     <div class="grid divide-y divide-base-300 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
@@ -33,7 +33,7 @@
 </section>
 
 <div class="grid items-start gap-4 *:min-w-0 xl:grid-cols-2">
-<section class="year-end-section card bg-base-100 shadow-sm xl:col-span-2">
+<section class="year-end-section card app-card xl:col-span-2">
   <div class="card-body">
     <h2 class="card-title">Income, spending, and net by month</h2>
     <div class="overflow-x-auto">
@@ -64,7 +64,7 @@
   </div>
 </section>
 
-<section class="year-end-section card bg-base-100 shadow-sm">
+<section class="year-end-section card app-card">
   <div class="card-body">
     <h2 class="card-title">Missing imports</h2>
     {% if report.missing_months %}
@@ -79,7 +79,7 @@
   </div>
 </section>
 
-<section class="year-end-section card bg-base-100 shadow-sm">
+<section class="year-end-section card app-card">
   <div class="card-body">
     <h2 class="card-title">Spending by category</h2>
     <p class="tabular-nums">Total {{ report.spending.total_spending_display|amount_text:"out" }}</p>
@@ -106,7 +106,7 @@
   </div>
 </section>
 
-<section class="year-end-section card bg-base-100 shadow-sm">
+<section class="year-end-section card app-card">
   <div class="card-body">
     <h2 class="card-title">Income by category</h2>
     <p class="tabular-nums">Total {{ report.income.total_income_display|amount_text }}</p>
@@ -133,7 +133,7 @@
   </div>
 </section>
 
-<section class="year-end-section card bg-base-100 shadow-sm">
+<section class="year-end-section card app-card">
   <div class="card-body">
     <h2 class="card-title">Totals by account</h2>
     <div class="overflow-x-auto">
@@ -163,7 +163,7 @@
   </div>
 </section>
 
-<section class="year-end-section card bg-base-100 shadow-sm">
+<section class="year-end-section card app-card">
   <div class="card-body">
     <h2 class="card-title">Tag totals</h2>
     <div class="overflow-x-auto">
@@ -193,7 +193,7 @@
   </div>
 </section>
 
-<section class="year-end-section card bg-base-100 shadow-sm">
+<section class="year-end-section card app-card">
   <div class="card-body">
     <h2 class="card-title">Confirmed recurring</h2>
     <p class="tabular-nums">Annual cost {{ report.recurring.annual_display|amount_text:"out" }}</p>
@@ -222,7 +222,7 @@
   </div>
 </section>
 
-<section class="year-end-section card bg-base-100 shadow-sm">
+<section class="year-end-section card app-card">
   <div class="card-body">
     <h2 class="card-title">Net worth</h2>
     <dl class="grid gap-3 sm:grid-cols-2">

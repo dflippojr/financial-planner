@@ -4,7 +4,7 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from django.db import connection
+from django.db import connection, transaction
 from django.test.utils import CaptureQueriesContext
 
 from finance.cash_flow import GROUPING_MONTH, cash_flow_report, iter_period_windows
@@ -101,8 +101,17 @@ def as_tuple(totals):
     )
 
 
-@pytest.fixture(name="ledger")
-def ledger(db):
+@pytest.fixture(name="ledger", scope="module")
+def ledger(django_db_setup, django_db_blocker):
+    # Every test here only reads this ledger, so it is built once per module (#846) in a transaction
+    # that is rolled back after the module's last test. Each test's own transaction is a savepoint
+    # inside it and rolls back to the same rows.
+    with django_db_blocker.unblock(), transaction.atomic():
+        yield _build_ledger()
+        transaction.set_rollback(True)
+
+
+def _build_ledger():
     owner = make_person("owner")
     partner = make_person("partner")
     household = make_household(owner, partner)
@@ -189,9 +198,12 @@ def test_sql_totals_match_reference(ledger, window, viewer, filter_name):
         extra["tag"] = ledger.tag
     elif filter_name == "accounts":
         extra["accounts"] = [ledger.checking, ledger.shared]
-    assert as_tuple(income_and_spending_totals(principal, **window, **extra)) == reference_totals(
-        principal, **window, **extra
-    )
+    reference = reference_totals(principal, **window, **extra)
+    assert as_tuple(income_and_spending_totals(principal, **window, **extra, by_category=True)) == reference
+    # Without category sums (#893) the totals are the same and the maps are absent, not empty.
+    plain = income_and_spending_totals(principal, **window, **extra)
+    assert (plain.income_minor, plain.spending_minor) == reference[:2]
+    assert plain.spending_by_category_id is None and plain.income_by_category_id is None
 
 
 @pytest.mark.django_db

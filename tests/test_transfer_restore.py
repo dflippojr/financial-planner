@@ -39,8 +39,8 @@ def _client(person):
     return client
 
 
-def _world(pair_count=3):
-    """A household checking account and card with `pair_count` auto-marked card payments."""
+def _world(pair_count=3, day_step=3):
+    """A household checking account and card with `pair_count` auto-marked card payments, `day_step` days apart."""
     owner = make_person("owner")
     member = make_person("member")
     household = make_household(owner, member)
@@ -52,7 +52,7 @@ def _world(pair_count=3):
     private = make_account(owner, name="Synthetic Owner Savings", account_type=Account.Type.SAVINGS)
     for index in range(pair_count):
         amount = 10_000 + 100 * index
-        day = date(2026, 3, 1) + timedelta(days=3 * index)
+        day = date(2026, 3, 1) + timedelta(days=day_step * index)
         make_transaction(owner, checking, amount_minor=-amount, transaction_date=day, description=f"SYN CARD PAYMENT {index}")
         make_transaction(owner, card, amount_minor=amount, transaction_date=day, description=f"SYN PAYMENT THANK YOU {index}")
     # Ordinary activity, so totals have something besides the pairs.
@@ -485,8 +485,11 @@ def test_the_audit_event_follows_leg_scopes_read_under_the_lock(action):
 
 
 def test_every_pair_undone_in_one_visit_stays_in_place_past_fifty():
-    """No cap: the 51st Undo of a visit must not push the first undone row off the page (#820 review r2)."""
-    owner, *_rest, pairs = _world(pair_count=51)
+    """No cap: the 51st Undo of a visit must not push the first undone row off the page (#820 review r2).
+
+    All in one month, so all 51 share the one month Excluded shows at a time (#917).
+    """
+    owner, *_rest, pairs = _world(pair_count=51, day_step=0)
     _spread_timestamps(pairs)
     client = _client(owner)
     url = reverse("transfer-review")

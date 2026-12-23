@@ -1,10 +1,12 @@
 import hashlib
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import cast
 from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from finance.audit_services import record
@@ -18,7 +20,7 @@ from finance.input_limits import MAX_DESCRIPTION_CHARS
 from finance.csv_import.fingerprint import file_import_fingerprint_description, transaction_fingerprint
 from finance.csv_import.parser import Preview, preview_csv
 from finance.csv_import.profiles import CSV_FILE_SOURCES, OFX_MAPPING
-from finance.access import DENIED, require_person
+from finance.access import DENIED, require_person, visible_rows
 from finance.lifecycle_services import (
     _lock_visible_account_with_pair_and_refund_counterparts,
     _visible_account_for_update,
@@ -35,6 +37,8 @@ from finance.models import (
     Transaction,
     TransactionCorrectionHistory,
 )
+from finance.pass_isolation import database_unavailable
+from finance.provisional_rows import GAP, classify_after_cutover
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
 
@@ -74,55 +78,17 @@ def _active_fingerprint_counts(account):
 
 @dataclass(frozen=True)
 class SimpleFinWindow:
-    """The days a transactions-mode SimpleFIN link claims from a file import.
+    """The account's transactions-mode SimpleFIN link, as a file import sees it (#923).
 
-    A healthy link claims every day from its cut-over. While the link is
-    failing (#735) it claims only the days through its last SimpleFIN row, so
-    a file may fill the gap after it; with no SimpleFIN row it claims none.
+    Rows compared on or after the cut-over import as provisional instead of
+    being refused; `failing` and `last_synced` only explain the link's state
+    on the preview (#735).
     """
 
     cutover: date
     failing: bool
     last_synced: date | None
-
-    @property
-    def accepted_from(self) -> date | None:
-        """The first day on or after the cut-over a file import may supply, or None for a healthy link."""
-        if not self.failing:
-            return None
-        if self.last_synced is None or self.last_synced < self.cutover:
-            return self.cutover
-        return self.last_synced + timedelta(days=1)
-
-    def refusal(self, day) -> str | None:
-        """Why a row compared on `day` is refused, or None when a file import may supply it."""
-        if day < self.cutover:
-            return None
-        accepted_from = self.accepted_from
-        if accepted_from is None:
-            return f"Covered by SimpleFIN from {self.cutover.isoformat()}."
-        if day >= accepted_from:
-            return None
-        # Only a failing link with a SimpleFIN row on or after its cut-over gets here.
-        return f"Covered by SimpleFIN through {(accepted_from - timedelta(days=1)).isoformat()}."
-
-    def owned_through(self, rows, date_range_end) -> date | None:
-        """The last day a file imported now owns once its rows are classified (#743), or None.
-
-        Only while the link is failing: the later of the confirmed range end and
-        the latest day the import compared among the rows it accepted (new or
-        duplicate), so a card row that posted after the range ended still counts.
-        A file reaching no day the failing link accepts owns none: those days
-        are SimpleFIN's, and owning them would drop its late-posting rows.
-        """
-        accepted_from = self.accepted_from
-        if accepted_from is None:
-            return None
-        days = [row.cutover_date for row in rows if row.overlap_status in ("new", "duplicate")]
-        if date_range_end is not None:
-            days.append(date_range_end)
-        through = max(days, default=None)
-        return through if through is not None and through >= accepted_from else None
+    link: AccountLink | None = None
 
 
 def simplefin_window(account, now=None) -> SimpleFinWindow | None:
@@ -139,30 +105,48 @@ def simplefin_window(account, now=None) -> SimpleFinWindow | None:
         cutover=link.cutover_date,
         failing=failing,
         last_synced=last_synced_days({account.pk}).get(account.pk) if failing else None,
+        link=link,
     )
 
 
 def classify_overlap(account, preview: Preview) -> Preview:
-    """Mark valid rows as new or duplicate using per-account fingerprint multiplicity.
+    """Mark valid rows as new or duplicate.
 
-    Two identical purchases on the same day are both new when the account has no
-    matching active rows, and only extras beyond the stored count are new on a
-    reimport. Matching is limited to this account so a private ledger cannot
-    hide overlap on a household account, and archived (undone) rows do not count.
-    Rows on or after a transactions-mode SimpleFIN cut-over are invalid: the sync
-    supplies that period, and its descriptions differ from the bank's CSV. While
-    the link is failing, only rows through its last SimpleFIN row are (#735). A
-    card row is compared by its posted date, the day SimpleFIN dates it by.
+    Before a transactions-mode SimpleFIN cut-over, rows match by per-account
+    fingerprint multiplicity: two identical purchases on the same day are both
+    new when the account has no matching active rows, and only extras beyond
+    the stored count are new on a reimport. Matching is limited to this
+    account so a private ledger cannot hide overlap on a household account,
+    and archived (undone) rows do not count.
+
+    On or after the cut-over, compared by the day SimpleFIN dates a row (a
+    card row's posted date), rows match the rows earlier files stored by day
+    and fingerprint (#999), and the active SimpleFIN rows by day and amount,
+    since SimpleFIN's descriptions differ from the bank's; the new ones import
+    as provisional, or as gap rows (#923).
     """
     remaining = _active_fingerprint_counts(account)
     window = simplefin_window(account)
+    # A valid row always has a date, so its cut-over date is a date.
+    after = [
+        row for row in preview.rows
+        if row.is_valid and window is not None and cast(date, row.cutover_date) >= window.cutover
+    ]
+    labels = {}
+    if window is not None and after:
+        fingerprints = {row.row_number: _fingerprint_for(account, row) for row in after}
+        labels = classify_after_cutover(account, window.link, after, fingerprints)
     classified = []
     for row in preview.rows:
-        refusal = window.refusal(row.cutover_date) if row.is_valid and window is not None else None
-        if refusal is not None:
-            row = row.with_error(refusal)
         if not row.is_valid:
             classified.append(row.classified("invalid"))
+            continue
+        label = labels.get(row.row_number)
+        if label == "duplicate":
+            classified.append(row.classified("duplicate"))
+            continue
+        if label is not None:
+            classified.append(replace(row.classified("new"), provisional=label))
             continue
         digest = _fingerprint_for(account, row)
         if remaining[digest] > 0:
@@ -216,12 +200,6 @@ def _locked_saved_mapping(person, saved_csv_mapping, mapping, document):
     return locked
 
 
-def _owned_through(preview, date_range_end):
-    """The day a file committed from `preview` owns through (#743), or None; see SimpleFinWindow.owned_through."""
-    window = preview.simplefin_window
-    return window.owned_through(preview.rows, date_range_end) if isinstance(window, SimpleFinWindow) else None
-
-
 @transaction.atomic
 def commit_csv_import(
     principal,
@@ -265,7 +243,7 @@ def commit_csv_import(
         date_range_start=date_range_start,
         date_range_end=date_range_end,
         saved_csv_mapping=saved_csv_mapping,
-        owns_simplefin_through=_owned_through(preview, date_range_end),
+        # Never set for a new import (#923): rows after the cut-over are provisional instead.
         skipped_duplicates=dict(skipped_duplicates),
     )
     if saved_csv_mapping is not None:
@@ -286,6 +264,8 @@ def commit_csv_import(
                     source_transaction_id=row.source_transaction_id,
                     fingerprint=_fingerprint_for(account, row),
                     original_fields=_original_fields(document.headers, source_rows[row.row_number], mapping),
+                    provisional_day=row.cutover_date if row.provisional else None,
+                    needs_gap_confirmation=row.provisional == GAP,
                 )
                 for row in new_rows
             ]
@@ -311,32 +291,217 @@ def commit_csv_import(
     return ImportCommitResult(preview.new_count, preview.duplicate_count, preview.invalid_count, batch)
 
 
+# Advisory-lock key class for a batch's running follow-up (#954); the batch id is
+# the second key. The two-int4 key form never meets the single-bigint keys used elsewhere.
+FOLLOW_UP_LOCK_CLASS = 954
+STILL_FINISHING = "This import is still finishing; try again in a moment."
+
+
+class ImportStillFinishing(ValidationError):
+    """Undo was refused because a follow-up of a batch it would move rows out of or into is running (#954)."""
+
+    def __init__(self):
+        super().__init__(STILL_FINISHING)
+
+
+def _follow_up_lock(batch_id, *, wait):
+    """Take the batch's follow-up lock until the transaction ends; without `wait`, return whether it was free.
+
+    SQLite has no advisory locks and serializes writers, so there it is always free.
+    """
+    if connection.vendor != "postgresql":
+        return True
+    with connection.cursor() as cursor:
+        if wait:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", [FOLLOW_UP_LOCK_CLASS, batch_id])
+            return True
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s, %s)", [FOLLOW_UP_LOCK_CLASS, batch_id])
+        row = cursor.fetchone()
+        return bool(row and row[0])
+
+
+def refuse_while_follow_up_runs(batch_id):
+    """Raise ImportStillFinishing when the batch's follow-up is running; otherwise hold its lock until commit.
+
+    Undo calls this under the account lock and never waits, so it never waits
+    on a follow-up that waits on that account lock.
+    """
+    if not _follow_up_lock(batch_id, wait=False):
+        raise ImportStillFinishing()
+
+
 @refund_dependency_batch
 def categorize_imported_batch(principal, batch):
-    """Match transfers, then apply enabled rules to a just-committed batch.
+    """Match transfers, then apply enabled rules to a committed batch, once.
 
     Runs after the import commits: refreshing transfers locks affected
     accounts in id order, which must not happen while the import still holds
     its own account lock.
+
+    The batch's followup_finished_at is set in this same transaction (#954), so
+    the follow-up either finished with its mark or left the batch for the next
+    import into the account or the daily pass. A batch read as marked is
+    skipped. Two runs can start on one unmarked batch; the mark is claimed last,
+    after the account locks (the order archive_batch takes), and the run that
+    loses the claim rolls back its own work, including its on-commit alerts.
+
+    Undo and a running follow-up never overlap (owner decision 2026-12-15): the
+    run first takes the batch's follow-up lock, before any other lock in its
+    own transaction, and holds it to the end. Undo only tries that lock, under
+    the account lock, and is refused while it is held. A run that had to wait
+    for an undo re-reads the batch the undo left. The claim stays as the second
+    guard for a batch read before the lock.
     """
+    if batch is None:
+        return []
+    if batch.followup_finished_at is not None:
+        return []
+    if not _follow_up_lock(batch.pk, wait=False):
+        _follow_up_lock(batch.pk, wait=True)
+        batch = ImportBatch.objects.filter(pk=batch.pk).first()
+        if batch is None or batch.followup_finished_at is not None:
+            return []
+    person = require_person(principal)
+    pending = batch.followup_pending_ids
+    applied = _follow_up(person, batch.pk, pending)
+    finished_at = timezone.now()
+    # The claim is the one check that this run's work still stands (#954): the
+    # batch is still active, so no undo archived it and moved its rows to a
+    # batch that will run them, and it still owes the rows this run read, so
+    # no undo moved more rows in. A run read its rows before any lock, so it
+    # loses the claim and rolls back whenever an undo changed the batch.
+    owed = Q(followup_pending_ids__isnull=True) if pending is None else Q(followup_pending_ids=pending)
+    claimed = ImportBatch.objects.filter(
+        owed, pk=batch.pk, followup_finished_at__isnull=True,
+        status=ImportBatch.Status.ACTIVE, archived_at__isnull=True,
+    ).update(
+        followup_finished_at=finished_at, followup_pending_ids=None
+    )
+    if not claimed:
+        # Another run finished it first: undo this run's pairs, rules,
+        # suggestions and scheduled alerts with the action's own transaction.
+        transaction.set_rollback(True)
+        return []
+    batch.followup_finished_at, batch.followup_pending_ids = finished_at, None
+    return applied
+
+
+def _follow_up(person, batch_id, pending_ids):
+    """The follow-up over the batch's active rows, or only `pending_ids` when undo reopened it (#954)."""
     from finance.transfer_pairing import refresh_transfer_pairs
     from finance.rule_services import apply_enabled_rules_to_transactions
 
-    if batch is None:
-        return []
-    person = require_person(principal)
-    created = list(Transaction.objects.filter(import_batch=batch, status=Transaction.Status.ACTIVE))
-    if not created:
-        return []
-    refresh_transfer_pairs(person, transaction_ids=[row.pk for row in created])
-    applied = apply_enabled_rules_to_transactions(person, created)
-    from finance.category_suggestion_services import queue_category_suggestions_for
+    rows = Transaction.objects.filter(import_batch_id=batch_id, status=Transaction.Status.ACTIVE)
+    if pending_ids is not None:
+        rows = rows.filter(pk__in=pending_ids)
+    created = list(rows)
+    applied = []
+    if created:
+        refresh_transfer_pairs(person, transaction_ids=[row.pk for row in created])
+        applied = apply_enabled_rules_to_transactions(person, created)
+        from finance.category_suggestion_services import queue_category_suggestions_for
 
-    queue_category_suggestions_for(person, created)
-    from finance.alert_services import schedule_after_new_transactions
+        queue_category_suggestions_for(person, created)
+        from finance.alert_services import schedule_after_new_transactions
 
-    schedule_after_new_transactions(created)
+        schedule_after_new_transactions(created)
     return applied
+
+
+# The daily pass leaves a batch this young to the import that is still running its follow-up.
+FOLLOW_UP_GRACE = timedelta(minutes=15)
+
+
+def unfinished_follow_up_batches():
+    """Active file and manual batches whose follow-up has not finished, oldest first (#954).
+
+    SimpleFIN batches are marked when created, and are excluded here as well:
+    their follow-up belongs to the sync.
+    """
+    return (
+        ImportBatch.objects.filter(
+            followup_finished_at__isnull=True, status=ImportBatch.Status.ACTIVE, archived_at__isnull=True
+        )
+        .exclude(source=ImportBatch.Source.SIMPLEFIN)
+        .order_by("pk")
+    )
+
+
+def _follow_up_actor(batch, fallback):
+    """Who the follow-up runs as: the member who imported the batch while they can still see its account.
+
+    Transfer matching, personal rules and suggestions all depend on what that
+    member sees, so another member's run could miss a private leg. When the
+    importer is gone or lost access, the fallback member is used if they can see
+    the account; otherwise None, and the batch waits.
+    """
+    for person in (batch.imported_by, fallback):
+        if person is not None and visible_rows(Account, person).filter(pk=batch.account_id).exists():
+            return person
+    return None
+
+
+def complete_follow_up(batch, *, fallback=None, logger):
+    """Run one unfinished batch's follow-up; log and report a failure instead of raising it.
+
+    Returns True when it ran, False when it failed, and None when no member
+    can run it: the batch waits, logged, without failing the daily pass every
+    day. Logs name the batch and the error type only: a message could quote amounts.
+    """
+    actor = _follow_up_actor(batch, fallback)
+    if actor is None:
+        logger.warning("Import follow-up for batch %s has no member who can see its account.", batch.pk)
+        return None
+    try:
+        categorize_imported_batch(actor, batch)
+    except Exception as exc:  # One batch must not stop the others.
+        if database_unavailable(exc):
+            raise
+        logger.error("Import follow-up for batch %s failed (%s).", batch.pk, type(exc).__name__)
+        return False
+    return True
+
+
+def complete_import_follow_ups(principal, batch, *, logger):
+    """Finish the follow-up of a just-committed batch and of its account's earlier unfinished ones (#954).
+
+    An import that found only duplicates still completes an earlier batch the
+    same file left unfinished. Earlier batches run first and each failure is
+    logged and left for the daily pass; a failure of `batch` itself is raised,
+    as before. Runs after the import released its account lock.
+    """
+    person = require_person(principal)
+    earlier = unfinished_follow_up_batches().filter(account_id=batch.account_id, pk__lt=batch.pk).select_related(
+        "imported_by"
+    )
+    for other in earlier:
+        complete_follow_up(other, fallback=person, logger=logger)
+    return categorize_imported_batch(person, batch)
+
+
+def complete_stale_follow_ups(*, now=None, logger):
+    """The daily pass: finish every batch whose follow-up has not finished for FOLLOW_UP_GRACE (#954).
+
+    Raises FollowUpsIncomplete at the end when any batch failed, so the pass
+    records the step as failed; every other batch has still run.
+    """
+    now = now or timezone.now()
+    failed = 0
+    batches = unfinished_follow_up_batches().filter(imported_at__lt=now - FOLLOW_UP_GRACE).select_related(
+        "imported_by", "account__owner"
+    )
+    for batch in batches:
+        if complete_follow_up(batch, fallback=batch.account.owner, logger=logger) is False:
+            failed += 1
+    if failed:
+        raise FollowUpsIncomplete(failed)
+
+
+class FollowUpsIncomplete(Exception):
+    """Some batches' follow-up still did not finish; they are tried again on the next pass."""
+
+    def __init__(self, count):
+        super().__init__(f"Import follow-up did not finish for {count} batch(es)")
 
 
 @dataclass(frozen=True)
@@ -397,6 +562,28 @@ def _active_counts_by_batch(account_id, fingerprints, *, excluding=None):
     return counts
 
 
+def _owe_follow_up(batch, taker, moved):
+    """Carry the follow-up the moved rows never had over to the batch that takes them (#954).
+
+    Only those rows are owed: a taker that had finished reopens for them alone
+    (followup_pending_ids), so its own rows never see rules or marks again. A
+    taker whose whole follow-up is still owed already covers them. Returns
+    whether the taker changed.
+    """
+    if batch.followup_finished_at is not None:
+        return False
+    owed = moved if batch.followup_pending_ids is None else [pk for pk in moved if pk in set(batch.followup_pending_ids)]
+    if not owed:
+        return False
+    if taker.followup_finished_at is not None:
+        taker.followup_finished_at, taker.followup_pending_ids = None, sorted(owed)
+        return True
+    if taker.followup_pending_ids is not None:
+        taker.followup_pending_ids = sorted(set(taker.followup_pending_ids) | set(owed))
+        return True
+    return False
+
+
 def _rehome_rows_other_batches_skipped(person, batch, others, now):
     """Move the rows of `batch` that another active batch skipped as duplicates to that batch (#796).
 
@@ -448,8 +635,12 @@ def _rehome_rows_other_batches_skipped(person, batch, others, now):
                 del taker.skipped_duplicates[fingerprint]
         if not moved:
             continue
+        refuse_while_follow_up_runs(taker.pk)
         Transaction.objects.filter(pk__in=moved).update(import_batch=taker, updated_at=now)
-        taker.save(update_fields=("skipped_duplicates",))
+        update_fields = ["skipped_duplicates"]
+        if _owe_follow_up(batch, taker, moved):
+            update_fields += ["followup_finished_at", "followup_pending_ids"]
+        taker.save(update_fields=update_fields)
         history.extend(
             TransactionCorrectionHistory(
                 transaction_id=pk,
@@ -565,6 +756,10 @@ def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResul
     )
     if batch is None or (batch.source == ImportBatch.Source.MANUAL) != manual:
         raise PermissionDenied(DENIED)
+    if not manual:
+        # Its rows move out only after its own follow-up stopped running (#954).
+        # A manual entry moves no rows; the finish claim covers its deletion.
+        refuse_while_follow_up_runs(batch.pk)
     from finance.receipt_services import delete_receipts_for_transactions
 
     now = timezone.now()

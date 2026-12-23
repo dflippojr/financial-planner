@@ -6,10 +6,9 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
 
 from .access import DENIED
-from .access import visible_rows
 from .category_services import apply_manual_category, assignable_categories
 from .ledger_counting import editing_exclusion_exists_for
-from .ledger_edits import history_label, record_text_history, visible_history_label
+from .ledger_edits import CategoryBoundary, category_ids_of, record_text_history
 from .refund_links import (
     apply_inherited_category,
     dropped_refund_links,
@@ -316,10 +315,10 @@ def _refunds_by_original(by_id, refunds):
     return grouped
 
 
-def _apply_category(person, txn, category, refunds):
-    apply_manual_category(person, txn, category)
+def _apply_category(person, txn, category, refunds, boundary):
+    apply_manual_category(person, txn, category, boundary=boundary)
     for refund in refunds:
-        apply_inherited_category(person, refund, category)
+        apply_inherited_category(person, refund, category, boundary=boundary)
 
 
 def apply_tags(person, txn, tags, *, add):
@@ -456,6 +455,9 @@ def apply_bulk_edit(
         # Eligibility moved after lock; refuse rather than write a different set.
         raise ValidationError(NO_ELIGIBLE)
     refunds_by_original = _refunds_by_original(by_id, refunds)
+    # Built after the locks: the category is written only if the member still sees it.
+    boundary = CategoryBoundary(person)
+    previous_category_ids = category_ids_of(locked) if action == ACTION_CATEGORY else None
     snapshots = []
     operation_id = uuid.uuid4()
     with origin(AuditEvent.Source.BULK, correlation_id=operation_id, per_row=False):
@@ -463,7 +465,7 @@ def apply_bulk_edit(
             related = refunds_by_original.get(txn.pk, [])
             before = _row_snapshot(txn, action)
             if action == ACTION_CATEGORY:
-                _apply_category(person, txn, category, related)
+                _apply_category(person, txn, category, related, boundary)
             elif action == ACTION_ADD_TAGS:
                 apply_tags(person, txn, tags, add=True)
             elif action == ACTION_REMOVE_TAGS:
@@ -488,17 +490,23 @@ def apply_bulk_edit(
     if action in SPENDING_ACTIONS:
         from finance.alert_services import schedule_after_category_change
 
-        schedule_after_category_change()
+        schedule_after_category_change(
+            [txn.pk for txn in eligible], previous_category_ids=previous_category_ids,
+        )
     return preview, undo
 
 
-def _require_visible_previous_categories(person, rows):
-    """Refuse, before any write, to put back a category the actor can no longer see."""
+def _previous_categories(boundary, rows):
+    """The categories undo puts back, by id, refused as a whole before any write.
+
+    Every one must still exist and pass the boundary, so a category the actor can
+    no longer see stops the whole undo rather than part of it.
+    """
     wanted = {item["previous_category_id"] for item in rows} - {None}
-    if not wanted:
-        return
-    if visible_rows(Category, person).filter(pk__in=wanted).count() != len(wanted):
+    categories = Category.objects.in_bulk(wanted)
+    if len(categories) != len(wanted) or not all(boundary.visible(item) for item in categories.values()):
         raise PermissionDenied(DENIED)
+    return categories
 
 
 @refund_dependency_transaction
@@ -522,10 +530,13 @@ def undo_bulk_edit(principal, undo_id):
     locked, refunds, saved_refunds = _lock_rows(
         person, unlocked, with_refunds=action == ACTION_CATEGORY, optional_ids=_saved_refund_ids(rows)
     )
+    # After the household lock: a membership exit either committed first and is
+    # seen here, or waits for this undo to finish.
+    boundary = CategoryBoundary(person)
+    previous_categories = {}
     if action == ACTION_CATEGORY:
-        # After the household lock: a membership exit either committed first and is
-        # seen here, or waits for this undo to finish. Still before any write.
-        _require_visible_previous_categories(person, rows)
+        # Still before any write.
+        previous_categories = _previous_categories(boundary, rows)
     by_id = {txn.pk: txn for txn in locked}
     # Members and pairs that saved refund link drops name, locked before anything reads them (#797).
     locked_drop_rows = lock_saved_drop_rows(
@@ -549,25 +560,17 @@ def undo_bulk_edit(principal, undo_id):
                     or refund.category_id != purchase.category_id
                 ):
                     raise ValidationError(CHANGED_SINCE)
+    replaced_category_ids = category_ids_of(locked) if action == ACTION_CATEGORY else None
     with origin(AuditEvent.Source.BULK, correlation_id=record.pk, per_row=False):
         with track_deleted_refund_counting(ids, person):
             for item in rows:
                 txn = by_id[item["id"]]
                 if action == ACTION_CATEGORY:
-                    previous_label = visible_history_label(person, txn.category)
-                    txn.category_id = item["previous_category_id"]
-                    txn.category_source = item["previous_category_source"]
-                    txn.save(update_fields=("category", "category_source", "updated_at"))
-                    txn.refresh_from_db()
-                    record_text_history(
-                        txn,
-                        person,
-                        TransactionCorrectionHistory.Field.CATEGORY,
-                        previous_label,
-                        history_label(txn.category),
-                    )
+                    previous = previous_categories.get(item["previous_category_id"])
+                    if not boundary.write(txn, previous, item["previous_category_source"]):
+                        raise PermissionDenied(DENIED)
                     for refund in refunds_by_original.get(txn.pk, []):
-                        apply_inherited_category(person, refund, txn.category)
+                        apply_inherited_category(person, refund, txn.category, boundary=boundary)
                 elif action in (ACTION_ADD_TAGS, ACTION_REMOVE_TAGS):
                     previous = list(txn.tags.all())
                     restored = list(Tag.objects.visible_to(person).filter(pk__in=item["previous_tag_ids"]))
@@ -606,5 +609,5 @@ def undo_bulk_edit(principal, undo_id):
     if action in SPENDING_ACTIONS:
         from finance.alert_services import schedule_after_category_change
 
-        schedule_after_category_change()
+        schedule_after_category_change(ids, previous_category_ids=replaced_category_ids)
     return record

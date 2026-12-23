@@ -32,6 +32,7 @@ HEADING = "No longer reported by SimpleFIN"
 LINKED_ID = "CON-1:sf-checking"
 CUTOVER = date(2026, 3, 1)
 # An orphaned link is failing (#735): it still claims the days through its last synced row.
+# The refusal text before #923; no preview shows it any more.
 COVERED = "Covered by SimpleFIN through 2026-03-10."
 
 
@@ -191,14 +192,16 @@ def _csv_preview(owner, account):
 
 
 @pytest.mark.django_db
-def test_after_unlink_a_csv_import_is_no_longer_refused_by_the_old_cutover(staging, monkeypatch):
+def test_after_unlink_a_csv_import_is_no_longer_matched_against_the_old_link(staging, monkeypatch):
+    """While linked, a row on a day SimpleFIN covered without a row is a provisional gap row (#923); unlinked, it is ordinary."""
     owner, checking, _connection = _orphaned(monkeypatch)
-    [refused] = _csv_preview(owner, checking).rows
-    assert refused.overlap_status == "invalid"
-    assert COVERED in refused.errors
+    [matched] = _csv_preview(owner, checking).rows
+    assert (matched.overlap_status, matched.provisional) == ("new", "gap")
+    assert COVERED not in matched.errors
 
     _post_orphans(owner, (LINKED_ID, "unlink"))
 
     [accepted] = _csv_preview(owner, checking).rows
     assert accepted.overlap_status == "new"
+    assert accepted.provisional == ""
     assert COVERED not in accepted.errors

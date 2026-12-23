@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import partial
 from itertools import islice
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.urls import reverse
 
-from ..access import DENIED
+from ..access import DENIED, visible_rows
 from ..ai.tools import (
     MAX_TOOL_ROWS,
     WITHHELD_CATEGORY_NAME,
@@ -57,13 +58,14 @@ from .proposals import (
     NO_LONGER_APPLIES,
     _card_items,
     _category_by_name,
-    _category_name,
     _int_or_none,
     _items_schema,
     _raw_items,
     _Stale,
     _store_items,
     _text,
+    category_names,
+    rows_by_pk,
 )
 from ..models import (
     AiProposal,
@@ -659,8 +661,9 @@ CLEANUP_APPLIERS = {
 
 
 # ---------------------------------------------------------------------------
-# Cards: each row reads its target fresh as the member. A target the member can no
-# longer see shows a generic line, never the stored snapshot or the model's text about it.
+# Cards: a pending card reads its items' targets fresh as the member, one query per table.
+# A target the member can no longer see is not in what was read and shows a generic line,
+# never the stored snapshot or the model's text about it.
 # ---------------------------------------------------------------------------
 
 _VERBS = {
@@ -678,9 +681,17 @@ def _blocked(row, summary):
     return {**row, "summary": summary, "unavailable": True}
 
 
-def _describe_recurring(person, _payload, item, pending):
+def _ids(items):
+    return [item.get("id") for item in items]
+
+
+def _recurring_describer(person, _payload, items):
+    return partial(_describe_recurring, rows_by_pk(_visible_series(person), _ids(items)))
+
+
+def _describe_recurring(found, item):
     verb = _VERBS.get(item.get("action"), "Review")
-    series = _visible_series(person).filter(pk=item.get("id")).first() if item.get("id") else None
+    series = found.get(item.get("id"))
     if series is None:
         return _gone(f"{verb} a recurring charge", "This recurring charge is not available.")
     row = {
@@ -688,16 +699,23 @@ def _describe_recurring(person, _payload, item, pending):
         "summary": f"{series.amount_display} {series.get_cadence_display().lower()} · {series.get_confidence_display()} confidence",
         "url": reverse("recurring-review"),
     }
-    if pending and not item.get("error") and _series_snapshot(series) != item.get("before"):
+    if not item.get("error") and _series_snapshot(series) != item.get("before"):
         row = _blocked(row, _already(series.status) if series.status not in OPEN_SERIES else CHANGED)
     return row
 
 
-def _describe_transfer(person, _payload, item, pending):
+def _transfers_describer(person, _payload, items):
+    """An item names a pair or one transaction; each kind is read once, by its own ids."""
+    pairs = visible_rows(TransferPair, person).select_related("leg_a", "leg_b", "leg_a__account", "leg_b__account")
+    of_pairs = [item for item in items if item.get("target") == "pair"]
+    of_transactions = [item for item in items if item.get("target") != "pair"]
+    return partial(_describe_transfer, rows_by_pk(pairs, _ids(of_pairs)), _visible_transactions(person, of_transactions))
+
+
+def _describe_transfer(pairs, transactions, item):
     verb = _VERBS.get(item.get("action"), "Review")
     if item.get("target") == "pair":
-        pair = (TransferPair.objects.visible_to(person).select_related("leg_a", "leg_b", "leg_a__account", "leg_b__account")  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for every TransferPair.objects.visible_to in the baseline
-                .filter(pk=item.get("id")).first() if item.get("id") else None)
+        pair = pairs.get(item.get("id"))
         if pair is None:
             return _gone(f"{verb} a transfer pair", "This transfer pair is not available.")
         outgoing, incoming = _direction(pair)
@@ -706,43 +724,46 @@ def _describe_transfer(person, _payload, item, pending):
             "summary": f"{_transaction_line(outgoing)} → {_transaction_line(incoming)}",
             "url": reverse("transfer-review"),
         }
-        if pending and not item.get("error") and pair.status != (item.get("before") or {}).get("status"):
+        if not item.get("error") and pair.status != (item.get("before") or {}).get("status"):
             row = _blocked(row, _already(pair.status))
         return row
-    txn = _visible_transaction(person, item)
+    txn = transactions.get(item.get("id"))
     if txn is None:
         return _gone(f"{verb}: a transaction", "This transaction is not available.")
     summary = _transaction_line(txn)
     if item.get("action") == "unmark":
         summary += " · counts in income and spending again"
     row = {"title": f"{verb}: {txn.description}", "summary": summary, "url": _transaction_url(txn)}
-    if pending and not item.get("error") and txn.untracked_transfer != (item.get("before") or {}).get("untracked"):
+    if not item.get("error") and txn.untracked_transfer != (item.get("before") or {}).get("untracked"):
         row = _blocked(row, CHANGED)
     return row
 
 
-def _visible_transaction(person, item):
-    if not item.get("id"):
-        return None
-    return (Transaction.objects.visible_to(person).filter(pk=item["id"], status=Transaction.Status.ACTIVE)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for every Transaction.objects.visible_to in the baseline
-            .select_related("account", "category").first())
+def _visible_transactions(person, items):
+    """{pk: transaction} for the active transactions the items name, as the member sees them now."""
+    active = visible_rows(Transaction, person).filter(status=Transaction.Status.ACTIVE)
+    return rows_by_pk(active.select_related("account"), _ids(items))
 
 
-def _describe_suggestion(person, _payload, item, pending):
+def _suggestions_describer(person, _payload, items):
+    query = visible_rows(CategorySuggestion, person).select_related("transaction", "transaction__account")
+    suggestions = rows_by_pk(query, _ids(items))
+    names = category_names(person, [suggestion.category_id for suggestion in suggestions.values()])
+    return partial(_describe_suggestion, suggestions, names)
+
+
+def _describe_suggestion(suggestions, category_name, item):
     verb = _VERBS.get(item.get("action"), "Review")
-    suggestion = (
-        CategorySuggestion.objects.visible_to(person).select_related("transaction", "transaction__account")  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for every CategorySuggestion.objects.visible_to in the baseline
-        .filter(pk=item.get("id")).first() if item.get("id") else None
-    )
+    suggestion = suggestions.get(item.get("id"))
     if suggestion is None:
         return _gone(f"{verb} a category suggestion", "This suggestion is not available.")
     txn = suggestion.transaction
     row = {
         "title": f"{verb}: {txn.description}",
-        "summary": f"{_transaction_line(txn)} · suggested {_category_name(person, suggestion.category_id)}",
+        "summary": f"{_transaction_line(txn)} · suggested {category_name(suggestion.category_id)}",
         "url": _transaction_url(txn),
     }
-    if pending and not item.get("error"):
+    if not item.get("error"):
         if suggestion.status != CategorySuggestion.Status.PENDING:
             row = _blocked(row, _already(suggestion.status))
         elif _suggestion_snapshot(suggestion) != item.get("before") or not _suggestion_open(suggestion):
@@ -750,54 +771,63 @@ def _describe_suggestion(person, _payload, item, pending):
     return row
 
 
-def _describe_note(person, _payload, item, pending):
-    txn = _visible_transaction(person, item)
+def _notes_describer(person, _payload, items):
+    return partial(_describe_note, _visible_transactions(person, items))
+
+
+def _describe_note(transactions, item):
+    txn = transactions.get(item.get("id"))
     if txn is None:
         return _gone("Add a note to a transaction", "This transaction is not available.")
     placement = "added below the current note" if txn.note else "the transaction has no note yet"
     row = {"title": f"Add a note: {txn.description}", "url": _transaction_url(txn),
            "summary": f"{_transaction_line(txn)} · {placement}", "note": item.get("note") or ""}
-    if pending and not item.get("error") and _note_hash(txn.note) != (item.get("before") or {}).get("note_hash"):
+    if not item.get("error") and _note_hash(txn.note) != (item.get("before") or {}).get("note_hash"):
         row = _blocked(row, CHANGED)
     return row
 
 
-def _part_text(person, part):
-    category = _category_name(person, part["category_id"]) if part.get("category_id") else (
+def _part_text(category_name, part):
+    category = category_name(part["category_id"]) if part.get("category_id") else (
         _text(part.get("label")) or "no category")
     amount = part.get("amount_minor")
     shown = format_minor(abs(amount), "USD") if isinstance(amount, int) and not isinstance(amount, bool) else "not set"
     return f"{category} {shown}"
 
 
-def _describe_split(person, _payload, item, pending):
-    parts = " · ".join(_part_text(person, part) for part in item.get("parts") or []) or "no parts"
-    txn = _visible_transaction(person, item)
+def _splits_describer(person, _payload, items):
+    names = category_names(person, [part.get("category_id") for item in items for part in item.get("parts") or []])
+    return partial(_describe_split, _visible_transactions(person, items), names)
+
+
+def _describe_split(transactions, category_name, item):
+    parts = " · ".join(_part_text(category_name, part) for part in item.get("parts") or []) or "no parts"
+    txn = transactions.get(item.get("id"))
     if txn is None:
         return _gone("Split a transaction", "This transaction is not available.")
     row = {"title": f"Split: {txn.description}", "url": _transaction_url(txn),
            "summary": f"{_transaction_line(txn)} into {parts}"}
-    if pending and not item.get("error") and _split_snapshot(txn) != item.get("before"):
+    if not item.get("error") and _split_snapshot(txn) != item.get("before"):
         row = _blocked(row, CHANGED)
     return row
 
 
-def _card(heading, url_name, label, describe):
+def _card(heading, url_name, label, describer):
     def build(person, proposal, payload, card):
         card["heading"] = heading
         card["page_url"] = reverse(url_name)
         card["page_label"] = label
-        _card_items(person, proposal, payload, card, describe)
+        _card_items(person, proposal, payload, card, describer)
 
     return build
 
 
 CLEANUP_CARD_BUILDERS = {
     AiProposal.Kind.RECURRING: _card("Recurring charges", "recurring-review", "Open recurring charges",
-                                     _describe_recurring),
-    AiProposal.Kind.TRANSFERS: _card("Transfers", "transfer-review", "Open transfers", _describe_transfer),
+                                     _recurring_describer),
+    AiProposal.Kind.TRANSFERS: _card("Transfers", "transfer-review", "Open transfers", _transfers_describer),
     AiProposal.Kind.AI_SUGGESTIONS: _card("AI category suggestions", "transaction-list", "Open transactions",
-                                          _describe_suggestion),
-    AiProposal.Kind.NOTES: _card("Notes", "transaction-list", "Open transactions", _describe_note),
-    AiProposal.Kind.SPLITS: _card("Splits", "transaction-list", "Open transactions", _describe_split),
+                                          _suggestions_describer),
+    AiProposal.Kind.NOTES: _card("Notes", "transaction-list", "Open transactions", _notes_describer),
+    AiProposal.Kind.SPLITS: _card("Splits", "transaction-list", "Open transactions", _splits_describer),
 }

@@ -3,6 +3,7 @@
 {% block content %}
 <h1 class="mb-4 text-2xl font-bold">Preview import for {{ account.name }}</h1>
 <p class="mb-4">This tool previews data only. It does not import transactions until you confirm an import.</p>
+{% include "finance/_messages.html" %}
 {% if import_result %}
 <div role="status" class="alert {% if import_result.undone %}alert-info{% else %}alert-success{% endif %} mb-4">
   {% if import_result.undone %}
@@ -61,17 +62,16 @@
 {% if preview %}
 <h2 class="mb-3 text-xl font-semibold">Preview results</h2>
 {% with window=preview.simplefin_window %}
-{% if window and window.failing %}
+{% if window %}
 <div role="status" class="alert alert-info mb-4">
   <span>
-    SimpleFIN has stopped supplying this account, so the file may fill the gap.
-    Rows dated {{ window.accepted_from|date:"Y-m-d" }} or later are accepted{% if window.last_synced and window.last_synced >= window.cutover %};
-    rows from {{ window.cutover|date:"Y-m-d" }} through {{ window.last_synced|date:"Y-m-d" }} came from SimpleFIN and are refused{% endif %}.
-    You do not need to trim the file.
-    {% if file_will_own %}
-    This file will own {{ file_will_own.0|date:"Y-m-d" }} through {{ file_will_own.1|date:"Y-m-d" }}: once it is imported,
-    the sync skips SimpleFIN transactions posted on or before {{ file_will_own.1|date:"Y-m-d" }}, even after the link
-    recovers. Undo the import to hand those days back to SimpleFIN.
+    {% if window.failing %}SimpleFIN has stopped supplying this account.{% endif %}
+    Rows dated {{ window.cutover|date:"Y-m-d" }} or later (a card row by the day it posted) import as provisional:
+    they count in every total until SimpleFIN sends the matching transaction, which replaces them.
+    Rows SimpleFIN already sent are duplicates. You do not need to trim the file.
+    {% if preview.gap_count %}
+    <strong>{{ preview.gap_count }}</strong> row(s) fall on days SimpleFIN already covered without sending any
+    transaction; they are flagged for you to confirm on the Transactions page.
     {% endif %}
   </span>
 </div>
@@ -80,7 +80,8 @@
 <p class="mb-4">
   <strong>{{ preview.new_count }}</strong> new;
   <strong>{{ preview.duplicate_count }}</strong> duplicate;
-  <strong>{{ preview.invalid_count }}</strong> invalid.
+  <strong>{{ preview.invalid_count }}</strong> invalid.{% if preview.provisional_count %}
+  Of the new rows, <strong>{{ preview.provisional_count }}</strong> provisional.{% endif %}
 </p>
 <div class="overflow-x-auto mb-8">
   <table class="table table-zebra">
@@ -103,7 +104,7 @@
         <td>{{ row.description }}</td>
         <td class="text-right">{% if row.amount_display %}{% include "finance/_amount.html" with value=row.amount_display tone="" %}{% else %}—{% endif %}</td>
         <td>{{ row.currency }}</td>
-        <td>{{ row.overlap_status|default:"—" }}</td>
+        <td>{{ row.overlap_status|default:"—" }}{% if row.provisional %}<div class="text-sm {% if row.provisional == 'gap' %}text-warning{% else %}opacity-80{% endif %}">{{ row.provisional_label }}</div>{% endif %}</td>
         <td>{% for error in row.errors %}<div class="text-error">{{ error }}</div>{% empty %}Valid{% endfor %}</td>
       </tr>
     {% endfor %}

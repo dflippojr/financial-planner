@@ -1,6 +1,7 @@
 import json
 
 from django.contrib.auth.decorators import login_not_required
+from django.db import transaction
 from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
 from django.views.decorators.cache import never_cache
@@ -12,6 +13,7 @@ from .auth_services import (
     clear_login_failures,
     complete_member_session,
     login_is_blocked,
+    reauth_throttle_key,
     record_login_failure,
     throttle_key,
 )
@@ -32,13 +34,19 @@ from .passkey_services import (
 )
 from .post_only import post_only
 from .reauth import (
+    CONFIRMED_BY_PASSKEY,
+    CONFIRMED_BY_RECOVERY_CODE,
     recent_auth_is_fresh,
     requires_recent_auth,
     safe_next_url,
     stamp_recent_auth,
 )
 from .google_auth import password_sign_in_enabled
-from .security_services import client_ip, record_sign_in_failure_for_username
+from .security_services import (
+    client_ip,
+    record_sign_in_failure_for_username,
+    sign_out_other_sessions_after_sign_in_change,
+)
 
 PASSKEY_FAILED = "Sign-in failed. Check your credentials and try again later."
 REAUTH_FAILED = "Confirmation failed. Try again later."
@@ -100,8 +108,10 @@ def passkey_register(request):
 @never_cache
 @requires_recent_auth("remove-passkey", form_url_name="account-settings")
 def passkey_delete(request, passkey_id):
-    if delete_passkey(request.user, passkey_id) is None:
-        raise Http404
+    with transaction.atomic():
+        if delete_passkey(request.user, passkey_id, request=request) is None:
+            raise Http404
+        sign_out_other_sessions_after_sign_in_change(request)
     return redirect("account-settings")
 
 
@@ -110,10 +120,16 @@ def passkey_delete(request, passkey_id):
 @requires_recent_auth("require-passkey", form_url_name="account-settings")
 def passkey_require(request):
     person = _person(request, related=True)
-    try:
-        set_require_passkey_after_password(person, request.POST.get("require_passkey") == "on")
-    except PasskeyError:
-        pass
+    was_required = bool(person and person.require_passkey_after_password)
+    with transaction.atomic():
+        try:
+            set_require_passkey_after_password(
+                person, request.POST.get("require_passkey") == "on", request=request
+            )
+        except PasskeyError:
+            pass
+        if person is not None and person.require_passkey_after_password and not was_required:
+            sign_out_other_sessions_after_sign_in_change(request)
     return redirect("account-settings")
 
 
@@ -142,7 +158,9 @@ def passkey_sign_in(request):
                 clear_login_failures(key)
                 next_url = pending_passkey_next(request)
                 clear_pending_passkey_login(request)
-                complete_member_session(request, user)
+                # Signed in, but this does not count as a passkey or Google
+                # confirmation for a member who requires a passkey.
+                complete_member_session(request, user, method=CONFIRMED_BY_RECOVERY_CODE)
                 return redirect(safe_next_url(request, next_url))
         else:
             error = PASSKEY_FAILED
@@ -196,7 +214,7 @@ def passkey_sign_in_assert(request):
     clear_login_failures(key)
     next_url = pending_passkey_next(request)
     clear_pending_passkey_login(request)
-    complete_member_session(request, user)
+    complete_member_session(request, user, method=CONFIRMED_BY_PASSKEY)
     return JsonResponse({"ok": True, "redirect": safe_next_url(request, next_url)})
 
 
@@ -206,7 +224,7 @@ def passkey_reauth_options(request):
     person = _person(request, related=True)
     if not passkeys_for(person).exists():
         raise Http404()
-    key = throttle_key(request.user.username, client_ip(request))
+    key = reauth_throttle_key(request.user.username, client_ip(request))
     if login_is_blocked(key):
         return _json_error(REAUTH_FAILED, status=429)
     return JsonResponse({"ok": True, "options": json.loads(authentication_options_json(request, person))})
@@ -218,7 +236,7 @@ def passkey_reauth_assert(request):
     person = _person(request, related=True)
     if not passkeys_for(person).exists():
         raise Http404()
-    key = throttle_key(request.user.username, client_ip(request))
+    key = reauth_throttle_key(request.user.username, client_ip(request))
     if login_is_blocked(key):
         return _json_error(REAUTH_FAILED, status=429)
     payload = _json_body(request)
@@ -231,6 +249,6 @@ def passkey_reauth_assert(request):
         record_login_failure(key)
         return _json_error(REAUTH_FAILED)
     clear_login_failures(key)
-    stamp_recent_auth(request)
+    stamp_recent_auth(request, CONFIRMED_BY_PASSKEY)
     next_url = safe_next_url(request, payload.get("next") or request.GET.get("next", ""))
     return JsonResponse({"ok": True, "redirect": next_url})

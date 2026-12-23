@@ -633,3 +633,19 @@ def test_goal_upload_with_a_nul_byte_shows_a_form_error_and_stages_nothing(tmp_p
     assert "NUL bytes" in response.context["upload_form"].errors["goals_file"][0]
     assert not [path for path in tmp_path.iterdir() if path.name != ".stage-lock"]
     assert not SavingsGoal.objects.exists()
+
+
+@pytest.mark.django_db
+def test_import_preview_shows_targets_in_the_shared_money_format(settings, tmp_path):
+    # #857: the preview's target column used to print "1,200.50 USD".
+    settings.CSV_IMPORT_STAGING_DIR = tmp_path
+    owner = make_person("owner")
+    client = Client()
+    client.force_login(owner.user)
+
+    body = upload(client, BASIC).content.decode()
+
+    assert '<td class="tabular-nums">$1,200.50</td>' in body
+    assert '<td class="tabular-nums">$1,800.00</td>' in body
+    assert "1,200.50 USD" not in body
+    assert "1,800.00 USD" not in body

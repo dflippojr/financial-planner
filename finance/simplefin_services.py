@@ -38,6 +38,8 @@ from finance.models import (
 from finance.fx_rates import APP_CURRENCY, RateBook, RateUnavailable, currency_code, to_usd_minor
 from finance.simplefin_budget import reserve_request
 from finance.simplefin_client import CLAIM_DEADLINE_SECONDS, claim_access_url, fetch_accounts
+from finance.provisional_flags import settle_provisional_rows, settle_unlinked_accounts
+from finance.provisional_rows import retire_matched_provisional_rows
 from finance.simplefin_file_days import file_owned_through, latest_file_day
 from finance.simplefin_health import read_record, schedule_health_push, stored_read
 from finance.simplefin_errors import (
@@ -405,6 +407,8 @@ def _save_link(connection, simplefin_account_id, account, cutover, mode):
         simplefin_account_id=simplefin_account_id,
         defaults={"account": account, "cutover_date": cutover, "mode": mode},
     )
+    if not unchanged:
+        settle_provisional_rows(account, cutover if mode == AccountLink.Mode.TRANSACTIONS else None)
     return link
 
 
@@ -478,6 +482,7 @@ def save_account_links(principal, connection_id, choices: list[dict]) -> list[Ac
             created.append(_create_and_link(person, connection, choice, simplefin_account_id))
             continue
         raise SimpleFinError("Choose how to use each SimpleFIN account.")
+    settle_unlinked_accounts(account_id for account_id, _cutover in link_state.values())
     after = _link_state(connection)
     changed = []
     if {key: value[0] for key, value in link_state.items()} != {key: value[0] for key, value in after.items()}:
@@ -673,8 +678,11 @@ def _new_transaction(account, link, item, source_id, *, row_number, conversion=N
     )
 
 
-def _import_transactions(account, link, remote, batches, conversion=None) -> int:
-    """Import new posted rows, each into the batch whose range covers its date."""
+def _import_transactions(person, account, link, remote, batches, conversion=None) -> int:
+    """Import new posted rows, each into the batch whose range covers its date.
+
+    Each new row then retires one matching provisional file row (#923).
+    """
     existing_ids = set(
         Transaction.objects.filter(
             account=account,
@@ -714,6 +722,7 @@ def _import_transactions(account, link, remote, batches, conversion=None) -> int
         existing_ids.add(source_id)
     if created:
         Transaction.objects.bulk_create(created)
+        retire_matched_provisional_rows(person, account, created)
     return len(created)
 
 
@@ -784,6 +793,9 @@ def _ensure_batch(person, account, connection, link, synced_at, start, end, requ
         date_range_start=start,
         date_range_end=end,
         requested_from=requested_from,
+        # Its follow-up, _refresh_after_sync, runs in this same sync
+        # transaction, so the batch never waits for a later pass (#954).
+        followup_finished_at=synced_at,
     )
 
 
@@ -890,7 +902,7 @@ def _apply_one_link(person, connection, link, remote, synced_at, payload, rates,
     batches = new_batches + list(_active_link_batches(account, link).exclude(pk__in=new_ids))
     imported = 0
     if link.mode == AccountLink.Mode.TRANSACTIONS:
-        imported = _import_transactions(account, link, remote, batches, conversion)
+        imported = _import_transactions(person, account, link, remote, batches, conversion)
     batch = _batch_covering(batches, balance_date) if batches else None
     _record_balance(account, remote, balance_date, conversion, batch=batch)
     return imported, moved is not None
@@ -1204,7 +1216,9 @@ def disconnect_connection(principal, connection_id) -> None:
     if connection is None:
         raise PermissionDenied(DENIED)
     connection_id = connection.pk
+    linked_account_ids = list(AccountLink.objects.filter(connection=connection).values_list("account_id", flat=True))
     connection.delete()
+    settle_unlinked_accounts(linked_account_ids)
     append_event(action=AuditEvent.Action.SIMPLEFIN_DISCONNECTED, actor=person, target_id=connection_id)
 
 

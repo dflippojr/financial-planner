@@ -9,6 +9,7 @@ COPY scripts/css_pins.env scripts/css_pins.env
 COPY static/src static/src
 COPY static/js static/js
 COPY templates templates
+COPY finance/templatetags finance/templatetags
 
 ARG TARGETARCH=amd64
 RUN set -eu; \

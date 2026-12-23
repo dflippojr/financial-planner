@@ -1,6 +1,7 @@
 """Read-only funding plan: when each ranked savings goal becomes affordable.
 
-The plan takes the existing projection's monthly surplus, holds back a one-time
+The plan takes the existing projection's monthly surplus, subtracts a baseline
+of everyday spending the projection does not hold (#962), holds back a one-time
 safety buffer, then fills goals in rank order. It never feeds back into the
 projection, and all arithmetic is integer minor units.
 """
@@ -14,14 +15,14 @@ from django.db import transaction
 from .access import DENIED
 from .access import require_person as _person
 from .audit_services import record
-from .cash_flow import format_minor, selected_accounts
+from .cash_flow import first_import_dates, format_minor, selected_accounts
 from .households import current_household
 from .ledger_counting import income_and_spending_by_window, spending_account_ids
 from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, RecurringSeriesMember, SavingsGoal
 from .months import add_months, month_end, month_start
-from .planning_services import replaced_series_ids, visible_projection_inputs
-from .projection import DEFAULT_HORIZON, HORIZONS, SOURCE_PLANNED, SOURCE_SERIES, project_cash_flow
+from .planning_services import counted_series_ids, projection_inputs_and_ended
+from .projection import DEFAULT_HORIZON, HORIZONS, SOURCE_SERIES, project_cash_flow
 from .savings_goal_services import goal_progress
 
 SCOPE_ALL = ""
@@ -113,22 +114,24 @@ def target_check(target_date, funded_index, months):
     return LATE if target_month <= months[-1].start else BEYOND_HORIZON
 
 
-def _scope_inputs(principal, scope):
-    """Accounts and projection inputs for a plan scope.
+def _scope_inputs(principal, scope, today):
+    """Accounts, projection inputs and the count of possibly ended series left out, for a plan scope.
 
     The household plan uses household accounts and items only, so it comes out
     the same for every member whatever their private data holds.
     """
     if scope == SavingsGoal.Scope.HOUSEHOLD:
         accounts = Account.objects.visible_to(principal).filter(scope=Account.Scope.HOUSEHOLD)
-        inputs = visible_projection_inputs(principal, scope=scope, accounts=accounts)
+        inputs, ended = projection_inputs_and_ended(principal, today=today, scope=scope, accounts=accounts)
     elif scope == SavingsGoal.Scope.PRIVATE:
         accounts = Account.objects.visible_to(principal).filter(scope=Account.Scope.PRIVATE)
-        inputs = visible_projection_inputs(principal, scope=scope, accounts=accounts, include_household=False)
+        inputs, ended = projection_inputs_and_ended(
+            principal, today=today, scope=scope, accounts=accounts, include_household=False
+        )
     else:
         accounts = None
-        inputs = visible_projection_inputs(principal)
-    return selected_accounts(principal, cash_flow_only=True, accounts=accounts), inputs
+        inputs, ended = projection_inputs_and_ended(principal, today=today)
+    return selected_accounts(principal, cash_flow_only=True, accounts=accounts), inputs, ended
 
 
 def _buffer_windows(today):
@@ -145,6 +148,69 @@ def default_buffer_minor(principal, accounts, today):
     totals = income_and_spending_by_window(principal, _buffer_windows(today), accounts=accounts)
     # A net refund can make a window's spending negative; a buffer is never below zero.
     return max(0, sum(pair[1] for pair in totals) // BUFFER_MONTHS)
+
+
+def _counted_charges(series_ids):
+    """The stored charges of the series a plan already counts, as a query of transaction ids."""
+    return RecurringSeriesMember.objects.filter(series_id__in=list(series_ids)).values("transaction_id")
+
+
+def _history_start(principal, accounts):
+    """When the plan's imported history begins, with the account it begins in, or `(None, None)`.
+
+    The earliest import start over the plan's accounts, read as the Activity
+    gap check reads it (`first_import_dates`): a statement's own date range,
+    or the day a SimpleFIN link asked for.
+    """
+    starts = first_import_dates(principal, accounts) if accounts else {}
+    if not starts:
+        return None, None
+    account_id = min(starts, key=lambda pk: (starts[pk], pk))
+    return starts[account_id], account_id
+
+
+def everyday_baseline(principal, accounts, inputs, today):
+    """Average monthly spending the projection does not already hold (#962).
+
+    Spending in the plan's accounts over the last complete months, counted as
+    the Activity totals count it (transfer legs and untracked transfers left
+    out, a linked refund reducing spending), less every stored charge of a
+    series the projection counts: a projected confirmed series, or one a
+    planned item replaces, widened to whole household bills. A refund linked
+    to such a charge is left out with it. A month is used only when the plan's
+    imported history reaches back to its first day; with no such month the
+    baseline is None, never zero. Returns a namespace with the amount, the
+    months used, the counted series and the account whose first import set
+    the history start.
+    """
+    series_ids = counted_series_ids(principal, inputs)
+    start, start_account_id = _history_start(principal, accounts)
+    windows = [window for window in _buffer_windows(today) if start is not None and start <= window[0]]
+    minor = None
+    if windows:
+        totals = income_and_spending_by_window(
+            principal, windows, accounts=accounts, exclude=_counted_charges(series_ids)
+        )
+        # A net refund can make spending negative; the baseline never adds to the surplus.
+        minor = max(0, sum(pair[1] for pair in totals) // len(windows))
+    return SimpleNamespace(
+        minor=minor,
+        months=[window[0] for window in windows],
+        series_ids=frozenset(series_ids),
+        history_account_id=start_account_id,
+    )
+
+
+def months_label(months):
+    """"July 2026", or "July to September 2026", or "November 2026 to January 2027"."""
+    if not months:
+        return ""
+    first, last = months[0], months[-1]
+    if first == last:
+        return f"{first:%B %Y}"
+    if first.year == last.year:
+        return f"{first:%B} to {last:%B %Y}"
+    return f"{first:%B %Y} to {last:%B %Y}"
 
 
 def _buffer(principal, household, accounts, today):
@@ -189,9 +255,10 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     person = _person(principal, check_authenticated=False)
     household = current_household(person)
     goals = [] if scope == SavingsGoal.Scope.HOUSEHOLD and household is None else _plan_goals(principal, scope)
-    accounts, inputs = _scope_inputs(principal, scope)
+    accounts, inputs, ended = _scope_inputs(principal, scope, today)
     months = project_cash_flow(inputs, today=today, horizon=horizon)
     buffer_minor, buffer_source = _buffer(principal, household, accounts, today)
+    everyday = everyday_baseline(principal, accounts, inputs, today)
     household_only = scope == SavingsGoal.Scope.HOUSEHOLD
     ordered = order_goals(goals)
     progress_by_id = {
@@ -199,7 +266,7 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     }
     funded, filled = fill_goals(
         [(goal.pk, progress_by_id[goal.pk].remaining_minor) for goal in ordered],
-        [month.net_minor for month in months],
+        [month.net_minor - (everyday.minor or 0) for month in months],
         buffer_minor,
     )
     rows = [
@@ -223,11 +290,18 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
         buffer_minor=buffer_minor,
         buffer_display=format_minor(buffer_minor),
         buffer_source=buffer_source,
+        everyday_minor=everyday.minor,
+        everyday_display=format_minor(everyday.minor) if everyday.minor is not None else None,
+        everyday_months=everyday.months,
+        everyday_months_label=months_label(everyday.months),
+        everyday_series_ids=everyday.series_ids,
+        everyday_history_account_id=everyday.history_account_id,
         can_set_buffer=household is not None,
         needs_household=household is None and scope == SavingsGoal.Scope.HOUSEHOLD,
         # What the plan read, for plan_account_ids.
         accounts=accounts,
         inputs=inputs,
+        ended_series=ended,
         linked_account_ids=frozenset(
             progress.linked_account.pk for progress in progress_by_id.values() if progress.linked_account is not None
         ),
@@ -242,8 +316,10 @@ def plan_account_ids(principal, plan):
     non-cash-flow account counts only when its rows fed the plan: a stored
     charge of a projected recurring series, a stored charge of a series a
     planned item replaces (whose history decides which charges leave the
-    projection), or, for the default buffer, a row it counts as spending in
-    the months it averages. Each open goal's visible linked account counts too,
+    projection), or, for the default buffer or the everyday-spending baseline,
+    a row it counts as spending in the months it averages. The account whose
+    first import starts the plan's history counts too, because it decides
+    which months the baseline may use. Each open goal's visible linked account counts too,
     because its balance sets what is left to fund, and goals fill from one
     surplus in rank order.
     """
@@ -253,20 +329,14 @@ def plan_account_ids(principal, plan):
         if account.status == Account.Status.ACTIVE and account.archived_at is None
     }
     ids |= plan.linked_account_ids
-    series_ids = set()
-    planned_ids = set()
     for item in plan.inputs:
-        if item.source == SOURCE_PLANNED:
-            planned_ids.add(item.source_id)
-        elif item.source == SOURCE_SERIES:
-            series_ids.add(item.source_id)
-            if item.last_account_id is not None:
-                ids.add(item.last_account_id)
-    if planned_ids:
-        series_ids |= replaced_series_ids(principal, planned_ids)
-    if series_ids:
+        if item.source == SOURCE_SERIES and item.last_account_id is not None:
+            ids.add(item.last_account_id)
+    # The same counted series the baseline leaves out: projected and replaced
+    # series, widened to whole household bills.
+    if plan.everyday_series_ids:
         ids |= set(
-            RecurringSeriesMember.objects.filter(series_id__in=series_ids).values_list(
+            RecurringSeriesMember.objects.filter(series_id__in=plan.everyday_series_ids).values_list(
                 "transaction__account_id", flat=True
             )
         )
@@ -274,6 +344,16 @@ def plan_account_ids(principal, plan):
         windows = _buffer_windows(plan.today)
         ids |= spending_account_ids(
             principal, date_from=windows[0][0], date_to=windows[-1][1], accounts=plan.accounts
+        )
+    if plan.everyday_history_account_id is not None:
+        ids.add(plan.everyday_history_account_id)
+    if plan.everyday_months:
+        ids |= spending_account_ids(
+            principal,
+            date_from=plan.everyday_months[0],
+            date_to=month_end(plan.everyday_months[-1]),
+            accounts=plan.accounts,
+            exclude=_counted_charges(plan.everyday_series_ids),
         )
     return ids
 

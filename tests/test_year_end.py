@@ -25,6 +25,7 @@ from finance.models import (
 from finance.net_worth import net_worth_report
 from finance.tag_services import set_transaction_note_and_tags
 from finance.year_end import CSV_SECTIONS, csv_fieldnames, iter_csv_bytes, last_full_year, year_end_report
+from tests.helpers import stamp_recent_auth
 from tests.money_helpers import minor_from_decimal_string
 
 
@@ -101,9 +102,10 @@ def make_transaction(
 
 
 def signed_client(person):
+    # Freshly confirmed, since a CSV download asks for a confirmation.
     client = Client()
     client.force_login(person.user)
-    return client
+    return stamp_recent_auth(client)
 
 
 def read_csv(response):
@@ -244,7 +246,7 @@ def test_year_end_csv_amounts_round_trip_and_streams(prefix):
     )
 
     client = signed_client(owner)
-    spending_csv = client.get(reverse("year-end-csv", args=["spending"]), {"year": "2025"})
+    spending_csv = client.post(reverse("year-end-csv", args=["spending"]), {"year": "2025"})
     assert spending_csv.streaming
     assert spending_csv["Content-Type"].startswith("text/csv")
     assert 'filename="year-end-2025-spending.csv"' in spending_csv["Content-Disposition"]
@@ -253,25 +255,25 @@ def test_year_end_csv_amounts_round_trip_and_streams(prefix):
     assert grocery_row["currency"] == "USD"
     assert minor_from_decimal_string(grocery_row["spending"]) == 4321
 
-    cash_rows = read_csv(client.get(reverse("year-end-csv", args=["cash-flow"]), {"year": "2025"}))
+    cash_rows = read_csv(client.post(reverse("year-end-csv", args=["cash-flow"]), {"year": "2025"}))
     march = next(row for row in cash_rows if row["month"] == "2025-03")
     assert minor_from_decimal_string(march["spending"]) == 4321
     assert minor_from_decimal_string(march["income"]) == 0
     assert minor_from_decimal_string(march["net"]) == -4321
 
-    account_rows = read_csv(client.get(reverse("year-end-csv", args=["accounts"]), {"year": "2025"}))
+    account_rows = read_csv(client.post(reverse("year-end-csv", args=["accounts"]), {"year": "2025"}))
     assert account_rows[0]["account"] == escape + account.name
     assert minor_from_decimal_string(account_rows[0]["net"]) == -4321
 
-    tag_rows = read_csv(client.get(reverse("year-end-csv", args=["tags"]), {"year": "2025"}))
+    tag_rows = read_csv(client.post(reverse("year-end-csv", args=["tags"]), {"year": "2025"}))
     assert minor_from_decimal_string(tag_rows[0]["spending"]) == 4321
     assert tag_rows[0]["tag"] == escape + tag.name
 
-    recurring_rows = read_csv(client.get(reverse("year-end-csv", args=["recurring"]), {"year": "2025"}))
+    recurring_rows = read_csv(client.post(reverse("year-end-csv", args=["recurring"]), {"year": "2025"}))
     assert minor_from_decimal_string(recurring_rows[0]["annual_cost"]) == 19188
     assert recurring_rows[0]["name"] == escape + prefix + "Synthetic Stream"
 
-    worth = read_csv(client.get(reverse("year-end-csv", args=["net-worth"]), {"year": "2025"}))
+    worth = read_csv(client.post(reverse("year-end-csv", args=["net-worth"]), {"year": "2025"}))
     by_point = {row["point"]: row for row in worth}
     assert minor_from_decimal_string(by_point["start"]["net"]) == 50000
     assert minor_from_decimal_string(by_point["end"]["net"]) == 45679
@@ -284,7 +286,7 @@ def test_year_end_csv_amounts_round_trip_and_streams(prefix):
     assert start_nw.periods[-1].net_minor == 50000
     assert end_nw.periods[-1].net_minor == 45679
 
-    unknown = client.get(reverse("year-end-csv", args=["not-a-section"]), {"year": "2025"})
+    unknown = client.post(reverse("year-end-csv", args=["not-a-section"]), {"year": "2025"})
     assert unknown.status_code == 404
 
 
@@ -295,7 +297,7 @@ def test_year_one_does_not_overflow():
     client = signed_client(owner)
 
     page = client.get(reverse("year-end"), {"year": "1"})
-    download = client.get(reverse("year-end-csv", args=["net-worth"]), {"year": "1"})
+    download = client.post(reverse("year-end-csv", args=["net-worth"]), {"year": "1"})
 
     assert page.status_code == 200
     assert download.status_code == 200

@@ -9,7 +9,7 @@
   <div role="alert" class="alert alert-error">{{ alert_settings_form.non_field_errors.0 }}</div>
   {% endif %}
   {% for group in alert_settings_form.groups %}
-  <fieldset class="rounded-box border border-base-300 bg-base-100 px-4 pt-2 pb-1">
+  <fieldset class="app-card px-4 pt-2 pb-1">
     <legend class="px-1 font-semibold">{{ group.label }}</legend>
     {% for field in group.fields %}{% include "finance/_form_field.html" %}{% endfor %}
   </fieldset>

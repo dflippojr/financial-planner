@@ -14,7 +14,7 @@ from .access import DENIED
 from .alert_email import notify_after_alert_run
 from .audit_services import append_event
 from .audit_operations import journal_run, outcome, scheduled_operation
-from .budget_services import progress_snapshot, progress_snapshots
+from .budget_services import budget_started, progress_snapshot, progress_snapshots
 from .cash_flow import format_minor
 from .input_limits import MAX_LARGE_ALERTS
 from .models import person_for
@@ -24,9 +24,14 @@ from .models import (
     Alert,
     AlertSettings,
     Budget,
+    Category,
+    DeletedRefundLink,
+    Membership,
     Person,
+    RefundLink,
     SimpleFinConnection,
     Transaction,
+    TransactionSplit,
 )
 from .months import month_start
 from .pass_isolation import for_each_member, run_step
@@ -252,6 +257,9 @@ def evaluate_budget_alert(budget, *, today=None, recipient_cards=None):
         return []
     today = today or timezone.localdate()
     month = month_start(today)
+    if not budget_started(budget, month):
+        # No amount yet this month, so nothing to measure against (#851).
+        return []
     stamp = month.isoformat()[:7]
     month_label = f"{month_name[month.month]} {month.year}"
     link = f"{reverse('budgets')}?month={stamp}"
@@ -285,10 +293,12 @@ def evaluate_budget_alert(budget, *, today=None, recipient_cards=None):
     return created
 
 
-def evaluate_active_budget_alerts(*, today=None):
+def evaluate_active_budget_alerts(*, today=None, budgets=None):
+    """Check every active budget, or only the active ones in the queryset `budgets`."""
     today = today or timezone.localdate()
     created = []
-    budgets = list(Budget.objects.filter(status=Budget.Status.ACTIVE).select_related(
+    budgets = Budget.objects.all() if budgets is None else budgets
+    budgets = list(budgets.filter(status=Budget.Status.ACTIVE).select_related(
         "category", "owner", "household"
     ).prefetch_related("amounts"))
     prefetch_related_objects([budget for budget in budgets if budget.rollover_enabled], "rollover_resets")
@@ -470,18 +480,115 @@ def evaluate_sync_alerts():
 
 
 def after_new_transactions(rows):
-    """Run alerts for a queryset of newly created transactions."""
+    """Run alerts for a queryset of newly created transactions.
+
+    Budgets get the full pass, not the scoped one below: an import or sync also
+    pairs, re-pairs, retires and updates rows that `rows` does not name.
+    """
     created = _raise_large_alerts_for(rows)
     created.extend(evaluate_active_budget_alerts())
     return created
 
 
-def after_category_change():
-    return evaluate_active_budget_alerts()
+def _current_member_ids(household_ids):
+    return set(
+        Membership.objects.filter(household_id__in=household_ids, ended_at__isnull=True)
+        .exclude(person_id=None).values_list("person_id", flat=True)
+    )
 
 
-def schedule_after_category_change():
-    transaction.on_commit(after_category_change)
+def _current_household_ids(person_ids):
+    return set(
+        Membership.objects.filter(person_id__in=person_ids, ended_at__isnull=True)
+        .values_list("household_id", flat=True)
+    )
+
+
+def _budgets_affected_by(transaction_ids, previous_category_ids):
+    """The budgets whose spending a committed change to these rows can have moved.
+
+    `previous_category_ids` names every category the change took a row, split
+    part or linked refund out of, for a change that moved categories and nothing
+    else. None means the change could alter whether or how much rows count (an
+    amount, a date, an untracked-transfer mark, a split): that can re-pair or free other
+    rows, in any category, so every budget of the households involved is included.
+    When unsure this includes a budget; the daily pass is the only other check.
+    """
+    named_ids = set(transaction_ids)
+    if previous_category_ids is None:
+        # Marking a purchase as a transfer deletes its refund links, and the refunds stop
+        # counting (#620), even one on the private account of a former household member.
+        # A category move needs no lookup: a refund follows its purchase into the same
+        # category, and only while everyone who sees the refund sees the purchase (#567).
+        # Read first, not as subqueries: PostgreSQL scans every transaction for an OR of those.
+        for links in (RefundLink, DeletedRefundLink):
+            named_ids.update(
+                links.objects.filter(original_id__in=transaction_ids).values_list("refund_id", flat=True)
+            )
+    touched = Transaction.objects.filter(pk__in=named_ids)
+    # Distinct, so a rule applied to thousands of rows reads a few.
+    rows = list(touched.order_by().values_list(
+        "account__scope", "account__owner_id", "account__household_id", "category_id", "category_source",
+    ).distinct())
+    # Who counts the rows: a private account's owner, or a shared account's members.
+    owner_ids = {owner for scope, owner, *_rest in rows if scope == Account.Scope.PRIVATE}
+    household_ids = {household for scope, _owner, household, *_rest in rows if scope == Account.Scope.HOUSEHOLD}
+    if previous_category_ids is None:
+        household_ids |= _current_household_ids(owner_ids)
+    person_ids = owner_ids | _current_member_ids(household_ids)
+    budgets = Budget.objects.filter(
+        Q(scope=Budget.Scope.PRIVATE, owner_id__in=person_ids)
+        | Q(scope=Budget.Scope.HOUSEHOLD, household_id__in=household_ids)
+    )
+    if previous_category_ids is None:
+        return budgets
+    category_ids = set(previous_category_ids)
+    category_ids.update(category for *_rest, category, source in rows if source != Transaction.CategorySource.SPLIT)
+    if any(source == Transaction.CategorySource.SPLIT for *_rest, source in rows):
+        category_ids.update(
+            TransactionSplit.objects.filter(transaction_id__in=touched.values("pk")).values_list("category_id", flat=True)
+        )
+    named = category_ids - {None}
+    # An overall budget counts every category.
+    affected = Q(category__isnull=True) | Q(category_id__in=named)
+    # Uncategorized also counts each category its viewer cannot see
+    # (`_combine_category_spending`): one from a household they are not in now.
+    categories = list(Category.objects.filter(pk__in=named).values_list("household_id", "code"))
+    viewer_households = household_ids | _current_household_ids(person_ids)
+    if (
+        None in category_ids
+        or any(code == Category.Code.UNCATEGORIZED for _household, code in categories)
+        or {household for household, _code in categories} != viewer_households
+    ):
+        affected |= Q(category__code=Category.Code.UNCATEGORIZED)
+    return budgets.filter(affected)
+
+
+def after_category_change(transaction_ids, previous_category_ids=None):
+    """Check the budgets a committed change can affect. A failure is logged, never raised:
+    the member's change is already saved, and the daily pass checks every budget again."""
+    try:
+        return evaluate_active_budget_alerts(budgets=_budgets_affected_by(transaction_ids, previous_category_ids))
+    except Exception as exc:  # The type only: a message could quote financial values.
+        logger.error("Budget check after a category change failed (%s).", type(exc).__name__)
+        return []
+
+
+def schedule_after_category_change(transaction_ids, *, previous_category_ids=None):
+    """Check affected budgets once this database transaction commits.
+
+    `transaction_ids` are the rows the member changed; linked refunds need not be
+    named. `previous_category_ids` is as `_budgets_affected_by` describes:
+    leave it out unless the change only moved categories.
+    """
+    transaction_ids = list(transaction_ids)
+    if previous_category_ids is not None:
+        previous_category_ids = set(previous_category_ids)
+
+    def _run():
+        after_category_change(transaction_ids, previous_category_ids)
+
+    transaction.on_commit(_run)
 
 
 def schedule_after_new_transactions(transactions):
@@ -530,13 +637,17 @@ class DailyAlertPassIncomplete(Exception):
 
 @notify_after_alert_run
 @journal_run("daily_alerts")
-def run_daily_alert_pass(*, today=None, now=None):
+def run_daily_alert_pass(*, today=None, now=None, import_follow_ups=None):
     """Run every daily alert and retention step, each isolated from the others.
 
     A failing step is logged by name and error type only, and the pass moves
     on. If any step failed, raises DailyAlertPassIncomplete at the end so the
     daily_alerts journal records a failure. A database-unavailable error stops
     the pass at once.
+
+    `import_follow_ups(now=...)`, when given, runs first: the daily command
+    passes the importer's completer (#954), which this module cannot import
+    without joining the importer's import cycle.
     """
     from .auth_services import purge_expired_login_throttles
     from .backup_health import evaluate_backup_alerts
@@ -578,6 +689,10 @@ def run_daily_alert_pass(*, today=None, now=None):
     )
     created = []
     failed = []
+    if import_follow_ups is not None:
+        # First, so transfers and rules are in place before the steps that read
+        # them: imports whose follow-up did not finish (#954).
+        run_step("import_follow_ups", partial(import_follow_ups, now=now), failed=failed, logger=logger)
     for name, function, returns_alerts in steps:
         result = run_step(name, function, failed=failed, logger=logger)
         if returns_alerts and result is not None:

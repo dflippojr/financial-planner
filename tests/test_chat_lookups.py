@@ -201,8 +201,15 @@ def assert_grounded(result):
     assert result.ok, result.text
     payload = json.loads(result.text)
     amounts = list(_money_values(payload))
-    for key, value in _stated_values(payload):
-        assert paragraph_is_grounded(value, list(result.figures)), f"{key}={value!r} has no figure"
+    figures = list(result.figures)
+    stated = list(_stated_values(payload))
+    # One check over every value, one per line: NUMBER_RE never spans a line, so this passes exactly when each
+    # value passes alone. paragraph_is_grounded walks every figure per call, and a capped catalog states
+    # hundreds of values, so checking them one by one took most of the PostgreSQL suite's slowest test (#846).
+    if not paragraph_is_grounded("\n".join(value for _, value in stated), figures):
+        for key, value in stated:
+            assert paragraph_is_grounded(value, figures), f"{key}={value!r} has no figure"
+        raise AssertionError("the stated values are not grounded together")
     cited = {figure["amount_minor"] for figure in result.figures}
     assert set(amounts) <= cited
     for figure in result.figures:

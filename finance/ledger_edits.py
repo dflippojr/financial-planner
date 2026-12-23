@@ -21,15 +21,69 @@ def history_label(category):
     return "Uncategorized" if category is None else category.name
 
 
+def category_ids_of(rows):
+    """The categories (None: uncategorized) these rows or split parts hold now; read it before a write moves them."""
+    return {row.category_id for row in rows}
+
+
+class CategoryBoundary:
+    """The one place that decides which categories an actor may write onto a row or read.
+
+    Every category write on a transaction (manual, inherited by a linked refund,
+    restored by an undo) and every category label shown to a member goes through
+    here. A category the actor cannot see (one from a household they left) is
+    never written by them, and its name, current or old, reads as uncategorized.
+    Build it after taking the actor's household and account locks, so the
+    membership it reads is the one held for the write. `actor` None is operator
+    maintenance, which no member drives: it sees every category.
+    """
+
+    def __init__(self, actor):
+        self.actor = actor
+        self._visible_ids = None
+
+    def visible(self, category):
+        """Whether the actor sees the category: None (uncategorized) always counts as visible."""
+        if category is None or self.actor is None:
+            return True
+        if self._visible_ids is None:
+            self._visible_ids = set(visible_rows(Category, self.actor).values_list("pk", flat=True))
+        return category.pk in self._visible_ids
+
+    def label(self, category):
+        """The category's name as the actor may read it: a hidden one reads as uncategorized."""
+        return history_label(category if self.visible(category) else None)
+
+    def write(self, txn, category, source, record_history=None):
+        """Put `category` on `txn` with `source`, and record its history in labels the actor can read.
+
+        Refuses, writing nothing and keeping the row's own category and source,
+        when the actor cannot see `category`. Returns whether it wrote.
+        """
+        if not self.visible(category):
+            return False
+        previous = txn.category
+        txn.category = category
+        txn.category_source = source
+        txn.save(update_fields=("category", "category_source", "updated_at"))
+        (record_history or record_text_history)(
+            txn,
+            self.actor,
+            TransactionCorrectionHistory.Field.CATEGORY,
+            self.label(previous),
+            self.label(category),
+        )
+        return True
+
+
 def category_visible_to(person, category):
     """Whether this person can see the category: None (uncategorized) always counts as visible."""
-    return category is None or visible_rows(Category, person).filter(pk=category.pk).exists()
+    return CategoryBoundary(person).visible(category)
 
 
 def visible_history_label(person, category):
-    """The history label this person may read: a category they cannot see (one from a
-    household they left) reads as uncategorized, as it does everywhere else they look."""
-    return history_label(category if category_visible_to(person, category) else None)
+    """The history label this person may read: a category they cannot see reads as uncategorized."""
+    return CategoryBoundary(person).label(category)
 
 
 def record_text_history(transaction, actor, field_name, previous, new, *, refund_original_id=None):

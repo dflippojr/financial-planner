@@ -7,7 +7,12 @@ from urllib.parse import urlencode
 from django.urls import reverse
 from django.utils import timezone
 
-from .ledger_counting import income_and_spending_by_window, income_and_spending_totals
+from .access import visible_rows
+from .ledger_counting import (
+    income_and_spending_by_window,
+    income_and_spending_totals,
+    spending_by_category_by_window,
+)
 from .models import Account, Category, ImportBatch, Transaction
 from .money_display import format_minor
 from .months import add_months
@@ -277,6 +282,11 @@ def _import_history(principal, accounts):
     return covering, first_import
 
 
+def first_import_dates(principal, accounts):
+    """`{account_id: date}`: when each account's imported history begins, as `_import_history` reads it."""
+    return _import_history(principal, accounts)[1]
+
+
 def _batches_by_account(principal, accounts):
     return _import_history(principal, accounts)[0]
 
@@ -433,6 +443,7 @@ def spending_by_category_report(
         date_to=date_to,
         accounts=accounts,
         tag=tag,
+        by_category=True,
     )
     named = {item.pk: item for item in Category.objects.visible_to(principal)}
     combined = _combine_category_spending(totals.spending_by_category_id, named)
@@ -471,6 +482,28 @@ def spending_by_category_report(
     )
 
 
+def spending_by_category_key_by_window(principal, windows, *, accounts, tag=None):
+    """Per window, `{row key: spending_minor}` as `spending_by_category_report` keys its rows.
+
+    For callers that need only the amounts of several non-overlapping windows
+    (the unusual-spending baseline): the batched reads of
+    `spending_by_category_by_window` (plain rows and split parts) and one
+    category lookup for all of them, instead of one report per window (#884). `accounts` is the report's own selection
+    (`selected_accounts(..., cash_flow_only=True)`). Every window has the
+    Uncategorized key, as every report has its row.
+    """
+    named = {item.pk: item for item in visible_rows(Category, principal)}
+    return [
+        {
+            item["filter_value"]: item["spending_minor"]
+            for item in _combine_category_spending(by_category_id, named).values()
+        }
+        for _total, by_category_id in spending_by_category_by_window(
+            principal, windows, accounts=accounts, tag=tag
+        )
+    ]
+
+
 def income_by_category_report(
     principal,
     *,
@@ -490,6 +523,7 @@ def income_by_category_report(
         date_to=date_to,
         accounts=accounts,
         tag=tag,
+        by_category=True,
     )
     named = {item.pk: item for item in Category.objects.visible_to(principal)}
     combined = _combine_category_spending(totals.income_by_category_id, named)
@@ -556,12 +590,18 @@ def cash_flow_report(
     windows = list(iter_period_windows(date_from, date_to, grouping))
     if actuals_only:
         windows = [window for window in windows if window.start <= today]
-    window_totals = income_and_spending_by_window(
-        principal,
-        [(window.start, window.end) for window in windows],
-        accounts=account_filter,
-        tag=tag,
-    )
+    # Compare against the span the periods cover, which `actuals_only` can shorten.
+    if windows:
+        previous_from, previous_to = previous_equal_range(windows[0].start, windows[-1].end)
+    else:
+        previous_from = previous_to = None
+    # The previous range ends the day before the first period, so it is one more
+    # disjoint window in the same grouped query (#893).
+    ranges = [(window.start, window.end) for window in windows]
+    if previous_from is not None:
+        ranges.append((previous_from, previous_to))
+    all_totals = income_and_spending_by_window(principal, ranges, accounts=account_filter, tag=tag)
+    window_totals = all_totals[:len(windows)]
     for window, (income_minor, spending_minor) in zip(windows, window_totals, strict=True):
         totals = SimpleNamespace(
             income_minor=income_minor,
@@ -602,16 +642,9 @@ def cash_flow_report(
         spending_minor=current_spending,
         net_minor=current_income - current_spending,
     )
-    # Compare against the span the periods cover, which `actuals_only` can shorten.
-    if windows:
-        previous_from, previous_to = previous_equal_range(windows[0].start, windows[-1].end)
-    else:
-        previous_from = previous_to = None
     previous = None
     if previous_from is not None:
-        ((previous_income, previous_spending),) = income_and_spending_by_window(
-            principal, [(previous_from, previous_to)], accounts=account_filter, tag=tag
-        )
+        previous_income, previous_spending = all_totals[len(windows)]
         previous = SimpleNamespace(
             income_minor=previous_income,
             spending_minor=previous_spending,

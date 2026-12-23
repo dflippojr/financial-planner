@@ -45,8 +45,12 @@ def test_import_request_query_ceiling_and_bulk_scaling(tmp_path, profile):
             extra_bulk = len(writes) - len(set(writes)) if connection.vendor == "sqlite" else 0
             # 59 (PostgreSQL) for the import itself plus three queries for each of its two audit
             # events (the import and the winning rule's application): savepoint,
-            # insert and release. Audit writes never scale with row count.
-            assert len(queries) - extra_bulk <= 66, "\n".join(q["sql"][:160] for q in queries)
+            # insert and release. Audit writes never scale with row count. Two
+            # more for the follow-up (#954): reading the account's batches whose
+            # follow-up did not finish, and marking this one finished. One more
+            # takes the batch's follow-up lock, which refuses an undo while the
+            # follow-up runs (owner decision 2026-12-15).
+            assert len(queries) - extra_bulk <= 69, "\n".join(q["sql"][:160] for q in queries)
         # SQLite splits bulk writes at its parameter limit; PostgreSQL doesn't.
         # Every other query must have a fixed ceiling, even for the larger file.
         fixed = [q for q in queries if not q["sql"].startswith(("INSERT", "UPDATE"))]
@@ -58,8 +62,21 @@ def test_import_request_query_ceiling_and_bulk_scaling(tmp_path, profile):
     assert RuleApplicationEntry.objects.count() == 5500
     assert TransactionCorrectionHistory.objects.count() == 5500
     # Automatic bulk applications retain the same undo snapshots as manual ones.
-    reverse_application(person, RuleApplication.objects.order_by("pk").first().pk)
-    assert imported.filter(category_source=Transaction.CategorySource.UNSET, category__isnull=True).count() == 500
+    reversal_counts = []
+    for application in RuleApplication.objects.order_by("pk"):
+        with CaptureQueriesContext(connection) as queries:
+            reverse_application(person, application.pk)
+        if len(reversal_counts) == 0:
+            # Reversing 500 rows takes a bounded number of queries, not several per row (#888).
+            writes = [q["sql"].split(" SET ")[0].split(" (")[0]
+                      for q in queries if q["sql"].startswith(("INSERT", "UPDATE"))]
+            extra_bulk = len(writes) - len(set(writes)) if connection.vendor == "sqlite" else 0
+            assert len(queries) - extra_bulk <= 40, "\n".join(q["sql"][:160] for q in queries)
+            assert imported.filter(category_source=Transaction.CategorySource.UNSET, category__isnull=True).count() == 500
+        reversal_counts.append(len([q for q in queries if not q["sql"].startswith(("INSERT", "UPDATE"))]))
+    # Ten times the rows (5,000) reads with the same number of queries.
+    assert reversal_counts[1] == reversal_counts[0]
+    assert imported.filter(category_source=Transaction.CategorySource.UNSET, category__isnull=True).count() == 5500
 
 
 @pytest.mark.django_db(transaction=True)

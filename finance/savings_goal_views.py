@@ -1,6 +1,7 @@
 from decimal import Decimal
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.http import Http404
 from django.db.models import F
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -36,6 +37,21 @@ def _fund_prefill(request):
     if item is None:
         return None
     return {"name": item.name, "scope": item.scope, "share_of_account": True, "funds_planned_item": item.pk}
+
+
+def _save_or_form_error(request, form, goal=None):
+    """Save the goal; True on success, or put the service's ValidationError on the form.
+
+    A denial still maps to an empty 404, as service_or_404 does.
+    """
+    try:
+        save_savings_goal(request.user, form.save_payload(), goal=goal)
+    except ValidationError as exc:
+        form.add_error(None, exc)
+        return False
+    except PermissionDenied as exc:
+        raise Http404 from exc
+    return True
 
 
 def _form(request, person, data=None, instance=None, initial=None):
@@ -75,8 +91,7 @@ def savings_goal_list(request):
     person = _person(request)
     prefill = _fund_prefill(request) if request.method == "GET" else None
     form = _form(request, person, request.POST if request.method == "POST" else None, initial=prefill)
-    if request.method == "POST" and form.is_valid():
-        service_or_404(lambda: save_savings_goal(request.user, form.save_payload()), also=(ValidationError,))
+    if request.method == "POST" and form.is_valid() and _save_or_form_error(request, form):
         return redirect("savings-goals")
     today = timezone.localdate()
     goals = SavingsGoal.objects.visible_to(request.user).select_related(
@@ -109,8 +124,7 @@ def savings_goal_edit(request, goal_id):
         request.POST if request.method == "POST" else None,
         instance=goal,
     )
-    if request.method == "POST" and form.is_valid():
-        service_or_404(lambda: save_savings_goal(request.user, form.save_payload(), goal=goal), also=(ValidationError,))
+    if request.method == "POST" and form.is_valid() and _save_or_form_error(request, form, goal=goal):
         return redirect("savings-goals")
     return render(
         request,

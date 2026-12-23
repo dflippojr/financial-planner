@@ -3,8 +3,8 @@ from urllib.parse import urlencode
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, OuterRef, Prefetch, Q, Subquery, Value, When
-from django.db.models.functions import Coalesce
+from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, F, OuterRef, Prefetch, Q, Subquery, Value, When
+from django.db.models.functions import Cast, Coalesce
 from django.urls import reverse
 from django.utils import timezone
 
@@ -13,8 +13,13 @@ from .alert_services import schedule_after_category_change
 from .category_services import assignable_categories, ensure_household_categories
 from .households import current_household
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for
-from .ledger_edits import category_visible_to, history_label, record_text_history, visible_history_label
-from .refund_links import drop_refund_links_to_originals, restore_refund_categories, track_deleted_refund_counting
+from .ledger_edits import CategoryBoundary, category_ids_of
+from .refund_links import (
+    drop_refund_links_to_originals,
+    refunds_following_each,
+    restore_refund_categories,
+    track_deleted_refund_counting,
+)
 from .audit_services import changed_names, origin, record, snapshot
 from .auto_notes import (
     NO_NOTE_TO_ADD,
@@ -23,9 +28,9 @@ from .auto_notes import (
     rows_needing_line,
     rule_source,
     validate_note_line,
+    with_rule_note,
 )
 from .untracked_transfers import history_label as untracked_history_label
-from .untracked_transfers import set_mark
 from .lifecycle_services import lock_actor_household
 from .models import (
     Account,
@@ -635,8 +640,8 @@ def _new_rule_wins(rule, winner):
     return winner.priority > rule.priority
 
 
-def _history_new_label(category, rule):
-    return f"{history_label(category)} (rule: {rule.description_contains})"
+def _history_new_label(boundary, category, rule):
+    return f"{boundary.label(category)} (rule: {rule.description_contains})"
 
 
 def _rule_suffix(rule):
@@ -767,7 +772,10 @@ def apply_rule(principal, rule_id, *, previewed_version=None):
     preview = _winning_rows(list(_matching_queryset(person, rule).order_by("pk")), rule)
     if not preview:
         return None, 0
-    locked = _still_eligible(person, _lock_transactions(person, preview), untracked=rule.marks_untracked_transfer)
+    # Linked refunds included: they follow their original out of their own category.
+    rows = _lock_transactions(person, preview)
+    previous_category_ids = category_ids_of(rows)
+    locked = _still_eligible(person, rows, untracked=rule.marks_untracked_transfer)
     # Re-read the rule once rows are locked: a save that committed meanwhile
     # must not leave the old category applied under the updated rule.
     person, rule = _rule_or_404(principal, rule_id)
@@ -777,17 +785,34 @@ def apply_rule(principal, rule_id, *, previewed_version=None):
         application, skipped_manual = _apply_to_locked(person, rule, locked)
     if application is not None:
         # Budget alerts recheck on commit, as after every other category change (#798).
-        schedule_after_category_change()
+        # A rule that marks transfers changes what counts, not the category.
+        schedule_after_category_change(
+            [txn.pk for txn in locked],
+            previous_category_ids=None if rule.marks_untracked_transfer else previous_category_ids,
+        )
     return application, skipped_manual
+
+
+def _rows_for_note(rule, rows):
+    """(the rows the rule's note would be added to, how many more need it but are left out by `with_rule_note`)."""
+    needing = rows_needing_line(rows, rule.note)
+    targets = [txn for _rule, txn in with_rule_note((rule, txn) for txn in needing)]
+    return targets, len(needing) - len(targets)
 
 
 def rule_note_matches(principal, rule):
     """The existing rows the rule's note would be added to (#684): its current matches,
     plus any an untracked-transfer rule already marked, that still need the line."""
+    rows, _left_out = rule_note_preview(principal, rule)
+    return rows
+
+
+def rule_note_preview(principal, rule):
+    """`rule_note_matches` plus the number of rows left out (see `_rows_for_note`)."""
     if not rule.note:
-        return []
+        return [], 0
     person = require_person(principal)
-    return rows_needing_line(_winning_rows(_preview_rows(person, rule, for_note=True), rule), rule.note)
+    return _rows_for_note(rule, _winning_rows(_preview_rows(person, rule, for_note=True), rule))
 
 
 @transaction.atomic
@@ -810,7 +835,8 @@ def apply_rule_note_to_existing(principal, rule_id, *, previewed_version, expect
     rows = _winning_rows(list(_matching_queryset(person, rule, for_note=True).order_by("pk")), rule)
     wanted = {txn.pk for txn in rows}
     locked = [txn for txn in _lock_transactions(person, rows) if txn.pk in wanted]
-    return apply_line_to_existing(person, locked, rule.note, rule_source(rule), expected_token)
+    targets, _left_out = _rows_for_note(rule, locked)
+    return apply_line_to_existing(person, targets, rule.note, rule_source(rule), expected_token)
 
 
 @refund_dependency_transaction
@@ -825,12 +851,9 @@ def apply_enabled_rules_to_transactions(principal, transactions):
     # skips investment accounts instead (#642).
     requested_ids = {item.pk for item in transactions}
     all_locked = [item for item in _lock_transactions(person, transactions) if item.pk in requested_ids]
-    categorizable, markable_ids = _eligible_by_action(person, all_locked)
-    locked = [item for item in all_locked if item.pk in categorizable or item.pk in markable_ids]
-    by_rule = {}
     rules_by_account = {}
     owner_accounts = {}
-    for txn in locked:
+    for txn in all_locked:
         # Automatic application only uses rules whose preview was confirmed.
         if txn.account_id not in rules_by_account:
             rules = ordered_rules_for_account(txn.account, confirmed_only=True)
@@ -840,6 +863,14 @@ def apply_enabled_rules_to_transactions(principal, transactions):
                         owner_accounts[rule.owner_person_id] = _personal_account_ids(rule.owner_person)
                     rule._cached_owner_account_ids = owner_accounts[rule.owner_person_id]
             rules_by_account[txn.account_id] = rules
+    if not any(rules_by_account.values()):
+        # No rule can win, so nothing is written: skip the eligibility query,
+        # which carries the whole exclusion rule (#893). Most imports end here.
+        return []
+    categorizable, markable_ids = _eligible_by_action(person, all_locked)
+    locked = [item for item in all_locked if item.pk in categorizable or item.pk in markable_ids]
+    by_rule = {}
+    for txn in locked:
         winner = first_matching_rule(txn, rules_by_account[txn.account_id])
         if winner is None:
             continue
@@ -854,11 +885,10 @@ def apply_enabled_rules_to_transactions(principal, transactions):
         applications = _apply_automatic_rule_groups(person, by_rule)
     # Only here, for new rows: a member's own Apply never adds a rule's note to
     # existing transactions; that is apply_rule_note_to_existing's confirm step (#684).
-    append_note_lines(person, [
-        (txn, payload["rule"].note, rule_source(payload["rule"]))
-        for payload in by_rule.values() if payload["rule"].note
-        for txn in payload["rows"]
-    ])
+    noted = with_rule_note(
+        (payload["rule"], txn) for payload in by_rule.values() if payload["rule"].note for txn in payload["rows"]
+    )
+    append_note_lines(person, [(txn, rule.note, rule_source(rule)) for rule, txn in noted])
     return applications
 
 
@@ -869,6 +899,9 @@ def _apply_automatic_rule_groups(person, by_rule):
     application, so automatic applications remain fully reversible.
     """
     now = timezone.now()
+    # Built here, after the caller's household and row locks, so its labels
+    # follow the membership held for these writes.
+    boundary = CategoryBoundary(person)
     applications = RuleApplication.objects.bulk_create([
         RuleApplication(rule=payload["rule"], applied_by=person, applied_at=now)
         for payload in by_rule.values()
@@ -892,8 +925,8 @@ def _apply_automatic_rule_groups(person, by_rule):
                 txn.updated_at = now
                 marked.append(txn)
                 continue
-            previous_label = history_label(txn.category)
-            new_label = _history_new_label(rule.category, rule)
+            previous_label = boundary.label(txn.category)
+            new_label = _history_new_label(boundary, rule.category, rule)
             if previous_label != new_label:
                 history.append(TransactionCorrectionHistory(
                     transaction=txn, actor=person, recorded_at=now,
@@ -916,7 +949,7 @@ def _apply_automatic_rule_groups(person, by_rule):
                 When(pk__in=[txn.pk for txn in payload["rows"]], then=Value(payload["rule"].category_id))
                 for payload in by_rule.values()
                 if not payload["rule"].marks_untracked_transfer
-            ], output_field=Transaction._meta.get_field("category").target_field),
+            ], output_field=_category_key_field()),
             category_source=Transaction.CategorySource.RULE, updated_at=now,
         )
     if marked:
@@ -973,25 +1006,40 @@ def reverse_application(principal, application_id):
     )
     remarked_ids = _marks_changed_since(application, entries)
     now = timezone.now()
+    live = [entry for entry in entries if entry.transaction_id in by_id]
+    # Every reachable entry is marked reversed, whatever happens to its row.
+    RuleApplicationEntry.objects.filter(pk__in=[entry.pk for entry in live]).update(reversed_at=now)
+    category_entries = [entry for entry in live if not entry.marked_untracked]
+    category_transaction_ids = [entry.transaction_id for entry in category_entries]
+    before = _categories_before(category_entries, application)
+    transfer_legs = _transfer_legs(category_transaction_ids)
+    following = refunds_following_each(
+        RefundLink.objects.filter(original_id__in=category_transaction_ids).values_list("original_id", flat=True)
+        if category_transaction_ids else [],
+        person,
+    )
+    pending = _PendingReversal(person, CategoryBoundary(person))
+    # Removing an untracked-transfer mark changes what counts, not the category.
+    previous_category_ids = (
+        None if any(entry.marked_untracked for entry in live) else category_ids_of(locked)
+    )
     restored = 0
     skipped_manual = 0
     with origin(per_row=False):
-        for entry in entries:
-            txn = by_id.get(entry.transaction_id)
-            if txn is None:
-                continue
+        for entry in live:
+            txn = by_id[entry.transaction_id]
             entry.reversed_at = now
-            entry.save(update_fields=("reversed_at",))
             if (txn.pk, entry.marked_untracked) in superseded:
                 # A later rule application changed this row; reversing this older
                 # one must not undo the newer category.
                 skipped_manual += 1
                 continue
             if entry.marked_untracked:
-                if txn.pk not in remarked_ids and _unmark_reversed_entry(person, txn):
-                    restored += 1
-                else:
+                if txn.pk in remarked_ids or not txn.untracked_transfer:
                     skipped_manual += 1
+                else:
+                    pending.unmark(txn)
+                    restored += 1
                 continue
             if txn.category_source in (
                 Transaction.CategorySource.MANUAL,
@@ -1001,25 +1049,22 @@ def reverse_application(principal, application_id):
                 skipped_manual += 1
                 continue
             previous = txn.category
-            restored_category, restored_source = _category_before(entry, application)
-            if not category_visible_to(person, restored_category):
+            restored_category, restored_source = before[txn.pk]
+            if not pending.visible(restored_category):
                 # A category from a household the reverser has left: theirs no longer
                 # to put back, so the row keeps its category, as a superseded row does.
                 skipped_manual += 1
                 continue
             txn.category = restored_category
             txn.category_source = restored_source
-            txn.save(update_fields=("category", "category_source", "updated_at"))
-            record_text_history(
-                txn,
-                person,
-                TransactionCorrectionHistory.Field.CATEGORY,
-                visible_history_label(person, previous),
-                history_label(restored_category),
-            )
-            _carry_into_transfer_snapshots(txn, previous, restored_category)
-            restore_refund_categories(txn, person)
+            pending.restore(txn.pk, previous, restored_category, restored_source)
+            if txn.pk in transfer_legs:
+                pending.carry(txn.pk, previous, restored_category)
+            # Linked refunds follow their original, as restore_refund_categories does.
+            for refund, part in following.get(txn.pk, ()):
+                pending.restore_refund(refund, restored_category if part is None else part.category)
             restored += 1
+        pending.flush()
     if not RuleApplicationEntry.objects.filter(application=application, reversed_at__isnull=True).exists():
         application.reversed_at = now
         application.save(update_fields=("reversed_at",))
@@ -1033,7 +1078,9 @@ def reverse_application(principal, application_id):
             record(person, AuditEvent.Action.RULE_REVERSED, AuditEvent.TargetType.RULE, application.rule_id,
                    audience={"private_owner": person}, metadata=reversal)
     if restored:
-        schedule_after_category_change()
+        schedule_after_category_change(
+            [entry.transaction_id for entry in live], previous_category_ids=previous_category_ids,
+        )
     return ReverseResult(restored=restored, skipped_manual=skipped_manual)
 
 
@@ -1053,59 +1100,224 @@ def _marks_changed_since(application, entries):
     )
 
 
-def _unmark_reversed_entry(person, txn):
-    """Remove the mark an untracked-transfer rule set (#642), unless a member already removed it."""
-    if not txn.untracked_transfer:
-        return False
-    set_mark(person, txn, False)
-    return True
+def _category_key_field():
+    """The field a CASE expression over Transaction.category_id produces."""
+    return Transaction._meta.get_field("category").target_field
 
 
-def _carry_into_transfer_snapshots(txn, removed, restored):
-    """Keep a marked transfer's category snapshot in step with a reversal.
+def _transfer_legs(transaction_ids):
+    """Rows that are a leg of any transfer pair: their snapshots may need to follow a reversal."""
+    if not transaction_ids:
+        return set()
+    legs = set()
+    for leg_a, leg_b in TransferPair.objects.filter(
+        Q(leg_a_id__in=transaction_ids) | Q(leg_b_id__in=transaction_ids)
+    ).values_list("leg_a_id", "leg_b_id"):
+        legs.update((leg_a, leg_b))
+    return legs
+
+
+def _carry_into_transfer_snapshots(carries):
+    """Keep marked transfers' category snapshots in step with a reversal.
 
     Marking a transfer records each leg's category so undoing the transfer can
     put it back. If a rule's category is reversed while the leg is marked,
-    that snapshot must not bring the reversed category back later.
+    that snapshot must not bring the reversed category back later. `carries`
+    holds (leg id, removed category id, restored category id); each leg is
+    written once. One UPDATE per leg field covers every category change: a
+    snapshot that still holds the removed category takes the restored one,
+    and any other keeps its value.
     """
-    removed_id = None if removed is None else removed.pk
-    restored_id = None if restored is None else restored.pk
+    by_change = {}
+    for leg_id, removed_id, restored_id in carries:
+        by_change.setdefault((removed_id, restored_id), []).append(leg_id)
+    leg_ids = [leg_id for leg_id, _removed, _restored in carries]
     for leg_field in ("leg_a", "leg_b"):
         snapshot_field = f"{leg_field}_category_id_at_mark"
-        TransferPair.objects.excluding_income_and_spending().filter(
-            **{leg_field: txn, snapshot_field: removed_id}
-        ).update(**{snapshot_field: restored_id})
+        output_field = TransferPair._meta.get_field(snapshot_field)
+        TransferPair.objects.excluding_income_and_spending().filter(  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
+            **{f"{leg_field}_id__in": leg_ids}
+        ).update(**{snapshot_field: Cast(Case(
+            *[
+                When(Q(**{f"{leg_field}_id__in": ids, snapshot_field: removed_id}), then=Value(restored_id))
+                for (removed_id, restored_id), ids in by_change.items()
+            ],
+            default=F(snapshot_field),
+            output_field=output_field,
+        ), output_field=output_field)})
 
 
-def _category_before(entry, application):
-    """The category this row had before the chain of rules now being undone.
+def _category_pk(category):
+    return None if category is None else category.pk
+
+
+class _PendingReversal:
+    """A reversal's row writes and history, written in one batch at the end.
+
+    History rows keep the order the per-row reversal wrote them in: each row's
+    own change, then its linked refunds', and an unmark's refund-counting
+    signal right after it. A row written twice (a refund restored through its
+    original, then through its own entry) ends with its last write, as before.
+    Callers run inside origin(per_row=False), which writes no per-row audit event.
+    """
+
+    def __init__(self, person, boundary):
+        self.person = person
+        self.boundary = boundary
+        self.writes = []
+        self.current = {}
+        self.unmarked = []
+        self.carries = []
+        self.history = []
+
+    def visible(self, category):
+        """Whether the reverser sees the category, as their category boundary decides."""
+        return self.boundary.visible(category)
+
+    def _label(self, category):
+        return self.boundary.label(category)
+
+    def _history(self, transaction_id, field_name, previous, new, refund_original_id=None):
+        return TransactionCorrectionHistory(
+            transaction_id=transaction_id, actor=self.person, recorded_at=timezone.now(), field_name=field_name,
+            previous_description=previous, new_description=new, refund_original_id=refund_original_id,
+        )
+
+    def restore(self, transaction_id, previous, category, source):
+        """Write a row's category; `previous` labels its history row."""
+        self.writes.append((transaction_id, _category_pk(category), source))
+        self.current[transaction_id] = category
+        previous_label, new_label = self._label(previous), self._label(category)
+        if previous_label != new_label:
+            self.history.append(self._history(
+                transaction_id, TransactionCorrectionHistory.Field.CATEGORY, previous_label, new_label,
+            ))
+
+    def restore_refund(self, refund, category):
+        """Make a linked refund follow its original, as apply_inherited_category does.
+
+        The refund holds what this batch last wrote to it (its own entry may come
+        first), else what it held when read; an unchanged refund is left alone.
+        """
+        if not self.visible(category):
+            # The boundary refuses a category the reverser cannot see: the refund keeps its own.
+            return
+        previous = self.current.get(refund.pk, refund.category)
+        if _category_pk(previous) != _category_pk(category):
+            self.restore(refund.pk, previous, category, Transaction.CategorySource.INHERITED)
+
+    def carry(self, leg_id, removed, restored):
+        self.carries.append((leg_id, _category_pk(removed), _category_pk(restored)))
+
+    def unmark(self, txn):
+        """Remove a rule's mark, as set_mark does."""
+        txn.untracked_transfer = False
+        self.unmarked.append(txn)
+        self.history.append(self._history(
+            txn.pk, TransactionCorrectionHistory.Field.UNTRACKED,
+            untracked_history_label(True), untracked_history_label(False),
+        ))
+
+    def flush(self):
+        stamp = timezone.now()
+        signals = {}
+        if self.unmarked:
+            unmarked_at = {
+                item.transaction_id: item.recorded_at  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+                for item in self.history if item.field_name == TransactionCorrectionHistory.Field.UNTRACKED
+            }
+
+            def collect(refund, _actor, field_name, previous, new, *, refund_original_id):
+                signal = self._history(refund.pk, field_name, previous, new, refund_original_id)
+                # The per-row reversal wrote the signal as its original's unmark finished,
+                # before any later row's change: share the unmark's time, so history read
+                # by time and key keeps that order.
+                signal.recorded_at = unmarked_at.get(refund_original_id, signal.recorded_at)
+                signals.setdefault(refund_original_id, []).append(signal)
+
+            unmarked_ids = [txn.pk for txn in self.unmarked]
+            # A deleted refund link's refund counts again once its original is unmarked.
+            # Its neutral state depends on its own original only, so one tracker over
+            # every unmark signals exactly what one tracker per row did.
+            with track_deleted_refund_counting(unmarked_ids, self.person, record_history=collect):
+                for txn in self.unmarked:
+                    txn.updated_at = stamp
+                Transaction.objects.filter(pk__in=unmarked_ids).update(untracked_transfer=False, updated_at=stamp)
+        if self.writes:
+            self._write_categories(stamp)
+        if self.carries:
+            _carry_into_transfer_snapshots(self.carries)
+        history = []
+        for item in self.history:
+            history.append(item)
+            if item.field_name == TransactionCorrectionHistory.Field.UNTRACKED:
+                history.extend(signals.pop(item.transaction_id, ()))  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        for remaining in signals.values():
+            history.extend(remaining)
+        TransactionCorrectionHistory.objects.bulk_create(history)
+        # `current` stays: it still tells what each written row now holds.
+        self.writes, self.unmarked, self.carries, self.history = [], [], [], []
+
+    def _write_categories(self, stamp):
+        last = {}
+        for transaction_id, category_id, source in self.writes:
+            last.pop(transaction_id, None)
+            last[transaction_id] = (category_id, source)
+        by_category, by_source = {}, {}
+        for transaction_id, (category_id, source) in last.items():
+            by_category.setdefault(category_id, []).append(transaction_id)
+            by_source.setdefault(source, []).append(transaction_id)
+        # One branch per restored category and source, not per row.
+        Transaction.objects.filter(pk__in=list(last)).update(
+            # Cast: PostgreSQL types a CASE whose branches are all NULL (every row back to
+            # uncategorized) as text, which a bigint column refuses.
+            category_id=Cast(Case(*[
+                When(pk__in=pks, then=Value(category_id)) for category_id, pks in by_category.items()
+            ], output_field=_category_key_field()), output_field=_category_key_field()),
+            category_source=Case(*[
+                When(pk__in=pks, then=Value(source)) for source, pks in by_source.items()
+            ], output_field=Transaction._meta.get_field("category_source")),
+            updated_at=stamp,
+        )
+
+
+def _categories_before(entries, application):
+    """Each row's category before the chain of rules now being undone, in one query.
 
     An earlier application reversed while this one was in place could not
     restore its row then (this one superseded it), so its snapshot is the
     one to return to. Walk back through such reversals.
     """
-    category = entry.previous_category
-    source = entry.previous_category_source
-    later_applied_at = application.applied_at
+    if not entries:
+        return {}
     # Only earlier category changes form the chain; an untracked-transfer mark
     # never changed the category (#642).
-    earlier = (
+    earlier = {}
+    for older in (
         RuleApplicationEntry.objects.filter(
-            transaction_id=entry.transaction_id, application_id__lt=application.pk, marked_untracked=False
+            transaction_id__in=[entry.transaction_id for entry in entries],
+            application_id__lt=application.pk, marked_untracked=False,
         )
         .select_related("application", "previous_category")
-        .order_by("-application_id")
-    )
-    for older in earlier:
-        if older.reversed_at is None:
-            break
-        if older.reversed_at <= later_applied_at:
-            # Undone before the later application ran, so it was not in effect.
-            continue
-        category = older.previous_category
-        source = older.previous_category_source
-        later_applied_at = older.application.applied_at
-    return category, source
+        .order_by("transaction_id", "-application_id")
+    ):
+        earlier.setdefault(older.transaction_id, []).append(older)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    result = {}
+    for entry in entries:
+        category = entry.previous_category
+        source = entry.previous_category_source
+        later_applied_at = application.applied_at
+        for older in earlier.get(entry.transaction_id, ()):
+            if older.reversed_at is None:
+                break
+            if older.reversed_at <= later_applied_at:
+                # Undone before the later application ran, so it was not in effect.
+                continue
+            category = older.previous_category
+            source = older.previous_category_source
+            later_applied_at = older.application.applied_at
+        result[entry.transaction_id] = (category, source)
+    return result
 
 
 def list_visible_rules(principal):

@@ -26,6 +26,10 @@ ACTORS = frozenset({"operator", "scheduler"})
 GAP = "Audit write gap: operator journal could not be recorded"
 
 
+def default_directory():
+    return os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit")
+
+
 def checksum(row):
     return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -59,7 +63,7 @@ def append(operation, phase, run_id, *, actor="operator", directory=None, now=No
     row["checksum"] = checksum(row)
     # Stdout has no retention promise; persisted files are the review contract.
     try:
-        directory = Path(directory or os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit"))
+        directory = Path(directory or default_directory())
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(directory, 0o700)
         with locked(directory):
@@ -84,29 +88,54 @@ def append(operation, phase, run_id, *, actor="operator", directory=None, now=No
     return True
 
 
+def _journal_files(directory, *, newest_first=False):
+    paths = sorted(Path(directory).glob("????-??-??.jsonl"), reverse=newest_first)
+    return [path for path in paths if not path.is_symlink()]
+
+
 def query(directory):
     """Read without rotation or repair; reject unexpected keys before displaying."""
+    for path in _journal_files(directory):
+        yield from _records(path)
+
+
+def finished_runs(operation, directory=None):
+    """Yield (ended_at, outcome) for each verified finished run of operation, newest first.
+
+    Reads the newest day's file first, so a caller that stops early reads only
+    the days it needs. Day files are named by the UTC date of their rows.
+    """
+    for path in _journal_files(directory or default_directory(), newest_first=True):
+        ended = []
+        for row in _records(path):
+            if row.get("operation") != operation or row.get("outcome") not in {"succeeded", "failed"}:
+                continue
+            when = datetime.fromisoformat(row["occurred_at"])
+            # append() always writes an aware time; skip anything else rather than fail to compare.
+            if when.tzinfo is not None:
+                ended.append((when, row["outcome"]))
+        yield from sorted(ended, key=lambda run: run[0], reverse=True)
+
+
+def _records(path):
     allowed = {"operation", "outcome", "correlation_id", "actor_kind", "source", "occurred_at", "checksum"}
-    for path in sorted(Path(directory).glob("????-??-??.jsonl")):
-        if path.is_symlink():
-            continue
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-                if set(row) != allowed or row["operation"] not in OPERATIONS or row["outcome"] not in PHASES:
-                    raise ValueError
-                if row["actor_kind"] not in ACTORS or row["source"] not in {"cli", "job"}:
-                    raise ValueError
-                uuid.UUID(row["correlation_id"])
-                datetime.fromisoformat(row["occurred_at"])
-                saved = row.pop("checksum")
-                valid = saved == checksum(row)
-                # Never echo malformed/unverified input from a damaged journal.
-                if not valid:
-                    raise ValueError
-                yield {**row, "checksum_valid": valid}
-            except (ValueError, TypeError, KeyError):
-                yield {"warning": "Invalid journal record"}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+            if set(row) != allowed or row["operation"] not in OPERATIONS or row["outcome"] not in PHASES:
+                raise ValueError
+            if row["actor_kind"] not in ACTORS or row["source"] not in {"cli", "job"}:
+                raise ValueError
+            uuid.UUID(row["correlation_id"])
+            datetime.fromisoformat(row["occurred_at"])
+            saved = row.pop("checksum")
+            valid = saved == checksum(row)
+            # Never echo malformed/unverified input from a damaged journal.
+            if not valid:
+                raise ValueError
+            yield {**row, "checksum_valid": valid}
+        except (ValueError, TypeError, KeyError, RecursionError):  # A deeply nested line: skip it too.
+            yield {"warning": "Invalid journal record"}
 
 
 def main():
@@ -115,7 +144,7 @@ def main():
     parser.add_argument("phase", choices=sorted(PHASES), nargs="?")
     parser.add_argument("run_id", nargs="?")
     parser.add_argument("--actor", choices=sorted(ACTORS), default="operator")
-    parser.add_argument("--directory", default=os.environ.get("OPERATOR_AUDIT_DIR", "/operator-audit"))
+    parser.add_argument("--directory", default=default_directory())
     parser.add_argument("--query", action="store_true")
     options = parser.parse_args()
     if options.query:

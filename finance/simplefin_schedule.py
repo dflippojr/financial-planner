@@ -96,8 +96,12 @@ def _date_matches(schedule: CronSchedule, when) -> bool:
 
 def next_cron_datetime(expression: str, after: datetime) -> datetime:
     schedule = parse_five_field_cron(expression)
-    # Wall-clock times in after's zone, from the next whole minute.
-    cursor = after.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    # From the next whole minute, compared in UTC: two times in one zone compare
+    # by wall clock and ignore fold, so in the repeated fall-back hour 01:30 EDT
+    # would count as after 01:10 EST (#963). Timedelta arithmetic drops fold too,
+    # so the step is taken in UTC as well.
+    earliest = after.astimezone(UTC).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    cursor = earliest.astimezone(after.tzinfo)
     times = [time(hour, minute) for hour in sorted(schedule.hours) for minute in sorted(schedule.minutes)]
     for offset in range(_SEARCH_DAYS + 1):
         day = cursor.date() + timedelta(days=offset)
@@ -105,7 +109,7 @@ def next_cron_datetime(expression: str, after: datetime) -> datetime:
             continue
         for at in times:
             candidate = datetime.combine(day, at, tzinfo=cursor.tzinfo)
-            if candidate >= cursor:
+            if candidate.astimezone(UTC) >= earliest:
                 return candidate
     raise ValueError("SIMPLEFIN_SYNC_CRON does not match a time in the next year")
 

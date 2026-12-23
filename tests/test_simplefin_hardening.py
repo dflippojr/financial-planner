@@ -277,7 +277,7 @@ def test_unexpected_failure_on_one_connection_does_not_stop_the_daily_pass(monke
     monkeypatch.setattr("finance.simplefin_services.fetch_accounts", fetch)
     alert_passes = []
     monkeypatch.setattr("finance.management.commands.sync_simplefin.run_daily_alert_pass",
-                        lambda: alert_passes.append(1))
+                        lambda **_kwargs: alert_passes.append(1))
 
     call_command("sync_simplefin")
 
@@ -321,7 +321,7 @@ def test_alert_pass_runs_when_the_sync_stage_fails(monkeypatch):
     alert_passes = []
     monkeypatch.setattr("finance.management.commands.sync_simplefin.sync_all_connections", broken)
     monkeypatch.setattr("finance.management.commands.sync_simplefin.run_daily_alert_pass",
-                        lambda: alert_passes.append(1))
+                        lambda **_kwargs: alert_passes.append(1))
 
     call_command("sync_simplefin")
 
@@ -470,7 +470,7 @@ def test_a_database_error_on_one_connection_does_not_stop_the_daily_pass(monkeyp
     monkeypatch.setattr("finance.simplefin_services.fetch_accounts", lambda *args, **kwargs: next(rows))
     alert_passes = []
     monkeypatch.setattr("finance.management.commands.sync_simplefin.run_daily_alert_pass",
-                        lambda: alert_passes.append(1))
+                        lambda **_kwargs: alert_passes.append(1))
 
     call_command("sync_simplefin")
 

@@ -11,7 +11,7 @@ from .access import require_person
 from .access import visible_rows
 from .category_services import assignable_categories
 from .ledger_counting import with_transfer_state
-from .ledger_edits import history_label, lock_owned_transactions, record_text_history
+from .ledger_edits import CategoryBoundary, category_ids_of, lock_owned_transactions, record_text_history
 from .lifecycle_services import lock_actor_household
 from .models import RefundLink, Transaction, TransactionCorrectionHistory, TransactionSplit
 from .refund_links import (
@@ -36,8 +36,8 @@ def _split_amount_display(amount_minor):
     return f"${amount:,.2f}"
 
 
-def _split_history_label(parts):
-    bits = [f"{part.category.name} {_split_amount_display(part.amount_minor)}" for part in parts]
+def _split_history_label(parts, boundary):
+    bits = [f"{boundary.label(part.category)} {_split_amount_display(part.amount_minor)}" for part in parts]
     return "Split: " + ", ".join(bits)
 
 
@@ -72,12 +72,19 @@ def _normalized_parts(person, parent, parts):
     return normalized
 
 
-def _linked_original_refunds(parent):
+def _linked_refunds_after_locks(parent, part=None):
+    """The active refunds linked to `parent` (or to one of its parts), read under the writer's locks.
+
+    Call only after lock_actor_household (and, where a person without a
+    household can reach the call, the purchase's account lock), and before
+    lock_owned_transactions. link_refund takes both locks before it creates a
+    link, so a link that committed while this writer waited is in the list,
+    and none can land after it (#982). The household lock orders members of a
+    household; the account lock orders a person without one.
+    """
+    links = {"refund_link__original_part": part} if part is not None else {"refund_link__original": parent}
     return list(
-        Transaction.objects.filter(
-            refund_link__original=parent,
-            status=Transaction.Status.ACTIVE,
-        )
+        Transaction.objects.filter(status=Transaction.Status.ACTIVE, **links)
         .select_related("account", "category", "refund_link")
         .order_by("pk")
     )
@@ -171,9 +178,9 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
     )
     if financial_transaction is None:
         raise PermissionDenied(DENIED)
-    refunds = _linked_original_refunds(financial_transaction)
     lock_actor_household(person)
     lock_refund_dependency_accounts(household_pairing_account_ids(person))
+    refunds = _linked_refunds_after_locks(financial_transaction)
     locked = lock_owned_transactions([financial_transaction, *refunds])
     if not visible_rows(Transaction, person).filter(pk=financial_transaction.pk).exists():
         raise PermissionDenied(DENIED)
@@ -186,17 +193,18 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
     if RefundLink.objects.filter(refund=financial_transaction).exists():
         raise ValidationError(SPLIT_REFUND_ERROR)
     normalized = _normalized_parts(person, financial_transaction, parts)
+    boundary = CategoryBoundary(person)
     previous_label = (
-        _split_history_label(_parts_with_categories(financial_transaction))
+        _split_history_label(_parts_with_categories(financial_transaction), boundary)
         if financial_transaction.category_source == Transaction.CategorySource.SPLIT
-        else history_label(financial_transaction.category)
+        else boundary.label(financial_transaction.category)
     )
     created_parts = _replace_splits(financial_transaction, normalized)
     financial_transaction.category = None
     financial_transaction.category_source = Transaction.CategorySource.SPLIT
     financial_transaction.save(update_fields=("category", "category_source", "updated_at"))
     _apply_refund_assignments(person, visible_refunds, hidden_refunds, created_parts, refund_assignments)
-    new_label = _split_history_label([created_parts[index] for index, _, _ in normalized])
+    new_label = _split_history_label([created_parts[index] for index, _, _ in normalized], boundary)
     record_text_history(
         financial_transaction,
         person,
@@ -207,7 +215,9 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
     refresh_household_transfer_pairs(person, [financial_transaction.pk])
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    # A split row can no longer pair as a transfer and an unsplit one can again,
+    # so other rows may start or stop counting: every category is checked.
+    schedule_after_category_change([financial_transaction.pk])
     return financial_transaction
 
 
@@ -224,21 +234,27 @@ def unsplit_transaction(principal, txn_id, category_id):
         raise PermissionDenied(DENIED)
     if financial_transaction.category_source != Transaction.CategorySource.SPLIT:
         raise PermissionDenied(DENIED)
+    # Resolve the category under the household lock, so a membership change cannot land in between.
+    lock_actor_household(person)
     category = None
     if category_id:
         category = assignable_categories(person).filter(pk=category_id).first()
         if category is None:
             raise PermissionDenied(DENIED)
-    refunds = _linked_original_refunds(financial_transaction)
-    lock_actor_household(person)
     lock_refund_dependency_accounts(household_pairing_account_ids(person))
+    refunds = _linked_refunds_after_locks(financial_transaction)
     locked = lock_owned_transactions([financial_transaction, *refunds])
     if not visible_rows(Transaction, person).filter(pk=financial_transaction.pk).exists():
         raise PermissionDenied(DENIED)
     by_id = {item.pk: item for item in locked}
     financial_transaction = by_id[financial_transaction.pk]
+    # Recheck on the locked row: an unsplit saved while this call waited for
+    # the household lock is seen here, and refused as if it came second (#956).
+    if financial_transaction.category_source != Transaction.CategorySource.SPLIT:
+        raise PermissionDenied(DENIED)
     refunds = [by_id[item.pk] for item in refunds]
-    previous_label = _split_history_label(_parts_with_categories(financial_transaction))
+    boundary = CategoryBoundary(person)
+    previous_label = _split_history_label(_parts_with_categories(financial_transaction), boundary)
     RefundLink.objects.filter(original=financial_transaction).update(original_part=None)
     TransactionSplit.objects.filter(transaction=financial_transaction).delete()
     financial_transaction.category = category
@@ -249,16 +265,17 @@ def unsplit_transaction(principal, txn_id, category_id):
         person,
         TransactionCorrectionHistory.Field.CATEGORY,
         previous_label,
-        history_label(category),
+        boundary.label(category),
     )
     following_ids = _following_refund_ids(person, refunds)
     for refund in refunds:
         if refund.pk in following_ids:
-            apply_inherited_category(person, refund, category)
+            apply_inherited_category(person, refund, category, boundary=boundary)
     refresh_household_transfer_pairs(person, [financial_transaction.pk])
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    # Every category, as in split_transaction.
+    schedule_after_category_change([financial_transaction.pk])
     return financial_transaction
 
 
@@ -277,16 +294,14 @@ def assign_split_part_category(principal, part_id, category_id):
         raise PermissionDenied(DENIED)
     if parent.category_source != Transaction.CategorySource.SPLIT:
         raise PermissionDenied(DENIED)
+    # Resolve the category under the household lock, so a membership change cannot land in between.
+    lock_actor_household(person)
     category = assignable_categories(person).filter(pk=category_id).first()
     if category is None:
         raise PermissionDenied(DENIED)
-    refunds = list(
-        Transaction.objects.filter(
-            refund_link__original_part=part,
-            status=Transaction.Status.ACTIVE,
-        ).select_related("account", "category")
-    )
-    lock_actor_household(person)
+    # A person without a household has no assignable category and stops above,
+    # so the household lock alone orders this read against link_refund (#982).
+    refunds = _linked_refunds_after_locks(parent, part)
     locked = lock_owned_transactions([parent, *refunds])
     if not visible_rows(Transaction, person).filter(pk=parent.pk).exists():
         raise PermissionDenied(DENIED)
@@ -294,10 +309,12 @@ def assign_split_part_category(principal, part_id, category_id):
     parent = by_id[parent.pk]
     refunds = [by_id[item.pk] for item in refunds]
     part = TransactionSplit.objects.select_for_update().get(pk=part.pk)
-    previous_label = _split_history_label(_parts_with_categories(parent))
+    boundary = CategoryBoundary(person)
+    previous_label = _split_history_label(_parts_with_categories(parent), boundary)
+    previous_category_ids = category_ids_of([part, *refunds])
     part.category = category
     part.save(update_fields=("category", "updated_at"))
-    new_label = _split_history_label(_parts_with_categories(parent))
+    new_label = _split_history_label(_parts_with_categories(parent), boundary)
     record_text_history(
         parent,
         person,
@@ -308,8 +325,8 @@ def assign_split_part_category(principal, part_id, category_id):
     following_ids = _following_refund_ids(person, refunds)
     for refund in refunds:
         if refund.pk in following_ids:
-            apply_inherited_category(person, refund, category)
+            apply_inherited_category(person, refund, category, boundary=boundary)
     from finance.alert_services import schedule_after_category_change
 
-    schedule_after_category_change()
+    schedule_after_category_change([parent.pk], previous_category_ids=previous_category_ids)
     return part

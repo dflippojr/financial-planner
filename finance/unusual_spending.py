@@ -11,6 +11,7 @@ from .alert_services import raise_alert, settings_for
 from .cash_flow import (
     format_minor,
     selected_accounts,
+    spending_by_category_key_by_window,
     spending_by_category_report,
     spending_category_detail_url,
 )
@@ -94,13 +95,6 @@ def exceeds_merchant_median(amount_minor, median_minor, *, prior_count):
     return Decimal(amount_minor) > MERCHANT_MULTIPLIER * Decimal(median_minor)
 
 
-def _row_spending(report, key):
-    for row in report.rows:
-        if row.key == key:
-            return row.spending_minor
-    return 0
-
-
 def _category_flags(principal, start, end, prefs, *, account=None, scope="", tag=None, accounts=None):
     percent, floor_minor = _category_thresholds(prefs)
     current_report = spending_by_category_report(
@@ -112,23 +106,14 @@ def _category_flags(principal, start, end, prefs, *, account=None, scope="", tag
         tag=tag,
         accounts=accounts,
     )
-    history = []
+    windows = []
     for offset in range(1, BASELINE_MONTHS + 1):
         prior_start = add_months(start, -offset)
-        history.append(
-            spending_by_category_report(
-                principal,
-                date_from=prior_start,
-                date_to=month_end(prior_start),
-                account=account,
-                scope=scope,
-                tag=tag,
-                accounts=accounts,
-            )
-        )
+        windows.append((prior_start, month_end(prior_start)))
+    history = spending_by_category_key_by_window(principal, windows, accounts=current_report.accounts, tag=tag)
     flags = []
     for row in current_report.rows:
-        baseline = _median_minor(_row_spending(report, row.key) for report in history)
+        baseline = _median_minor(month.get(row.key, 0) for month in history)
         if not exceeds_category_baseline(row.spending_minor, baseline, percent, floor_minor):
             continue
         flags.append(

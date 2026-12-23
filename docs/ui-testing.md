@@ -18,7 +18,7 @@ One command from repo root, venv active:
 python scripts/ui_instance.py
 ```
 
-Keep running. Builds missing CSS, migrates and seeds, binds 127.0.0.1 on a fresh OS-allocated port, then prints JSON readiness containing url and directory plus disposable sign-in details. Directory is the instance handle. Logs go to stderr; keep separate from readiness. The fake provider has its own free loopback port. Never reuse an occupied port. TemporaryDirectory/finally cleanup removes storage and closes connections/server/fake/worker on failure. Install finally cleanup and maintain an owned process/port/directory/browser ledger before launching.
+Keep running. Builds missing CSS, migrates and seeds, binds 127.0.0.1 on a fresh OS-allocated port, then prints JSON readiness containing url and directory plus disposable sign-in details. Directory is the instance handle. Logs go to stderr; keep separate from readiness. The fake provider has its own free loopback port. Never reuse an occupied port. TemporaryDirectory/finally cleanup removes storage and closes connections/server/fake/worker on failure. Install finally cleanup and maintain an owned process/port/directory/browser ledger before launching. Test harnesses may add --template-key <16-64 lowercase hex> to skip re-rendering the migration history. The key names financial-planner-template-<key>.sqlite3 in the system temp folder (never a path from the command line). When that file exists the launcher copies it in: it must be a regular file this user owns, not a link or pipe, still the file checked when opened, with no login in it; anything else fails startup. Where ownership cannot be checked (Windows has no os.getuid) the launcher neither reuses nor publishes a template and migrates a fresh database. migrate then only confirms it is current. When it is missing the launcher publishes its own freshly migrated, unseeded database there before seeding, moving it into place in one step. The pytest UI lifecycle tests share one key per run, derived from the pytest base temp, and remove the file at session end (#887). The Playwright journeys do the same with a random key per run (tests/ui/template.ts, #1008); people and the verify skill launch without it.
 
 ## Seed and sign-in
 
@@ -91,6 +91,25 @@ while Filters is open and after closing, unchanged key amounts, full header/acti
 containment, a 44px touch target, hit testing, pointer and keyboard closing, restored
 summary focus, and a retained 32px root font. Home attention rows shrink within their
 grid and budget amounts wrap below their labels when needed.
+
+The second pass (#900, 2026-12-08) added `planning-flows.spec.ts` on the desktop and
+phone projects. It covers a savings goal (validation re-render, create, archive through
+its row menu, audit), a manual transaction (exact outflow in Activity, audit), a recorded
+balance (Net worth empty state replaced, performance dash, audit), account sort within a
+type across reload, and a recurring series created from two charges (audit). Its reflow
+test asserts no root horizontal overflow at 320/375/768/1440 on the pages
+`breakpoints.spec.ts` does not list: Add transaction, Create recurring series, Goals with
+a card, Funding plan, Monthly set-asides, Import a wishlist, Debt payoff, Sheet
+comparison, Record balance with a row, Net worth with a balance and the Settings index.
+`desktop-goals-resize.spec.ts` keeps a partly filled Add savings goal form and a goal row
+menu working through 1440, 768, 375 and back to 1440 without a reload. That pass's 200%
+text and row-menu target defects (#901 to #904) are not asserted here, except #901: `row-menu-targets.spec.ts`
+asserts it on all four projects at 375 CSS px: each form entry (goal Mark complete, Reopen,
+Archive, Unarchive; planned item Disable, Enable; account Make private, Make lent; Budgets
+rollover and Archive) fills its menu row, so a hit test 6 px inside the right edge lands on
+its button, and the button is as tall as a link entry. A tap there then runs the action.
+
+`stale-balances.spec.ts` (#860) records a manual balance 50 days old and asserts the "Stale" badge with its date on Accounts and on Net worth's By account panel and the "Includes 1 stale balance" note by Current net worth, then records a current balance and asserts both are gone.
 
 ## Teardown
 

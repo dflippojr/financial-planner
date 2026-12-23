@@ -76,12 +76,12 @@ VIEWPORTS = {"phone": (390, 844), "desktop": (1440, 900)}
 CONTROL_JS = """(page) => {
   const form = document.querySelector(`form[data-account-sort="${page}"]`);
   const box = (el) => { const r = el.getBoundingClientRect(); return [r.width, r.height, r.right]; };
-  const select = form.querySelector('select');
-  const style = getComputedStyle(select);
+  const radio = form.querySelector('input[type=radio]:checked').closest('label');
+  const style = getComputedStyle(radio);
   return {
-    select: box(select),
+    radio: box(radio),
     button: box(form.querySelector('button[type=submit]')),
-    label: form.querySelector('label').textContent.trim(),
+    label: form.querySelector('legend').textContent.trim(),
     color: style.color,
     background: style.backgroundColor,
     scroll: document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -142,12 +142,12 @@ def test_sort_control_fits_and_has_44px_targets(open_page, page_name, size, sche
     page = open_page(size, scheme, PAGES[page_name])
     layout = page.evaluate(CONTROL_JS, page_name)
     assert not layout["scroll"], layout
-    for target in ("select", "button"):
+    for target in ("radio", "button"):
         width, height, right = layout[target]
         assert width >= 44 and height >= 44, (target, layout)
         assert right <= layout["width"], (target, layout)
     assert layout["color"] != layout["background"], layout
-    options = page.locator(f'form[data-account-sort="{page_name}"] select option').all_inner_texts()
+    options = page.locator(f'form[data-account-sort="{page_name}"] fieldset label').all_inner_texts()
     assert [text.strip() for text in options] == [
         "Default order", "Name A–Z", "Name Z–A", "Balance high→low", "Balance low→high",
     ]
@@ -166,18 +166,18 @@ def _panel_names(page):
 def test_sort_works_without_javascript(open_page, size):
     page = open_page(size, "light", "/net-worth/", javascript=False)
     form = page.locator('form[data-account-sort="net_worth"]')
-    form.locator("select").select_option("balance_asc")
+    form.locator('input[value="balance_asc"]').check()
     with page.expect_navigation():
         form.get_by_role("button", name="Sort").click()
     assert page.url.endswith("/net-worth/#net-worth-accounts")
     names = _panel_names(page)
     assert names[0].startswith("Synthetic Card") and names[-1].startswith("Synthetic Investment"), names
-    assert form.locator("select").input_value() == "balance_asc"
+    assert form.locator("input[type=radio]:checked").get_attribute("value") == "balance_asc"
 
     page.goto(page.url.split("/net-worth/")[0] + "/accounts/")
     accounts = page.locator('form[data-account-sort="accounts"]')
-    assert accounts.locator("select").input_value() == ""
-    accounts.locator("select").select_option("name_desc")
+    assert accounts.locator("input[type=radio]:checked").get_attribute("value") == ""
+    accounts.locator('input[value="name_desc"]').check()
     with page.expect_navigation():
         accounts.get_by_role("button", name="Sort").click()
-    assert page.locator('form[data-account-sort="accounts"] select').input_value() == "name_desc"
+    assert page.locator('form[data-account-sort="accounts"] input[type=radio]:checked').get_attribute("value") == "name_desc"

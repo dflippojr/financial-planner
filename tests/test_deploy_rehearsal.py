@@ -8,6 +8,7 @@ the PR, not here.
 """
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,37 @@ _UNWRAP = (
     "elif args[:1] == ['info'] and isolated:\n"
     "    print('name=rootless')\n"
 )
+# The same in sh, for the stand-ins' docker shims (#886): a docker call the
+# script makes costs a shell, not a Python start, unless the stand-in has to
+# compute its answer. A shim's answer function begins with _SH_UNWRAP, which
+# sets $isolated and leaves the command's own arguments; it returns when the
+# Python stub should answer instead, and the shim then runs the stub with the
+# arguments as sent. A sent `exec` without `docker` goes to the stub, which
+# fails on it as before. `has WORD ARGS...` says whether one argument is
+# exactly WORD, like Python's `in`.
+_SH_HAS = 'has() { word=$1; shift; for arg in "$@"; do [ "$arg" = "$word" ] && return 0; done; return 1; }\n'
+_SH_UNWRAP = (
+    '    isolated=\n'
+    '    if [ "$1" = exec ]; then\n'
+    '        has docker "$@" || return 0\n'
+    '        isolated=1\n'
+    '        while [ "$1" != docker ]; do shift; done\n'
+    '        shift\n'
+    '    fi\n'
+)
+
+
+def _sh(value):
+    return shlex.quote(str(value))
+
+
+def _sh_shim(bin_dir, script):
+    """bin_dir/docker running script with /bin/sh."""
+    bin_dir.mkdir()
+    shim = bin_dir / "docker"
+    shim.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+    shim.chmod(0o755)
+    return bin_dir
 
 
 def _ps(body):
@@ -49,7 +81,100 @@ def _ps(body):
 
 
 def _ps_string(value):
-    return "'" + str(value).replace("'", "''") + "'"
+    # PowerShell also ends a single-quoted string at the typographic quotes.
+    text = str(value)
+    for quote in "'‘’‚‛":
+        text = text.replace(quote, quote * 2)
+    return "'" + text + "'"
+
+
+class _Outcome:
+    """One batched case: its JSON output, or why it failed."""
+
+    def __init__(self, output=None, error=None):
+        self.output = output
+        self.error = error
+
+    def value(self):
+        assert self.error is None, self.error
+        return json.loads(self.output)
+
+
+# Each case of a batch runs in a child scope that dot-sources the script, as
+# _ps does at the top of its own process. The script's $script: scope is the
+# batch's global scope, so every variable and function a case leaves there is
+# removed before the next case, and $Error is cleared. A case fails on a
+# thrown error, on an error record it writes, on a body that does not parse,
+# and on anything it writes to the host instead of returning it. Each report
+# starts on a line of its own, so host output without a newline stays with the
+# case that wrote it. A process that does not exit 0 fails every case, as _ps
+# fails its one case (#886 review r1).
+_BATCH_DRIVER = """
+$__bodies = @({bodies})
+$__out = $null; $__body = $null; $__index = 0; $__result = $null; $__errors = $null
+$__variables = @(Get-Variable -Scope Global | ForEach-Object Name) + @('__variables', '__functions')
+$__functions = @(Get-ChildItem function: | ForEach-Object Name)
+foreach ($__body in $__bodies) {{
+    $Error.Clear()
+    try {{
+        $__out = & ([scriptblock]::Create(". '{script}'; " + $__body)) 2>&1
+        $__errors = @($__out | Where-Object {{ $_ -is [System.Management.Automation.ErrorRecord] }})
+        if ($__errors.Count) {{
+            $__result = [ordered]@{{ error = ($__errors | Out-String) }}
+        }} else {{
+            $__result = [ordered]@{{ output = ($__out | Out-String) }}
+        }}
+    }} catch {{
+        $__result = [ordered]@{{ error = ($_ | Out-String) }}
+    }} finally {{
+        Get-Variable -Scope Global | Where-Object {{ $_.Name -notin $__variables }} |
+            ForEach-Object {{ Remove-Variable -Name $_.Name -Scope Global -Force }}
+        Get-ChildItem function: | Where-Object {{ $_.Name -notin $__functions }} | Remove-Item -Force
+    }}
+    "`n{nonce} " + $__index + ' ' + (ConvertTo-Json -Compress -InputObject $__result)
+    $__index++
+}}
+"""
+
+
+def _ps_batch(bodies):
+    """Check each body as _ps would, all in one fresh pwsh process (#886).
+
+    Returns an _Outcome per body, in order. Every pwsh call stays a fresh
+    process; only cases with no state to share are batched.
+    """
+    nonce = f"#886-{os.urandom(8).hex()}"
+    command = _BATCH_DRIVER.format(bodies=", ".join(_ps_string(body) for body in bodies), script=SCRIPT, nonce=nonce)
+    result = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True, timeout=120, check=False, cwd=ROOT,
+    )
+    outcomes = {}
+    stray = []
+    for line in result.stdout.splitlines():
+        if not line.startswith(nonce + " "):
+            stray.append(line)
+            continue
+        index, reported = line[len(nonce) + 1:].split(" ", 1)
+        reported = json.loads(reported)
+        if "".join(stray).strip():
+            outcomes[int(index)] = _Outcome(error="wrote to the host:\n" + "\n".join(stray))
+        else:
+            outcomes[int(index)] = _Outcome(reported.get("output"), reported.get("error"))
+        stray = []
+    if result.returncode != 0:
+        failed = _Outcome(error=f"pwsh exited {result.returncode}:\n{result.stderr}")
+        return [failed] * len(bodies)
+    missing = _Outcome(error=f"pwsh exited 0 before this case reported:\n{result.stderr}")
+    return [outcomes.get(index, missing) for index in range(len(bodies))]
+
+
+def _ps_many(*bodies):
+    """The JSON output of each body, checked in one batch; any failure fails them all."""
+    outcomes = _ps_batch(bodies)
+    failures = [f"case {index}: {outcome.error}" for index, outcome in enumerate(outcomes) if outcome.error is not None]
+    assert not failures, "\n".join(failures)
+    return [outcome.value() for outcome in outcomes]
 
 
 def _counts(table):
@@ -57,13 +182,66 @@ def _counts(table):
     return f"([ordered]@{{ {pairs} }})"
 
 
-def _compare(before, after, expected=()):
+def test_batched_cases_share_no_state_and_fail_one_at_a_time():
+    outcomes = _ps_batch([
+        "'first' | ConvertTo-Json",
+        "throw 'synthetic failure'",
+        "$script:Leak = 1; $global:Leak2 = 1; $Leak3 = 1; function global:Leaky { 1 }; "
+        "$script:Failures.Add('left behind'); 'set' | ConvertTo-Json",
+        "ConvertTo-Json -Compress -InputObject @((Test-Path variable:Leak), (Test-Path variable:Leak2), "
+        "(Test-Path variable:Leak3), (Test-Path function:Leaky), $script:Failures.Count, $Error.Count)",
+        "this ( is not powershell",
+        "Write-Host 'stray'; 'returned' | ConvertTo-Json",
+        "Write-Error 'synthetic error record'; 'after' | ConvertTo-Json",
+        "Format-Verdict 1 $null 0 0 | ConvertTo-Json",
+        "Write-Host -NoNewline 'stray'; 'returned' | ConvertTo-Json",
+        "'last' | ConvertTo-Json",
+    ])
+
+    assert outcomes[0].value() == "first"
+    assert "synthetic failure" in outcomes[1].error
+    assert outcomes[2].value() == "set"
+    # Nothing the case before set survives: not in script, global or local scope, not a function or a failure.
+    assert outcomes[3].value() == [False, False, False, False, 0, 0]
+    assert outcomes[4].error is not None
+    assert outcomes[5].error.startswith("wrote to the host:")
+    assert "synthetic error record" in outcomes[6].error
+    # Failures before it leave the script's functions working for the next case.
+    assert outcomes[7].value() == "FAIL deploy rehearsal of unresolved candidate: 1 problem(s); do not deploy"
+    # Host output without a newline fails its own case, not the next one.
+    assert outcomes[8].error.startswith("wrote to the host:")
+    assert outcomes[9].value() == "last"
+    with pytest.raises(AssertionError, match="synthetic failure"):
+        outcomes[1].value()
+
+
+@pytest.mark.parametrize("body", ["exit 3", "$Host.SetShouldExit(7); 'ok' | ConvertTo-Json"])
+def test_a_batch_whose_process_does_not_exit_0_fails_every_case(body):
+    outcomes = _ps_batch(["'first' | ConvertTo-Json", body])
+
+    assert all(outcome.error.startswith("pwsh exited ") for outcome in outcomes)
+
+
+def test_a_quoted_value_reaches_powershell_unchanged():
+    value = "it's \u2018quoted\u2019 \u201aboth\u201b ways"
+
+    assert _ps_many(f"{_ps_string(value)} | ConvertTo-Json") == [value]
+
+
+def _compare_body(before, after, expected=()):
     listed = "@(" + ", ".join(_ps_string(name) for name in expected) + ")"
-    rows = _ps(f"@(Compare-RowCounts {_counts(before)} {_counts(after)} {listed}) | ConvertTo-Json -Compress -AsArray")
+    return f"@(Compare-RowCounts {_counts(before)} {_counts(after)} {listed}) | ConvertTo-Json -Compress -AsArray"
+
+
+def _states(rows):
     return {row["Table"]: (row["State"], row["Failed"]) for row in rows}
 
 
-@pytest.mark.parametrize(("name", "allowed"), [
+def _compare(before, after, expected=()):
+    return _states(_ps(_compare_body(before, after, expected)))
+
+
+_PROJECT_NAMES = [
     ("financial-planner", False),
     ("fp-smoke", False),
     ("rehearsal-1", False),
@@ -73,9 +251,23 @@ def _compare(before, after, expected=()):
     ("", False),
     ("fp-rehearsal-1a2b", True),
     ("fp-rehearsal-pr-538_2", True),
-])
-def test_only_a_prefixed_throwaway_project_may_be_torn_down(name, allowed):
-    reason = _ps(f"Test-RehearsalProjectName {_ps_string(name)} | ConvertTo-Json")
+]
+
+
+def _project_name_body(name):
+    return f"Test-RehearsalProjectName {_ps_string(name)} | ConvertTo-Json"
+
+
+@pytest.fixture(scope="module")
+def project_name_reasons():
+    """Every name's case, checked by one pwsh process per test worker."""
+    names = [name for name, _ in _PROJECT_NAMES]
+    return dict(zip(names, _ps_batch([_project_name_body(name) for name in names]), strict=True))
+
+
+@pytest.mark.parametrize(("name", "allowed"), _PROJECT_NAMES)
+def test_only_a_prefixed_throwaway_project_may_be_torn_down(project_name_reasons, name, allowed):
+    reason = project_name_reasons[name].value()
 
     assert (reason is None) is allowed
     if name == "financial-planner":
@@ -93,13 +285,15 @@ def test_unchanged_and_new_tables_pass():
 def test_a_changed_or_dropped_table_fails_unless_expected():
     before = {"finance_transaction": 2720, "finance_alert": 84, "finance_legacy": 3}
     after = {"finance_transaction": 2719, "finance_alert": 60}
+    unexpected, expected = _ps_many(_compare_body(before, after),
+                                    _compare_body(before, after, ["finance_alert", "finance_legacy"]))
 
-    assert _compare(before, after) == {
+    assert _states(unexpected) == {
         "finance_transaction": ("changed", True),
         "finance_alert": ("changed", True),
         "finance_legacy": ("dropped", True),
     }
-    assert _compare(before, after, ["finance_alert", "finance_legacy"]) == {
+    assert _states(expected) == {
         "finance_transaction": ("changed", True),
         "finance_alert": ("expected", False),
         "finance_legacy": ("expected", False),
@@ -113,12 +307,15 @@ def test_a_gained_row_fails_like_a_lost_one():
 
 def test_django_bookkeeping_may_only_grow():
     before = {"django_migrations": 91, "django_content_type": 64, "auth_permission": 256}
+    grown, shrunk = _ps_many(
+        _compare_body(before, {"django_migrations": 107, "django_content_type": 69, "auth_permission": 276}),
+        _compare_body(before, {"django_migrations": 90, "django_content_type": 64, "auth_permission": 256}),
+    )
 
-    assert _compare(before, {"django_migrations": 107, "django_content_type": 69, "auth_permission": 276}) == {
+    assert _states(grown) == {
         "django_migrations": ("grew", False), "django_content_type": ("grew", False), "auth_permission": ("grew", False),
     }
-    assert _compare(before, {"django_migrations": 90, "django_content_type": 64, "auth_permission": 256})[
-        "django_migrations"] == ("changed", True)
+    assert _states(shrunk)["django_migrations"] == ("changed", True)
 
 
 def test_expected_tables_split_a_comma_list_from_the_command_line():
@@ -144,22 +341,25 @@ def test_count_rows_print_table_names_counts_and_states_only():
 
 
 def test_row_counts_reject_anything_but_table_and_count_lines():
-    assert _ps("ConvertFrom-RowCounts @(\"auth_user`t4\", \"finance_transaction`t2720\", '') | ConvertTo-Json -Compress") == {
-        "auth_user": 4, "finance_transaction": 2720,
-    }
-    message = _ps("try { ConvertFrom-RowCounts @(\"auth_user`t4\", 'ERROR: something') } "
-                  "catch { $_.Exception.Message | ConvertTo-Json }")
+    counts, message = _ps_many(
+        "ConvertFrom-RowCounts @(\"auth_user`t4\", \"finance_transaction`t2720\", '') | ConvertTo-Json -Compress",
+        "try { ConvertFrom-RowCounts @(\"auth_user`t4\", 'ERROR: something') } catch { $_.Exception.Message | ConvertTo-Json }",
+    )
+    assert counts == {"auth_user": 4, "finance_transaction": 2720}
     assert message == "row counts: unexpected output from row-counts.sh"
 
 
 def test_verdict_names_the_candidate_and_counts_only():
     sha = "0123456789abcdef0123456789abcdef01234567"
+    passed, failed, unresolved = _ps_many(f"Format-Verdict 0 '{sha}' 77 16 | ConvertTo-Json",
+                                          f"Format-Verdict 2 '{sha}' 77 16 | ConvertTo-Json",
+                                          "Format-Verdict 1 $null 0 0 | ConvertTo-Json")
 
-    assert _ps(f"Format-Verdict 0 '{sha}' 77 16 | ConvertTo-Json") == (
+    assert passed == (
         "PASS deploy rehearsal of 0123456789ab: 77 tables compared, 16 migration(s) applied")
-    assert _ps(f"Format-Verdict 2 '{sha}' 77 16 | ConvertTo-Json") == (
+    assert failed == (
         "FAIL deploy rehearsal of 0123456789ab: 2 problem(s); do not deploy")
-    assert _ps("Format-Verdict 1 $null 0 0 | ConvertTo-Json") == (
+    assert unresolved == (
         "FAIL deploy rehearsal of unresolved candidate: 1 problem(s); do not deploy")
 
 
@@ -225,8 +425,10 @@ def test_the_newest_signed_nightly_dump_is_chosen():
     # The names come from a root helper's listing: the nightly directory is root-only.
     listed = "@(" + ", ".join(_ps_string(name) for name in _nightly_names()) + ")"
 
-    assert _ps(f"Find-NewestSignedDump {listed} | ConvertTo-Json") == "financial_planner_20261026T073000Z.dump"
-    assert _ps("Find-NewestSignedDump @() | ConvertTo-Json") is None
+    newest, none = _ps_many(f"Find-NewestSignedDump {listed} | ConvertTo-Json", "Find-NewestSignedDump @() | ConvertTo-Json")
+
+    assert newest == "financial_planner_20261026T073000Z.dump"
+    assert none is None
 
 
 def test_the_throwaway_env_file_holds_dummy_values_and_its_own_volumes(tmp_path):
@@ -264,8 +466,9 @@ def _recording_docker(tmp_path, exit_code):
     if os.name == "nt":
         (bin_dir / "docker.cmd").write_text(f'@"{sys.executable}" "{stub}" %*\r\n', encoding="utf-8")
     else:
+        # The stub's work in sh (#886): "$*" joins the arguments with spaces as the stub does.
         shim = bin_dir / "docker"
-        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8")
+        shim.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {_sh(log)}\nexit {int(exit_code)}\n", encoding="utf-8")
         shim.chmod(0o755)
     return bin_dir, log
 
@@ -343,8 +546,6 @@ def _simulating_docker(tmp_path, volumes=None, existing_volumes=(), swap_work_di
         "args = sys.argv[1:]\n"
         f"volumes = json.loads({json.dumps(volumes or {})!r})\n"
         f"extra = {json.dumps({'services': services or {}, 'top': top_level or {}})!r}\n"
-        f"with open({str(log)!r}, 'a', encoding='utf-8') as handle:\n"
-        "    handle.write(' '.join(args) + '\\n')\n"
         "def empty(source):\n"
         "    for name in os.listdir(source):\n"
         "        path = os.path.join(source, name)\n"
@@ -383,12 +584,29 @@ def _simulating_docker(tmp_path, volumes=None, existing_volumes=(), swap_work_di
         "    sys.exit(1)\n",
         encoding="utf-8",
     )
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    shim = bin_dir / "docker"
-    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8")
-    shim.chmod(0o755)
-    return bin_dir, log
+    # The shim logs every call and answers those that need no computing; the
+    # stub answers the rest: a host listing with names to match, `run`, and
+    # `compose` but `ls`.
+    listing = (
+        '    if [ -z "$isolated" ] && { [ "$1" = container ] || [ "$1" = volume ]; } && [ "$2" = ls ]; then\n'
+        + ("        return 0\n" if on_host else "        echo; exit 0\n")
+        + "    fi\n")
+    script = (
+        f"printf '%s\\n' \"$*\" >> {_sh(log)}\n" + _SH_HAS
+        + "answer() {\n" + _SH_UNWRAP
+        + f'    [ "$1" = create ] && echo {_FAKE_ID} && exit 0\n'
+        + '    [ "$1" = info ] && { [ -z "$isolated" ] || echo name=rootless; } && exit 0\n'
+        + listing
+        + '    [ "$1" = run ] && return 0\n'
+        + '    [ "$1" = compose ] && { has ls "$@" || return 0; } && echo "[]" && exit 0\n'
+        + f'    [ "$1" = volume ] && [ "$2" = ls ] && printf \'%s\\n\' {_sh(chr(10).join(existing_volumes))} && exit 0\n'
+        + '    [ "$1" = volume ] && [ "$2" = inspect ] && exit 1\n'
+        + "    exit 0\n"
+        + "}\n"
+        + 'answer "$@"\n'
+        + f'exec {_sh(sys.executable)} {_sh(stub)} "$@"\n'
+    )
+    return _sh_shim(tmp_path / "bin", script), log
 
 
 def test_a_planted_work_directory_is_never_mounted_or_emptied(tmp_path):
@@ -469,8 +687,8 @@ def test_each_work_directory_is_new_owner_only_and_not_named_after_the_project(t
     assert list((tmp_path / "fp-rehearsal-x").iterdir()) == []
 
 
-def _canonical(path):
-    return _ps(f"Resolve-CanonicalPath {_ps_string(path)} | ConvertTo-Json")
+def _canonical_body(path):
+    return f"Resolve-CanonicalPath {_ps_string(path)} | ConvertTo-Json"
 
 
 def test_canonical_paths_follow_every_link_along_the_way(tmp_path):
@@ -480,12 +698,19 @@ def test_canonical_paths_follow_every_link_along_the_way(tmp_path):
     (real / "up").symlink_to("..", target_is_directory=True)
     (tmp_path / "chain").symlink_to(tmp_path / "relative", target_is_directory=True)
 
-    assert _canonical(tmp_path / "chain" / "inner") == str(real / "inner")
-    assert _canonical(tmp_path / "relative" / "up" / "real" / "inner") == str(real / "inner")
+    chained, climbed, after_link, to_create = _ps_many(
+        _canonical_body(tmp_path / "chain" / "inner"),
+        _canonical_body(tmp_path / "relative" / "up" / "real" / "inner"),
+        _canonical_body(f"{tmp_path / 'chain' / 'inner'}/../.."),
+        _canonical_body(tmp_path / "chain" / "audit" / "application"),
+    )
+
+    assert chained == str(real / "inner")
+    assert climbed == str(real / "inner")
     # `..` after a link climbs from where the link lands, not from the link.
-    assert _canonical(f"{tmp_path / 'chain' / 'inner'}/../..") == str(tmp_path)
+    assert after_link == str(tmp_path)
     # Parts compose will create are kept as written under the resolved parent.
-    assert _canonical(tmp_path / "chain" / "audit" / "application") == str(real / "audit" / "application")
+    assert to_create == str(real / "audit" / "application")
 
 
 def test_a_path_that_cannot_be_resolved_is_refused(tmp_path):
@@ -496,15 +721,21 @@ def test_a_path_that_cannot_be_resolved_is_refused(tmp_path):
     ]}}}
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
-    assert _canonical(tmp_path / "loop") is None
-    assert _canonical("relative/backups") is None
-    assert _canonical(f"{tmp_path / 'missing'}/../x") is None
-    assert _ps(
+    loop, relative, missing, problems, under = _ps_many(
+        _canonical_body(tmp_path / "loop"),
+        _canonical_body("relative/backups"),
+        _canonical_body(f"{tmp_path / 'missing'}/../x"),
         f"ConvertTo-Json -Compress -InputObject @(Test-DisposableStorage (Get-Content -Raw "
-        f"{_ps_string(tmp_path / 'config.json')} | ConvertFrom-Json) 'fp-rehearsal-t' {_ps_string(tmp_path)})"
-    ) == [f"service backup volumes: bind {tmp_path / 'loop' / 'backups'} is outside the work directory",
-          "service backup volumes: bind relative/backups is outside the work directory"]
-    assert _ps(f"Test-UnderDirectory {_ps_string(tmp_path / 'x')} {_ps_string(tmp_path / 'loop')} | ConvertTo-Json") is False
+        f"{_ps_string(tmp_path / 'config.json')} | ConvertFrom-Json) 'fp-rehearsal-t' {_ps_string(tmp_path)})",
+        f"Test-UnderDirectory {_ps_string(tmp_path / 'x')} {_ps_string(tmp_path / 'loop')} | ConvertTo-Json",
+    )
+
+    assert loop is None
+    assert relative is None
+    assert missing is None
+    assert problems == [f"service backup volumes: bind {tmp_path / 'loop' / 'backups'} is outside the work directory",
+                        "service backup volumes: bind relative/backups is outside the work directory"]
+    assert under is False
 
 
 def test_teardown_leaves_a_backup_directory_that_resolves_outside_the_work_directory(tmp_path):
@@ -863,8 +1094,6 @@ def _normalizing_docker(tmp_path, build_exit=1):
     stub.write_text(
         "import subprocess, sys\n"
         "args = sys.argv[1:]\n"
-        f"with open({str(log)!r}, 'a', encoding='utf-8') as handle:\n"
-        "    handle.write(' '.join(args) + '\\n')\n"
         + _UNWRAP +
         "elif args[:1] == ['compose'] and 'config' in args:\n"
         f"    sys.exit(subprocess.run([{_REAL_DOCKER!r}, *args], check=False).returncode)\n"
@@ -874,12 +1103,24 @@ def _normalizing_docker(tmp_path, build_exit=1):
         f"    sys.exit({build_exit})\n",
         encoding="utf-8",
     )
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    shim = bin_dir / "docker"
-    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8")
-    shim.chmod(0o755)
-    return bin_dir, log
+    # The shim logs every call and answers it as the stub would; only a sent
+    # `exec` without `docker` reaches the stub.
+    script = (
+        f"printf '%s\\n' \"$*\" >> {_sh(log)}\n" + _SH_HAS
+        + "answer() {\n" + _SH_UNWRAP
+        + f'    [ "$1" = create ] && echo {_FAKE_ID} && exit 0\n'
+        + '    [ "$1" = info ] && [ -n "$isolated" ] && echo name=rootless && exit 0\n'
+        + '    if [ "$1" = compose ]; then\n'
+        + f'        has config "$@" && exec {_sh(_REAL_DOCKER)} "$@"\n'
+        + '        has ls "$@" && echo "[]" && exit 0\n'
+        + f"        has build \"$@\" && exit {int(build_exit)}\n"
+        + "    fi\n"
+        + "    exit 0\n"
+        + "}\n"
+        + 'answer "$@"\n'
+        + f'exec {_sh(sys.executable)} {_sh(stub)} "$@"\n'
+    )
+    return _sh_shim(tmp_path / "bin", script), log
 
 
 def _candidate_with(tmp_path, anchor, addition, files=None):
@@ -1134,13 +1375,7 @@ def _daemon_aware_docker(tmp_path):
     stub.write_text(
         "import json, os, subprocess, sys\n"
         "args = sys.argv[1:]\n"
-        "sent = ' '.join(args)\n"
         + _UNWRAP +
-        "if isolated:\n"
-        f"    open({str(tmp_path / 'isolated.log')!r}, 'a', encoding='utf-8').write(' '.join(args) + '\\n')\n"
-        "else:\n"
-        "    host = os.environ.get('DOCKER_HOST')\n"
-        f"    open({str(tmp_path / 'host.log')!r}, 'a', encoding='utf-8').write((f'DOCKER_HOST={{host}} ' if host else '') + sent + '\\n')\n"
         "if args[:1] == ['compose'] and 'config' in args:\n"
         f"    sys.exit(subprocess.run([{_REAL_DOCKER!r}, *args], check=False).returncode)\n"
         "elif args[:1] == ['compose'] and 'ls' in args:\n"
@@ -1155,12 +1390,31 @@ def _daemon_aware_docker(tmp_path):
         "            os.makedirs(mount['source'], exist_ok=True)\n",
         encoding="utf-8",
     )
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    shim = bin_dir / "docker"
-    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8")
-    shim.chmod(0o755)
-    return bin_dir
+    # The shim logs each call where it runs and answers it; the stub answers
+    # only a `compose ... run backup` on the host, and a sent `exec` without
+    # `docker`, on which it fails before anything is logged, as before.
+    script = (
+        _SH_HAS
+        + 'sent="$*"\n'
+        + "answer() {\n" + _SH_UNWRAP
+        + f'    [ "$1" = create ] && echo {_FAKE_ID}\n'
+        + '    [ "$1" = info ] && [ -n "$isolated" ] && echo name=rootless\n'
+        + '    if [ -n "$isolated" ]; then\n'
+        + f"        printf '%s\\n' \"$*\" >> {_sh(tmp_path / 'isolated.log')}\n"
+        + "    else\n"
+        + f"        printf '%s%s\\n' \"${{DOCKER_HOST:+DOCKER_HOST=$DOCKER_HOST }}\" \"$sent\" >> {_sh(tmp_path / 'host.log')}\n"
+        + "    fi\n"
+        + '    if [ "$1" = compose ]; then\n'
+        + f'        has config "$@" && exec {_sh(_REAL_DOCKER)} "$@"\n'
+        + '        has ls "$@" && echo "[]" && exit 0\n'
+        + '        [ -z "$isolated" ] && has run "$@" && has backup "$@" && return 0\n'
+        + "    fi\n"
+        + "    exit 0\n"
+        + "}\n"
+        + 'answer "$@"\n'
+        + f'exec {_sh(sys.executable)} {_sh(stub)} "$@"\n'
+    )
+    return _sh_shim(tmp_path / "bin", script)
 
 
 def _calls(path):

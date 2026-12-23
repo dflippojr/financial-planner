@@ -207,6 +207,29 @@ def test_facts_reconcile_with_cash_flow_spending_budgets_and_net_worth():
 
 
 @pytest.mark.django_db
+def test_net_worth_change_is_unknown_without_prior_month_balances():
+    """Issue #854: a first balance in September is not a change from $0 in August."""
+    owner = make_person("owner")
+    make_household(owner)
+    checking = make_account(owner)
+    BalanceSnapshot.objects.create(
+        account=checking,
+        snapshot_date=date(2026, 9, 12),
+        amount_minor=4_800_000,
+        currency="USD",
+        source=BalanceSnapshot.Source.MANUAL,
+    )
+
+    facts = compute_monthly_review_facts(owner, SEP, today=TODAY)
+
+    assert facts["net_worth_minor"] == 4_800_000
+    assert facts["net_worth_prior_minor"] is None
+    assert facts["net_worth_prior_display"] == "—"
+    assert facts["net_worth_change_minor"] is None
+    assert facts["net_worth_change_display"] == "—"
+
+
+@pytest.mark.django_db
 def test_private_facts_never_appear_for_another_member():
     owner = make_person("owner")
     member = make_person("member")
@@ -554,3 +577,43 @@ def test_page_shows_generated_date_and_hints_at_newer_rows_until_regenerated():
     assert hint not in page
     review.refresh_from_db()
     assert review.facts["spending_minor"] == 9_000
+
+
+@pytest.mark.django_db
+def test_page_shows_budget_and_goal_amounts_in_the_shared_money_format():
+    # #857: over by, largest remaining and goal progress used to print "200.00 USD".
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    dining = household.categories.get(name="Dining")
+    groc = make_transaction(
+        owner, checking, transaction_date=date(2026, 9, 8), amount_minor=-40_000, description="Synthetic groceries"
+    )
+    dine = make_transaction(
+        owner, checking, transaction_date=date(2026, 9, 9), amount_minor=-10_000, description="Synthetic dining"
+    )
+    assign_category(owner, groc.pk, groceries.pk)
+    assign_category(owner, dine.pk, dining.pk)
+    for category, amount_minor in ((groceries, 20_000), (dining, 50_000)):
+        save_budget(
+            owner.user,
+            {"scope": Budget.Scope.PRIVATE, "category": category, "amount_minor": amount_minor, "effective_month": SEP},
+        )
+    SavingsGoal.objects.create(
+        owner=owner,
+        name="Synthetic vacation",
+        target_amount_minor=500_000,
+        target_date=date(2026, 12, 31),
+        manual_amount_minor=100_000,
+        manual_amount_date=date(2026, 9, 30),
+    )
+    store_monthly_review(owner, SEP, today=TODAY)
+
+    body = signed_in(owner).get(reverse("monthly-review") + "?month=2026-09").content.decode()
+
+    assert "over by $200.00" in body
+    assert "$400.00</span>" in body
+    assert "($1,000.00 of $5,000.00, $4,000.00 remaining)" in body
+    for raw in ("200.00 USD", "400.00 USD", "1,000.00 USD", "5,000.00 USD", "4,000.00 USD"):
+        assert raw not in body

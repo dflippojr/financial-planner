@@ -22,7 +22,7 @@ from .export import money_decimal
 from .models import RecurringSeries, Tag
 from .net_worth import net_worth_report
 from .planning_services import confine_recurring_series_to_accounts
-from .recurring_services import confirmed_totals
+from .recurring_services import confirmed_totals, counted_once_per_bill, household_review
 from .spreadsheet import spreadsheet_text
 
 CSV_SECTIONS = (
@@ -131,17 +131,30 @@ def _tag_rows(principal, date_from, date_to, accounts):
 
 
 def _recurring_rows(principal, accounts):
-    # Keep only series whose charges all sit in the selected accounts, so a
-    # private subscription never counts toward a household-only report.
-    visible = confine_recurring_series_to_accounts(
-        RecurringSeries.objects.visible_to(principal).filter(
-            status=RecurringSeries.Status.CONFIRMED,
-            is_active=True,
-            cancelled_at__isnull=True,
-        ),
-        accounts,
-    )
-    series_list = list(visible)
+    """Confirmed recurring series in `accounts`, each household bill once, as the Recurring page counts (#862).
+
+    A series counts when its charges all sit in the selected accounts, so a
+    private subscription never counts toward a household-only report. A
+    household bill counts when one of its copies does, and then exactly as the
+    page counts it, from the copy with the latest charge; a bill with no copy
+    in the accounts drops out.
+    """
+
+    def confine(series_qs):
+        return confine_recurring_series_to_accounts(series_qs, accounts)
+
+    visible = RecurringSeries.objects.visible_to(principal).prefetch_related("members__transaction__account")
+    own = list(visible.order_by("display_name", "pk"))
+    review = household_review(principal, own, confine=confine)
+    counts = set(confine(visible).values_list("pk", flat=True))
+    counts.update(series.pk for bill in review.bills for series in bill.copies)
+    confirmed = [
+        series
+        for series in [*(series for series in own if series.pk in counts), *review.shared_rows]
+        if series.status == RecurringSeries.Status.CONFIRMED and series.is_active and series.cancelled_at is None
+    ]
+    # One row per counted series, so the rows (and the CSV) add up to the total.
+    series_list = counted_once_per_bill(confirmed, review)
     monthly_minor, annual_minor = confirmed_totals(series_list)
     rows = [
         SimpleNamespace(

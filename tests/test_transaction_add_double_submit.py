@@ -1,8 +1,9 @@
 """A double click on the Add transaction form saves one row, in Chromium (#800).
 
-The form opts in to the shared guard in static/js/page-actions.js through data-pending-label. The
-guard only refuses a second send while the first is still waiting, so a deliberate second entry made
-after the first save completed still saves, and a page restored from history is usable again.
+The shared guard in static/js/page-actions.js covers every POST form (#960); this one sets its own
+label through data-pending-label. The guard only refuses a second send while the first is still
+waiting, so a deliberate second entry made after the first save completed still saves, and a page
+restored from history is usable again.
 """
 
 import threading
