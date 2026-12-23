@@ -1,6 +1,8 @@
 """An unreadable category suggestion answer is a failed attempt, not a success (#946)."""
 
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from django.utils import timezone
@@ -35,7 +37,6 @@ UNREADABLE = {
     "suggestions is null": json.dumps({"suggestions": None}),
     "a bare JSON value": json.dumps(CANARY),
     "an integer past the digit limit": '{"suggestions":[{"transaction_id":' + "9" * 5000 + ',"category_id":2}]}',
-    "nesting past the parser's limit": "[" * 100_000 + "]" * 100_000,
 }
 
 
@@ -77,6 +78,20 @@ def test_unreadable_answer_is_a_failed_attempt_that_starts_over(queued, caplog, 
     recorded = [*AiJob.objects.values(), *AuditEvent.objects.values()]
     assert CANARY not in str(recorded)
     assert CANARY not in caplog.text
+
+
+def test_an_answer_nested_past_the_parser_limit_is_a_failed_attempt(queued, monkeypatch):
+    state, job, _rows, _category = queued
+    state.session_answer = '{"suggestions":[]}'
+    # The depth that raises differs between Python builds, so the parser raises here itself.
+    parser = SimpleNamespace(loads=Mock(side_effect=RecursionError))
+    monkeypatch.setattr("finance.category_suggestion_services.json", parser)
+
+    run_due(job)
+
+    parser.loads.assert_called()
+    assert (job.status, job.failure_code, job.attempts) == (AiJob.Status.QUEUED, PROVIDER_ERROR, 1)
+    assert job.harness_session_id == ""
 
 
 def test_unreadable_answers_fail_the_job_when_the_budget_is_spent(queued, settings):
