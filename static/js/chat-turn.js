@@ -3,6 +3,8 @@
   var FIRST_POLL_MS = 500;
   var POLL_MS = 1000;
   var MAX_FAILURES = 60;
+  // The same wording the popover uses when its conversation is gone (ai-popover.js).
+  var GONE_TEXT = "That conversation is no longer available.";
 
   function list(className, items, build) {
     var ul = document.createElement("ul");
@@ -86,6 +88,21 @@
     window.location.reload();
   }
 
+  // The conversation is gone (deleted, expired or removed): stop the wait and say so in the turn
+  // (#951). The popover listens for chat:gone and clears its thread; the full page has no listener,
+  // so the turn itself must end here. The new-conversation form is server-rendered hidden.
+  function markGone(article) {
+    var body = article.querySelector("[data-chat-turn-body]");
+    var dots = article.querySelector("[data-chat-thinking]");
+    var restart = article.querySelector("[data-chat-gone-link]");
+    if (body) body.textContent = GONE_TEXT;
+    if (dots) dots.remove();
+    if (restart) restart.hidden = false;
+    article.removeAttribute("data-chat-turn-url");
+    article.removeAttribute("aria-busy");
+    article.dispatchEvent(new CustomEvent("chat:gone", {bubbles: true}));
+  }
+
   function watch(article) {
     var url = article.getAttribute("data-chat-turn-url");
     var body = article.querySelector("[data-chat-turn-body]");
@@ -116,7 +133,7 @@
         })
         .then(function (data) {
           if (data && data.gone) {
-            article.dispatchEvent(new CustomEvent("chat:gone", {bubbles: true}));
+            markGone(article);
             return;
           }
           failures = 0;
