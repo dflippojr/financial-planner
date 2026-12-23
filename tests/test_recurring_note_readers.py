@@ -16,9 +16,12 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from finance.auto_notes import NOTE_PREVIEW_CHANGED, append_note_lines, name_recurring_sources, preview_token
+from finance.bulk_edit_services import undo_bulk_edit
 from finance.export import collect_export_tables
+from finance.lifecycle_services import share_account
 from finance.models import (
     Account,
+    CategoryRule,
     RecurringSeries,
     RecurringSeriesMember,
     Transaction,
@@ -502,11 +505,141 @@ def test_a_bill_named_like_a_rule_stays_unnamed_when_the_charges_note_is_edited(
     assert BILL not in history_page(home.other, charge)
 
 
-def test_a_rule_written_after_the_entry_does_not_change_its_wording(home):
+@pytest.mark.parametrize("name", (f"{BILL} (via chat suggestion", f"{BILL} (North) (via chat suggestion"))
+def test_a_bill_named_like_a_chat_ending_follows_the_rule_for_every_name(home, name):
+    series, rows = home.bill(home.joint)
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=name)
+    set_recurring_series_note(home.owner, series.pk, NOTE)
+    apply_note(home.owner, series)
+    recorded = f"{NOTE} (recurring: {name})"
+    for reader in (home.owner, home.other):
+        assert f"{recorded}</li>" in history_page(reader, rows[0])
+
+    add_recurring_members(home.owner, series.pk, [home.charge(home.card).pk])
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=name)
+
+    page = history_page(home.other, rows[0])
+    assert UNNAMED in page
+    assert BILL not in page
+    assert f"{recorded}</li>" in history_page(home.owner, rows[0])
+
+
+def test_a_line_two_bills_fit_is_unnamed_when_the_reader_can_see_only_one(home):
+    name = f"{BILL} (North) (via chat suggestion"
+    series, _rows = home.bill(home.card)
+    shared, _rows = home.bill(home.joint, "Synthetic Pool")
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name=name)
+    RecurringSeries.objects.filter(pk=shared.pk).update(display_name=f"{BILL} (North")
+    series.refresh_from_db()
+    charge = home.charge(home.joint)
+    add_line(home, series, charge)
+
+    assert UNNAMED in history_page(home.other, charge)
+    assert BILL not in history_page(home.other, charge)
+
+
+@pytest.mark.parametrize("since", ("renamed", "note edited"))
+def test_a_bill_named_like_a_rule_and_a_chat_ending_stays_unnamed(home, since):
+    name = f"{BILL} (rule: Q3) (via chat suggestion"
+    _rule(home.owner, home.joint.household, contains="Q3", note=f"{NOTE} (recurring: {BILL}")
+    series, _rows = home.bill(home.card)
+    bill = RecurringSeries.objects.filter(pk=series.pk)
+    bill.update(display_name=name)
+    charge = home.charge(home.joint)
+    add_line(home, bill.get(), charge)
+    if since == "renamed":
+        bill.update(display_name="Synthetic Pool")
+    else:
+        Transaction.objects.filter(pk=charge.pk).update(note="")
+
+    page = history_page(home.other, charge)
+    assert UNNAMED in page
+    assert BILL not in page
+    assert "Q3" not in page
+
+
+# --- A rule whose matched text reads like a bill's source --------------------------------
+
+
+@pytest.mark.parametrize("author", ("owner", "other"))
+def test_a_merged_bills_line_stays_unnamed_beside_a_rule_with_the_same_text(home, author):
+    _rule(getattr(home, author), home.joint.household, contains=f"Q3 (recurring: {BILL}", note=NOTE)
+    lent = make_account(home.owner, name="Synthetic Lent")
+    rows = [home.charge(account, date(2025, month, 1)) for month, account in enumerate((lent, home.card, home.card), 1)]
+    series = create_manual_series(home.owner, BILL, "monthly", [row.pk for row in rows])
+    series = set_recurring_series_note(home.owner, series.pk, f"{NOTE} (rule: Q3")
+    _series, preview = recurring_note_preview(home.owner, series.pk)
+    _changed, undo = apply_recurring_note_to_existing(
+        home.owner, series.pk, previewed_version=note_version(series), expected_token=preview_token(preview)
+    )
+    undo_bulk_edit(home.owner, undo.pk)
+    target, _rows = home.bill(home.card, "Synthetic Pool")
+    share_account(home.owner, lent.pk, "lent")
+    merge_recurring_series(home.owner, series.pk, target.pk)
+
+    page = history_page(home.other, rows[0])
+    assert f"{NOTE} (rule: Q3 (recurring bill)" in page
+    assert BILL not in page
+
+
+@pytest.mark.parametrize("added", (".", " "))
+def test_a_renamed_bills_line_stays_unnamed_when_its_note_gets_one_more_character(home, added):
+    _rule(home.owner, home.joint.household, contains=f"Q3 (recurring: {BILL}", note=NOTE)
+    series, _rows = home.bill(home.card)
+    charge = home.charge(home.joint)
+    line = f"{NOTE} (rule: Q3"
+    append_note_lines(home.owner, [(charge, line, f" (recurring: {BILL})")])
+    RecurringSeries.objects.filter(pk=series.pk).update(display_name="Synthetic Pool")
+    Transaction.objects.filter(pk=charge.pk).update(note=line + added)
+
+    page = history_page(home.other, charge)
+    assert f"{line} (recurring bill)" in page
+    assert BILL not in page
+
+
+@pytest.mark.parametrize("owner_kind", ("personal", "household"))
+@pytest.mark.parametrize("bill", ("none", "confirmed", "dismissed", "renamed", "deleted"))
+def test_a_rules_line_reads_the_same_whatever_bills_the_other_member_has(home, bill, owner_kind):
+    contains = f"pay (recurring: {BILL}"
+    rule = _rule(home.other, home.joint.household, contains=contains, note=NOTE, owner_kind=owner_kind)
+    apply_rule(home.other, rule.pk)
+    if bill != "none":
+        series, _rows = home.bill(home.card)
+        found = RecurringSeries.objects.filter(pk=series.pk)
+        if bill == "dismissed":
+            found.update(status=RecurringSeries.Status.DISMISSED)
+        elif bill == "renamed":
+            found.update(display_name="Synthetic Pool")
+        elif bill == "deleted":
+            found.delete()
+    charge = home.charge(home.joint, description=f"Synthetic {contains}")
+
+    apply_enabled_rules_to_transactions(home.owner, [charge])
+
+    assert f"{NOTE} (rule: pay (recurring bill)</li>" in history_page(home.other, charge)
+
+
+def test_a_rules_line_on_a_shared_bills_charge_is_not_credited_to_that_bill(home):
+    contains = f"{BILL} (recurring: monthly"
+    charge = home.charge(home.joint, description=f"{contains})")
+    series, _rows = home.bill(home.joint)
+    add_recurring_members(home.owner, series.pk, [charge.pk])
+    add_rule_line(home, contains, note=NOTE)
+
+    page = history_page(home.other, charge)
+    assert f"{NOTE} (rule: {BILL} (recurring bill)" in page
+    assert "(recurring: " not in page
+
+
+@pytest.mark.parametrize("at_the_same_time", (False, True))
+def test_a_rule_written_after_the_entry_does_not_change_its_wording(home, at_the_same_time):
     series, charge = rule_like_line(home)
     series.delete()
     Transaction.objects.filter(pk=charge.pk).update(note="")
     _rule(home.other, home.joint.household, contains="Q3", note=f"{NOTE} (recurring: {BILL}", owner_kind="household")
+    if at_the_same_time:
+        written = TransactionCorrectionHistory.objects.get(transaction=charge).recorded_at
+        CategoryRule.objects.update(updated_at=written)
 
     assert UNNAMED in history_page(home.other, charge)
     assert BILL not in history_page(home.other, charge)
@@ -542,3 +675,21 @@ def test_more_entries_need_no_more_queries(home):
 
     assert sum(" (rule: " in value.rsplit("\n")[-1] for value in shown) == len(rules)
     assert after == before
+
+
+def test_lines_full_of_sources_keep_the_queries_small(home):
+    charge = home.charge(home.joint)
+    TransactionCorrectionHistory.objects.bulk_create([
+        TransactionCorrectionHistory(
+            transaction=charge, actor=home.owner, field_name=TransactionCorrectionHistory.Field.NOTE,
+            new_description=f"{number} (recurring: b{' (rule: a' * 215})",
+        )
+        for number in range(20)
+    ])
+    entries = list(TransactionCorrectionHistory.objects.filter(transaction=charge).select_related("actor"))
+
+    with CaptureQueriesContext(connection) as queries:
+        name_recurring_sources(entries, home.other)
+
+    recorded = sum(len(entry.new_description) for entry in entries)
+    assert sum(len(query["sql"]) for query in queries) < 2 * recorded

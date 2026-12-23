@@ -89,10 +89,12 @@ def _added_by_rules(person, others):
 
     A line that reads like a rule's can also come from a bill whose name reads
     like a rule's source, so it counts as a rule's only when
-    - a rule of this household or of the entry's actor, unchanged since the
-      entry was made, writes exactly this line, and
-    - no bill can have added it: the actor has no bill of a fitting name that
-      `person` cannot see, and the charge's note lacks the line such a bill adds.
+    - a rule of this household or of the entry's actor, last saved before the
+      entry was made, writes exactly this line,
+    - the text that rule matches does not itself read like a bill's source, and
+    - the app finds no bill that could have added it: no bill of the actor's
+      with a fitting name that `person` cannot see, and no line in the charge's
+      note that such a bill adds.
     """
     unsure = [(entry, note) for entry, note in others if note.rule_splits]
     if not unsure:
@@ -102,17 +104,17 @@ def _added_by_rules(person, others):
         household_id__in=households, ended_at__isnull=True, person__isnull=False
     ).values("person_id")
     actor_ids = {entry.actor_id for entry, _note in unsure}
-    splits = [split for _entry, note in unsure for split in note.rule_splits]
+    longest = CategoryRule._meta.get_field("description_contains").max_length
+    matched = {text for _entry, note in unsure for _line, text in note.rule_splits if len(text) <= longest}
     unchanged_since = defaultdict(list)
     for text, contains, updated_at in CategoryRule.objects.filter(
         Q(owner_household_id__in=households) | Q(owner_person_id__in=members) | Q(owner_person_id__in=actor_ids),
-        note__in={text for text, _contains in splits},
-        description_contains__in={contains for _text, contains in splits},
-    ).values_list("note", "description_contains", "updated_at"):
+        description_contains__in=matched,
+    ).exclude(note="").values_list("note", "description_contains", "updated_at"):
         unchanged_since[f"{text}{rule_source_text(contains)}"].append(updated_at)
     fitting = [
         (entry, note) for entry, note in unsure
-        if any(updated_at <= entry.recorded_at for updated_at in unchanged_since.get(note.line, ()))
+        if any(updated_at < entry.recorded_at for updated_at in unchanged_since.get(note.line, ()))
     ]
     if not fitting:
         return set()
@@ -140,17 +142,19 @@ def _bills_behind(others):
         person_id__in={entry.actor_id for entry, _note in others}, status=RecurringSeries.Status.CONFIRMED,
     )
     # By owner and the charge the bill holds, or the name it has.
-    holding, named = defaultdict(dict), defaultdict(dict)
+    holding, named = defaultdict(dict), defaultdict(set)
     for owner_id, charge_id, bill_id, name in RecurringSeriesMember.objects.filter(
         transaction_id__in={entry.transaction_id for entry, _note in others}, series__in=bills,
     ).values_list("series__person_id", "transaction_id", "series_id", "series__display_name"):
         holding[owner_id, charge_id][bill_id] = name
     for owner_id, bill_id, name in bills.filter(
-        display_name__in={note.bill_name for _entry, note in others}
+        display_name__in={name for _entry, note in others for name in note.bill_names}
     ).values_list("person_id", "pk", "display_name"):
-        named[owner_id, name][bill_id] = name
+        named[owner_id, name].add(bill_id)
     return {
-        entry.pk: holding.get((entry.actor_id, entry.transaction_id)) or named.get((entry.actor_id, note.bill_name), {})
+        entry.pk: holding.get((entry.actor_id, entry.transaction_id)) or {
+            bill_id: name for name in note.bill_names for bill_id in named.get((entry.actor_id, name), ())
+        }
         for entry, note in others
     }
 
@@ -186,9 +190,9 @@ def name_recurring_sources(entries, principal):
     for entry, note in others:
         match = matches[entry.pk]
         names = sorted(match.values()) if match.keys() <= visible else []
-        if entry.pk in from_rules or note.bill_name in names:
+        if entry.pk in from_rules or note.bill_names & set(names):
             entry.new_value_for_reader = entry.new_description
-        elif names and not note.rule_splits:
+        elif names and not note.reads_like_a_rules:
             entry.new_value_for_reader = note.shown(names[0])
     return entries
 

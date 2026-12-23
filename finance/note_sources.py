@@ -33,7 +33,8 @@ class RecurringNote(NamedTuple):
 
     `line` is that last line without `ending`. Its text alone does not always
     say what added it: a rule's note can contain " (recurring: ", and a bill's
-    name " (rule: ". `rule_splits` is empty when no rule can have added it.
+    name " (rule: ". A bill's name can also end like a chat card's ending, so
+    the bill's side is read with and without `ending`.
     """
 
     text: str
@@ -42,12 +43,24 @@ class RecurringNote(NamedTuple):
     line: str
 
     @property
+    def reads_like_a_rules(self):
+        return _RULE in self.line
+
+    @property
     def rule_splits(self):
-        return _splits(self.line, _RULE)
+        """The (note, matched text) pairs of a rule, none whose matched text itself reads like a bill's source."""
+        return [split for split in _splits(self.line, _RULE) if _NAMED not in f" {split[1]}"]
 
     @property
     def bill_splits(self):
-        return _splits(self.line, _NAMED)
+        """The (note, bill name) pairs of a bill."""
+        lines = {self.line, f"{self.line}{self.ending}"}
+        return [split for line in lines for split in _splits(line, _NAMED)]
+
+    @property
+    def bill_names(self):
+        """`bill_name`, and the name that includes `ending`."""
+        return {self.bill_name, f"{self.bill_name}){self.ending}"[:-1]}
 
     def shown(self, bill_name=None):
         source = _UNNAMED if bill_name is None else recurring_source_text(bill_name)
@@ -66,7 +79,7 @@ def split_recurring_note(previous, new):
         if not new.startswith(f"{previous}\n"):
             return None
         line_start = len(previous) + 1
-    ending = VIA_CHAT if new.endswith(VIA_CHAT) else ""
+    ending = VIA_CHAT if new.endswith(f"){VIA_CHAT}") else ""
     body = new.removesuffix(ending)
     source_start = body.find(_NAMED, line_start)
     if source_start < 0 or not body.endswith(")"):
