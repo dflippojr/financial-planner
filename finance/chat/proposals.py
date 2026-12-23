@@ -46,12 +46,12 @@ from ..models import (
     TransactionCorrectionHistory,
 )
 from ..months import month_start
+from ..note_sources import VIA_CHAT
 from ..planning_services import save_planned_item
 from ..rule_services import apply_rule, preview_unsaved_rule, save_category_rule, unsaved_rule
 from ..savings_goal_services import save_savings_goal, validate_dependency
 from ..tag_services import add_tag
 
-VIA_CHAT = " (via chat suggestion)"
 MAX_PROPOSALS_PER_TURN = 5
 MAX_TRANSACTIONS = 50
 MAX_TAGS = 5
