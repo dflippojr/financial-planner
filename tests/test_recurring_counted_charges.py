@@ -14,7 +14,7 @@ from django.utils import timezone
 
 from finance import recurring_services
 from finance.alert_services import run_daily_alert_pass
-from finance.models import Account, PlannedItem, RecurringSeries, Transaction
+from finance.models import Account, PlannedItem, RecurringSeries, Transaction, TransactionCorrectionHistory
 from finance.recurring_services import (
     add_recurring_members,
     confirm_recurring_series,
@@ -272,8 +272,9 @@ def test_a_charge_added_to_a_bill_gets_the_note_under_the_name_of_the_charges_th
     assert page.status_code == 200
     _assert_on(series, [extra], SHOP_MINOR)
     assert series.display_name == SHOP
-    note = Transaction.objects.get(pk=extra.pk).note
-    assert SHOP in note and GYM not in note
+    assert Transaction.objects.get(pk=extra.pk).note == "Synthetic note"
+    recorded = TransactionCorrectionHistory.objects.get(transaction=extra, field_name="note").new_description
+    assert recorded.endswith(f"(recurring: {SHOP})")
 
 
 def test_a_charge_corrected_while_a_refresh_waits_for_the_household_is_dropped(monkeypatch):

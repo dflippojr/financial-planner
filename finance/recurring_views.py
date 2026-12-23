@@ -91,18 +91,23 @@ def _handle_recurring_post(request):
     except (TypeError, ValueError) as exc:
         raise Http404 from exc
     action = request.POST.get("action")
+    # The bill an action can empty; a merge deletes its source and can empty its target.
+    emptied_id = series_id
+    if action == "merge":
+        try:
+            emptied_id = int(request.POST.get("target_id", "0"))
+        except (TypeError, ValueError) as exc:
+            raise Http404 from exc
     # Read before the action: removing a bill clears the planned items' link.
-    planned_names = planned_items_replacing(request.user, series_id) if action in ("remove", "keep_cancelled") else []
+    planned_names = (
+        planned_items_replacing(request.user, emptied_id) if action in ("remove", "keep_cancelled", "merge") else []
+    )
     if action == "confirm":
         service_or_404(lambda: confirm_recurring_series(request.user, series_id))
     elif action == "dismiss":
         service_or_404(lambda: dismiss_recurring_series(request.user, series_id))
     elif action == "merge":
-        try:
-            target_id = int(request.POST.get("target_id", "0"))
-        except (TypeError, ValueError) as exc:
-            raise Http404 from exc
-        service_or_404(lambda: merge_recurring_series(request.user, series_id, target_id))
+        service_or_404(lambda: merge_recurring_series(request.user, series_id, emptied_id))
     elif action == "remove":
         try:
             transaction_id = int(request.POST.get("transaction_id", "0"))
@@ -132,7 +137,7 @@ def _handle_recurring_post(request):
         service_or_404(lambda: dismiss_price_change(request.user, series_id))
     else:
         raise Http404
-    _notice_unreplaced_planned_items(request, series_id, planned_names)
+    _notice_unreplaced_planned_items(request, emptied_id, planned_names)
     service_or_404(lambda: refresh_recurring_series(request.user))
     shown = request.POST.get("shown_kind", "")
     if shown in RecurringSeries.Kind.values:
