@@ -8,7 +8,7 @@
   <ul class="row-menu-list dropdown-content menu rounded-box mt-1 p-1">
     {% for section in csv_sections %}
     <li>
-      <form method="post" action="{% url 'year-end-csv' section %}" class="row-menu-form">
+      <form method="post" action="{% url 'year-end-csv' section %}" data-no-submit-guard class="row-menu-form">
         {% csrf_token %}
         {% if csv_year %}<input type="hidden" name="year" value="{{ csv_year }}">{% endif %}
         {% if csv_scope %}<input type="hidden" name="scope" value="{{ csv_scope }}">{% endif %}
