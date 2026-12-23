@@ -621,6 +621,7 @@ Owner decisions:
 - **Filtering.** A tag filter is available on the transaction list, spending by category, and cash flow, so a trip total is one filter away.
 - **Reimports and export.** Notes and tags are never changed by a reimport, and both are included in the export.
 - **Automatic note lines (#684).** A rule's or confirmed recurring series' note line is appended to new transactions as described under Confirmed decisions; unlike a typed note, each added line is recorded in correction history with its source. A recurring bill is named there only to readers who can see the bill, and its note goes only to charges whose readers can all see the bill.
+- **Which transactions get a rule's note (#684).** A household rule's note goes to every transaction the rule applies to; a personal rule's note goes, on its own or on request, only to transactions no other household member can see. The rule sets the category or marks the transfer on the others as well, correction history names the rule's matching text there, and the rule's page tells its owner how many existing transactions are left out.
 
 ## Alerts (2026-10-03, #99)
 

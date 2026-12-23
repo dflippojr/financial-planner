@@ -6,7 +6,9 @@ below whatever note a transaction already has, the way chat notes append
 or when the combined note would pass the 2,000-character limit. Each added line
 writes a correction-history row whose new value names its source, for example
 "(rule: GOODYEAR)" or "(recurring: Synthetic Streaming)". A reader who cannot
-see the recurring bill gets "(recurring bill)" instead of its name.
+see the recurring bill gets "(recurring bill)" instead of its name. A note goes
+only to transactions whose readers can all see the rule (`with_rule_note`) or
+the bill (`recurring_services._without_note`).
 
 Adding or editing a rule's or series' note only reaches new transactions on its
 own. Existing transactions get it only through the explicit preview-then-apply
@@ -25,12 +27,15 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.utils import timezone
 
+from .access import visible_rows
 from .bulk_edit_services import ACTION_APPEND_NOTE, UNDO_MINUTES
 from .input_limits import AUTO_NOTE_MAX_CHARS, MAX_NOTE_CHARS
 from .models import (
+    Account,
     BulkEditUndo,
     CategoryRule,
     Membership,
+    Person,
     RecurringSeries,
     RecurringSeriesMember,
     Transaction,
@@ -77,6 +82,32 @@ def rule_source(rule):
 
 def recurring_source(series):
     return recurring_source_text(series.display_name)
+
+
+def with_rule_note(matches):
+    """The (rule, transaction) pairs among `matches` whose transaction gets the rule's note.
+
+    A household rule's note goes to every transaction it applies to: all members
+    see both. Only its owner sees a personal rule, whoever imports the
+    transaction, so its note goes only where no other household member can see
+    the transaction's account.
+    """
+    matches = list(matches)
+    owners = {rule.owner_person_id for rule, _txn in matches if rule.owner_person_id}
+    if not owners:
+        return matches
+    accounts = {txn.account_id for rule, txn in matches if rule.owner_person_id}
+    households = Membership.objects.filter(person_id__in=owners, ended_at__isnull=True).values("household_id")
+    readers = defaultdict(set)
+    for person in Person.objects.filter(
+        memberships__household_id__in=households, memberships__ended_at__isnull=True
+    ).distinct():
+        for account_id in visible_rows(Account, person).filter(pk__in=accounts).values_list("pk", flat=True):
+            readers[account_id].add(person.pk)
+    return [
+        (rule, txn) for rule, txn in matches
+        if not rule.owner_person_id or readers[txn.account_id] <= {rule.owner_person_id}
+    ]
 
 
 def bills_shared_with(person, bill_ids):

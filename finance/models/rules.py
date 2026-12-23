@@ -57,7 +57,8 @@ class CategoryRule(models.Model):
     # Set when the member confirms the preview with "Apply"; cleared on edit.
     # Only confirmed rules apply automatically to imports and syncs.
     confirmed_at = models.DateTimeField(null=True, blank=True)
-    # A one-line note added to each new transaction the rule applies to (#684).
+    # A one-line note added to new transactions the rule applies to (#684); a
+    # personal rule's only where no other member can see the transaction.
     note = models.CharField(max_length=AUTO_NOTE_MAX_CHARS, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

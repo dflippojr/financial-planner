@@ -24,7 +24,7 @@ from .rule_services import (
     personal_rule_is_inactive,
     preview_rule,
     reverse_application,
-    rule_note_matches,
+    rule_note_preview,
     save_category_rule,
     set_rule_enabled,
 )
@@ -204,7 +204,7 @@ def category_rule_detail(request, rule_id):
         return posted
     rule, matches = service_or_404(lambda: preview_rule(request.user, rule.pk))
     rule.inactive = personal_rule_is_inactive(rule)
-    note_rows = service_or_404(lambda: rule_note_matches(request.user, rule))
+    note_rows, note_left_out = service_or_404(lambda: rule_note_preview(request.user, rule))
     note_token = preview_token(note_rows)
     return render(
         request,
@@ -217,6 +217,7 @@ def category_rule_detail(request, rule_id):
             "applications": list_visible_applications(request.user, rule),
             "apply_error": errors.get("apply"),
             "note_rows": note_rows,
+            "note_left_out": note_left_out,
             "note_token": note_token,
             "note_error": errors.get("note"),
             "note_undo": note_undo_for(request, f"rule:{rule.pk}"),

@@ -2,8 +2,9 @@
 "Add the note to existing transactions" (#684): the preview of rows that would get the note line,
 then a confirm form that posts the previewed version and one token for the previewed rows (never one
 field per row, which a large rule would push past Django's field limit). Pass rows, token, note, error,
-undo, version_name, version and disabled ("disabled" or empty). left_out, for a recurring bill, counts the
-charges that do not get its note because another household member can see the charge but not the bill.
+undo, version_name, version and disabled ("disabled" or empty). left_out counts the
+charges that do not get the note because another household member can see the charge but not what adds
+the note: hidden_source names it, "rule" or (the default) "bill".
 {% endcomment %}
 <section class="mb-8" data-auto-note-existing>
   <h2 class="mb-3 text-xl font-semibold">Add the note to existing transactions ({{ rows|length }})</h2>
@@ -17,7 +18,7 @@ charges that do not get its note because another household member can see the ch
     </div>
   </form>
   {% endif %}
-  {% if left_out %}<p class="mb-3 max-w-2xl text-sm" data-note-left-out>{{ left_out }} charge{{ left_out|pluralize:" is,s are" }} left out: another household member can see {{ left_out|pluralize:"it,them" }}, but not this bill. New charges like {{ left_out|pluralize:"it,them" }} are left out too.</p>{% endif %}
+  {% if left_out %}<p class="mb-3 max-w-2xl text-sm" data-note-left-out>{{ left_out }} charge{{ left_out|pluralize:" is,s are" }} left out: another household member can see {{ left_out|pluralize:"it,them" }}, but not this {{ hidden_source|default:"bill" }}. New charges like {{ left_out|pluralize:"it,them" }} are left out too.</p>{% endif %}
   {% if error %}<p class="errorlist text-error mb-3" role="alert">{{ error }}</p>{% endif %}
   <div class="overflow-x-auto mb-3">
     <table class="table table-zebra">
