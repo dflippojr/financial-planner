@@ -29,6 +29,10 @@ DELETED_CHAT_MEMBER = "Synthetic Drew"
 # its owner's holds its merchant, and keeps one emptied of their own charges.
 DELETED_SERIES_NAME = "Synthetic emptied"
 KEPT_SERIES_NAME = "Synthetic kept gym"
+# 0103 does the same for dismissed ones, and keeps one that still has charges.
+DELETED_DISMISSED_NAMES = {"Synthetic box", "Synthetic dismissed stream"}
+KEPT_DISMISSED_NAMES = {"Synthetic dismissed gym", "Synthetic dismissed software"}
+BEFORE_DISMISSED_REPAIR = [("finance", "0102_recurring_series_name_typed")]
 # 0060 appends the restorations it makes to the correction history.
 APPEND_ONLY = {"finance_transactioncorrectionhistory"}
 # Money columns a migration drops after copying their values elsewhere. Each
@@ -153,12 +157,18 @@ def test_populated_database_migrates_to_head(start):
             conversation__in=chats
         ).count()
         assert deleted_chats > 0
-        deleted_rows = old_apps.get_model("finance", "RecurringSeries").objects.filter(
+        OldSeries = old_apps.get_model("finance", "RecurringSeries")
+        deleted_confirmed = OldSeries.objects.filter(
             display_name=DELETED_SERIES_NAME, status="confirmed", members__isnull=True
         )
+        deleted_dismissed = OldSeries.objects.filter(
+            display_name__in=DELETED_DISMISSED_NAMES, status="dismissed", members__isnull=True
+        )
+        assert deleted_dismissed.count() == len(DELETED_DISMISSED_NAMES)
+        deleted_rows = deleted_confirmed | deleted_dismissed
         deleted_series = deleted_rows.count()
         deleted_series_minor = sum(deleted_rows.values_list("typical_amount_minor", flat=True))
-        assert deleted_series > 0
+        assert deleted_confirmed.exists()
         # Its usual amount leaves the series' money total with it.
         series_money = "finance_recurringseries.typical_amount_minor"
         ((series_count, series_sum),) = money[series_money]
@@ -172,6 +182,10 @@ def test_populated_database_migrates_to_head(start):
         migrated = time.monotonic()
         print(f"start {target[0][1]}: {summary}; built in {built - began:.1f}s, migrated in {migrated - built:.1f}s")
 
+        names = set(new_apps.get_model("finance", "RecurringSeries").objects.filter(
+            status="dismissed"
+        ).values_list("display_name", flat=True))
+        assert names == KEPT_DISMISSED_NAMES
         after = _counts()
         expected = dict(counts, finance_alert=counts["finance_alert"] - deleted_alerts,
                         finance_aiconversation=counts["finance_aiconversation"] - deleted_chats,
@@ -237,9 +251,11 @@ def test_populated_database_migrates_to_head(start):
             "Synthetic streaming": "bill",
             "Synthetic software": "subscription",
             "Synthetic gym": "bill",
-            "Synthetic box": "bill",
             # 0101 keeps this one: its owner's own card holds its merchant.
             "Synthetic kept gym": "bill",
+            # 0103 keeps these two dismissed ones and removes the others.
+            "Synthetic dismissed gym": "bill",
+            "Synthetic dismissed software": "bill",
         }
         assert not Series.objects.filter(kind_set_at__isnull=False).exists()
         # Conversations from before #569 record every household plan and budget their member could see.
@@ -259,5 +275,11 @@ def test_populated_database_migrates_to_head(start):
             "Synthetic Blair": tuple(household_rows),
             "Synthetic Casey": ([], []),
         }
+
+        # 0103 goes back and forward again on the same rows and changes nothing more.
+        settled, settled_money = _counts(), _money(money_queries)
+        for step in (BEFORE_DISMISSED_REPAIR, head):
+            MigrationExecutor(connection).migrate(step)
+            assert (_counts(), _money(money_queries)) == (settled, settled_money)
     finally:
         MigrationExecutor(connection).migrate(head)
