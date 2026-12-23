@@ -31,6 +31,13 @@ UNREADABLE = {
     "cut off inside a row": '{"suggestions":[{"transaction_id":1,"category_id":2},{"transaction_id":' + f'"{CANARY}',
     "cut off after the rows": '{"suggestions":[{"transaction_id":1,"category_id":2}]',
     "cut off after an empty list": '{"suggestions":[]',
+    "fenced and cut off after an empty list": '```json\n{"suggestions":[]',
+    "fenced and cut off inside a row": '```json\n{"suggestions":[{"transaction_id":1,"category_id":2},{"trans',
+    "fenced bare list cut off inside a row": '```json\n[{"transaction_id":1,"category_id":2},{"trans',
+    "fenced bare list cut off before the closing fence": "```json\n[]",
+    "closed fence around a cut-off object": '```json\n{"suggestions":[]\n```',
+    "fenced prose with a bracketed number": f"```\nSee row [3] for {CANARY}.\n```",
+    "prose before a fenced empty list": f"{CANARY}:\n```json\n[]\n```",
     "no suggestions list": json.dumps({"note": CANARY}),
     "suggestions is text": json.dumps({"suggestions": CANARY}),
     "suggestions is an object": json.dumps({"suggestions": {"transaction_id": 1, "category_id": 2}}),
@@ -128,12 +135,15 @@ def test_a_readable_answer_on_the_retry_succeeds(queued):
         lambda ids: {"suggestions": [{"transaction_id": pk, "category_id": 999999} for pk in ids]},
         lambda ids: {"suggestions": ["text", 3, None, {}]},
         lambda ids: [],
+        lambda ids: ["unsure", 3, None],
     ],
-    ids=["empty list", "only unsure", "unknown categories", "only unusable rows", "bare empty list"],
+    ids=["empty list", "only unsure", "unknown categories", "only unusable rows", "bare empty list",
+         "bare unusable values"],
 )
-def test_readable_answer_that_suggests_nothing_succeeds(queued, suggestions):
+@pytest.mark.parametrize("wrap", ["%s", "```json\n%s\n```", "\n```\n%s\n```\n"], ids=["plain", "json fence", "fence"])
+def test_readable_answer_that_suggests_nothing_succeeds(queued, suggestions, wrap):
     state, job, rows, _category = queued
-    state.session_answer = json.dumps(suggestions([row.pk for row in rows]))
+    state.session_answer = wrap % json.dumps(suggestions([row.pk for row in rows]))
 
     run_due(job)
 
