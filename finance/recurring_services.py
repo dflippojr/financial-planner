@@ -650,8 +650,13 @@ def _detect_for_merchant(key, group, detected):
             used.update(item.pk for item in chain)
 
 
+def _chain_order(chain):
+    """Detection's order: longest first."""
+    return -len(chain.transaction_ids), chain.merchant_key, chain.cadence
+
+
 def _drop_overlaps(detected):
-    detected.sort(key=lambda item: (-len(item.transaction_ids), item.merchant_key, item.cadence))
+    detected.sort(key=_chain_order)
     chosen = []
     for item in detected:
         if set(item.transaction_ids) & _used_transaction_ids(chosen):
@@ -783,7 +788,8 @@ def _settle_series(series, *, others=False, anew=False, extra_reasons=()):
     and is kept, inactive, otherwise. One that keeps some keeps its merchant
     and name as far as those carry them (_keep_carried_identity), so a merged
     series is not renamed after its larger half; both are taken anew when it
-    lost another member's charge, or with anew. Returns None for a removed series.
+    lost another member's charge, or with anew (_take_identity), by the same
+    rule however the charge was lost. Returns None for a removed series.
     """
     others = _drop_uncounted(series) or others
     kept = _member_transactions(series)
@@ -873,16 +879,18 @@ def _apply_detection(series, detected, *, preserve_identity=False):
         )
         for pk in joined
     )
-    kept = _member_transactions(series)
-    if kept and (others or not preserve_identity or not _merchant_rows(series, kept)):
-        # The chain can run through charges another series holds, so only the
-        # ones this series holds name it.
+    if not preserve_identity:
+        # Every chain is of the series' own merchant and cadence, so the longest
+        # gives the spelling. It can run through charges another series holds,
+        # so only the ones this series holds name it.
         primary_ids = set(primary.transaction_ids)
-        _take_identity(series, [row for row in kept if row.pk in primary_ids] or kept)
+        spelled = [row for row in _member_transactions(series) if row.pk in primary_ids]
+        if spelled and not series.name_typed:
+            series.display_name = _display_name(spelled)
         series.cadence = primary.cadence
     series.currency = primary.currency
     extra = (MANUAL_REASON,) if _ids_with_manual_charges([series]) else ()
-    settled = _settle_series(series, extra_reasons=extra)
+    settled = _settle_series(series, others=others, extra_reasons=extra)
     if settled is not None:
         _note_joined_charges(series.person, series, joined)
     series._member_transaction_ids = None
@@ -1236,14 +1244,41 @@ def _reconcile_unmatched_confirmed(confirmed, kept_ids):
         _settle_series(series, others=others)
 
 
-def _take_identity(series, rows):
-    """Name a series after the most common merchant among rows, and that merchant's own charges.
+def _naming_chain(series, kept):
+    """The chain among kept, the charges a series holds, that names it; None when they form none.
 
-    A name the member typed (name_typed) is their own and stays.
+    A full chain comes before a possible one of two charges, then a chain of
+    the series' own merchant before any other, then the longest.
     """
-    series.merchant_key = Counter(merchant_key(row.description) for row in rows).most_common(1)[0][0]
+    chains, _skipped = detect_recurring_series_with_skips(kept)
+    return min(
+        chains,
+        key=lambda chain: (
+            chain.status == RecurringSeries.Status.POSSIBLE,
+            chain.merchant_key != series.merchant_key,
+            *_chain_order(chain),
+        ),
+        default=None,
+    )
+
+
+def _take_identity(series, kept):
+    """Take a series' merchant and name anew from kept, the charges it holds.
+
+    Its chain names it and gives its cadence (_naming_chain); without one, the
+    most common merchant does, on a tie the one with the earliest charge. The
+    name comes from the same charges as the merchant. A name the member typed
+    (name_typed) is their own and stays.
+    """
+    chain = _naming_chain(series, kept)
+    if chain is None:
+        series.merchant_key = Counter(merchant_key(row.description) for row in kept).most_common(1)[0][0]
+        rows = _merchant_rows(series, kept)
+    else:
+        series.merchant_key, series.cadence = chain.merchant_key, chain.cadence
+        rows = [row for row in kept if row.pk in chain.transaction_ids]
     if not series.name_typed:
-        series.display_name = _display_name(_merchant_rows(series, rows))
+        series.display_name = _display_name(rows)
 
 
 def _merchant_rows(series, rows):
@@ -1360,7 +1395,8 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
     kept_ids = {series.pk for series in existing if series.status == RecurringSeries.Status.DISMISSED}
     open_by_fingerprint = {series.fingerprint: series for series in open_rows}
     rows_by_pk = {row.pk: row for row in candidates}
-    detected = _cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk)
+    # The parts of a cut chain are shorter than it was, so sort again.
+    detected = sorted(_cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk), key=_chain_order)
     unmatched = _apply_overlapping_detections(
         confirmed,
         open_rows,

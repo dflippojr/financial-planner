@@ -886,3 +886,15 @@ def test_the_longest_chain_gives_a_bill_its_spelling_next_to_a_dismissed_run():
     assert bill.members.count() == 5
     assert _values(bill)[:2] == (NAME.upper(), MERCHANT)
     _assert_a_second_refresh_changes_nothing(builder, bill)
+
+
+@every_others_loss
+def test_the_chain_that_names_a_bill_gives_it_its_cadence(loss):
+    other, builder, lent, card = _lent_world()
+    rows = [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in (92, 78, 64, 50)]
+    lost = _charge(other, lent, _days_ago(22))
+    bill = _hand_made_bill(builder, [*rows, lost])
+
+    _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
+
+    assert _stored(bill)["cadence"] == RecurringSeries.Cadence.BIWEEKLY
