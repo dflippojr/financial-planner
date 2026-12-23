@@ -61,14 +61,12 @@ def test_local_model_status_polling_stops_after_its_bound(page_session, harness)
         set_offer_local_chat(person, True)
         state.model_state = "sleeping"  # the fake harness never finishes loading it
         status_requests = []
-        page.on(
-            "request",
-            lambda request: (
+
+        def record_status_request(request):
+            if "/chat/status/" in request.url:
                 status_requests.append(request.url)
-                if "/chat/status/" in request.url
-                else None
-            ),
-        )
+
+        page.on("request", record_status_request)
         # Fake timers let the test run the page's two-second poll for minutes without waiting.
         page.clock.install()
         page.goto(page.url.split("?")[0].rstrip("/") + "/chat/")
