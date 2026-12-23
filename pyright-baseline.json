@@ -957,7 +957,7 @@
   "file": "finance/recurring_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"members\" for class \"RecurringSeries\"",
-  "count": 5
+  "count": 3
  },
  {
   "file": "finance/recurring_services.py",
@@ -969,7 +969,7 @@
   "file": "finance/recurring_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"person_id\" for class \"RecurringSeries\"",
-  "count": 3
+  "count": 2
  },
  {
   "file": "finance/recurring_services.py",
