@@ -28,6 +28,7 @@ from .auto_notes import (
     rows_needing_line,
     rule_source,
     validate_note_line,
+    with_rule_note,
 )
 from .untracked_transfers import history_label as untracked_history_label
 from .lifecycle_services import lock_actor_household
@@ -792,13 +793,26 @@ def apply_rule(principal, rule_id, *, previewed_version=None):
     return application, skipped_manual
 
 
+def _rows_for_note(rule, rows):
+    """(the rows the rule's note would be added to, how many more need it but are left out by `with_rule_note`)."""
+    needing = rows_needing_line(rows, rule.note)
+    targets = [txn for _rule, txn in with_rule_note((rule, txn) for txn in needing)]
+    return targets, len(needing) - len(targets)
+
+
 def rule_note_matches(principal, rule):
     """The existing rows the rule's note would be added to (#684): its current matches,
     plus any an untracked-transfer rule already marked, that still need the line."""
+    rows, _left_out = rule_note_preview(principal, rule)
+    return rows
+
+
+def rule_note_preview(principal, rule):
+    """`rule_note_matches` plus the number of rows left out (see `_rows_for_note`)."""
     if not rule.note:
-        return []
+        return [], 0
     person = require_person(principal)
-    return rows_needing_line(_winning_rows(_preview_rows(person, rule, for_note=True), rule), rule.note)
+    return _rows_for_note(rule, _winning_rows(_preview_rows(person, rule, for_note=True), rule))
 
 
 @transaction.atomic
@@ -821,7 +835,8 @@ def apply_rule_note_to_existing(principal, rule_id, *, previewed_version, expect
     rows = _winning_rows(list(_matching_queryset(person, rule, for_note=True).order_by("pk")), rule)
     wanted = {txn.pk for txn in rows}
     locked = [txn for txn in _lock_transactions(person, rows) if txn.pk in wanted]
-    return apply_line_to_existing(person, locked, rule.note, rule_source(rule), expected_token)
+    targets, _left_out = _rows_for_note(rule, locked)
+    return apply_line_to_existing(person, targets, rule.note, rule_source(rule), expected_token)
 
 
 @refund_dependency_transaction
@@ -870,11 +885,10 @@ def apply_enabled_rules_to_transactions(principal, transactions):
         applications = _apply_automatic_rule_groups(person, by_rule)
     # Only here, for new rows: a member's own Apply never adds a rule's note to
     # existing transactions; that is apply_rule_note_to_existing's confirm step (#684).
-    append_note_lines(person, [
-        (txn, payload["rule"].note, rule_source(payload["rule"]))
-        for payload in by_rule.values() if payload["rule"].note
-        for txn in payload["rows"]
-    ])
+    noted = with_rule_note(
+        (payload["rule"], txn) for payload in by_rule.values() if payload["rule"].note for txn in payload["rows"]
+    )
+    append_note_lines(person, [(txn, rule.note, rule_source(rule)) for rule, txn in noted])
     return applications
 
 

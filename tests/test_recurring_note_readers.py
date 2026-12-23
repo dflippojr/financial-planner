@@ -15,7 +15,13 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from finance.auto_notes import NOTE_PREVIEW_CHANGED, append_note_lines, name_recurring_sources, preview_token
+from finance.auto_notes import (
+    NOTE_PREVIEW_CHANGED,
+    append_note_lines,
+    name_recurring_sources,
+    preview_token,
+    rule_source,
+)
 from finance.bulk_edit_services import undo_bulk_edit
 from finance.export import collect_export_tables
 from finance.lifecycle_services import share_account
@@ -42,8 +48,7 @@ from finance.recurring_services import (
 from finance.rule_services import (
     apply_enabled_rules_to_transactions,
     apply_rule,
-    apply_rule_note_to_existing,
-    rule_note_matches,
+    preview_rule,
 )
 from tests.test_alerts import signed_in
 from tests.test_auto_notes import _rule
@@ -485,13 +490,17 @@ def test_a_shared_bills_line_reads_the_same_beside_a_personal_bill(home, note, s
 # --- Lines a categorization rule added --------------------------------------------------
 
 
+def store_rule_line(actor, rule, charges):
+    """The rule's line on `charges`, as a charge has it whose account was shared after the rule ran."""
+    append_note_lines(actor, [(charge, rule.note, rule_source(rule)) for charge in charges])
+
+
 def add_rule_line(home, contains=SHOP, note=SPLIT, **kwargs):
-    """The owner's rule, its note added to the charges it matches."""
+    """The owner's rule, its line on the charges it matches."""
     rule = _rule(home.owner, home.joint.household, contains=contains, note=note, **kwargs)
-    apply_rule_note_to_existing(
-        home.owner, rule.pk, previewed_version=rule.updated_at.isoformat(),
-        expected_token=preview_token(rule_note_matches(home.owner, rule)),
-    )
+    _rule_row, matches = preview_rule(home.owner, rule.pk)
+    assert matches
+    store_rule_line(home.owner, rule, matches)
     return rule
 
 
@@ -522,6 +531,7 @@ def test_a_rules_line_on_a_charge_another_member_imported_keeps_its_source(home)
     charge = home.charge(home.joint)
 
     apply_enabled_rules_to_transactions(home.other, [charge])
+    store_rule_line(home.other, rule, [charge])
 
     for reader in (home.other, home.owner):
         assert f"{SPLIT} (rule: {SHOP})" in history_page(reader, charge)
@@ -716,6 +726,8 @@ def test_a_rules_line_reads_the_same_whatever_bills_the_other_member_has(home, b
     charge = home.charge(home.joint, description=f"Synthetic {contains}")
 
     apply_enabled_rules_to_transactions(home.owner, [charge])
+    charge.refresh_from_db()
+    store_rule_line(home.owner, rule, [charge])
 
     assert f"{NOTE} (rule: pay (recurring bill)</li>" in history_page(home.other, charge)
 
