@@ -14,7 +14,7 @@
   </span>
 </div>
 <p class="mb-4 max-w-lg">Download a copy first.</p>
-<form method="post" action="{% url 'account-export' %}" class="mb-4">
+<form method="post" action="{% url 'account-export' %}" data-no-submit-guard class="mb-4">
   {% csrf_token %}
   <button type="submit" class="btn btn-outline">Export data</button>
 </form>
