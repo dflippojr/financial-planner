@@ -78,7 +78,7 @@ the bulk-edit panel stay visible from md up, as they were before Select mode (is
       </form>
     </details>
     <button type="button" class="btn min-h-10 max-md:hidden md:group-data-[select=nojs]:hidden" data-select-toggle aria-pressed="false" aria-controls="bulk-edit-form">Select</button>
-    <form method="post" action="{% url 'transaction-export' %}">
+    <form method="post" action="{% url 'transaction-export' %}" data-no-submit-guard>
       {% csrf_token %}
       {% for name, value in filter_hidden %}
       <input type="hidden" name="{{ name }}" value="{{ value }}">
