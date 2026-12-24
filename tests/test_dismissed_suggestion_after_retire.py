@@ -70,6 +70,19 @@ def charges(series):
     return list(rows.values_list("transaction_id", flat=True))
 
 
+def chat_answer(suggestion, answer):
+    """A chat card that offers to confirm or dismiss a suggestion."""
+    conversation = AiConversation.objects.create(member=suggestion.person, expires_at=timezone.now() + timedelta(days=1))
+    return AiProposal.objects.create(
+        conversation=conversation, kind=AiProposal.Kind.RECURRING,
+        message=AiConversationMessage.objects.create(conversation=conversation, role="assistant", content="SYN"),
+        payload={"items": [{
+            "id": suggestion.pk, "action": answer,
+            "before": {"status": suggestion.status, "fingerprint": suggestion.fingerprint},
+        }]},
+    )
+
+
 @pytest.fixture
 def card(db):
     return Card()
@@ -203,15 +216,7 @@ def test_answering_on_a_chat_card_during_a_sync_does_not_deadlock(answer, status
     """The card holds the accounts while it answers, so a member with no household must queue before it takes them."""
     card = Card(alone=True)
     suggestion = card.suggestion(card.owner)
-    conversation = AiConversation.objects.create(member=card.owner, expires_at=timezone.now() + timedelta(days=1))
-    proposal = AiProposal.objects.create(
-        conversation=conversation, kind=AiProposal.Kind.RECURRING,
-        message=AiConversationMessage.objects.create(conversation=conversation, role="assistant", content="SYN"),
-        payload={"items": [{
-            "id": suggestion.pk, "action": answer,
-            "before": {"status": suggestion.status, "fingerprint": suggestion.fingerprint},
-        }]},
-    )
+    proposal = chat_answer(suggestion, answer)
 
     # The sync has its own lock and has not taken the accounts yet.
     outcomes = run_during_sync(
