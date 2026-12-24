@@ -5,14 +5,15 @@ later SimpleFIN row after it. Correcting the date of a SimpleFIN row changes
 neither fact. All data is synthetic.
 """
 
-from datetime import date
+import re
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
-from finance.models import Transaction
+from finance.models import Transaction, TransactionCorrectionHistory
 from finance.provisional_flags import overtaken_q
 from finance.transaction_filters import with_provisional_flags
 from finance.transaction_services import correct_transaction
@@ -32,8 +33,8 @@ LATER = purchase(12, -900, "SYN BOOKS")
 
 
 class Card:
-    def __init__(self):
-        self.owner = ledger.make_member()
+    def __init__(self, username="owner"):
+        self.owner = ledger.make_member(username)
         self.account = ledger.make_account(self.owner, "credit_card")
         self.connection = ledger.link_simplefin(self.owner, self.account, date(2026, 10, 1))
 
@@ -110,11 +111,67 @@ def test_another_correction_of_a_simplefin_row_changes_no_label(card):
     assert card.not_matched() == ["SYN BAKERY"]
 
 
-def test_the_list_reads_the_flags_of_every_row_in_one_query(card):
-    card.file(*(purchase(day, -100 - day, f"SYN FILE {day}") for day in range(2, 9)))
-    card.sync(CAFE, LATER)
-    card.redate(LATER, 3)
+def flags_and_queries():
+    """Each row's "not matched" flag as the transaction list reads it, and the queries that took."""
     with CaptureQueriesContext(connection) as queries:
         flags = {row.description: row.provisional_overtaken for row in with_provisional_flags(Transaction.objects.all())}
-    assert len(queries) == 1
-    assert flags == {"SYN CAFE": False, "SYN BOOKS": False} | {f"SYN FILE {day}": True for day in range(2, 9)}
+    return flags, [query["sql"] for query in queries]
+
+
+def test_the_list_makes_no_extra_query_per_row(card):
+    card.file(*(purchase(day, -100 - day, f"SYN FILE {day}") for day in (2, 3)))
+    card.sync(CAFE, LATER)
+    card.redate(LATER, 3)
+    flags, few = flags_and_queries()
+    assert flags == {"SYN CAFE": False, "SYN BOOKS": False, "SYN FILE 2": True, "SYN FILE 3": True}
+
+    card.file(*(purchase(day, -100 - day, f"SYN FILE {day}") for day in (4, 5, 6, 7, 8, 9, 13)))
+    Transaction.objects.update(needs_gap_confirmation=False)
+    flags, many = flags_and_queries()
+    assert flags == ({"SYN CAFE": False, "SYN BOOKS": False, "SYN FILE 13": False}
+                     | {f"SYN FILE {day}": True for day in range(2, 10)})
+    assert len(many) == len(few)
+
+
+def test_an_account_is_not_judged_by_what_simplefin_sent_to_another(card):
+    other = Card("other")
+    card.file(BAKERY)
+    other.sync(LATER)
+    assert card.not_matched() == []
+
+
+def _most_runs_of_one_step(statements):
+    """The most often PostgreSQL ran one step of the plans of `statements`: a count, so it depends on no clock."""
+    runs = []
+    with connection.cursor() as cursor:
+        for sql in statements:
+            cursor.execute("EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) " + sql)
+            runs += [int(count) for (line,) in cursor.fetchall() for count in re.findall(r"loops=(\d+)", line)]
+    return max(runs)
+
+
+def test_a_few_redated_rows_do_not_make_the_list_read_every_rows_history(card):
+    """20 redated rows among 2,000 made PostgreSQL run the history subquery 102,550 times for 50 file rows."""
+    card.sync(CAFE)
+    card.file(*(purchase(8 + i % 6, -1000 - i, f"SYN FILE {i}") for i in range(50)))
+    sent = Transaction.objects.get(description="SYN CAFE")
+    fields = {field.attname: getattr(sent, field.attname) for field in Transaction._meta.concrete_fields
+              if not field.primary_key}
+    history = Transaction.objects.bulk_create([
+        Transaction(**fields | {"transaction_date": date(2026, 10, 7) - timedelta(days=i % 900),
+                                "fingerprint": f"{i:064x}"})
+        for i in range(2000)
+    ])
+    TransactionCorrectionHistory.objects.bulk_create([
+        TransactionCorrectionHistory(transaction=row, actor=card.owner, field_name="transaction_date",
+                                     previous_date=date(2026, 9, 1), new_date=row.transaction_date)
+        for row in history[:20]
+    ])
+    with connection.cursor() as cursor:
+        cursor.execute("ANALYZE")
+    _flags, statements = flags_and_queries()
+
+    if connection.vendor == "postgresql":
+        assert _most_runs_of_one_step(statements) <= 50
+    # On every database: the query that reads the rows leaves the history alone.
+    assert "correctionhistory" not in statements[-1]
