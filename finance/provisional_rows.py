@@ -46,7 +46,7 @@ from finance.imported_values import carry_corrected_amount, imported_values
 from finance.lifecycle_services import lock_actor_household
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 from finance.transfer_pairing import revalidate_pairs_for_leg_ids
-from finance.models import Account, AuditEvent, ImportBatch, Receipt, Transaction, TransactionTag
+from finance.models import Account, AuditEvent, FundEntry, ImportBatch, Receipt, Transaction, TransactionTag
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES, row_day
 
 # How far before the cut-over an older file row's transaction date may fall
@@ -239,7 +239,9 @@ def _archive_retired(person, pairs, retired_ids):
 def _carry_member_work(pairs):
     """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
 
-    Receipts move. A corrected amount (#1031), a hand-set category, a note, tags
+    Receipts move, and so does a sinking fund's draw-down, undone or not
+    (#1032): it is the same payment, so the fund's money stays as it was and
+    the payment never draws a fund again. A corrected amount (#1031), a hand-set category, a note, tags
     and an untracked-transfer mark are copied, so totals, budgets and totals by
     category do not shift when the row retires. A corrected date or description
     is not carried (open question on #1037). A split, a refund link and a transfer pair are not carried:
@@ -276,6 +278,8 @@ def _carry_member_work(pairs):
             ignore_conflicts=True,
         )
         Receipt.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
+        # One entry per transaction, ever: the SimpleFIN row is new, so it has none yet.
+        FundEntry.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
 
 
 @transaction.atomic
