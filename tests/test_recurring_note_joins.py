@@ -362,81 +362,76 @@ def test_the_note_page_asks_for_a_save_when_every_charge_has_the_note(home):
     assert "Save the note again" not in after
 
 
-@pytest.mark.parametrize("mixed", [True, False], ids=["mixed", "joint"])
-def test_the_message_after_saving_promises_the_note_only_when_new_charges_get_it(home, mixed):
-    series = _mixed_bill(home)[0] if mixed else home.bill(home.joint)[0]
-
-    page = _save_on_page(home, series)
-
-    assert "Note saved." in page
-    assert ("New charges in this series will get it." in page) is not mixed
+RULE = (
+    "New charges on private accounts get the note on their own. New charges on joint accounts get it only if the "
+    "note was saved on a bill with every charge on a joint account, and everyone who can see the new charge can "
+    "also see the bill."
+)
 
 
-EVERY_NEW_CHARGE = "New transactions get the note on their own."
-PRIVATE_ONLY = "New charges on private accounts get the note on their own; new charges on joint accounts do not."
+def _what_the_page_says(page):
+    """The section's first paragraph, which holds the rule, and the whole page's text."""
+    text = " ".join(page.split())
+    return text.split("data-auto-note-existing")[1].split("<p ")[1].split("</p>")[0], text
 
 
-def _join_by_hand(home, series, account):
-    """A new charge on `account` that joins the bill, and the note it then has."""
-    charge = home.charge(account, date(2025, 9, 1))
-    add_recurring_members(home.owner, series.pk, [charge.pk])
-    return _notes([charge])
+def _join_by_hand(home, series, *accounts):
+    """New charges on `accounts` that join the bill in one step, and the note each then has."""
+    charges = [home.charge(account, date(2025, 9, day)) for day, account in enumerate(accounts, 1)]
+    add_recurring_members(home.owner, series.pk, [charge.pk for charge in charges])
+    return [_notes([charge]).pop() for charge in charges]
 
 
-@pytest.mark.parametrize("bill", ["mixed", "private"])
-def test_the_note_page_of_a_bill_with_a_private_charge(home, bill):
-    series = _mixed_bill(home)[0] if bill == "mixed" else home.bill(home.card)[0]
+def test_the_note_page_says_the_same_rule_for_every_bill(home):
+    bills = {
+        "joint": home.bill(home.joint, "Synthetic Gym")[0],
+        "private": home.bill(home.card, "Synthetic Pool")[0],
+        "mixed": home.bill(home.joint, "Synthetic Club")[0],
+    }
+    add_recurring_members(home.owner, bills["mixed"].pk, [home.charge(home.card).pk])
 
-    page = " ".join(_save_on_page(home, series).split())
+    pages = {name: _what_the_page_says(_save_on_page(home, series)) for name, series in bills.items()}
 
-    assert EVERY_NEW_CHARGE not in page
-    assert PRIVATE_ONLY in page
-    assert "each new charge" not in page
-    assert ("New charges like them are left out too." in page) is (bill == "mixed")
-    assert (_join_by_hand(home, series, home.joint), _join_by_hand(home, series, home.card)) == ({""}, {NOTE})
-
-
-def test_the_note_page_of_a_joint_bill(home):
-    series, _rows = home.bill(home.joint)
-
-    page = " ".join(_save_on_page(home, series).split())
-
-    assert EVERY_NEW_CHARGE in page
-    assert PRIVATE_ONLY not in page
-    assert _join_by_hand(home, series, home.joint) == {NOTE}
+    assert len({rule for rule, _text in pages.values()}) == 1
+    for _rule, text in pages.values():
+        assert RULE in text
+        assert "Note saved.</" in text.replace(" </", "</")
+        assert "will get it" not in text
+        assert "left out too" not in text
+    assert [name for name, (_rule, text) in pages.items() if "3 charges are left out" in text] == ["mixed"]
+    assert _join_by_hand(home, bills["joint"], home.joint) == [NOTE]
+    assert _join_by_hand(home, bills["private"], home.joint) == [""]
 
 
-def test_the_note_page_when_a_private_charge_joins_a_joint_bill(home):
+@pytest.mark.parametrize("refreshed", [True, False], ids=["refreshed", "not-refreshed"])
+def test_the_note_page_after_a_private_charge_stops_counting(home, refreshed):
     series, _rows = home.bill(home.joint)
     set_recurring_series_note(home.owner, series.pk, NOTE)
-    assert _join_by_hand(home, series, home.card) == {NOTE}
+    private = home.charge(home.card)
+    add_recurring_members(home.owner, series.pk, [private.pk])
+    mark_untracked_transfer(home.owner, private.pk)
+    if refreshed:
+        refresh_recurring_series(home.owner)
 
-    page = " ".join(_note_page(home, series).split())
+    _rule, text = _what_the_page_says(_note_page(home, series))
+    late = _by_refresh(home, series)
 
-    assert "3 charges are left out" in page
-    assert EVERY_NEW_CHARGE not in page
-    assert PRIVATE_ONLY in page
-    assert _join_by_hand(home, series, home.joint) == {""}
+    assert RULE in text
+    assert "joint accounts do not" not in text
+    assert "left out too" not in text
+    assert _notes(late) == {NOTE}
 
 
-def test_the_note_page_when_a_lone_members_private_charge_joins_a_joint_bill(lone_home):
+def test_a_private_and_a_joint_charge_that_join_a_joint_bill_in_one_step(home):
+    series, _rows = home.bill(home.joint)
+    set_recurring_series_note(home.owner, series.pk, NOTE)
+
+    assert _join_by_hand(home, series, home.card, home.joint) == [NOTE, ""]
+
+
+def test_a_lone_members_joint_charge_joins_after_a_private_one(lone_home):
     series, _rows = lone_home.bill(lone_home.joint)
     set_recurring_series_note(lone_home.owner, series.pk, NOTE)
-    assert _join_by_hand(lone_home, series, lone_home.card) == {NOTE}
+    _join_by_hand(lone_home, series, lone_home.card)
 
-    page = " ".join(_note_page(lone_home, series).split())
-
-    assert EVERY_NEW_CHARGE in page
-    assert _join_by_hand(lone_home, series, lone_home.joint) == {NOTE}
-
-
-def test_the_note_page_of_a_member_without_a_household():
-    owner = make_person("owner")
-    card = make_account(owner, name="Synthetic Card")
-    rows = add_monthly_charges(owner, card, description=BILL)
-    series = create_manual_series(owner, BILL, "monthly", [row.pk for row in rows])
-    set_recurring_series_note(owner, series.pk, NOTE)
-
-    page = signed_in(owner).get(reverse("recurring-note", args=[series.pk])).content.decode()
-
-    assert EVERY_NEW_CHARGE in page
+    assert _join_by_hand(lone_home, series, lone_home.joint) == [NOTE]
