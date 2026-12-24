@@ -20,7 +20,7 @@ ADDED = {
     """,
     "company forms": """
         incorp corporations cmpny unltd limitada limitee ltee hldg hldgs groups grp assoc assocs assns associate
-        associations ptnr ptnrs partnerships cooperatives coops foundations fdn trusts brand trdg
+        associations ptnr ptnrs partnerships cooperatives coops foundations fdn trusts trdg
     """,
     "payment services": "gosq appl googl fbpay amz amznmktp amazonmktpl amazonmktplace",
     "card and bank words": """
@@ -37,53 +37,55 @@ ADDED = {
     """,
     "statement text": """
         purchased purc purchs prchs prchse invoices invc receipts rcpts recpt billed billings recurrent subscrip
-        subscribe subscriber sub memberships members mbr mbrs mbrshp mbrship installments instalments debited
-        credited deposited withdrwl withdrawls withdrawn wthdrwl transactions trx trxn trnx txns trns terminals
-        preauthorization preauthorisation preauthorize preauthorise preauths authorize authorise authorizations
-        authorisations auths authd approve approvals appr holds charged chg chgs chrg chrgs int taxes tips
-        surcharges refunds refunded rfnd rtn rtrn returned reversals reversed rvsl adjustments adj adjmt rebates rwd
-        rwds balances bal statements stmt stmts stmnt swiped onl onln elec ext tele ecomm apps refs references refno
-        refnbr refnumber nums nbrs numbers confirmed confirmations codes descr descrip descriptions memos batches
-        signatures entries mrch mrchnt vendors vndr payees payers billers customers cstmr
+        subscribe subscriber memberships mbr mbrs mbrshp mbrship installments instalments debited credited deposited
+        withdrwl withdrawls withdrawn wthdrwl transactions trx trxn trnx txns trns terminals preauthorization
+        preauthorisation preauthorize preauthorise preauths authorize authorise authorizations authorisations auths
+        authd approve approvals appr holds charged chg chgs chrg chrgs int taxes surcharges refunds refunded rfnd
+        rtn rtrn returned reversals reversed rvsl adjustments adj adjmt rebates rwd rwds balances bal statements
+        stmt stmts stmnt swiped onl onln elec ext tele ecomm apps refs references refno refnbr refnumber nums nbrs
+        numbers confirmed confirmations codes descr descrip descriptions memos batches signatures entries mrch
+        mrchnt vendors vndr payees payers billers customers cstmr
     """,
     "shops": """
         storefronts str mkts mrkt mrkts mktpl mktplc marketplaces marts minimarts minimarket minimarkets supermarts
         hypermarkets cstore cstores groc greengrocers newsagency newsagencies bodegas foodmarts supercenters
         supercentres wholesaler wholesalers whse whsle warehouses retailer retailers depots plazas kiosks newsstands
-        tobacconist tobacconists dispensaries pawnshop pawnshops pawnbroker pawnbrokers bookstores bookshops book
-        hdwe hdwr appliance clothes shoe toy pet petshops petstore petstores phones gardencenter gardencenters
-        gardencentre gardencentres nurseries flower jeweller jewellery jewelleries jewelries jeweler jewelery jwlry
+        tobacconist tobacconists dispensaries pawnshop pawnshops pawnbroker pawnbrokers bookstores bookshops hdwe
+        hdwr petshops petstore petstores gardencenter gardencenters gardencentre gardencentres nurseries jeweller
+        jewellery jewelleries jewelries jeweler jewelery jwlry
     """,
     "food and drink": """
         butcheries patisseries delicatessens creameries dairies confectionary confectioneries confectioner
         confectioners cafeterias coffeehouses coffeeshops teas roaster roasteries taverns taprooms breweries
         brewpubs wineries lounges nightclubs grills restaurantes restrnt rstrnt trattorias bistros brasseries
         eateries steakhouses smokehouses barbeque barbeques barbecues pizzas pizzerias hamburger hamburgers
-        taquerias cantinas noodle buffets canteens caterer caterers juices doughnut doughnuts gelateria gelaterias
+        taquerias cantinas buffets canteens caterer caterers juices doughnut doughnuts gelateria gelaterias
         icecreams bbqs fishmongers creperies tearooms teahouses
     """,
     "travel, fuel and lodging": """
-        gasoline stn truckstops htl hostels lodges lodgings suite ste campgrounds campsites guesthouses airports
-        marinas trains railways railroad railroads transport transportation buses cabs taxis ferries tollways
-        transports travels tkt tkts prkg carparks tollway casinos automobile automobiles motor tyre tyres washes
-        carwashes
+        gasoline stn truckstops htl hostels lodges lodgings ste campgrounds campsites guesthouses airports marinas
+        trains railways railroad railroads transport transportation buses cabs taxis ferries tollways transports
+        travels tkt tkts prkg carparks tollway casinos tyre tyres washes carwashes
     """,
     "leisure, health and services": """
         gymnasium gymnasiums arenas stadiums pools barbershops massages pharm phcy phrmcy chemists drugstores hosp
-        dentists doctors vets veterinarian veterinarians lab labs laboratories zoos aquariums playgrounds videos
-        cleaner clnrs drycleaner laundrette laundrettes launderette launderettes laundromats laundries tailors
-        tailoring libraries univ universities colleges academies acad daycares preschools churches ofc postage
-        storages couriers deliveries dlvry agencies svc svcs srvc srvcs serv ctr ctrs cntr cntrs cntre
+        dentists doctors vets veterinarian veterinarians laboratories zoos aquariums playgrounds videos cleaner
+        clnrs drycleaner laundrette laundrettes launderette launderettes laundromats laundries tailors tailoring
+        libraries univ universities colleges academies acad daycares preschools churches ofc postage storages
+        couriers deliveries dlvry agencies svc svcs srvc srvcs serv ctr ctrs cntr cntrs cntre
     """,
     "general words": "htm natl intnl",
 }
 ADDED_WORDS = [(category, word) for category, words in ADDED.items() for word in words.split()]
 
-# Other spellings of listed words that a merchant plausibly trades under by itself.
+# Other spellings of listed words that a merchant plausibly trades under, alone or beside another listed word
+# ("BOOK CLUB", "PET STORE").
 LEFT_OUT = """
-    days times quarters dates cos corps ent traders venture industry banks deb cred sav disc amer ppl inet nationwide
-    nationals inter mobil mob points taps chips rev sig notes merchants trmnl nos spirit brewers jewel jewels game bowl
-    sporting sta travelers travellers tix airways shoppers timber thrifty rent uni med
+    days times quarters dates cos corps ent traders venture industry banks deb cred sav disc amer ppl inet
+    nationwide nationals inter mobil mob points taps chips rev sig notes merchants trmnl nos spirit brewers jewel
+    jewels game bowl sporting sta travelers travellers tix airways shoppers timber thrifty rent uni med book shoe
+    toy pet flower noodle phones clothes brand lab labs suite motor automobile automobiles members sub tips
+    appliance
 """.split()
 
 
@@ -112,3 +114,10 @@ def test_every_word_added_since_0106_is_written_out_above():
 @pytest.mark.parametrize("word", LEFT_OUT)
 def test_codes_after_a_word_that_may_be_a_merchants_name_are_still_dropped(word):
     assert merchant_key(f"{word} P3A1F2C9") == merchant_key(f"{word} K7Q2M4X8") == word
+
+
+@pytest.mark.parametrize("name", [
+    "BOOK CLUB", "PET STORE", "MOTOR CLUB", "AUTOMOBILE CLUB", "SHOE WAREHOUSE", "TOY STORE", "FLOWER SHOP", "THE LAB",
+])
+def test_a_name_made_of_general_words_still_groups_its_codes(name):
+    assert merchant_key(f"{name} P3A1F2C9") == merchant_key(f"{name} K7Q2M4X8") == name.lower()

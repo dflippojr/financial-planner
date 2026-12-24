@@ -21,6 +21,7 @@ from finance.models import (
 )
 from finance.recurring_services import (
     cancel_recurring_series,
+    confirm_recurring_series,
     create_manual_series,
     dismiss_recurring_series,
     merge_recurring_series,
@@ -216,6 +217,32 @@ def test_a_series_that_joined_two_merchants_keeps_its_charges_and_new_merchants_
         ("inst xfer quilla", "suggested", {row.pk for row in later}),
         ("inst xfer vexor", "suggested", {row.pk for row in joined}),
     ]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("descriptions, merchant, kept", [
+    (["INST XFER 4VEXOR"] * 4 + ["INST XFER 9TARNS"], "inst xfer vexor", 4),
+    ([f"TRADING POST {code}" for code in CODES[:5]], "trading post p a f c", 5),
+])
+def test_a_detected_bill_the_member_confirmed_survives(descriptions, merchant, kept):
+    with as_before():
+        owner, account = setup_member()
+        rows = charge_monthly(owner, account, descriptions)
+        refresh_recurring_series(owner)
+        series = RecurringSeries.objects.get()
+        confirm_recurring_series(owner, series.pk)
+        set_recurring_series_note(owner, series.pk, NOTE)
+        set_recurring_series_kind(owner, series.pk, "subscription")
+        refresh_recurring_series(owner)
+        assert held(series) == {row.pk for row in rows}
+    stored = list(RecurringSeries.objects.values(*KEPT))
+    upgrade.apply_added_words(apps, None)
+
+    refresh_recurring_series(owner, only_if_changed=True)
+
+    assert list(RecurringSeries.objects.values(*KEPT)) == stored
+    assert merchants() == {series.display_name: merchant}
+    assert held(series) == {row.pk for row in rows[:kept]}
 
 
 @pytest.mark.django_db(transaction=True)

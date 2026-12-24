@@ -9,8 +9,8 @@ brand that also stands before other merchants' names (a wallet, card reader,
 marketplace or delivery service, such as Apple or Google) belongs here, though
 codes after that brand itself then stay ungrouped. A brand that only sells
 under its own name does not. Nor does another spelling of a listed word that a
-merchant may trade under by itself ("days", "game", "travelers"): the tests
-name the ones left out (#1029).
+merchant may trade under, alone or beside another listed word ("days",
+"travelers", "book" as in "BOOK CLUB"): the tests name them (#1029).
 
 After a change, bump DETECTION_VERSION and recompute the stored keys in a new
 migration, as 0107 does with its frozen copy. Words of fewer than 3 letters
@@ -36,7 +36,7 @@ SHARED_WORDS_BY_CATEGORY = {
         oyj aps asa sro doo kft zrt jsc ojsc eirl lda dba holding holdings group enterprise enterprises partner partners
         partnership associates association assn cooperative coop foundation trust ventures industries brands
         trading incorp corporations cmpny unltd limitada limitee ltee hldg hldgs groups grp assoc assocs assns
-        associate associations ptnr ptnrs partnerships cooperatives coops foundations fdn trusts brand trdg
+        associate associations ptnr ptnrs partnerships cooperatives coops foundations fdn trusts trdg
     """,
     "payment services, wallets and card readers": """
         paypal pypl venmo zelle cash cashapp apple applepay aplpay applpay aplepay google googlepay gpay googlewallet
@@ -87,14 +87,14 @@ SHARED_WORDS_BY_CATEGORY = {
         onlinepayments onlinepaymt onlinepaymnt onlinepymnt onlinepmnt mobilepayments mobilepmt mobilepymt mobilepymnt
         mobilepmnt cardpayments cardpmt cardpymt cardpymnt cardpmnt dirdep dirdeb dirdebit directdebits directdeposits
         dir autobilling automated purchased purc purchs prchs prchse invoices invc receipts rcpts recpt billed
-        billings recurrent subscrip subscribe subscriber sub memberships members mbr mbrs mbrshp mbrship installments
-        instalments debited credited deposited withdrwl withdrawls withdrawn wthdrwl transactions trx trxn trnx txns
-        trns terminals preauthorization preauthorisation preauthorize preauthorise preauths authorize authorise
+        billings recurrent subscrip subscribe subscriber memberships mbr mbrs mbrshp mbrship installments instalments
+        debited credited deposited withdrwl withdrawls withdrawn wthdrwl transactions trx trxn trnx txns trns
+        terminals preauthorization preauthorisation preauthorize preauthorise preauths authorize authorise
         authorizations authorisations auths authd approve approvals appr holds charged chg chgs chrg chrgs int taxes
-        tips surcharges refunds refunded rfnd rtn rtrn returned reversals reversed rvsl adjustments adj adjmt rebates
-        rwd rwds balances bal statements stmt stmts stmnt swiped onl onln elec ext tele ecomm apps refs references
-        refno refnbr refnumber nums nbrs numbers confirmed confirmations codes descr descrip descriptions memos
-        batches signatures entries mrch mrchnt vendors vndr payees payers billers customers cstmr
+        surcharges refunds refunded rfnd rtn rtrn returned reversals reversed rvsl adjustments adj adjmt rebates rwd
+        rwds balances bal statements stmt stmts stmnt swiped onl onln elec ext tele ecomm apps refs references refno
+        refnbr refnumber nums nbrs numbers confirmed confirmations codes descr descrip descriptions memos batches
+        signatures entries mrch mrchnt vendors vndr payees payers billers customers cstmr
     """,
     "kinds of place": """
         store stores storefront superstore superstores shop shops shoppe shoppes shopping market markets marketplace mkt
@@ -128,22 +128,21 @@ SHARED_WORDS_BY_CATEGORY = {
         minimarkets supermarts hypermarkets cstore cstores groc greengrocers newsagency newsagencies bodegas foodmarts
         supercenters supercentres wholesaler wholesalers whse whsle warehouses retailer retailers depots plazas kiosks
         newsstands tobacconist tobacconists dispensaries pawnshop pawnshops pawnbroker pawnbrokers bookstores
-        bookshops book hdwe hdwr appliance clothes shoe toy pet petshops petstore petstores phones gardencenter
-        gardencenters gardencentre gardencentres nurseries flower jeweller jewellery jewelleries jewelries jeweler
-        jewelery jwlry butcheries patisseries delicatessens creameries dairies confectionary confectioneries
-        confectioner confectioners cafeterias coffeehouses coffeeshops teas roaster roasteries taverns taprooms
-        breweries brewpubs wineries lounges nightclubs grills restaurantes restrnt rstrnt trattorias bistros
-        brasseries eateries steakhouses smokehouses barbeque barbeques barbecues pizzas pizzerias hamburger hamburgers
-        taquerias cantinas noodle buffets canteens caterer caterers juices doughnut doughnuts gelateria gelaterias
-        icecreams bbqs fishmongers creperies tearooms teahouses gasoline stn truckstops htl hostels lodges lodgings
-        suite ste campgrounds campsites guesthouses airports marinas trains railways railroad railroads transport
-        transportation buses cabs taxis ferries tollways transports travels tkt tkts prkg carparks tollway casinos
-        automobile automobiles motor tyre tyres washes carwashes gymnasium gymnasiums arenas stadiums pools
-        barbershops massages pharm phcy phrmcy chemists drugstores hosp dentists doctors vets veterinarian
-        veterinarians lab labs laboratories zoos aquariums playgrounds videos cleaner clnrs drycleaner laundrette
-        laundrettes launderette launderettes laundromats laundries tailors tailoring libraries univ universities
-        colleges academies acad daycares preschools churches ofc postage storages couriers deliveries dlvry agencies
-        svc svcs srvc srvcs serv ctr ctrs cntr cntrs cntre
+        bookshops hdwe hdwr petshops petstore petstores gardencenter gardencenters gardencentre gardencentres
+        nurseries jeweller jewellery jewelleries jewelries jeweler jewelery jwlry butcheries patisseries delicatessens
+        creameries dairies confectionary confectioneries confectioner confectioners cafeterias coffeehouses
+        coffeeshops teas roaster roasteries taverns taprooms breweries brewpubs wineries lounges nightclubs grills
+        restaurantes restrnt rstrnt trattorias bistros brasseries eateries steakhouses smokehouses barbeque barbeques
+        barbecues pizzas pizzerias hamburger hamburgers taquerias cantinas buffets canteens caterer caterers juices
+        doughnut doughnuts gelateria gelaterias icecreams bbqs fishmongers creperies tearooms teahouses gasoline stn
+        truckstops htl hostels lodges lodgings ste campgrounds campsites guesthouses airports marinas trains railways
+        railroad railroads transport transportation buses cabs taxis ferries tollways transports travels tkt tkts prkg
+        carparks tollway casinos tyre tyres washes carwashes gymnasium gymnasiums arenas stadiums pools barbershops
+        massages pharm phcy phrmcy chemists drugstores hosp dentists doctors vets veterinarian veterinarians
+        laboratories zoos aquariums playgrounds videos cleaner clnrs drycleaner laundrette laundrettes launderette
+        launderettes laundromats laundries tailors tailoring libraries univ universities colleges academies acad
+        daycares preschools churches ofc postage storages couriers deliveries dlvry agencies svc svcs srvc srvcs serv
+        ctr ctrs cntr cntrs cntre
     """,
     "small and general words": """
         the and for with from via your our you all new www com net org http https html
