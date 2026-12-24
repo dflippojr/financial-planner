@@ -6,10 +6,11 @@ undo, version_name, version and disabled ("disabled" or empty). left_out counts 
 charges that do not get the note: with hidden_source "rule", those another household member can see while
 the rule is personal; for a bill, those on a joint account while the bill also holds a private charge. With
 save_again, every charge is joint now and saving the note again makes it go to joint charges.
+For a bill, every_new_charge says whether each new charge gets the note (note_goes_to_new_charges).
 {% endcomment %}
 <section class="mb-8" data-auto-note-existing>
   <h2 class="mb-3 text-xl font-semibold">Add the note to existing transactions ({{ rows|length }})</h2>
-  <p class="mb-3 max-w-2xl text-sm opacity-80">New transactions get the note on their own. Existing ones change only if you confirm here: the line “{{ note }}” is added below each one's note. Rows that already have it, or whose note would pass 2,000 characters, are left out.</p>
+  <p class="mb-3 max-w-2xl text-sm opacity-80">{% if hidden_source == "rule" or every_new_charge %}New transactions get the note on their own.{% else %}New charges on private accounts get the note on their own; new charges on joint accounts do not.{% endif %} Existing ones change only if you confirm here: the line “{{ note }}” is added below each one's note. Rows that already have it, or whose note would pass 2,000 characters, are left out.</p>
   {% if undo %}
   <form method="post" action="{% url 'transaction-bulk-undo' undo.pk %}" class="mb-3">
     {% csrf_token %}
