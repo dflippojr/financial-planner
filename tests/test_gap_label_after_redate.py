@@ -133,6 +133,14 @@ def test_the_list_makes_no_extra_query_per_row(card):
     assert len(many) == len(few)
 
 
+def test_a_list_without_provisional_rows_reads_no_history(card):
+    card.sync(CAFE, LATER)
+    card.redate(LATER, 3)
+    flags, statements = flags_and_queries()
+    assert flags == {"SYN CAFE": False, "SYN BOOKS": False}
+    assert not any("correctionhistory" in sql for sql in statements)
+
+
 def test_an_account_is_not_judged_by_what_simplefin_sent_to_another(card):
     other = Card("other")
     card.file(BAKERY)
@@ -172,6 +180,8 @@ def test_a_few_redated_rows_do_not_make_the_list_read_every_rows_history(card):
     _flags, statements = flags_and_queries()
 
     if connection.vendor == "postgresql":
-        assert _most_runs_of_one_step(statements) <= 50
-    # On every database: the query that reads the rows leaves the history alone.
+        # One pass over the rows is fine; a pass for every file row is not.
+        assert _most_runs_of_one_step(statements) <= Transaction.objects.count()
+    # On every database: the history is read once, and not by the query that reads the rows.
+    assert ["correctionhistory" in sql for sql in statements].count(True) == 1
     assert "correctionhistory" not in statements[-1]

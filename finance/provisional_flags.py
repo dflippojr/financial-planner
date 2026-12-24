@@ -16,15 +16,20 @@ def _before_the_latest_simplefin_day():
 
     The latest day is worked out here, once for each account with provisional
     rows, and by the day SimpleFIN sent, not a member's corrected date (#1044).
+    Each step is a query of its own, so PostgreSQL cannot repeat it for every row.
     """
+    condition = Q(Value(False))
+    accounts = list(
+        Transaction.objects.filter(status=Transaction.Status.ACTIVE, provisional_day__isnull=False)
+        .order_by().values_list("account_id", flat=True).distinct()
+    )
+    if not accounts:
+        return condition
     synced = Transaction.objects.filter(
-        account_id__in=Transaction.objects.filter(
-            status=Transaction.Status.ACTIVE, provisional_day__isnull=False
-        ).values("account_id"),
+        account_id__in=accounts,
         status=Transaction.Status.ACTIVE,
         import_batch__source=ImportBatch.Source.SIMPLEFIN,
     )
-    condition = Q(Value(False))
     for account_id, day in latest_imported_days(synced).items():
         condition |= Q(account_id=account_id, provisional_day__lt=day)
     return condition
