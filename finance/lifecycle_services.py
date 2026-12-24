@@ -90,10 +90,11 @@ def lock_ledger_writer(person):
     fund's draw-down or a charge's place in a recurring bill: the sync holds
     the account and the transactions by then, and an action that locked the
     moved row first and then needed one of those would deadlock with it
-    (#1032, #1033). Nothing locks the connection after a ledger or recurring lock,
-    so this adds no lock cycle (a Person row lock would: the recurring refresh
-    updates the member after locking their series). Returns what
-    lock_actor_household returns.
+    (#1032, #1033). Nothing waits for the connection after a ledger or recurring
+    lock, so this adds no lock cycle: a sync's own recurring refresh takes it
+    again there, but the sync already holds it. (A Person row lock would add
+    one: the refresh updates the member after locking their series.) Returns
+    what lock_actor_household returns.
     """
     own, memberships = lock_actor_household(person)
     if own is None:

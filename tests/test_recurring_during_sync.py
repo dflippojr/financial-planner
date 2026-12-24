@@ -10,7 +10,6 @@ synthetic.
 from datetime import UTC, date, datetime
 
 import pytest
-from django.db import connection
 
 from finance.access import DENIED
 from finance.models import RecurringExclusion, RecurringSeries, RecurringSeriesMember, Transaction
@@ -26,10 +25,7 @@ from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
 from tests.sync_races import run_during_sync
 
-pytestmark = [
-    pytest.mark.skipif(connection.vendor != "postgresql", reason="needs PostgreSQL row locks"),
-    pytest.mark.django_db(transaction=True),
-]
+pytestmark = pytest.mark.django_db(transaction=True)
 OK = {"action": "ok", "sync": "ok"}
 # The charge the page named was replaced meanwhile: the member gets "not found" and nothing changes.
 REFUSED = {"action": f"PermissionDenied: {DENIED}", "sync": "ok"}
