@@ -21,7 +21,6 @@ from finance.models import (
 )
 from finance.recurring_services import (
     cancel_recurring_series,
-    confirm_recurring_series,
     create_manual_series,
     dismiss_recurring_series,
     merge_recurring_series,
