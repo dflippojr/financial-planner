@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import runpy
 import shlex
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError, connections
 from django.test import override_settings
 from django.urls import reverse
@@ -289,7 +291,7 @@ def test_compose_stages_csv_uploads_on_a_memory_backed_mount():
     ("services", "sources", "variable_pattern"),
     [
         # The Django settings and app code read these; the job tuning ones go to the background worker only.
-        (("app", "background"), ("finance/**/*.py", "financial_planner/**/*.py"), r"""(?:environ\.get|getenv|environ\[)\(?\s*["']([A-Z][A-Z0-9_]+)["']"""),
+        (("app", "background"), ("finance/**/*.py", "financial_planner/**/*.py"), r"""(?:environ\.get|getenv|environ\[|attempt_limit_from_env)\(?\s*["']([A-Z][A-Z0-9_]+)["']"""),
         (("backup",), ("ops/backup/*.sh",), r"\$\{?([A-Z][A-Z0-9_]*)"),
     ],
     ids=["app code", "backup scripts"],
@@ -423,8 +425,8 @@ def test_settings_loaded_from_the_compose_defaults_equal_the_built_in_ones(setti
     assert load_auth_settings(defaults) == settings_auth_defaults
 
 
-def throttle_window_names():
-    """The names of the settings the daily clean-up of attempt counters takes its windows from."""
+def setting_names_read_by(function):
+    """The names of the settings the sign-in code reads while `function` runs."""
     names = set()
 
     class RecordingSettings:
@@ -433,8 +435,70 @@ def throttle_window_names():
             return 1
 
     with patch.object(auth_services, "settings", RecordingSettings()):
-        auth_services._throttle_windows()
+        function()
     return names
+
+
+def throttle_window_names():
+    """The names of the settings the daily clean-up of attempt counters takes its windows from."""
+    return setting_names_read_by(auth_services._throttle_windows)
+
+
+def attempt_limit_names():
+    """The names of the settings that counting a failed attempt reads, in every scope."""
+    return setting_names_read_by(
+        lambda: [
+            list(auth_services.ThrottleKey("pair", "username", scope).buckets()) for scope in auth_services.THROTTLE_SCOPES
+        ]
+    )
+
+
+ATTEMPT_LIMITS = sorted(attempt_limit_names() | throttle_window_names())
+THROTTLE_WINDOWS = sorted(throttle_window_names())
+
+
+def run_settings_module(name, value):
+    """Run settings.py as start-up does, with one of the attempt limits set."""
+    root = Path(__file__).resolve().parent.parent
+    env = {key: current for key, current in os.environ.items() if key not in AUTH_TUNING_VARIABLES} | {name: value}
+    with patch.dict(os.environ, env, clear=True):
+        return runpy.run_path(str(root / "financial_planner" / "settings.py"))
+
+
+def test_the_attempt_limits_are_found_in_the_code():
+    assert ATTEMPT_LIMITS
+    assert THROTTLE_WINDOWS
+    assert set(ATTEMPT_LIMITS) <= set(AUTH_TUNING_VARIABLES)
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+@pytest.mark.parametrize("name", ATTEMPT_LIMITS)
+def test_an_attempt_limit_below_one_stops_start_up(name, value):
+    with pytest.raises(ImproperlyConfigured, match=rf"^{name} must be at least 1\b"):
+        run_settings_module(name, value)
+
+
+@pytest.mark.parametrize("name", ATTEMPT_LIMITS)
+def test_the_smallest_attempt_limit_is_accepted(name):
+    assert run_settings_module(name, "1")[name] == 1
+
+
+@pytest.mark.parametrize("name", THROTTLE_WINDOWS)
+def test_config_check_refuses_a_window_below_one(name):
+    root = Path(__file__).resolve().parent.parent
+    env = {key: value for key, value in os.environ.items() if key not in AUTH_TUNING_VARIABLES}
+    result = subprocess.run(
+        [sys.executable, str(root / "scripts" / "check_background_config.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        cwd=root,
+        env=env | {"DJANGO_SETTINGS_MODULE": "financial_planner.settings", name: "0"},
+    )
+
+    assert result.returncode != 0, result.stdout
+    assert f"{name} must be at least 1" in result.stderr
 
 
 def test_background_gets_every_window_the_daily_clean_up_reads():
