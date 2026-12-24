@@ -1,31 +1,30 @@
 """Merchants whose descriptions carry a changing reference code (#925). Synthetic data only."""
 
+from datetime import date
+from itertools import combinations
+from types import SimpleNamespace
+
 import pytest
 
-from finance.models import RecurringSeries
-from finance.recurring_services import merchant_key, refresh_recurring_series
-from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person
-
-AMOUNT = -1099
-CODES = (
-    "P3A1F2C9", "K7Q2M4X8", "9B4D1E6A", "ZT58R3W1", "A1234567", "QWERTY42", "4F7H2J9L", "X9Y8Z7W6",
-    "B2C3D4E5", "7M1N5P3R", "LMNOP9Q1", "2G8S6T4V",
+from finance.fund_draw_downs import _identity_matches
+from finance.models import AlertSettings, Person, RecurringSeries
+from finance.recurring_services import (
+    MAX_CHARGES_PER_MERCHANT,
+    SHARED_WORDS,
+    _display_name,
+    confirm_recurring_series,
+    create_manual_series,
+    detect_recurring_series_with_skips,
+    dismiss_recurring_series,
+    merchant_key,
+    refresh_recurring_series,
 )
+from finance.unusual_spending import compute_unusual_flags
+from tests.recurring_reference_helpers import AMOUNT, CODES, charge_monthly, held, key_with_codes, setup_member
+from tests.test_recurring import make_transaction
 
-
-def setup_member():
-    owner = make_person("owner")
-    make_household(owner)
-    return owner, make_account(owner)
-
-
-def charge_monthly(owner, account, descriptions, **kwargs):
-    """One charge of the same amount on the same day of each month, one per description."""
-    rows = add_monthly_charges(owner, account, amount_minor=AMOUNT, count=len(descriptions), **kwargs)
-    for row, description in zip(rows, descriptions, strict=True):
-        type(row).objects.filter(pk=row.pk).update(description=description)
-        row.description = description
-    return rows
+# Names that mix letters and digits themselves.
+MIXED_NAMES = ("7ELEVEN", "3M", "H2O", "A24", "24HR", "24HOUR", "F45", "1800FLOWERS", "BEST4LESS", "FOREVER21")
 
 
 @pytest.mark.django_db
@@ -39,4 +38,161 @@ def test_charges_that_differ_only_in_a_mixed_code_give_one_key_and_one_series():
     series = RecurringSeries.objects.get(person=owner)
     assert (series.merchant_key, series.cadence, series.status) == ("synthstream", "monthly", "suggested")
     assert series.typical_amount_minor == AMOUNT
-    assert set(series.members.values_list("transaction_id", flat=True)) == {row.pk for row in rows}
+    assert held(series) == {row.pk for row in rows}
+
+
+@pytest.mark.parametrize("description, key", [
+    ("SYNTHSTREAM P3A1F2C9", "synthstream"),
+    ("SYNTHSTREAM*P3A1F2C9", "synthstream"),
+    ("SYNTHSTREAM P3A1-F2C9", "synthstream"),
+    ("Synthstream.example/bill 4f7h2j9l Zqxville", "synthstream example bill zqxville"),
+    ("SQ *SYNTH BAKERY K7Q2M4X8", "sq synth bakery"),
+    ("PURCHASE SYNTHSTREAM 0412 P3A1F2C9", "purchase synthstream"),
+    ("7ELEVEN 9B4D1E6A", "eleven"),
+])
+def test_a_code_after_the_merchants_name_is_dropped(description, key):
+    assert merchant_key(description) == key
+
+
+@pytest.mark.parametrize("description", [
+    "Synthetic Gym", "SYNTH-MOBILE", "Synth & Sons, Inc.", "Synthé Café 0412", "O'Synth 12/24 #0042", "SYNTH BEEFCAFE",
+    "12345", "", "...",
+    # A code, but nothing before it says which merchant: it may be the name.
+    "P3A1F2C9", "P3A1F2C9 SYNTHSTREAM", "PAYPAL *P3A1F2C9", "POS DEBIT P3A1F2C9",
+    # Too short to be a code.
+    "SYNTHSTREAM T2", "SYNTHSTREAM N10",
+])
+def test_a_description_without_a_code_after_the_name_keeps_the_key_it_had(description):
+    assert merchant_key(description) == key_with_codes(description)
+
+
+def test_plain_merchant_names_keep_every_word():
+    assert merchant_key("Synthetic Gym") == "synthetic gym"
+    assert merchant_key("SYNTH-MOBILE 0412") == "synth mobile"
+    assert merchant_key("Synth & Sons, Inc.") == "synth sons inc"
+
+
+@pytest.mark.parametrize("name", MIXED_NAMES)
+def test_a_name_that_mixes_letters_and_digits_keeps_the_key_it_had(name):
+    """Alone, before or after any word many merchants share, and behind a card processor's prefix."""
+    descriptions = [name, f"SQ *{name}", f"{name} 0412 ZQXVILLE", f"THE {name} STORE"]
+    for word in SHARED_WORDS:
+        descriptions += [f"{name} {word}", f"{word} {name}", f"{word} 0412 {name} {word}"]
+    assert [merchant_key(text) for text in descriptions] == [key_with_codes(text) for text in descriptions]
+
+
+@pytest.mark.parametrize("pattern", [
+    "{}", "{} STORE", "SQ *{}", "PAYPAL *{}", "POS PURCHASE {} ZQXVILLE", "{} FITNESS", "THE {} MARKET", "{} P3A1F2C9",
+])
+def test_two_merchants_with_mixed_names_do_not_fall_together(pattern):
+    for left, right in combinations(MIXED_NAMES, 2):
+        # 24HR and 24HOUR, say, were apart before; the change keeps every such pair apart.
+        assert key_with_codes(pattern.format(left)) != key_with_codes(pattern.format(right))
+        assert merchant_key(pattern.format(left)) != merchant_key(pattern.format(right)), (left, right)
+
+
+@pytest.mark.django_db
+def test_two_mixed_name_merchants_give_two_series():
+    owner, account = setup_member()
+    first = charge_monthly(owner, account, ["7ELEVEN STORE"] * 4)
+    second = charge_monthly(owner, account, ["24HOUR STORE"] * 4, start=date(2026, 1, 16))
+
+    refresh_recurring_series(owner)
+
+    series = RecurringSeries.objects.filter(person=owner).order_by("merchant_key")
+    assert [(row.merchant_key, held(row)) for row in series] == [
+        ("eleven store", {row.pk for row in first}), ("hour store", {row.pk for row in second}),
+    ]
+
+
+def test_the_charge_cap_counts_a_merchants_coded_charges_together():
+    rows = [
+        SimpleNamespace(pk=index, description=f"SYNTHSTREAM {index:04d}A{index:04d}B")
+        for index in range(MAX_CHARGES_PER_MERCHANT + 1)
+    ]
+    assert detect_recurring_series_with_skips(rows) == ([], ["synthstream"])
+
+
+@pytest.mark.django_db
+def test_a_coded_charge_is_not_a_new_merchant_in_unusual_spending():
+    owner, account = setup_member()
+    AlertSettings.objects.update_or_create(person=owner, defaults={"large_transaction_minor": 50_000})
+    for month, code in enumerate(CODES[:4], start=1):
+        make_transaction(owner, account, transaction_date=date(2026, month, 10), amount_minor=-90_000,
+                         description=f"SYNTHSTREAM {code}")
+
+    def new_merchants(month):
+        flags = compute_unusual_flags(owner, date(2026, month, 1))
+        return [flag["merchant_key"] for flag in flags if flag["kind"] == "new_merchant"]
+
+    assert new_merchants(1) == ["synthstream"]
+    assert new_merchants(4) == []
+
+
+def test_a_funds_payment_with_a_new_code_matches_the_series_its_item_replaces():
+    item = SimpleNamespace(category_id=None)
+    paid = SimpleNamespace(category_id=None, description="SYNTHINSURE K7Q2M4X8")
+    other = SimpleNamespace(category_id=None, description="ZQXINSURE K7Q2M4X8")
+    assert _identity_matches(item, paid, name_key="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
+    assert not _identity_matches(item, other, name_key="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
+
+
+def test_a_series_keeps_its_name_when_every_description_is_as_common():
+    rows = [SimpleNamespace(description=f"SYNTHSTREAM {code}") for code in CODES[:3]]
+    assert _display_name(rows) == "SYNTHSTREAM P3A1F2C9"
+    assert _display_name(rows, "SYNTHSTREAM 9B4D1E6A") == "SYNTHSTREAM 9B4D1E6A"
+    assert _display_name([*rows, rows[1]], "SYNTHSTREAM 9B4D1E6A") == "SYNTHSTREAM K7Q2M4X8"
+    assert _display_name(rows, "Synthetic Other") == "SYNTHSTREAM P3A1F2C9"
+
+
+@pytest.mark.django_db
+def test_two_confirmed_series_of_one_merchant_both_stay_and_the_live_one_takes_new_charges():
+    owner, account = setup_member()
+    rows = charge_monthly(owner, account, [f"SYNTHSTREAM {code}" for code in CODES[:6]])
+    older = create_manual_series(owner, "Synthetic Older", "monthly", [row.pk for row in rows[:3]])
+    live = create_manual_series(owner, "Synthetic Live", "monthly", [row.pk for row in rows[3:]])
+    assert older.merchant_key == live.merchant_key == "synthstream"
+    new = make_transaction(owner, account, transaction_date=date(2026, 7, 15), amount_minor=AMOUNT,
+                           description=f"SYNTHSTREAM {CODES[6]}")
+
+    refresh_recurring_series(owner)
+
+    assert set(RecurringSeries.objects.filter(person=owner)) == {older, live}
+    assert held(older) == {row.pk for row in rows[:3]}
+    assert held(live) == {row.pk for row in [*rows[3:], new]}
+    for series, name in ((older, "Synthetic Older"), (live, "Synthetic Live")):
+        series.refresh_from_db()
+        assert (series.display_name, series.status, series.is_active) == (name, "confirmed", True)
+
+
+@pytest.mark.django_db
+def test_a_dismissed_series_stays_dismissed_when_detection_runs_again_after_the_version_change():
+    owner, account = setup_member()
+    charge_monthly(owner, account, [f"SYNTHSTREAM {code}" for code in CODES[:5]])
+    refresh_recurring_series(owner)
+    series = RecurringSeries.objects.get(person=owner)
+    dismiss_recurring_series(owner, series.pk)
+    Person.objects.filter(pk=owner.pk).update(recurring_inputs_signature="0" * 64)
+
+    refresh_recurring_series(owner, only_if_changed=True)
+
+    assert list(RecurringSeries.objects.filter(person=owner).values_list("pk", "status")) == [(series.pk, "dismissed")]
+
+
+@pytest.mark.django_db
+def test_a_confirmed_series_takes_the_next_charge_with_a_new_code_and_keeps_its_name():
+    owner, account = setup_member()
+    charge_monthly(owner, account, [f"SYNTHSTREAM {code}" for code in CODES[:4]])
+    refresh_recurring_series(owner)
+    series = RecurringSeries.objects.get(person=owner)
+    confirm_recurring_series(owner, series.pk)
+    make_transaction(owner, account, transaction_date=date(2025, 12, 15), amount_minor=AMOUNT,
+                     description="SYNTHSTREAM Z9Z8Z7Z6")
+    make_transaction(owner, account, transaction_date=date(2026, 5, 15), amount_minor=AMOUNT,
+                     description="SYNTHSTREAM Y1Y2Y3Y4")
+
+    refresh_recurring_series(owner)
+
+    name = series.display_name
+    series.refresh_from_db()
+    assert (series.display_name, series.status, series.members.count()) == (name, "confirmed", 6)
