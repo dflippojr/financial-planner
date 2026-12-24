@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from finance import simplefin_services
 from finance.chat.proposals import apply_proposal
+from finance.csv_import.services import undo_import_batch
 from finance.models import (
     AiConversation,
     AiConversationMessage,
@@ -19,7 +20,12 @@ from finance.models import (
     RecurringSeriesMember,
     Transaction,
 )
-from finance.recurring_services import _fingerprint, dismiss_recurring_series, refresh_recurring_series
+from finance.recurring_services import (
+    _fingerprint,
+    confirm_recurring_series,
+    dismiss_recurring_series,
+    refresh_recurring_series,
+)
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
 from tests.sync_races import run_during_sync
@@ -151,6 +157,41 @@ def test_a_later_charge_is_judged_the_same_with_and_without_a_replaced_charge(ca
     (again,) = shown(card.owner)
     assert (again.status, charges(again)) == ("suggested", card.ids())
     assert RecurringSeries.objects.get(pk=dismissed.pk).status == "dismissed"
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["open", "confirmed"])
+@pytest.mark.parametrize("months", [(7,), (8,), (9,), (10,), (11,), FILED, (*FILED, 11)], ids=str)
+def test_a_longer_bill_keeps_a_replaced_charge_the_dismissed_one_also_holds(card, months, confirm):
+    """The later charge came before the sync, so the dismissed suggestion and the longer bill share four charges."""
+    dismissed = card.suggestion(card.owner)
+    dismiss_recurring_series(card.owner, dismissed.pk)
+    card.file(11)
+    refresh_recurring_series(card.owner)
+    (bill,) = shown(card.owner)
+    if confirm:
+        confirm_recurring_series(card.owner, bill.pk)
+    assert charges(bill) == card.ids()
+
+    card.sync(*months)
+    refresh_recurring_series(card.owner)
+
+    (after,) = shown(card.owner)
+    assert (after.pk, after.status) == (bill.pk, "confirmed" if confirm else "suggested")
+    assert charges(after) == card.ids()
+    assert charges(dismissed) == card.ids()[:4]
+
+
+def test_the_dismissal_still_holds_once_the_later_charge_is_undone(card):
+    dismiss_recurring_series(card.owner, card.suggestion(card.owner).pk)
+    later = ledger.import_rows(card.owner, card.account, APPLE_CARD, [gym(11)]).batch
+    refresh_recurring_series(card.owner)
+    card.sync(8)
+    assert [charges(bill) for bill in shown(card.owner)] == [card.ids()]
+
+    undo_import_batch(card.owner, card.account.pk, later.pk)
+    refresh_recurring_series(card.owner)
+
+    assert shown(card.owner) == []
 
 
 def test_a_different_bill_from_the_same_merchant_is_still_suggested(card):
