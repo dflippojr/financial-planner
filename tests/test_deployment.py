@@ -14,6 +14,7 @@ from django.test import override_settings
 from django.urls import reverse
 
 from financial_planner.healthcheck import probe_host
+from finance import auth_services
 from finance.simplefin_schedule import parse_five_field_cron
 from financial_planner.settings import allowed_hosts_from_env, git_revision_from_env
 from tests.helpers import COMPOSE_PATH, compose_service
@@ -323,24 +324,41 @@ AUTH_TUNING_VARIABLES = (
     "REAUTH_WINDOW_SECONDS",
     "GOOGLE_REAUTH_MAX_AGE_SECONDS",
     "PASSKEY_PENDING_MAX_AGE_SECONDS",
+    "REAUTH_FAILURE_LIMIT",
+    "REAUTH_FAILURE_WINDOW_SECONDS",
+    "REAUTH_BLOCK_SECONDS",
+    "REAUTH_USERNAME_FAILURE_LIMIT",
+    "REAUTH_USERNAME_FAILURE_WINDOW_SECONDS",
+    "RECOVERY_FAILURE_LIMIT",
+    "RECOVERY_FAILURE_WINDOW_SECONDS",
+    "RECOVERY_BLOCK_SECONDS",
+    "RECOVERY_USERNAME_FAILURE_LIMIT",
+    "RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS",
 )
+LIMIT_NAME = re.compile(r"`([A-Z][A-Z0-9_]*_(?:LIMIT|SECONDS|MINUTES|HOURS|DAYS|AGE))`")
+# docs/authentication.md names this one for local development and tests only.
+LIMITS_NOT_FOR_OPERATORS = {"DJANGO_SECURE_HSTS_SECONDS"}
 # Settings read this attribute for the variable; the others share the variable's name.
 SETTINGS_ATTRIBUTE = {"DJANGO_SESSION_COOKIE_AGE": "SESSION_COOKIE_AGE"}
 
 
-def compose_app_default(name):
-    """The default in the app service's `NAME: ${NAME:-default}` line, or None if there is none."""
+def compose_default(service, name):
+    """The default in the service's `NAME: ${NAME:-default}` line, or None if there is none."""
     line = r"^      " + re.escape(name) + r": \$\{" + re.escape(name) + r":-([^}\n]*)\}$"
-    match = re.search(line, compose_service("app"), re.M)
+    match = re.search(line, compose_service(service), re.M)
     return match.group(1) if match else None
 
 
-@pytest.fixture(scope="module")
-def settings_auth_defaults():
-    # A fresh interpreter whose environment lacks these variables, so a value
-    # exported in the shell cannot change the defaults this test compares with.
+def compose_app_default(name):
+    return compose_default("app", name)
+
+
+def load_auth_settings(overrides):
+    """The tuning settings a fresh interpreter loads with only these tuning variables set."""
+    # The environment drops the other tuning variables, so a value exported in
+    # the shell cannot change what these tests compare.
     root = Path(__file__).resolve().parent.parent
-    env = {key: value for key, value in os.environ.items() if key not in AUTH_TUNING_VARIABLES}
+    env = {key: value for key, value in os.environ.items() if key not in AUTH_TUNING_VARIABLES} | overrides
     attributes = {name: SETTINGS_ATTRIBUTE.get(name, name) for name in AUTH_TUNING_VARIABLES}
     script = (
         "import json\n"
@@ -357,7 +375,28 @@ def settings_auth_defaults():
         env=env,
     )
     assert result.returncode == 0, result.stderr
-    return {name: int(value) for name, value in json.loads(result.stdout).items()}
+    return json.loads(result.stdout)
+
+
+@pytest.fixture(scope="module")
+def settings_auth_defaults():
+    return load_auth_settings({})
+
+
+def documented_limits():
+    documented = (Path(__file__).resolve().parent.parent / "docs" / "authentication.md").read_text(encoding="utf-8")
+    return set(LIMIT_NAME.findall(documented)) - LIMITS_NOT_FOR_OPERATORS
+
+
+def test_every_limit_the_authentication_guide_names_is_passed_to_the_app_service():
+    limits = documented_limits()
+
+    assert limits
+    assert sorted(name for name in limits if compose_app_default(name) is None) == []
+
+
+def test_every_limit_the_authentication_guide_names_has_its_default_checked():
+    assert sorted(documented_limits() - set(AUTH_TUNING_VARIABLES)) == []
 
 
 @pytest.mark.parametrize("name", AUTH_TUNING_VARIABLES)
@@ -373,7 +412,51 @@ def test_compose_default_for_auth_tuning_variable_matches_settings(name, setting
     compose_default = compose_app_default(name)
 
     assert compose_default is not None
-    assert int(compose_default) == settings_auth_defaults[name]
+    # Empty stands for a setting that is None unless set.
+    assert (int(compose_default) if compose_default else None) == settings_auth_defaults[name]
+
+
+def test_settings_loaded_from_the_compose_defaults_equal_the_built_in_ones(settings_auth_defaults):
+    defaults = {name: compose_app_default(name) for name in AUTH_TUNING_VARIABLES}
+
+    assert [name for name, default in defaults.items() if default is None] == []
+    assert load_auth_settings(defaults) == settings_auth_defaults
+
+
+def throttle_window_names():
+    """The names of the settings the daily clean-up of attempt counters takes its windows from."""
+    names = set()
+
+    class RecordingSettings:
+        def __getattr__(self, name):
+            names.add(name)
+            return 1
+
+    with patch.object(auth_services, "settings", RecordingSettings()):
+        auth_services._throttle_windows()
+    return names
+
+
+def test_background_gets_every_window_the_daily_clean_up_reads():
+    names = throttle_window_names()
+
+    assert names
+    assert sorted(name for name in names if compose_default("background", name) is None) == []
+
+
+def test_app_and_background_have_the_same_window_defaults():
+    names = throttle_window_names()
+    background = {name: compose_default("background", name) for name in names}
+
+    assert None not in background.values()
+    assert background == {name: compose_default("app", name) for name in names}
+
+
+def test_windows_loaded_from_the_background_defaults_equal_the_built_in_ones(settings_auth_defaults):
+    defaults = {name: compose_default("background", name) for name in throttle_window_names()}
+
+    assert [name for name, default in defaults.items() if default is None] == []
+    assert load_auth_settings(defaults) == settings_auth_defaults
 
 
 def test_backup_container_mounts_only_the_rclone_config_file():
