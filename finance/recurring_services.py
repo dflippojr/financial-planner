@@ -43,6 +43,7 @@ from .models import (
     Account,
     AuditEvent,
     Household,
+    LostReplacementNotice,
     Membership,
     Person,
     PlannedItem,
@@ -1432,6 +1433,8 @@ def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
 def _write_detected(person, candidates, detected, skipped, signature, *, today=None):
     lock_actor_household(person)
     existing = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(person=person).order_by("pk"))
+    # Read before anything is removed: removing a bill clears the planned items' link.
+    replaced = _replaced_by_planned_items(person, existing)
     dismissed_fingerprints = {
         series.fingerprint for series in existing if series.status == RecurringSeries.Status.DISMISSED
     }
@@ -1465,6 +1468,7 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
         )
     _drop_stale_open_rows(open_rows, kept_ids)
     _reconcile_unmatched_confirmed(confirmed, kept_ids)
+    _note_lost_replacements(person, replaced)
     Person.objects.filter(pk=person.pk).update(
         recurring_inputs_signature=signature, recurring_skipped_merchants=skipped
     )
@@ -1721,6 +1725,59 @@ def planned_items_replacing(principal, series_id):
         visible_rows(PlannedItem, person).filter(replaces_series_id=series_id).order_by("name", "pk")
         .values_list("name", flat=True)
     )
+
+
+def _replaced_by_planned_items(person, series_list):
+    """(planned item id, series id) for the items person can see that stand in for one of series_list."""
+    return list(
+        visible_rows(PlannedItem, person).filter(replaces_series__in=series_list)
+        .values_list("pk", "replaces_series_id")
+    )
+
+
+def _note_lost_replacements(person, replaced):
+    """Keep a notice for each planned item in replaced whose series this refresh removed.
+
+    A refresh can run with no page open (the daily pass, after a sync), so the
+    notice waits for the member's next visit (take_lost_replacements).
+    """
+    if not replaced:
+        return
+    left = set(
+        RecurringSeries.objects.filter(pk__in={series_id for _item_id, series_id in replaced})
+        .values_list("pk", flat=True)
+    )
+    LostReplacementNotice.objects.bulk_create(
+        (
+            LostReplacementNotice(person=person, planned_item_id=item_id)
+            for item_id, series_id in replaced
+            if series_id not in left
+        ),
+        ignore_conflicts=True,
+    )
+
+
+@transaction.atomic
+def take_lost_replacements(principal):
+    """Names of the planned items that lost their bill to a refresh, each given once.
+
+    An item the member can no longer see, or that replaces a bill again, is
+    dropped without being named.
+    """
+    person = require_person(principal)
+    # Locked, so that two pages opened at once do not both name an item.
+    waiting = dict(
+        LostReplacementNotice.objects.select_for_update().filter(person=person).order_by("pk")
+        .values_list("pk", "planned_item_id")
+    )
+    if not waiting:
+        return []
+    names = list(
+        visible_rows(PlannedItem, person).filter(pk__in=waiting.values(), replaces_series__isnull=True)
+        .order_by("name", "pk").values_list("name", flat=True)
+    )
+    LostReplacementNotice.objects.filter(pk__in=waiting).delete()
+    return names
 
 
 @transaction.atomic
