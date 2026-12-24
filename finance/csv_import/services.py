@@ -21,6 +21,7 @@ from finance.csv_import.fingerprint import file_import_fingerprint_description, 
 from finance.csv_import.parser import Preview, preview_csv
 from finance.csv_import.profiles import CSV_FILE_SOURCES, OFX_MAPPING
 from finance.access import DENIED, require_person, visible_rows
+from finance.imported_values import imported_values
 from finance.lifecycle_services import (
     _lock_visible_account_with_pair_and_refund_counterparts,
     _visible_account_for_update,
@@ -681,18 +682,10 @@ def _coverage_holes(batch, others, removed_ids):
     # was built from: the first date its correction history replaced, or its
     # current date when the date was never corrected. A row moved out of a
     # batch's range afterwards is still that batch's row.
-    imported_days = {}
-    for pk, day in (
-        TransactionCorrectionHistory.objects.filter(
-            transaction_id__in=removed_ids, field_name=TransactionCorrectionHistory.Field.TRANSACTION_DATE
-        )
-        .order_by("-recorded_at", "-pk")
-        .values_list("transaction_id", "previous_date")
-    ):
-        imported_days[pk] = day
+    imported = imported_values(removed_ids)
     removed = sorted(
         (
-            (pk, fingerprint, imported_days.get(pk, day))
+            (pk, fingerprint, imported.day(pk, day))
             for pk, fingerprint, day in Transaction.objects.filter(pk__in=removed_ids).values_list(
                 "pk", "fingerprint", "transaction_date"
             )

@@ -38,6 +38,7 @@ from finance.models import (
 from finance.fx_rates import APP_CURRENCY, RateBook, RateUnavailable, currency_code, to_usd_minor
 from finance.simplefin_budget import reserve_request
 from finance.simplefin_client import CLAIM_DEADLINE_SECONDS, claim_access_url, fetch_accounts
+from finance.imported_values import imported_days
 from finance.provisional_flags import settle_provisional_rows, settle_unlinked_accounts
 from finance.provisional_rows import retire_matched_provisional_rows
 from finance.simplefin_file_days import file_owned_through, latest_file_day
@@ -101,11 +102,16 @@ def _latest_posted_date(active):
 
 
 def default_cutover_date(account) -> date:
-    """The day after the latest active row, compared by the date SimpleFIN would give it."""
+    """The day after the latest active row, compared by the date SimpleFIN would give it.
+
+    A redated row counts by the day it was imported with (#1031): SimpleFIN
+    still sends the transaction on that day.
+    """
     active = Transaction.objects.filter(account=account, status=Transaction.Status.ACTIVE)
-    latest = active.order_by("-transaction_date").values_list("transaction_date", flat=True).first()
-    if latest is None:
+    span = imported_days(active)
+    if span is None:
         return timezone.localdate()
+    latest = span[1]
     posted = _latest_posted_date(active)
     if posted is not None and posted > latest:
         latest = posted
@@ -357,6 +363,9 @@ def check_cutover(account, cutover: date, mode: str, *, owned_from: date | None 
     through the days file imports own (#743) are the gap a file filled while
     the link was failing: the sync skips those days, so they are measured
     neither way, and "after every file row" counts only the rows before it.
+
+    Every row is measured by the day it was imported with, not a corrected
+    date (#1031), since its other copy still carries that day.
     """
     if mode != AccountLink.Mode.TRANSACTIONS:
         return
@@ -370,12 +379,8 @@ def check_cutover(account, cutover: date, mode: str, *, owned_from: date | None 
             "already cover the days up to then, so SimpleFIN would count those transactions twice. "
             "Undo those imports first to start SimpleFIN earlier."
         )
-    earliest_synced = (
-        active.filter(import_batch__source=ImportBatch.Source.SIMPLEFIN)
-        .order_by("transaction_date")
-        .values_list("transaction_date", flat=True)
-        .first()
-    )
+    synced = imported_days(active.filter(import_batch__source=ImportBatch.Source.SIMPLEFIN))
+    earliest_synced = synced[0] if synced is not None else None
     if earliest_synced is not None and cutover > earliest_synced:
         raise SimpleFinError(
             f"Choose a cut-over date on or before {earliest_synced.isoformat()} for {account.name}: "
