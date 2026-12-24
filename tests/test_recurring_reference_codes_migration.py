@@ -24,6 +24,7 @@ from tests.recurring_reference_helpers import CODES, charge_monthly, held, key_w
 from tests.test_recurring import make_account, make_transaction
 
 upgrade = import_module("finance.migrations.0106_recurring_series_reference_codes")
+latest = import_module("finance.migrations.0107_recurring_series_shared_words")
 
 BEFORE = [("finance", "0105_lost_replacement_notice")]
 NOTE = "Synthetic zqx note"
@@ -241,13 +242,15 @@ def test_a_stored_merchant_no_charge_carries_is_left_alone():
 
 def test_the_upgrade_reads_descriptions_as_detection_does():
     """A later change to the list needs a new migration; this test then moves to that one's copy."""
-    assert upgrade.SHARED_WORDS == SHARED_WORDS
-    assert upgrade.SHARED_WORDS_BY_CATEGORY == SHARED_WORDS_BY_CATEGORY
-    names = ("SYNTHSTREAM", "7ELEVEN", "A24", "Synthé Café", "THE", "PAYPAL *", "APLPAY", "JANUARY", "BAKERY", "", "X" * 199 + " Y")
+    assert latest.SHARED_WORDS == SHARED_WORDS
+    assert latest.SHARED_WORDS_BY_CATEGORY == SHARED_WORDS_BY_CATEGORY
+    assert latest.EARLIER_SHARED_WORDS == upgrade.SHARED_WORDS
+    names = ("SYNTHSTREAM", "7ELEVEN", "A24", "Synthé Café", "THE", "PAYPAL *", "APLPAY", "JANUARY", "BAKERY", "INST", "TRADING", "", "X" * 199 + " Y")
     for name in names:
         for tail in ("", " 0412", *(f" {code}" for code in (*CODES, *STEADY, "T2"))):
             for text in (name + tail, f"SQ *{name}{tail}", f"{tail} {name} STORE"):
-                assert upgrade._key_without_codes(text) == merchant_key(text), text
+                assert latest._current_key(text) == merchant_key(text), text
+                assert latest._earlier_key(text) == upgrade._key_without_codes(text), text
                 assert upgrade._key_with_codes(text) == key_with_codes(text), text
 
 

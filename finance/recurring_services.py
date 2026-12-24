@@ -72,7 +72,7 @@ MAX_AMOUNT_VARIANCE = Decimal("0.25")
 # the page) rather than holding a request for minutes.
 MAX_CHARGES_PER_MERCHANT = 600
 # Bump when detection rules change so every household detects again.
-DETECTION_VERSION = "4"
+DETECTION_VERSION = "5"
 CADENCE_DAYS = {
     RecurringSeries.Cadence.WEEKLY: (7, 3),
     RecurringSeries.Cadence.BIWEEKLY: (14, 3),
