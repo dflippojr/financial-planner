@@ -380,6 +380,7 @@ def undo_draw_down(principal, entry):
     person = _person(principal, check_authenticated=False)
     with transaction.atomic():
         # A sync that replaces the payment's row moves this entry, holding the account.
+        # _lock_goals takes the membership locks again, which changes nothing.
         lock_ledger_writer(person)
         goal = _lock_goals(person, [entry.goal])[entry.goal_id]
         current = FundEntry.objects.select_for_update().filter(pk=entry.pk, goal=goal).first()
