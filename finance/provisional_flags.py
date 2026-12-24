@@ -4,28 +4,30 @@ Needs only the models and imported_values, so list, filter, link and sharing cod
 without importing the import and sync machinery in provisional_rows.
 """
 
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Q, Value
 from django.utils import timezone
 
-from finance.imported_values import redated_transaction_ids, with_imported_day
+from finance.imported_values import latest_imported_days
 from finance.models import AccountLink, ImportBatch, Transaction
 
 
-def later_simplefin_row_exists():
+def _before_the_latest_simplefin_day():
     """A condition on a provisional row: SimpleFIN sent a row for a later day on its account.
 
-    A row a member redated counts by the day SimpleFIN sent (#1044). It gets its
-    own Exists(), so the rows nobody redated still use the index on the date.
+    The latest day is worked out here, once for each account with provisional
+    rows, and by the day SimpleFIN sent, not a member's corrected date (#1044).
     """
     synced = Transaction.objects.filter(
-        account_id=OuterRef("account_id"),
+        account_id__in=Transaction.objects.filter(
+            status=Transaction.Status.ACTIVE, provisional_day__isnull=False
+        ).values("account_id"),
         status=Transaction.Status.ACTIVE,
         import_batch__source=ImportBatch.Source.SIMPLEFIN,
     )
-    redated = with_imported_day(synced.filter(pk__in=redated_transaction_ids()))
-    return Q(
-        Exists(synced.filter(transaction_date__gt=OuterRef("provisional_day")).exclude(pk__in=redated_transaction_ids()))
-    ) | Q(Exists(redated.filter(imported_day__gt=OuterRef("provisional_day"))))
+    condition = Q(Value(False))
+    for account_id, day in latest_imported_days(synced).items():
+        condition |= Q(account_id=account_id, provisional_day__lt=day)
+    return condition
 
 
 def overtaken_q():
@@ -33,9 +35,11 @@ def overtaken_q():
 
     Gap rows are left out, confirmed or not: their own flag asks the member
     about exactly this, and a confirmed one has been checked.
+
+    Reads the ledger when called, so build it for the query that uses it.
     """
     return Q(
-        later_simplefin_row_exists(),
+        _before_the_latest_simplefin_day(),
         status=Transaction.Status.ACTIVE,
         provisional_day__isnull=False,
         needs_gap_confirmation=False,

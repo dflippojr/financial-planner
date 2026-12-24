@@ -14,8 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 
-from django.db.models import F, Max, Min, OuterRef, Subquery
-from django.db.models.functions import Coalesce
+from django.db.models import Max, Min
 
 from finance.models import ImportBatch, Transaction, TransactionCorrectionHistory
 
@@ -34,21 +33,6 @@ class ImportedValues:
 
     def amount(self, pk: int, current: int) -> int:
         return self.amounts.get(pk, current)
-
-
-def redated_transaction_ids():
-    """The ids of all transactions with a corrected date, as a subquery."""
-    return TransactionCorrectionHistory.objects.filter(field_name=_Field.TRANSACTION_DATE).values("transaction_id")
-
-
-def with_imported_day(transactions):
-    """Annotate `imported_day`, the day each of `transactions` was imported with, for use inside a query."""
-    first_date_correction = TransactionCorrectionHistory.objects.filter(
-        transaction_id=OuterRef("pk"), field_name=_Field.TRANSACTION_DATE
-    ).order_by("recorded_at", "pk")
-    return transactions.annotate(
-        imported_day=Coalesce(Subquery(first_date_correction.values("previous_date")[:1]), F("transaction_date"))
-    )
 
 
 def imported_values(transactions) -> ImportedValues:
@@ -84,6 +68,27 @@ def imported_days(rows, *, outside: tuple[date, date] | None = None) -> tuple[da
     days = [day for day in corrected.values() if outside is None or not outside[0] <= day <= outside[1]]
     days += [day for day in bounds.values() if day is not None]
     return (min(days), max(days)) if days else None
+
+
+def latest_imported_days(rows) -> dict[int, date]:
+    """The latest day the rows of queryset `rows` were imported with, by account id.
+
+    At most three queries, however many rows there are. The date corrections are
+    read first and on their own: inside a query over `rows`, PostgreSQL may look
+    up the history of every row, corrected or not (#1044).
+    """
+    first_days = dict(
+        TransactionCorrectionHistory.objects.filter(field_name=_Field.TRANSACTION_DATE)
+        # Newest first, as in imported_values, so the first correction is the one left standing.
+        .order_by("-recorded_at", "-pk")
+        .values_list("transaction_id", "previous_date")
+    )
+    latest = dict(
+        rows.exclude(pk__in=first_days).order_by().values_list("account_id").annotate(day=Max("transaction_date"))
+    )
+    for pk, account_id in rows.filter(pk__in=first_days).values_list("pk", "account_id"):
+        latest[account_id] = max(latest.get(account_id, date.min), first_days[pk])
+    return latest
 
 
 def carry_corrected_amount(old: Transaction, new: Transaction) -> bool:

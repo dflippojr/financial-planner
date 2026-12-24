@@ -151,7 +151,7 @@ def _most_runs_of_one_step(statements):
 
 
 def test_a_few_redated_rows_do_not_make_the_list_read_every_rows_history(card):
-    """20 redated rows among 2,000 made PostgreSQL run the history subquery 102,550 times for 50 file rows."""
+    """With 20 redated rows among 2,000, PostgreSQL looked up a history over 40,000 times for 50 file rows."""
     card.sync(CAFE)
     card.file(*(purchase(8 + i % 6, -1000 - i, f"SYN FILE {i}") for i in range(50)))
     sent = Transaction.objects.get(description="SYN CAFE")
