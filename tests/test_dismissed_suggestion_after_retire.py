@@ -4,6 +4,7 @@ The SimpleFIN row is the same charge, so the dismissal covers it as before. A
 dismissal still says nothing about charges that came later. All data is synthetic.
 """
 
+import random
 from datetime import date, timedelta
 
 import pytest
@@ -206,6 +207,49 @@ def test_a_different_bill_from_the_same_merchant_is_still_suggested(card):
     (suggested,) = shown(card.owner)
     assert suggested.typical_amount_minor == -15_000
     assert not set(charges(suggested)) & set(charges(dismissed))
+
+
+def _random_history(seed):
+    """Four charges, a dismissal, then files, answers and syncs in any order; one price, so detection has no ties."""
+    rng = random.Random(seed)
+    history = [("file", FILED), ("dismiss", None), ("file", (11,))]
+    for _ in range(6):
+        step = rng.choice(["file", "dismiss", "confirm", "sync", "sync", "sync"])
+        history.append((step, tuple(sorted(rng.sample(range(1, 12), 1 if step == "file" else 5)))))
+    return history
+
+
+def _bills_after(username, history, *, with_syncs):
+    """Every series the member ends up with, each with the days of its charges."""
+    owner = ledger.make_member(username)
+    account = ledger.make_account(owner, "credit_card")
+    connection = ledger.link_simplefin(owner, account, date(2026, 1, 1))
+    filed = set()
+    for step, months in history:
+        if step == "file":
+            ledger.import_rows(owner, account, APPLE_CARD, [gym(month) for month in months if month not in filed])
+            filed.update(months)
+        elif step == "sync" and with_syncs:
+            ledger.sync(owner, connection, [(f"m{month}", gym(month)) for month in months if month in filed])
+        elif step != "sync":
+            answer = dismiss_recurring_series if step == "dismiss" else confirm_recurring_series
+            for suggestion in RecurringSeries.objects.filter(person=owner, status__in=("suggested", "possible")):
+                answer(owner, suggestion.pk)
+        refresh_recurring_series(owner)
+    days = "transaction__transaction_date"
+    return sorted(
+        (bill.status, list(bill.members.order_by(days).values_list(days, flat=True)))
+        for bill in RecurringSeries.objects.filter(person=owner)
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("seed", range(8))
+def test_a_sync_that_only_replaces_charges_changes_no_bill_and_no_dismissal(seed):
+    """The same history with and without its syncs, whatever happened in between."""
+    history = _random_history(seed)
+    filed_only = _bills_after("filed", history, with_syncs=False)
+    assert _bills_after("synced", history, with_syncs=True) == filed_only, history
 
 
 def test_a_replaced_charge_keeps_what_simplefin_sent(card):

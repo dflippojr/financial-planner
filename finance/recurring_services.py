@@ -1196,24 +1196,28 @@ def move_dismissed_charges(pairs):
 
     `pairs` are (retired id, replacement id). A dismissal holds while the
     dismissed series has every charge of a chain, or by the ids of its charges,
-    so both follow the purchase. The caller is the sync, which holds the locks
-    that lock_ledger_writer takes.
+    so both follow the purchase. Later charges can form a longer bill that
+    holds the same charges, open or confirmed; the member's place for them
+    there moves too, because a refresh never adds a charge a dismissed series
+    holds to another one (_apply_detection). The caller is the sync, which
+    holds the locks that lock_ledger_writer takes.
     """
     replacements = dict(pairs)
-    members = list(
-        RecurringSeriesMember.objects.filter(
-            transaction_id__in=replacements, series__status=RecurringSeries.Status.DISMISSED
-        )
-    )
-    if not members:
+    held = list(RecurringSeriesMember.objects.filter(transaction_id__in=replacements).select_related("series"))
+    dismissed = [member for member in held if member.series.status == RecurringSeries.Status.DISMISSED]
+    if not dismissed:
         return
-    for member in members:
+    # Per person: another member's dismissal says nothing about this one's bills.
+    covered = {(member.series.person_id, member.transaction_id) for member in dismissed}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attributes
+    moving = [member for member in held if (member.series.person_id, member.transaction_id) in covered]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attributes
+    for member in moving:
         member.transaction_id = replacements[member.transaction_id]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
-    RecurringSeriesMember.objects.bulk_update(members, ("transaction",))
-    moved = {member.series_id for member in members}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    RecurringSeriesMember.objects.bulk_update(moving, ("transaction",))
+    # The sync's own refresh settles the other series; a dismissed one is never refreshed.
+    moved = {member.series_id for member in dismissed}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     for series in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=moved).order_by("pk"):
-        held = RecurringSeriesMember.objects.filter(series=series)
-        _assign_fingerprint(series, held.values_list("transaction_id", flat=True))
+        members = RecurringSeriesMember.objects.filter(series=series)
+        _assign_fingerprint(series, members.values_list("transaction_id", flat=True))
         series.save(update_fields=("fingerprint", "updated_at"))
 
 

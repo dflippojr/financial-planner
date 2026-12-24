@@ -265,8 +265,9 @@ def _carry_member_work(pairs):
     the payment never draws a fund again. Every member's place for the charge
     in a recurring bill they chose it for, and their removal of it from
     detection, move too (#1033), and so does its place in a suggestion they
-    dismissed (#1047); any other charge that was only detected is left for the
-    refresh to group again. A corrected amount (#1031), a hand-set
+    dismissed, together with its place in any other of their bills (#1047); any
+    other charge that was only detected is left for the refresh to group again.
+    A corrected amount (#1031), a hand-set
     category, a note, tags and an untracked-transfer mark are copied, so
     totals, budgets and totals by category do not shift when the row retires. A
     corrected date or description is not carried (open question on #1037). A
