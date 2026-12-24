@@ -323,7 +323,20 @@ AUTH_TUNING_VARIABLES = (
     "REAUTH_WINDOW_SECONDS",
     "GOOGLE_REAUTH_MAX_AGE_SECONDS",
     "PASSKEY_PENDING_MAX_AGE_SECONDS",
+    "REAUTH_FAILURE_LIMIT",
+    "REAUTH_FAILURE_WINDOW_SECONDS",
+    "REAUTH_BLOCK_SECONDS",
+    "REAUTH_USERNAME_FAILURE_LIMIT",
+    "REAUTH_USERNAME_FAILURE_WINDOW_SECONDS",
+    "RECOVERY_FAILURE_LIMIT",
+    "RECOVERY_FAILURE_WINDOW_SECONDS",
+    "RECOVERY_BLOCK_SECONDS",
+    "RECOVERY_USERNAME_FAILURE_LIMIT",
+    "RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS",
 )
+LIMIT_NAME = re.compile(r"`([A-Z][A-Z0-9_]*_(?:LIMIT|SECONDS|MINUTES|HOURS|DAYS|AGE))`")
+# docs/authentication.md names this one for local development and tests only.
+LIMITS_NOT_FOR_OPERATORS = {"DJANGO_SECURE_HSTS_SECONDS"}
 # Settings read this attribute for the variable; the others share the variable's name.
 SETTINGS_ATTRIBUTE = {"DJANGO_SESSION_COOKIE_AGE": "SESSION_COOKIE_AGE"}
 
@@ -335,12 +348,12 @@ def compose_app_default(name):
     return match.group(1) if match else None
 
 
-@pytest.fixture(scope="module")
-def settings_auth_defaults():
-    # A fresh interpreter whose environment lacks these variables, so a value
-    # exported in the shell cannot change the defaults this test compares with.
+def load_auth_settings(overrides):
+    """The tuning settings a fresh interpreter loads with only these tuning variables set."""
+    # The environment drops the other tuning variables, so a value exported in
+    # the shell cannot change what these tests compare.
     root = Path(__file__).resolve().parent.parent
-    env = {key: value for key, value in os.environ.items() if key not in AUTH_TUNING_VARIABLES}
+    env = {key: value for key, value in os.environ.items() if key not in AUTH_TUNING_VARIABLES} | overrides
     attributes = {name: SETTINGS_ATTRIBUTE.get(name, name) for name in AUTH_TUNING_VARIABLES}
     script = (
         "import json\n"
@@ -357,7 +370,28 @@ def settings_auth_defaults():
         env=env,
     )
     assert result.returncode == 0, result.stderr
-    return {name: int(value) for name, value in json.loads(result.stdout).items()}
+    return json.loads(result.stdout)
+
+
+@pytest.fixture(scope="module")
+def settings_auth_defaults():
+    return load_auth_settings({})
+
+
+def documented_limits():
+    documented = (Path(__file__).resolve().parent.parent / "docs" / "authentication.md").read_text(encoding="utf-8")
+    return set(LIMIT_NAME.findall(documented)) - LIMITS_NOT_FOR_OPERATORS
+
+
+def test_every_limit_the_authentication_guide_names_is_passed_to_the_app_service():
+    limits = documented_limits()
+
+    assert limits
+    assert sorted(name for name in limits if compose_app_default(name) is None) == []
+
+
+def test_every_limit_the_authentication_guide_names_has_its_default_checked():
+    assert sorted(documented_limits() - set(AUTH_TUNING_VARIABLES)) == []
 
 
 @pytest.mark.parametrize("name", AUTH_TUNING_VARIABLES)
@@ -373,7 +407,15 @@ def test_compose_default_for_auth_tuning_variable_matches_settings(name, setting
     compose_default = compose_app_default(name)
 
     assert compose_default is not None
-    assert int(compose_default) == settings_auth_defaults[name]
+    # Empty stands for a setting that is None unless set.
+    assert (int(compose_default) if compose_default else None) == settings_auth_defaults[name]
+
+
+def test_settings_loaded_from_the_compose_defaults_equal_the_built_in_ones(settings_auth_defaults):
+    defaults = {name: compose_app_default(name) for name in AUTH_TUNING_VARIABLES}
+
+    assert [name for name, default in defaults.items() if default is None] == []
+    assert load_auth_settings(defaults) == settings_auth_defaults
 
 
 def test_backup_container_mounts_only_the_rclone_config_file():
