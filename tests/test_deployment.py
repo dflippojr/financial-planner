@@ -14,6 +14,7 @@ from django.test import override_settings
 from django.urls import reverse
 
 from financial_planner.healthcheck import probe_host
+from finance import auth_services
 from finance.simplefin_schedule import parse_five_field_cron
 from financial_planner.settings import allowed_hosts_from_env, git_revision_from_env
 from tests.helpers import COMPOSE_PATH, compose_service
@@ -341,11 +342,15 @@ LIMITS_NOT_FOR_OPERATORS = {"DJANGO_SECURE_HSTS_SECONDS"}
 SETTINGS_ATTRIBUTE = {"DJANGO_SESSION_COOKIE_AGE": "SESSION_COOKIE_AGE"}
 
 
-def compose_app_default(name):
-    """The default in the app service's `NAME: ${NAME:-default}` line, or None if there is none."""
+def compose_default(service, name):
+    """The default in the service's `NAME: ${NAME:-default}` line, or None if there is none."""
     line = r"^      " + re.escape(name) + r": \$\{" + re.escape(name) + r":-([^}\n]*)\}$"
-    match = re.search(line, compose_service("app"), re.M)
+    match = re.search(line, compose_service(service), re.M)
     return match.group(1) if match else None
+
+
+def compose_app_default(name):
+    return compose_default("app", name)
 
 
 def load_auth_settings(overrides):
@@ -413,6 +418,42 @@ def test_compose_default_for_auth_tuning_variable_matches_settings(name, setting
 
 def test_settings_loaded_from_the_compose_defaults_equal_the_built_in_ones(settings_auth_defaults):
     defaults = {name: compose_app_default(name) for name in AUTH_TUNING_VARIABLES}
+
+    assert [name for name, default in defaults.items() if default is None] == []
+    assert load_auth_settings(defaults) == settings_auth_defaults
+
+
+def throttle_window_names():
+    """The names of the settings the daily clean-up of attempt counters takes its windows from."""
+    names = set()
+
+    class RecordingSettings:
+        def __getattr__(self, name):
+            names.add(name)
+            return 1
+
+    with patch.object(auth_services, "settings", RecordingSettings()):
+        auth_services._throttle_windows()
+    return names
+
+
+def test_background_gets_every_window_the_daily_clean_up_reads():
+    names = throttle_window_names()
+
+    assert names
+    assert sorted(name for name in names if compose_default("background", name) is None) == []
+
+
+def test_app_and_background_have_the_same_window_defaults():
+    names = throttle_window_names()
+    background = {name: compose_default("background", name) for name in names}
+
+    assert None not in background.values()
+    assert background == {name: compose_default("app", name) for name in names}
+
+
+def test_windows_loaded_from_the_background_defaults_equal_the_built_in_ones(settings_auth_defaults):
+    defaults = {name: compose_default("background", name) for name in throttle_window_names()}
 
     assert [name for name, default in defaults.items() if default is None] == []
     assert load_auth_settings(defaults) == settings_auth_defaults
