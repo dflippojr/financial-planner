@@ -7,7 +7,6 @@ undone, whatever happened to the fund since. All data is synthetic.
 from datetime import date
 
 import pytest
-from django.db import connection
 
 from finance.csv_import.services import undo_import_batch
 from finance.fund_draw_downs import apply_fund_draw_downs
@@ -142,7 +141,6 @@ def test_undoing_the_sync_stops_the_draw_down_and_the_next_copy_draws_once(paid)
     assert assigned_minor(paid.fund) == 0
 
 
-@pytest.mark.skipif(connection.vendor != "postgresql", reason="needs PostgreSQL row locks")
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("alone", [True, False], ids=["no-household", "household"])
 def test_undoing_a_draw_down_waits_for_a_sync_that_is_moving_it(alone):

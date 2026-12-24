@@ -1,9 +1,12 @@
-"""Run a member's action against a SimpleFIN sync that is replacing a provisional row (PostgreSQL only).
+"""Run a member's action against a SimpleFIN sync that is replacing a provisional row.
 
 The sync stops just before it moves the rows tied to the retired row, holding
 its locks. The action starts and runs until it finishes or PostgreSQL reports
 it waiting for the sync; then the sync goes on. An action that waits while it
 holds a row the sync still has to move ends in a deadlock, every time.
+
+SQLite has no row locks, so there the action runs right after the sync: the
+order the locks give on PostgreSQL, with the same result to check.
 """
 
 import threading
@@ -25,11 +28,23 @@ def _blocked(pid):
 
 def run_during_sync(action, sync):
     """Returns {"action": ..., "sync": ...}, each "ok" or the error it ended with."""
-    assert connection.vendor == "postgresql" and not connection.in_atomic_block, (
-        "run_during_sync needs PostgreSQL and django_db(transaction=True)"
-    )
+    assert not connection.in_atomic_block, "run_during_sync needs django_db(transaction=True)"
+    outcomes = {}
+
+    def record(name, work):
+        try:
+            work()
+            outcomes[name] = "ok"
+        except Exception as exc:  # The test compares it.
+            outcomes[name] = f"{type(exc).__name__}: {exc}"
+
+    if connection.vendor != "postgresql":
+        record("sync", sync)
+        record("action", action)
+        return outcomes
+
     sync_holds_its_locks, let_sync_go_on, action_started = (threading.Event() for _ in range(3))
-    outcomes, action_pid = {}, []
+    action_pid = []
     move_rows = provisional_rows._carry_member_work
 
     def paused(pairs):
@@ -39,10 +54,7 @@ def run_during_sync(action, sync):
 
     def run(name, work):
         try:
-            work()
-            outcomes[name] = "ok"
-        except Exception as exc:  # The test compares it.
-            outcomes[name] = f"{type(exc).__name__}: {exc}"
+            record(name, work)
         finally:
             connections.close_all()
 
