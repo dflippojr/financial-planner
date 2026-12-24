@@ -59,6 +59,11 @@ def _race(first, competing, pause_module, pause_name):
     return errors
 
 
+def _delete(person):
+    # A copy of its own, as each request has: deleting a Person clears the id of the object it is called on.
+    delete_member_data(Person.objects.get(pk=person.pk))
+
+
 def _assert_deleted(person, caplog):
     assert not Person.objects.filter(pk=person.pk).exists()
     assert not SimpleFinConnection.objects.exists()
@@ -71,7 +76,7 @@ def _assert_deleted(person, caplog):
 def test_a_write_waits_for_a_deletion_that_already_deleted_an_account(prepare, _holds, refused, caplog):
     person, write = prepare()
 
-    errors = _race(lambda: delete_member_data(person), write, lifecycle_services, "delete_account")
+    errors = _race(lambda: _delete(person), write, lifecycle_services, "delete_account")
 
     assert (errors["first"], type(errors["competing"])) == (None, refused), errors
     _assert_deleted(person, caplog)
@@ -82,7 +87,7 @@ def test_a_write_waits_for_a_deletion_that_already_deleted_an_account(prepare, _
 def test_a_deletion_waits_for_a_write_that_started_first(prepare, holds, _refused, caplog):
     person, write = prepare()
 
-    errors = _race(write, lambda: delete_member_data(person), *holds)
+    errors = _race(write, lambda: _delete(person), *holds)
 
     assert errors == {"first": None, "competing": None}
     _assert_deleted(person, caplog)
