@@ -6,11 +6,11 @@ undo, version_name, version and disabled ("disabled" or empty). left_out counts 
 charges that do not get the note: with hidden_source "rule", those another household member can see while
 the rule is personal; for a bill, those on a joint account while the bill also holds a private charge. With
 save_again, every charge is joint now and saving the note again makes it go to joint charges.
-For a bill, every_new_charge says whether each new charge gets the note (note_goes_to_new_charges).
+For a bill, the first paragraph states the rule for new charges, never what the next one will get.
 {% endcomment %}
 <section class="mb-8" data-auto-note-existing>
   <h2 class="mb-3 text-xl font-semibold">Add the note to existing transactions ({{ rows|length }})</h2>
-  <p class="mb-3 max-w-2xl text-sm opacity-80">{% if hidden_source == "rule" or every_new_charge %}New transactions get the note on their own.{% else %}New charges on private accounts get the note on their own; new charges on joint accounts do not.{% endif %} Existing ones change only if you confirm here: the line “{{ note }}” is added below each one's note. Rows that already have it, or whose note would pass 2,000 characters, are left out.</p>
+  <p class="mb-3 max-w-2xl text-sm opacity-80">{% if hidden_source == "rule" %}New transactions get the note on their own.{% else %}New charges on private accounts get the note on their own. New charges on joint accounts get it only if the note was saved on a bill with every charge on a joint account, and everyone who can see the new charge can also see the bill.{% endif %} Existing ones change only if you confirm here: the line “{{ note }}” is added below each one's note. Rows that already have it, or whose note would pass 2,000 characters, are left out.</p>
   {% if undo %}
   <form method="post" action="{% url 'transaction-bulk-undo' undo.pk %}" class="mb-3">
     {% csrf_token %}
@@ -22,7 +22,7 @@ For a bill, every_new_charge says whether each new charge gets the note (note_go
   {% endif %}
   {% if save_again %}<p class="mb-3 max-w-2xl text-sm" data-note-left-out>{% if left_out %}{{ left_out }} charge{{ left_out|pluralize:" is,s are" }} left out. {% endif %}The note was not saved for this bill as it is now. Save the note again to add it to charges on joint accounts.</p>
   {% elif left_out and hidden_source == "rule" %}<p class="mb-3 max-w-2xl text-sm" data-note-left-out>{{ left_out }} charge{{ left_out|pluralize:" is,s are" }} left out: another household member can see {{ left_out|pluralize:"it,them" }}, but not this rule. New charges like {{ left_out|pluralize:"it,them" }} are left out too.</p>
-  {% elif left_out %}<p class="mb-3 max-w-2xl text-sm" data-note-left-out>{{ left_out }} charge{{ left_out|pluralize:" is,s are" }} left out: {{ left_out|pluralize:"it is,they are" }} on a joint account, and this bill also holds a private charge. New charges like {{ left_out|pluralize:"it,them" }} are left out too.</p>{% endif %}
+  {% elif left_out %}<p class="mb-3 max-w-2xl text-sm" data-note-left-out>{{ left_out }} charge{{ left_out|pluralize:" is,s are" }} left out: {{ left_out|pluralize:"it is,they are" }} on a joint account, and this bill also holds a private charge.</p>{% endif %}
   {% if error %}<p class="errorlist text-error mb-3" role="alert">{{ error }}</p>{% endif %}
   <div class="overflow-x-auto mb-3">
     <table class="table table-zebra">

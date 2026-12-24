@@ -981,22 +981,6 @@ def _note_saved_for_household(series):
     ).exists()
 
 
-def note_goes_to_new_charges(series):
-    """Whether each new charge that joins gets the note, as `_without_note` decides; the note page's wording reads it.
-
-    A member without a household has only their own charges. In a household the
-    note must be saved for it, and another member must be able to see the bill
-    as it is now.
-    """
-    members = Membership.objects.filter(ended_at__isnull=True)
-    if not series.note or not members.filter(person=series.person).exists():
-        return bool(series.note)
-    if not _note_saved_for_household(series):
-        return False
-    others = members.filter(household=series.note_household, person__isnull=False).exclude(person=series.person)
-    return _bill_household(series) is not None or not others.exists()
-
-
 def _fingerprint_taken(person, fingerprint, *, exclude_pk):
     return RecurringSeries.objects.filter(person=person, fingerprint=fingerprint).exclude(pk=exclude_pk).exists()
 

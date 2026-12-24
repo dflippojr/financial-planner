@@ -14,7 +14,6 @@ from .bulk_edit_views import active_bulk_undo
 from .forms import AutoNoteForm
 from .recurring_services import (
     apply_recurring_note_to_existing,
-    note_goes_to_new_charges,
     note_version,
     recurring_note_page,
     set_recurring_series_note,
@@ -50,12 +49,11 @@ def recurring_note(request, series_id):
             form = AutoNoteForm(request.POST)
             if form.is_valid():
                 try:
-                    saved = service_or_404(lambda: set_recurring_series_note(request.user, series_id, form.cleaned_data["note"]))
+                    service_or_404(lambda: set_recurring_series_note(request.user, series_id, form.cleaned_data["note"]))
                 except ValidationError as exc:
                     form.add_error("note", first_message(exc, "The note could not be saved."))
                 else:
-                    promise = " New charges in this series will get it." if note_goes_to_new_charges(saved) else ""
-                    messages.success(request, f"Note saved.{promise}")
+                    messages.success(request, "Note saved.")
                     return redirect("recurring-note", series_id=series_id)
         elif action == "apply":
             try:
@@ -77,7 +75,6 @@ def recurring_note(request, series_id):
         "rows": rows,
         "left_out": left_out,
         "save_again": save_again,
-        "every_new_charge": note_goes_to_new_charges(series),
         "preview_token": preview_token(rows),
         "note_version": note_version(series),
         "apply_error": error,
