@@ -36,7 +36,7 @@ from .bill_grouping import (
     household_only_ids,
     stored_charge_ids,
 )
-from .lifecycle_services import lock_actor_household
+from .lifecycle_services import lock_actor_household, lock_ledger_writer
 from .models import (
     MONTH_STEPS,
     WEEK_STEP_DAYS,
@@ -1477,7 +1477,7 @@ def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
 
 @transaction.atomic
 def _write_detected(person, candidates, detected, skipped, signature, *, today=None):
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     existing = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(person=person).order_by("pk"))
     # Read before anything is removed: removing a bill clears the planned items' link.
     replaced = _replaced_by_planned_items(person, existing)
@@ -1702,7 +1702,7 @@ def _hand_over(source, target):
 @transaction.atomic
 def merge_recurring_series(principal, source_id, target_id):
     person = require_person(principal)
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     if source_id == target_id:
         raise PermissionDenied(DENIED)
     source, target = _lock_visible_series_rows(person, (source_id, target_id))
@@ -1742,7 +1742,7 @@ def merge_recurring_series(principal, source_id, target_id):
 @transaction.atomic
 def remove_recurring_member(principal, series_id, transaction_id):
     person = require_person(principal)
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     (series,) = _lock_visible_series_rows(person, (series_id,))
     if not _is_grouping_series(series):
         raise PermissionDenied(DENIED)
@@ -1829,7 +1829,7 @@ def take_lost_replacements(principal):
 @transaction.atomic
 def add_recurring_members(principal, series_id, transaction_ids):
     person = require_person(principal)
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     (series,) = _lock_visible_series_rows(person, (series_id,))
     if not _is_grouping_series(series):
         raise PermissionDenied(DENIED)
@@ -2028,7 +2028,7 @@ def preview_manual_series(principal, name, cadence, transaction_ids):
 @transaction.atomic
 def create_manual_series(principal, name, cadence, transaction_ids):
     person = require_person(principal)
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     name, requested, ordered = _validated_manual_selection(person, name, cadence, transaction_ids)
     if _fingerprint_taken(person, _fingerprint(requested), exclude_pk=None):
         raise PermissionDenied(DENIED)
@@ -2420,7 +2420,7 @@ def _lock_confirmed_series(principal, series_id, *, own_only=False):
     # series another member confirmed from household charges qualifies too.
     # `own_only` keeps actions that write per-person state with the owner.
     person = require_person(principal)
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     candidates = RecurringSeries.objects.visible_to(person) if own_only else RecurringSeries.objects.actionable_by(person)
     if not candidates.filter(pk=series_id).exists():
         raise PermissionDenied(DENIED)
