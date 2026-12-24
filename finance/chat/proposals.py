@@ -32,7 +32,7 @@ from ..account_locks import refund_dependency_transaction, lock_refund_dependenc
 from ..transfer_pairing import household_pairing_account_ids
 from ..forms.common import MAX_SIGNED_BIGINT
 from ..forms.planning import PlannedItemForm
-from ..lifecycle_services import lock_actor_household
+from ..lifecycle_services import lock_actor_household, lock_ledger_writer
 from ..models import (
     AiProposal,
     Account,
@@ -847,7 +847,9 @@ def dismiss_proposal(principal, proposal_id):
 def _apply_pending_proposal(person, proposal_id, selected):
     # Memberships before the proposal, the order unsharing and leaving use:
     # their chat purge deletes this proposal while they hold the memberships.
-    lock_actor_household(person)
+    # And before the accounts, as a sync does: a recurring answer takes the
+    # sync's lock again below, holding them (#1047).
+    lock_ledger_writer(person)
     proposal = _locked_pending(person, proposal_id)
     if proposal.kind in {
         AiProposal.Kind.SET_CATEGORY, AiProposal.Kind.CREATE_RULE, AiProposal.Kind.ADD_TAGS,

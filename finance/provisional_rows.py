@@ -283,6 +283,8 @@ def _carry_member_work(pairs):
         transaction_id__in=provisional
     ).values_list("transaction_id", "tag_id"):
         tags[transaction_id].append(tag_id)
+    # First: it finds dismissed series by the retired charges they hold, and below the ones added by hand move.
+    move_dismissed_charges(pairs)
     for provisional_id, synced_id in pairs:
         old, new = provisional[provisional_id], synced_rows[synced_id]
         fields = []
@@ -311,7 +313,6 @@ def _carry_member_work(pairs):
             transaction_id=provisional_id, source=RecurringSeriesMember.Source.MANUAL
         ).update(transaction_id=synced_id)
         RecurringExclusion.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
-    move_dismissed_charges(pairs)
 
 
 @transaction.atomic

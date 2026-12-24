@@ -579,7 +579,7 @@ def _locked(model, pk):
 
 
 def _apply_recurring_row(person, _payload, row):
-    # apply_proposal already holds the household lock, the service's first lock.
+    # apply_proposal already holds what lock_ledger_writer takes, the service's first lock.
     series = _locked(RecurringSeries, _visible_or_denied(_ai_series(person), row["id"]).pk)
     if _series_snapshot(series) != row["before"]:
         raise _Stale(_already(series.status))

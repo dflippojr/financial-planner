@@ -4,12 +4,22 @@ The SimpleFIN row is the same charge, so the dismissal covers it as before. A
 dismissal still says nothing about charges that came later. All data is synthetic.
 """
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
+from django.utils import timezone
 
-from finance.models import RecurringSeries, RecurringSeriesMember, Transaction
-from finance.recurring_services import dismiss_recurring_series, refresh_recurring_series
+from finance import simplefin_services
+from finance.chat.proposals import apply_proposal
+from finance.models import (
+    AiConversation,
+    AiConversationMessage,
+    AiProposal,
+    RecurringSeries,
+    RecurringSeriesMember,
+    Transaction,
+)
+from finance.recurring_services import _fingerprint, dismiss_recurring_series, refresh_recurring_series
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
 from tests.sync_races import run_during_sync
@@ -86,6 +96,19 @@ def test_it_stays_dismissed_when_the_charges_are_replaced_one_sync_at_a_time(car
         card.sync(*FILED[:count])
         assert shown(card.owner) == []
     assert charges(dismissed) == card.ids()
+
+
+def test_the_dismissal_is_still_known_by_its_charges_when_one_was_added_by_hand(card):
+    dismissed = card.suggestion(card.owner)
+    RecurringSeriesMember.objects.filter(series=dismissed, transaction_id=card.ids()[3]).update(source="manual")
+    dismiss_recurring_series(card.owner, dismissed.pk)
+
+    card.sync(10)
+
+    dismissed.refresh_from_db()
+    assert charges(dismissed) == card.ids()
+    assert dismissed.fingerprint == _fingerprint(card.ids())
+    assert shown(card.owner) == []
 
 
 def test_each_members_own_answer_counts_when_another_member_syncs(card):
@@ -172,3 +195,29 @@ def test_a_page_that_refreshes_during_the_sync_does_not_bring_it_back(alone):
     }
     refresh_recurring_series(card.owner)
     assert shown(card.owner) == []
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("answer, status", [("confirm", "confirmed"), ("dismiss", "dismissed")])
+def test_answering_on_a_chat_card_during_a_sync_does_not_deadlock(answer, status):
+    """The card holds the accounts while it answers, so a member with no household must queue before it takes them."""
+    card = Card(alone=True)
+    suggestion = card.suggestion(card.owner)
+    conversation = AiConversation.objects.create(member=card.owner, expires_at=timezone.now() + timedelta(days=1))
+    proposal = AiProposal.objects.create(
+        conversation=conversation, kind=AiProposal.Kind.RECURRING,
+        message=AiConversationMessage.objects.create(conversation=conversation, role="assistant", content="SYN"),
+        payload={"items": [{
+            "id": suggestion.pk, "action": answer,
+            "before": {"status": suggestion.status, "fingerprint": suggestion.fingerprint},
+        }]},
+    )
+
+    # The sync has its own lock and has not taken the accounts yet.
+    outcomes = run_during_sync(
+        lambda: apply_proposal(card.owner, proposal.pk), card.sync,
+        module=simplefin_services, pause_at="lock_refund_dependency_accounts",
+    )
+
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    assert RecurringSeries.objects.get(pk=suggestion.pk).status == status

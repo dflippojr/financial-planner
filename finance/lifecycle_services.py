@@ -90,7 +90,9 @@ def lock_ledger_writer(person):
     fund's draw-down or a charge's place in a recurring bill: the sync holds
     the account and the transactions by then, and an action that locked the
     moved row first and then needed one of those would deadlock with it
-    (#1032, #1033). Nothing waits for the connection after a ledger or recurring
+    (#1032, #1033). An answer to a recurring suggestion and the daily draw-down
+    take it as well, so neither writes about a row the sync is replacing
+    (#1047). Nothing waits for the connection after a ledger or recurring
     lock, so this adds no lock cycle: a sync's own recurring refresh takes it
     again there, but the sync already holds it. (A Person row lock would add
     one: the refresh updates the member after locking their series.) Returns

@@ -101,15 +101,15 @@ def _one_after_the_other(*steps):
     return outcomes
 
 
-def run_during_sync(action, sync, *, pause_at="_carry_member_work"):
-    """Run `action` while `sync` is held at a function of provisional_rows, by default just before it moves the rows.
+def run_during_sync(action, sync, *, module=provisional_rows, pause_at="_carry_member_work"):
+    """Run `action` while `sync` is held at `module.pause_at`, by default just before it moves the rows.
 
     Returns {"action": ..., "sync": ...}, each "ok" or the error it ended with.
     """
     stopped, late = ("sync", sync), ("action", action)
     if connection.vendor != "postgresql":
         return _one_after_the_other(stopped, late)
-    return _race(stopped, late, module=provisional_rows, function=pause_at)
+    return _race(stopped, late, module=module, function=pause_at)
 
 
 def run_sync_during(action, sync, *, module, pause_at):

@@ -371,10 +371,9 @@ def _raise_large_alerts_for(rows):
     if not account_ids:
         return []
     with transaction.atomic():
-        locked = lock_accounts(
-            account_ids, queryset=Account.objects.select_related("owner", "household"), of_self=True
-        )
-        accounts = {account.pk: account for account in locked}
+        locked = lock_accounts(account_ids, pks_only=True)
+        # A new statement: a locking one that also joins the household can return it as it was before the wait.
+        accounts = Account.objects.filter(pk__in=locked).select_related("owner", "household").in_bulk()
         candidates = list(
             large.filter(account_id__in=accounts).values_list("pk", "account_id", "amount_minor", "currency")
         )
