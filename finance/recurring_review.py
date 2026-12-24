@@ -431,6 +431,19 @@ def _alert_audience(series):
     return [series.person], private
 
 
+def _quoted_accounts(series):
+    """Every account an alert named after `series` quotes: its charges' and its name's.
+
+    A bill is judged by the charges it counts now, but its title takes the
+    stored name of one copy.
+    So the accounts of every charge stored on that copy count too.
+    """
+    accounts = {account.pk: account for account in series_accounts(series)}
+    for member in series.members.all():
+        accounts.setdefault(member.transaction.account_id, member.transaction.account)
+    return list(accounts.values())
+
+
 @dataclass(frozen=True)
 class _AlertSource:
     """What review alerts judge: a series on its own, or one household bill through its current copy.
@@ -570,7 +583,7 @@ def raise_recurring_review_alerts(principal, series_list, *, today):
                 link,
                 f"{source.price_prefix}:{change.new_minor}",
                 account=account,
-                source_accounts=series_accounts(source.series),
+                source_accounts=_quoted_accounts(source.series),
             )
         )
     for source in sources:
@@ -591,7 +604,7 @@ def raise_recurring_review_alerts(principal, series_list, *, today):
                 link,
                 f"{source.missed_prefix}:missed:{expected}",
                 account=account,
-                source_accounts=series_accounts(source.series),
+                source_accounts=_quoted_accounts(source.series),
             )
         )
     return created
