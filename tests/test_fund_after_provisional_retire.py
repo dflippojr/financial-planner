@@ -7,6 +7,7 @@ undone, whatever happened to the fund since. All data is synthetic.
 from datetime import date
 
 import pytest
+from django.db import connection
 
 from finance.csv_import.services import undo_import_batch
 from finance.fund_draw_downs import apply_fund_draw_downs
@@ -16,6 +17,7 @@ from finance.models import BalanceSnapshot, FundEntry, ImportBatch, PlannedItem,
 from finance.savings_goal_services import set_savings_goal_archived, set_savings_goal_completed
 from tests.properties import harness as ledger
 from tests.properties.strategies import HUNTINGTON, Row
+from tests.sync_races import run_during_sync
 
 DAY = date(2026, 10, 5)
 PAYMENT = Row(DAY, -5000, "SYN INSURANCE", "", "")
@@ -24,9 +26,9 @@ PAYMENT = Row(DAY, -5000, "SYN INSURANCE", "", "")
 class PaidFund:
     """A 50.00 fund whose bill was paid by a provisional file row, so it holds 0.00."""
 
-    def __init__(self):
+    def __init__(self, *, alone=False):
         self.owner = ledger.make_member()
-        self.household = ledger.make_household(self.owner)
+        self.household = None if alone else ledger.make_household(self.owner)
         self.account = ledger.make_account(self.owner, "checking", household=self.household)
         self.connection = ledger.link_simplefin(self.owner, self.account, date(2026, 10, 1))
         BalanceSnapshot.objects.create(account=self.account, snapshot_date=date(2026, 10, 1), amount_minor=100_000,
@@ -44,6 +46,8 @@ class PaidFund:
 
     @property
     def shared(self):
+        if self.household is None:
+            return {"owner": self.owner, "scope": "private"}
         return {"owner": self.owner, "scope": "household", "household": self.household}
 
     def new_item(self, name):
@@ -136,3 +140,19 @@ def test_undoing_the_sync_stops_the_draw_down_and_the_next_copy_draws_once(paid)
     paid.sync_and_daily_pass()
 
     assert assigned_minor(paid.fund) == 0
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="needs PostgreSQL row locks")
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("alone", [True, False], ids=["no-household", "household"])
+def test_undoing_a_draw_down_waits_for_a_sync_that_is_moving_it(alone):
+    """A member with no household has no membership lock to queue on, so the two deadlocked."""
+    paid = PaidFund(alone=alone)
+    entry = FundEntry.objects.get(kind="draw_down")
+
+    assert run_during_sync(lambda: undo_draw_down(paid.owner, entry), paid.sync) == {"action": "ok", "sync": "ok"}
+
+    entry.refresh_from_db()
+    assert entry.undone_by == paid.owner
+    assert entry.transaction == Transaction.objects.get(account=paid.account, status="active")
+    assert assigned_minor(paid.fund) == 5000
