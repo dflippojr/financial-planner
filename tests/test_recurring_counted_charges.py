@@ -292,14 +292,14 @@ def test_a_charge_corrected_while_a_refresh_waits_for_the_household_is_dropped(m
     person, card, rows, series = _bill()
     extra = _shop_charge(person, card)
     add_recurring_members(person, series.pk, [extra.pk])
-    real_lock = recurring_services.lock_actor_household
+    real_lock = recurring_services.lock_ledger_writer
 
     def correct_then_lock(actor):
         # Another request holds the lock first and corrects every gym charge.
         Transaction.objects.filter(pk__in=[row.pk for row in rows]).update(amount_minor=0)
         return real_lock(actor)
 
-    monkeypatch.setattr(recurring_services, "lock_actor_household", correct_then_lock)
+    monkeypatch.setattr(recurring_services, "lock_ledger_writer", correct_then_lock)
     refresh_recurring_series(person)
 
     _assert_on(series, [extra], SHOP_MINOR)
@@ -397,7 +397,7 @@ def test_a_charge_corrected_while_a_bill_is_recomputed_never_gives_it_an_amount_
 
 def _while_a_refresh_waits(monkeypatch, change):
     """Run change once, just before the next household lock is taken."""
-    real_lock = recurring_services.lock_actor_household
+    real_lock = recurring_services.lock_ledger_writer
     pending = [change]
 
     def change_then_lock(actor):
@@ -405,7 +405,7 @@ def _while_a_refresh_waits(monkeypatch, change):
             pending.pop()()
         return real_lock(actor)
 
-    monkeypatch.setattr(recurring_services, "lock_actor_household", change_then_lock)
+    monkeypatch.setattr(recurring_services, "lock_ledger_writer", change_then_lock)
 
 
 def test_a_charge_corrected_while_a_refresh_waits_is_not_in_a_new_suggestion(monkeypatch):

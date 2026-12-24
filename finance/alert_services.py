@@ -35,6 +35,7 @@ from .models import (
 )
 from .months import month_start
 from .pass_isolation import for_each_member, run_step
+from .transaction_alerts import large_alert_key, transaction_link
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +398,7 @@ def _raise_large_alerts(rows, accounts, bounds):
             threshold = prefs.large_transaction_minor
             if not prefs.large_transaction_enabled or threshold is None or threshold <= 0 or amount < threshold:
                 continue
-            key = (person.pk, f"large:{pk}")
+            key = (person.pk, large_alert_key(pk))
             if key in pending:
                 continue
             if counts.get(person.pk, 0) >= MAX_LARGE_ALERTS:
@@ -407,7 +408,7 @@ def _raise_large_alerts(rows, accounts, bounds):
             pending[key] = Alert(
                 recipient=person, kind=Alert.Kind.LARGE_TRANSACTION,
                 title=f"Large transaction of {format_minor(amount, currency)}",
-                link=reverse("transaction-edit", args=[pk]), dedupe_key=key[1], account=accounts[account_id],
+                link=transaction_link(pk), dedupe_key=key[1], account=accounts[account_id],
             )
     # One summary per recipient; it is tied to an account so revoked access
     # cannot leave an accountless large-transaction alert visible.

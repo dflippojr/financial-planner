@@ -20,6 +20,7 @@ from .models import person_for
 from .models import Account, Alert, Transaction
 from .months import add_months, month_end, month_start
 from .recurring_services import merchant_key
+from .transaction_alerts import transaction_link
 
 KIND_CATEGORY = "category"
 KIND_MERCHANT = "merchant"
@@ -194,7 +195,7 @@ def _merchant_flag(txn, key, prior, threshold):
             "amount_minor": amount,
             "amount_display": format_minor(amount, txn.currency),
             "date": txn.transaction_date.isoformat(),
-            "url": reverse("transaction-edit", args=[txn.pk]),
+            "url": transaction_link(txn.pk),
             "transaction_id": txn.pk,
             "account_id": txn.account_id,
             "item_id": f"new_merchant:{key}",
@@ -211,7 +212,7 @@ def _merchant_flag(txn, key, prior, threshold):
         "median_display": format_minor(baseline, txn.currency),
         "amount_display": format_minor(amount, txn.currency),
         "date": txn.transaction_date.isoformat(),
-        "url": reverse("transaction-edit", args=[txn.pk]),
+        "url": transaction_link(txn.pk),
         "transaction_id": txn.pk,
         "account_id": txn.account_id,
         "item_id": f"merchant:{txn.pk}",
@@ -302,7 +303,18 @@ def raise_unusual_alerts(person, month, flags):
     created = []
     flags = flags[:MAX_UNUSUAL_ALERTS]
     accounts = {row.pk: row for row in Account.objects.filter(pk__in=[flag.get("account_id") for flag in flags if flag.get("account_id")])}
+    # One alert per charge, whichever flag it raises and in whichever month: a
+    # charge already alerted on is never alerted on again (#1034). SimpleFIN's
+    # copy of a file row takes over the row's alert but may name the merchant,
+    # or date the charge, differently.
+    charge_links = [flag["url"] for flag in flags if flag.get("transaction_id")]
+    raised = set(
+        Alert.objects.filter(recipient=person, kind=Alert.Kind.UNUSUAL_SPENDING, link__in=charge_links)
+        .values_list("link", flat=True)
+    )
     for flag in flags:
+        if flag.get("transaction_id") and flag["url"] in raised:
+            continue
         kind = flag["kind"]
         if kind == KIND_CATEGORY:
             title = f"Unusual spending in {flag['name']} this month"

@@ -151,14 +151,14 @@ def test_detection_runs_before_the_household_lock_is_taken(household_person, mon
     add_monthly_charges(owner, account)
     order = []
     real_detect = recurring_services.detect_recurring_series_with_skips
-    real_lock = recurring_services.lock_actor_household
+    real_lock = recurring_services.lock_ledger_writer
     monkeypatch.setattr(
         recurring_services,
         "detect_recurring_series_with_skips",
         lambda rows: (order.append("detect"), real_detect(rows))[1],
     )
     monkeypatch.setattr(
-        recurring_services, "lock_actor_household", lambda person: (order.append("lock"), real_lock(person))[1]
+        recurring_services, "lock_ledger_writer", lambda person: (order.append("lock"), real_lock(person))[1]
     )
     refresh_recurring_series(owner)
     assert order == ["detect", "lock"]

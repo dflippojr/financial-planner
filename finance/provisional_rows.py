@@ -45,8 +45,19 @@ from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
 from finance.imported_values import carry_corrected_amount, imported_values
 from finance.lifecycle_services import lock_actor_household
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
+from finance.transaction_alerts import move_alerts_to_replacements
 from finance.transfer_pairing import revalidate_pairs_for_leg_ids
-from finance.models import Account, AuditEvent, ImportBatch, Receipt, Transaction, TransactionTag
+from finance.models import (
+    Account,
+    AuditEvent,
+    FundEntry,
+    ImportBatch,
+    Receipt,
+    RecurringExclusion,
+    RecurringSeriesMember,
+    Transaction,
+    TransactionTag,
+)
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES, row_day
 
 # How far before the cut-over an older file row's transaction date may fall
@@ -227,6 +238,7 @@ def _archive_retired(person, pairs, retired_ids):
     """Archive the retired rows the way undo archives a batch's rows, each pointing at its SimpleFIN row."""
     now = timezone.now()
     _carry_member_work(pairs)
+    move_alerts_to_replacements(pairs)
     with track_deleted_refund_counting(retired_ids, person):
         for provisional, synced in pairs:
             Transaction.objects.filter(pk=provisional, status=Transaction.Status.ACTIVE).update(
@@ -239,11 +251,21 @@ def _archive_retired(person, pairs, retired_ids):
 def _carry_member_work(pairs):
     """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
 
-    Receipts move. A corrected amount (#1031), a hand-set category, a note, tags
-    and an untracked-transfer mark are copied, so totals, budgets and totals by
-    category do not shift when the row retires. A corrected date or description
-    is not carried (open question on #1037). A split, a refund link and a transfer pair are not carried:
-    the retired row's links are dropped as undo drops them.
+    The sync holds the account and both transactions here, so an action that
+    changes one of the moved rows takes `lock_ledger_writer` or the account
+    lock before it locks that row (#1032).
+
+    Receipts move, and so does a sinking fund's draw-down, undone or not
+    (#1032): it is the same payment, so the fund's money stays as it was and
+    the payment never draws a fund again. Every member's place for the charge
+    in a recurring bill they chose it for, and their removal of it from
+    detection, move too (#1033); a charge that was only detected is left for
+    the refresh to group again. A corrected amount (#1031), a hand-set
+    category, a note, tags and an untracked-transfer mark are copied, so
+    totals, budgets and totals by category do not shift when the row retires. A
+    corrected date or description is not carried (open question on #1037). A
+    split, a refund link and a transfer pair are not carried: the retired row's
+    links are dropped as undo drops them.
     """
     provisional = {
         row.pk: row
@@ -276,6 +298,13 @@ def _carry_member_work(pairs):
             ignore_conflicts=True,
         )
         Receipt.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
+        # One entry per transaction, ever: the SimpleFIN row is new, so it has none yet.
+        FundEntry.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
+        # Before the sync refreshes recurring series, so detection sees the member's choices.
+        RecurringSeriesMember.objects.filter(
+            transaction_id=provisional_id, source=RecurringSeriesMember.Source.MANUAL
+        ).update(transaction_id=synced_id)
+        RecurringExclusion.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
 
 
 @transaction.atomic
