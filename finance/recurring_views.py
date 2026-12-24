@@ -35,6 +35,7 @@ from .recurring_services import (
     set_recurring_series_kind,
     remove_recurring_member,
     household_review,
+    take_lost_replacements,
     undo_cancel_recurring_series,
 )
 from .recurring_review import (
@@ -77,6 +78,10 @@ def _notice_unreplaced_planned_items(request, series_id, planned_names, reason="
     """Tell the member when an action removed a bill while planned items stood in for it."""
     if not planned_names or RecurringSeries.objects.filter(pk=series_id).exists():
         return
+    _say_no_longer_replaces(request, planned_names, reason)
+
+
+def _say_no_longer_replaces(request, planned_names, reason):
     for name in planned_names:
         messages.info(
             request,
@@ -320,6 +325,12 @@ def recurring_review(request):
     for series in confirmed:
         series.next_charge = next_charge(series, today=today)
     cancellable_ids = cancellable_series_ids(request.user, [item.series for item in missed])
+    # Last, since a name is given only once and this page has to show it.
+    _say_no_longer_replaces(
+        request,
+        service_or_404(lambda: take_lost_replacements(request.user)),
+        reason="removed because none of its charges count any more",
+    )
     return render(
         request,
         "finance/recurring_review.html",

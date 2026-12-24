@@ -101,6 +101,7 @@ from .planning import (  # noqa: F401
     BudgetQuerySet,
     BudgetRolloverReset,
     FundEntry,
+    LostReplacementNotice,
     PlannedItem,
     SavingsGoal,
     SavingsGoalQuerySet,

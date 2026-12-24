@@ -33,6 +33,8 @@ KEPT_SERIES_NAME = "Synthetic kept gym"
 DELETED_DISMISSED_NAMES = {"Synthetic box", "Synthetic dismissed stream"}
 KEPT_DISMISSED_NAMES = {"Synthetic dismissed gym", "Synthetic dismissed software"}
 BEFORE_DISMISSED_REPAIR = [("finance", "0102_recurring_series_name_typed")]
+# The table 0105 adds, which that step back drops.
+ADDED_AFTER_REPAIR = "finance_lostreplacementnotice"
 # 0060 appends the restorations it makes to the correction history.
 APPEND_ONLY = {"finance_transactioncorrectionhistory"}
 # Money columns a migration drops after copying their values elsewhere. Each
@@ -278,8 +280,11 @@ def test_populated_database_migrates_to_head(start):
 
         # 0103 goes back and forward again on the same rows and changes nothing more.
         settled, settled_money = _counts(), _money(money_queries)
-        for step in (BEFORE_DISMISSED_REPAIR, head):
+        # 0105's table is new and empty, and going back drops only that one.
+        assert settled[ADDED_AFTER_REPAIR] == 0
+        before_added = {table: count for table, count in settled.items() if table != ADDED_AFTER_REPAIR}
+        for step, step_counts in ((BEFORE_DISMISSED_REPAIR, before_added), (head, settled)):
             MigrationExecutor(connection).migrate(step)
-            assert (_counts(), _money(money_queries)) == (settled, settled_money)
+            assert (_counts(), _money(money_queries)) == (step_counts, settled_money)
     finally:
         MigrationExecutor(connection).migrate(head)
