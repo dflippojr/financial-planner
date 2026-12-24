@@ -1,25 +1,31 @@
 """Provisional file rows (#923): the "not matched" flag, read from the ledger, and settling rows no link will retire.
 
-Needs only the models, so list, filter, link and sharing code can use it
+Needs only the models and imported_values, so list, filter, link and sharing code can use it
 without importing the import and sync machinery in provisional_rows.
 """
 
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from finance.imported_values import redated_transaction_ids, with_imported_day
 from finance.models import AccountLink, ImportBatch, Transaction
 
 
 def later_simplefin_row_exists():
-    """An Exists() over a provisional row: SimpleFIN sent a later-dated row on its account."""
-    return Exists(
-        Transaction.objects.filter(
-            account_id=OuterRef("account_id"),
-            status=Transaction.Status.ACTIVE,
-            import_batch__source=ImportBatch.Source.SIMPLEFIN,
-            transaction_date__gt=OuterRef("provisional_day"),
-        )
+    """A condition on a provisional row: SimpleFIN sent a row for a later day on its account.
+
+    A row a member redated counts by the day SimpleFIN sent (#1044). It gets its
+    own Exists(), so the rows nobody redated still use the index on the date.
+    """
+    synced = Transaction.objects.filter(
+        account_id=OuterRef("account_id"),
+        status=Transaction.Status.ACTIVE,
+        import_batch__source=ImportBatch.Source.SIMPLEFIN,
     )
+    redated = with_imported_day(synced.filter(pk__in=redated_transaction_ids()))
+    return Q(
+        Exists(synced.filter(transaction_date__gt=OuterRef("provisional_day")).exclude(pk__in=redated_transaction_ids()))
+    ) | Q(Exists(redated.filter(imported_day__gt=OuterRef("provisional_day"))))
 
 
 def overtaken_q():

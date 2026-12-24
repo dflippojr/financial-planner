@@ -14,7 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 
-from django.db.models import Max, Min
+from django.db.models import F, Max, Min, OuterRef, Subquery
+from django.db.models.functions import Coalesce
 
 from finance.models import ImportBatch, Transaction, TransactionCorrectionHistory
 
@@ -33,6 +34,21 @@ class ImportedValues:
 
     def amount(self, pk: int, current: int) -> int:
         return self.amounts.get(pk, current)
+
+
+def redated_transaction_ids():
+    """The ids of all transactions with a corrected date, as a subquery."""
+    return TransactionCorrectionHistory.objects.filter(field_name=_Field.TRANSACTION_DATE).values("transaction_id")
+
+
+def with_imported_day(transactions):
+    """Annotate `imported_day`, the day each of `transactions` was imported with, for use inside a query."""
+    first_date_correction = TransactionCorrectionHistory.objects.filter(
+        transaction_id=OuterRef("pk"), field_name=_Field.TRANSACTION_DATE
+    ).order_by("recorded_at", "pk")
+    return transactions.annotate(
+        imported_day=Coalesce(Subquery(first_date_correction.values("previous_date")[:1]), F("transaction_date"))
+    )
 
 
 def imported_values(transactions) -> ImportedValues:
