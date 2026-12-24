@@ -349,6 +349,22 @@ class _Builder:
                     display_name="Synthetic kept gym", cadence="monthly", typical_amount_minor=-1_250, currency="USD",
                     status="confirmed", confidence="high", reasons=["Synthetic"],
                     fingerprint=_digest("series", "kept gym"), is_active=False, confirmed_at=NOW, cancelled_at=NOW)
+        # Suggestions Blair dismissed. The first was on Alex's card and has no
+        # charges left: 0103 removes it, like Alex's box above, since no account
+        # of its owner's holds the merchant. It keeps the second, whose merchant
+        # Blair's own card holds, and the third, which still has its charges.
+        for name, merchant, typical, members in (
+            ("dismissed stream", "synthetic streaming svc", -1_599, ()),
+            ("dismissed gym", "synthetic gym", -1_350, ()),
+            ("dismissed software", "synthetic software svc", -899, self.series["software"]),
+        ):
+            series = self.create(
+                "RecurringSeries", person=blair, merchant_key=merchant, display_name=f"Synthetic {name}",
+                cadence="monthly", typical_amount_minor=typical, currency="USD", status="dismissed",
+                confidence="high", reasons=["Synthetic"], fingerprint=_digest("series", name), is_active=bool(members),
+            )
+            self.bulk("RecurringSeriesMember", [self.m["RecurringSeriesMember"](series=series, transaction=row)
+                                                for row in members])
         self.create("RecurringExclusion", person=alex, transaction=self.series["streaming"][0])
 
     def balances(self):
