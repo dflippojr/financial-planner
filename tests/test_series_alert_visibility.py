@@ -5,11 +5,13 @@ from datetime import date
 import pytest
 from django.urls import reverse
 
-from finance.alert_services import alerts_for, raise_alert, unread_alert_count
+from finance.alert_ntfy import fake_transport, send_run_ntfy
+from finance.alert_services import alerts_for, raise_alert, settings_for, unread_alert_count
 from finance.lifecycle_services import delete_account, leave_household, unshare_account
 from finance.models import Account, Alert, RecurringSeries
 from finance.recurring_review import raise_recurring_review_alerts, series_accounts
-from finance.recurring_services import confirm_recurring_series, refresh_recurring_series
+from finance.recurring_services import add_recurring_members, confirm_recurring_series, refresh_recurring_series
+from finance.untracked_transfers import mark_untracked_transfer
 from tests.test_alerts import signed_in
 from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person, make_transaction
 
@@ -195,3 +197,129 @@ def test_a_repeat_raise_keeps_the_sources_of_the_original_alert():
     assert visible_titles(member) == [TITLE]
     delete_account(owner, lent.pk)
     assert visible_titles(owner) == [TITLE]
+
+
+GYM = "Synthetic Gym"
+SHOP = "Synthetic Joint Shop"
+# The joint charges' amounts from February to May, and the day each alert is due.
+BILL_ALERTS = {
+    "missed": ((-777, -777, -777, -777), date(2026, 7, 10), "was expected on"),
+    "price": ((-777, -777, -777, -999), date(2026, 5, 21), "changed from"),
+}
+
+
+def bill_with_a_copy_each(joint_minors):
+    """A bill both members confirmed, linked by joint charges.
+
+    The builder's copy started on, and is named after, charges of an account
+    they lend. The other member's copy holds the joint charges only.
+    """
+    other, builder = make_person("other"), make_person("builder")
+    household = make_household(other, builder)
+    joint = make_account(other, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD, household=household)
+    lent = make_account(
+        builder,
+        name="Synthetic Lent",
+        scope=Account.Scope.HOUSEHOLD,
+        household=household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    first = [
+        make_transaction(
+            builder, lent, transaction_date=date(2026, month, 15), amount_minor=-4321, description=GYM
+        )
+        for month in (1, 2, 3, 4)
+    ]
+    refresh_recurring_series(builder, today=date(2026, 4, 16))
+    named = RecurringSeries.objects.get(person=builder, display_name=GYM)
+    confirm_recurring_series(builder, named.pk)
+    shared = [
+        make_transaction(
+            other, joint, transaction_date=date(2026, month, 20), amount_minor=minor, description=SHOP
+        )
+        for month, minor in zip((2, 3, 4, 5), joint_minors, strict=True)
+    ]
+    add_recurring_members(builder, named.pk, [row.pk for row in shared])
+    refresh_recurring_series(other, today=date(2026, 5, 20))
+    confirm_recurring_series(other, RecurringSeries.objects.get(person=other, display_name=SHOP).pk)
+    Alert.objects.all().delete()
+    return other, builder, lent, first, shared
+
+
+def bill_titles(person, text):
+    return [title for title in visible_titles(person) if text in title]
+
+
+@pytest.fixture
+def pushed(settings):
+    """The push notices sent, as text."""
+    settings.NTFY_URL = "https://ntfy.example.invalid"
+    settings.NTFY_TOKEN = "tk_synthetic_ntfy_token_0000"
+    fake_transport.messages.clear()
+    yield lambda: [message["title"] + message["body"] for message in fake_transport.messages]
+    fake_transport.messages.clear()
+
+
+def turn_on_push(person):
+    prefs = settings_for(person)
+    prefs.ntfy_enabled, prefs.ntfy_topic = True, "synthetic-topic_1"
+    prefs.save()
+
+
+@pytest.mark.parametrize("first_pass", ["builder", "other"])
+@pytest.mark.parametrize("kind", list(BILL_ALERTS))
+def test_an_alert_follows_the_accounts_of_the_copy_that_names_it(kind, first_pass, pushed):
+    joint_minors, today, text = BILL_ALERTS[kind]
+    other, builder, lent, first, shared = bill_with_a_copy_each(joint_minors)
+    turn_on_push(other)
+    # The lent account's charges stop counting; each daily pass refreshes only its own member's copy.
+    for row in [*first, shared[0]]:
+        mark_untracked_transfer(builder, row.pk)
+    for person in (builder, other) if first_pass == "builder" else (other, builder):
+        refresh_recurring_series(person, only_if_changed=True, today=today)
+    assert bill_titles(other, text)
+
+    unshare_account(builder, lent.pk)
+
+    # Before the next refreshes, and after them.
+    assert bill_titles(other, GYM) == []
+    for person in (builder, other):
+        refresh_recurring_series(person, today=today)
+    assert bill_titles(other, GYM) == []
+    page = signed_in(other).get(reverse("alert-list"))
+    assert GYM.encode() not in page.content
+    send_run_ntfy()
+    assert [notice for notice in pushed() if GYM in notice] == []
+    assert bill_titles(builder, text)
+
+
+@pytest.mark.parametrize("kind", list(BILL_ALERTS))
+def test_an_alert_named_by_a_copy_on_accounts_the_member_still_sees_stays(kind, pushed):
+    joint_minors, today, text = BILL_ALERTS[kind]
+    other, builder, lent, first, shared = bill_with_a_copy_each(joint_minors)
+    turn_on_push(other)
+    for row in [*first, shared[0]]:
+        mark_untracked_transfer(builder, row.pk)
+    # The builder's copy is refreshed first, so it holds and is named after joint charges only.
+    refresh_recurring_series(builder, today=today)
+    refresh_recurring_series(other, today=today)
+
+    unshare_account(builder, lent.pk)
+
+    assert [title.startswith(SHOP) for title in bill_titles(other, text)] == [True]
+    send_run_ntfy()
+    # Push notices carry price changes only.
+    assert any(SHOP in notice for notice in pushed()) == (kind == "price")
+
+
+def test_an_alert_named_by_a_copy_on_a_lent_account_shows_while_it_is_shared():
+    joint_minors, today, text = BILL_ALERTS["missed"]
+    other, builder, lent, first, shared = bill_with_a_copy_each(joint_minors)
+    for row in [*first, shared[0]]:
+        mark_untracked_transfer(builder, row.pk)
+
+    refresh_recurring_series(other, today=today)
+
+    alert = alerts_for(other).get(title__contains=text)
+    assert alert.title.startswith(GYM)
+    assert lent in alert.source_accounts.all()
