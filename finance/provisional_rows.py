@@ -249,6 +249,10 @@ def _archive_retired(person, pairs, retired_ids):
 def _carry_member_work(pairs):
     """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
 
+    The sync holds the account and both transactions here, so an action that
+    changes one of the moved rows takes `lock_ledger_writer` or the account
+    lock before it locks that row (#1032).
+
     Receipts move, and so does a sinking fund's draw-down, undone or not
     (#1032): it is the same payment, so the fund's money stays as it was and
     the payment never draws a fund again. Every member's place for the charge

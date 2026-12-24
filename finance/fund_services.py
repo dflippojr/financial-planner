@@ -34,7 +34,7 @@ from .funds import (
     matching_funds,
     open_funds,
 )
-from .lifecycle_services import lock_actor_household
+from .lifecycle_services import lock_actor_household, lock_ledger_writer
 from .models import Account, AuditEvent, FundEntry, SavingsGoal
 from .months import month_start
 from .savings_goal_services import months_left
@@ -379,6 +379,8 @@ def undo_draw_down(principal, entry):
     """Put a draw-down's money back in its fund; the row stays so the transaction never draws again."""
     person = _person(principal, check_authenticated=False)
     with transaction.atomic():
+        # A sync that replaces the payment's row moves this entry, holding the account.
+        lock_ledger_writer(person)
         goal = _lock_goals(person, [entry.goal])[entry.goal_id]
         current = FundEntry.objects.select_for_update().filter(pk=entry.pk, goal=goal).first()
         if current is None:
