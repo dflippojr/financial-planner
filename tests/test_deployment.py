@@ -291,7 +291,7 @@ def test_compose_stages_csv_uploads_on_a_memory_backed_mount():
     ("services", "sources", "variable_pattern"),
     [
         # The Django settings and app code read these; the job tuning ones go to the background worker only.
-        (("app", "background"), ("finance/**/*.py", "financial_planner/**/*.py"), r"""(?:environ\.get|getenv|environ\[)\(?\s*["']([A-Z][A-Z0-9_]+)["']"""),
+        (("app", "background"), ("finance/**/*.py", "financial_planner/**/*.py"), r"""(?:environ\.get|getenv|environ\[|attempt_limit_from_env)\(?\s*["']([A-Z][A-Z0-9_]+)["']"""),
         (("backup",), ("ops/backup/*.sh",), r"\$\{?([A-Z][A-Z0-9_]*)"),
     ],
     ids=["app code", "backup scripts"],
