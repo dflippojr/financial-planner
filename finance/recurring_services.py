@@ -145,9 +145,11 @@ def merchant_key(description):
     """The letters of a description that name its merchant, without a changing reference code (#925).
 
     A word that mixes letters and digits is dropped as a code when it has
-    MIN_REFERENCE_CODE characters or more and a word naming the merchant (not
-    one of SHARED_WORDS) stands before it. Any other mixed word keeps its
-    letters: it may be the merchant's own name. So a description loses no
+    MIN_REFERENCE_CODE characters or more and a word naming the merchant
+    stands before it: one of MIN_MERCHANT_WORD letters or more that is not in
+    SHARED_WORDS. The letters of a mixed word that was kept count too, each
+    run by itself, so "7ELEVEN" names a merchant. Any other mixed word keeps
+    its letters: it may be the merchant's own name. So a description loses no
     word unless a merchant's word stays in its key.
     """
     words = []

@@ -61,7 +61,7 @@ def test_a_code_after_the_merchants_name_is_dropped(description, key):
     "Synthetic Gym", "SYNTH-MOBILE", "Synth & Sons, Inc.", "Synthé Café 0412", "O'Synth 12/24 #0042", "SYNTH BEEFCAFE",
     "12345", "", "...",
     # A code, but nothing before it says which merchant: it may be the name.
-    "P3A1F2C9", "P3A1F2C9 SYNTHSTREAM", "PAYPAL *P3A1F2C9", "POS DEBIT P3A1F2C9",
+    "P3A1F2C9", "P3A1F2C9 SYNTHSTREAM", "PAYPAL *P3A1F2C9", "POS DEBIT P3A1F2C9", "ZQ P3A1F2C9",
     # Too short to be a code.
     "SYNTHSTREAM T2", "SYNTHSTREAM N10",
 ])
@@ -143,8 +143,8 @@ def test_a_funds_payment_with_a_new_code_matches_the_series_its_item_replaces():
     item = SimpleNamespace(category_id=None)
     paid = SimpleNamespace(category_id=None, description="SYNTHINSURE K7Q2M4X8")
     other = SimpleNamespace(category_id=None, description="ZQXINSURE K7Q2M4X8")
-    assert _identity_matches(item, paid, name_key="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
-    assert not _identity_matches(item, other, name_key="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
+    assert _identity_matches(item, paid, name_letters="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
+    assert not _identity_matches(item, other, name_letters="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
 
 
 @pytest.mark.django_db

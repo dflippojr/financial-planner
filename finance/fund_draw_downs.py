@@ -77,12 +77,12 @@ def _candidate_transactions(goal, reader, household_only):
     )
 
 
-def _identity_matches(item, txn, *, name_key, series_key):
+def _identity_matches(item, txn, *, name_letters, series_key):
     if item.category_id is not None and txn.category_id == item.category_id:
         return True
     if series_key and merchant_key(txn.description) == series_key:
         return True
-    return bool(name_key) and f" {name_key} " in f" {letters_key(txn.description)} "
+    return bool(name_letters) and f" {name_letters} " in f" {letters_key(txn.description)} "
 
 
 def _retire_stale(goal, item, occurrence):
@@ -136,9 +136,9 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
     ]
     if not rows:
         return []
-    name_key = letters_key(item.name)
+    name_letters = letters_key(item.name)
     series_key = item.replaces_series.merchant_key if item.replaces_series_id and item.replaces_series else ""
-    rows = [txn for txn in rows if _identity_matches(item, txn, name_key=name_key, series_key=series_key)]
+    rows = [txn for txn in rows if _identity_matches(item, txn, name_letters=name_letters, series_key=series_key)]
     taken = drawn_occurrences(goal, item)
     used = set()
     created = []
