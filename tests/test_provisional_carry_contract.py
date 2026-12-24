@@ -1,8 +1,8 @@
-"""Class-level check for #1032 (escaped-defect): nothing tied to a transaction is forgotten when its row retires.
+"""Class-level check for #1032 and #1033 (escaped-defect): nothing tied to a transaction is forgotten when its row retires.
 
 SimpleFIN's copy of a purchase replaces the provisional file row (#923). #986
 decided what follows the purchase for receipts, tags, splits and links, and
-missed the fund draw-downs that already pointed at transactions. This lists
+missed the fund draw-downs and recurring choices that already pointed at transactions. This lists
 every relation to a transaction and fails until each one is either carried by
 `_carry_member_work` or left behind for a stated reason. A new model that
 points at a transaction fails here until someone decides.
@@ -14,7 +14,10 @@ import inspect
 from finance import provisional_rows
 from finance.models import Transaction
 
-CARRIED = {"Receipt.transaction", "TransactionTag.transaction", "FundEntry.transaction"}
+CARRIED = {
+    "Receipt.transaction", "TransactionTag.transaction", "FundEntry.transaction",
+    "RecurringSeriesMember.transaction", "RecurringExclusion.transaction",
+}
 LEFT_BEHIND = {
     "Transaction.retired_by": "set by the retirement itself",
     "TransactionCorrectionHistory.transaction": (
@@ -29,8 +32,6 @@ LEFT_BEHIND = {
     "DeletedRefundLink.original": "records links dropped from rows that were removed",
     "RuleApplicationEntry.transaction": "rules run on the SimpleFIN row in the same sync",
     "CategorySuggestion.transaction": "the sync queues suggestions for the SimpleFIN row",
-    "RecurringSeriesMember.transaction": "known gap, #1033",
-    "RecurringExclusion.transaction": "known gap, #1033",
     "RecurringPriceAcknowledgement.transaction": "the dismissal is found by its series, which stays",
 }
 
