@@ -126,9 +126,14 @@ def file_owned_days(account, cutover: date) -> OwnedDays:
     synced = Transaction.objects.filter(
         account=account, status=Transaction.Status.ACTIVE, import_batch__source=ImportBatch.Source.SIMPLEFIN
     )
+    # By the day SimpleFIN sent: a member's new date for a row does not change what each source supplied (#1047).
+    redated = imported_values(synced).days
     ranges: list[tuple[date, date]] = []
     for start, end in spans:
-        before = synced.filter(transaction_date__lte=end).aggregate(day=Max("transaction_date"))["day"]
+        others = synced.exclude(pk__in=redated).filter(transaction_date__lte=end)
+        sent = [day for day in redated.values() if day <= end]
+        sent += [day for day in others.aggregate(day=Max("transaction_date")).values() if day is not None]
+        before = max(sent, default=None)
         first = max(start, cutover, before + timedelta(days=1) if before is not None else cutover)
         if first > end:
             continue

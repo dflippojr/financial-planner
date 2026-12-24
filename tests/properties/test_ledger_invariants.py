@@ -30,6 +30,7 @@ from finance.csv_import.services import undo_import_batch
 from finance.export import money_decimal
 from finance.lifecycle_services import change_account_share_mode, share_account
 from finance.models import Account, AccountLink, ImportBatch, RefundLink, Transaction, TransferPair
+from finance.simplefin_health import last_synced_days
 from finance.simplefin_services import save_account_links, sync_connection
 from finance.transaction_export import iter_transaction_csv
 from finance.transaction_filters import visible_transaction_queryset, with_provisional_flags
@@ -781,7 +782,7 @@ def test_no_correction_makes_a_purchase_count_twice_or_hides_another(case):
         assert counted() == real
 
 
-# 3c. The labels on file rows follow what SimpleFIN sent, whatever a member redates (#1044).
+# 3c. The labels on file rows and the last synced day follow what SimpleFIN sent, whatever a member redates (#1044, #1047).
 
 @st.composite
 def redate_cases(draw):
@@ -800,7 +801,7 @@ def redate_cases(draw):
 
 
 def _labels_after(shape, world, cutover, steps):
-    """Each file row's labels, (description, provisional day, gap, not matched), once `steps` have run."""
+    """The last synced day and each file row's (description, provisional day, gap, not matched) after `steps`."""
     with ledger.isolated():
         owner, account = _new_member_with_account(shape)
         connection = ledger.link_simplefin(owner, account, cutover)
@@ -819,7 +820,7 @@ def _labels_after(shape, world, cutover, steps):
                                                      "amount": Decimal(row.amount_minor) / 100})
         rows_with_flags = with_provisional_flags(
             ledger.active_rows([account]).exclude(import_batch__source=ImportBatch.Source.SIMPLEFIN))
-        return sorted(
+        return last_synced_days({account.pk}).get(account.pk), sorted(
             (row.description, row.provisional_day, row.needs_gap_confirmation, row.provisional_overtaken)
             for row in rows_with_flags
         )

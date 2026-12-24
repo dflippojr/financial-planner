@@ -1191,6 +1191,32 @@ def _release_from_open_rows(target, items, open_rows):
         row._member_transaction_ids = None
 
 
+def move_dismissed_charges(pairs):
+    """Keep every member's dismissals when SimpleFIN's rows replace charges in them (#1047).
+
+    `pairs` are (retired id, replacement id). A dismissal holds while the
+    dismissed series has every charge of a chain, or by the ids of its charges,
+    so both follow the purchase. The caller is the sync, which holds the locks
+    that lock_ledger_writer takes.
+    """
+    replacements = dict(pairs)
+    members = list(
+        RecurringSeriesMember.objects.filter(
+            transaction_id__in=replacements, series__status=RecurringSeries.Status.DISMISSED
+        )
+    )
+    if not members:
+        return
+    for member in members:
+        member.transaction_id = replacements[member.transaction_id]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    RecurringSeriesMember.objects.bulk_update(members, ("transaction",))
+    moved = {member.series_id for member in members}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    for series in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=moved).order_by("pk"):
+        held = RecurringSeriesMember.objects.filter(series=series)
+        _assign_fingerprint(series, held.values_list("transaction_id", flat=True))
+        series.save(update_fields=("fingerprint", "updated_at"))
+
+
 def _dismissed_holders(person):
     """For each charge a dismissed series holds, the set of those series."""
     holders = defaultdict(set)
@@ -1545,8 +1571,10 @@ def _set_open_series_status(principal, series_id, status):
     # Take the household lock first, then check visibility and status on the
     # locked row: a concurrent refresh may delete or change the suggestion
     # while this request waits, and that must be a denial, not an error.
+    # A sync moves the charges of dismissed suggestions, so a dismissal waits
+    # for one: a later one would name a charge that was already replaced (#1047).
     person = require_person(principal)
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     _visible_series(person, series_id)
     series = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk=series_id).first()
     if series is None or series.status not in _OPEN_STATUSES:

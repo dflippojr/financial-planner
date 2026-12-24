@@ -11,6 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .access import DENIED
+from .account_locks import lock_accounts
 from .alert_email import notify_after_alert_run
 from .audit_services import append_event
 from .audit_operations import journal_run, outcome, scheduled_operation
@@ -353,19 +354,36 @@ def _raise_large_alerts_for(rows):
 
     Only rows that could cross some member's threshold are read, as plain
     values; rows below every threshold never become model instances.
+
+    A sync that replaces a file row holds its account and moves the row's
+    alerts (#1034). So the accounts are locked and the rows read again before
+    an alert is written: either the sync finds the alert and moves it, or this
+    finds the row retired and leaves the purchase to the sync's own alert step
+    (#1047). The accounts, not the rows: an alert also names its account, so
+    waiting for that while holding a row the sync wants would deadlock.
     """
     smallest = _smallest_large_threshold()
     if smallest is None:
         return []
     rows = rows.filter(status=Transaction.Status.ACTIVE).order_by("pk")
-    candidates = list(rows.filter(
-        Q(amount_minor__gte=smallest) | Q(amount_minor__lte=-smallest),
-    ).values_list("pk", "account_id", "amount_minor", "currency"))
+    large = rows.filter(Q(amount_minor__gte=smallest) | Q(amount_minor__lte=-smallest))
+    account_ids = set(large.order_by().values_list("account_id", flat=True).distinct())
+    if not account_ids:
+        return []
+    with transaction.atomic():
+        locked = lock_accounts(
+            account_ids, queryset=Account.objects.select_related("owner", "household"), of_self=True
+        )
+        accounts = {account.pk: account for account in locked}
+        candidates = list(
+            large.filter(account_id__in=accounts).values_list("pk", "account_id", "amount_minor", "currency")
+        )
+        return _raise_large_alerts_on(rows, candidates, accounts)
+
+
+def _raise_large_alerts_on(rows, candidates, accounts):
     if not candidates:
         return []
-    accounts = Account.objects.filter(
-        pk__in={account_id for _pk, account_id, _amount, _currency in candidates},
-    ).select_related("owner", "household").in_bulk()
 
     def bounds():
         # The summary key names the whole run, not just the candidate rows.

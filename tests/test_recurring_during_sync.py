@@ -141,7 +141,7 @@ def test_adding_a_note_to_past_charges_is_refused_when_one_was_replaced():
     assert not Transaction.objects.filter(note__contains="Synthetic note").exists()
 
 
-# These three lock the bill and then need nothing the sync holds.
+# Saving a note locks the bill and then needs nothing the sync holds. An answer to a suggestion waits (#1047).
 
 
 def test_saving_a_note_during_a_sync_keeps_the_note():
@@ -163,7 +163,6 @@ def test_answering_a_suggestion_during_a_sync_keeps_the_answer(answer, status):
 
 
 ONLY_THE_HOUSEHOLD_LOCK = {
-    "_set_open_series_status": "locks the suggestion, then only reads charges and writes the suggestion",
     "set_recurring_series_note": "locks the bill, then only reads charges and writes the bill",
 }
 

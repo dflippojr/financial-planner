@@ -29,6 +29,7 @@ from django.utils import timezone
 from .access import visible_rows
 from .audit_services import append_event, owned_audience
 from .ledger_counting import exclusion_exists_for
+from .lifecycle_services import lock_ledger_writer
 from .funds import assigned_minor, drawn_occurrences, linked_item, occurrence_tolerance_days
 from .models import (
     Account,
@@ -179,6 +180,25 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
     return created
 
 
+def _lock_fund(goal_id):
+    """Lock a fund for its draw-down, after any sync that may be replacing one of its payments; None to leave it.
+
+    A sync moves the draw-downs of the rows it retires (#1032), so one written
+    meanwhile would stay on a retired row (#1047). Every sync into an account
+    the fund reads holds the locks lock_ledger_writer takes for its reader. They
+    come before the goal, the order every fund write takes. A fund whose reader
+    changed while this waited is left to the next pass.
+    """
+    goals = SavingsGoal.objects.select_related("funds_planned_item__replaces_series", "owner").filter(pk=goal_id)
+    goal = goals.first()
+    reader = _reader(goal)[0] if goal is not None else None
+    if reader is None:
+        return None
+    lock_ledger_writer(reader)
+    goal = goals.select_for_update(of=("self",)).first()
+    return goal if goal is not None and _reader(goal)[0] == reader else None
+
+
 def apply_fund_draw_downs(*, today=None, transaction_ids=None):
     """Run draw-downs for every fund with a linked planned item, each fund in its own transaction.
 
@@ -200,12 +220,7 @@ def apply_fund_draw_downs(*, today=None, transaction_ids=None):
     for goal_id in goal_ids:
         try:
             with transaction.atomic():
-                goal = (
-                    SavingsGoal.objects.select_for_update(of=("self",))
-                    .select_related("funds_planned_item__replaces_series", "owner")
-                    .filter(pk=goal_id)
-                    .first()
-                )
+                goal = _lock_fund(goal_id)
                 if goal is None:
                     continue
                 created.extend(draw_down_goal(goal, today=today, transaction_ids=transaction_ids))

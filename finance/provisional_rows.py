@@ -44,6 +44,7 @@ from finance.csv_import.parser import GAP, PROVISIONAL
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
 from finance.imported_values import carry_corrected_amount, imported_values, latest_imported_days
 from finance.lifecycle_services import lock_actor_household
+from finance.recurring_services import move_dismissed_charges
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 from finance.transaction_alerts import move_alerts_to_replacements
 from finance.transfer_pairing import revalidate_pairs_for_leg_ids
@@ -263,8 +264,9 @@ def _carry_member_work(pairs):
     (#1032): it is the same payment, so the fund's money stays as it was and
     the payment never draws a fund again. Every member's place for the charge
     in a recurring bill they chose it for, and their removal of it from
-    detection, move too (#1033); a charge that was only detected is left for
-    the refresh to group again. A corrected amount (#1031), a hand-set
+    detection, move too (#1033), and so does its place in a suggestion they
+    dismissed (#1047); any other charge that was only detected is left for the
+    refresh to group again. A corrected amount (#1031), a hand-set
     category, a note, tags and an untracked-transfer mark are copied, so
     totals, budgets and totals by category do not shift when the row retires. A
     corrected date or description is not carried (open question on #1037). A
@@ -309,6 +311,7 @@ def _carry_member_work(pairs):
             transaction_id=provisional_id, source=RecurringSeriesMember.Source.MANUAL
         ).update(transaction_id=synced_id)
         RecurringExclusion.objects.filter(transaction_id=provisional_id).update(transaction_id=synced_id)
+    move_dismissed_charges(pairs)
 
 
 @transaction.atomic
