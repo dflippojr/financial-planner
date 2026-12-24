@@ -1,0 +1,140 @@
+"""One purchase raises one alert when SimpleFIN replaces its provisional row (#1034).
+
+An alert names a transaction by id. The SimpleFIN row that replaces a file row
+has a new id, so the alert must follow the purchase to it. All data is synthetic.
+"""
+
+from datetime import date
+
+import pytest
+from django.urls import reverse
+
+from finance.alert_services import evaluate_recent_large_transactions, mark_alert_read
+from finance.models import Alert, AlertSettings, Transaction
+from finance.unusual_spending import compute_unusual_flags, raise_unusual_alerts
+from tests.properties import harness as ledger
+from tests.properties.strategies import APPLE_CARD, Row
+
+SOFA = Row(date(2026, 10, 5), -90_000, "SYN SOFA", "", "")
+
+
+class Card:
+    def __init__(self, run_on_commit):
+        self.run_on_commit = run_on_commit
+        self.owner = ledger.make_member()
+        self.partner = ledger.make_member("partner")
+        self.account = ledger.make_account(
+            self.owner, "credit_card", household=ledger.make_household(self.owner, self.partner)
+        )
+        self.connection = ledger.link_simplefin(self.owner, self.account, date(2026, 10, 1))
+        self.alert_from(self.owner, 50_000)
+        self.alert_from(self.partner, None)
+
+    def alert_from(self, person, minor):
+        AlertSettings.objects.update_or_create(
+            person=person, defaults={"large_transaction_enabled": minor is not None, "large_transaction_minor": minor}
+        )
+
+    def file(self, *rows):
+        with self.run_on_commit(execute=True):
+            ledger.import_rows(self.owner, self.account, APPLE_CARD, list(rows))
+
+    def sync(self, *rows):
+        with self.run_on_commit(execute=True):
+            ledger.sync(self.owner, self.connection, [(f"sf-{index}", row) for index, row in enumerate(rows)])
+
+    def edit_link(self):
+        row = Transaction.objects.get(account=self.account, status="active")
+        return reverse("transaction-edit", args=[row.pk])
+
+
+@pytest.fixture
+def card(db, django_capture_on_commit_callbacks):
+    return Card(django_capture_on_commit_callbacks)
+
+
+def large_alerts(person):
+    return Alert.objects.filter(recipient=person, kind="large_transaction")
+
+
+def test_one_purchase_raises_one_large_transaction_alert_that_links_to_the_active_row(card):
+    card.file(SOFA)
+    first = large_alerts(card.owner).get()
+
+    card.sync(SOFA)
+    evaluate_recent_large_transactions()  # the daily pass looks at the new row again
+
+    alert = large_alerts(card.owner).get()
+    assert (alert.pk, alert.link) == (first.pk, card.edit_link())
+
+
+def test_a_read_alert_stays_read_after_the_sync(card):
+    card.file(SOFA)
+    mark_alert_read(card.owner, large_alerts(card.owner).get().pk)
+
+    card.sync(SOFA)
+
+    assert large_alerts(card.owner).get().read_at is not None
+
+
+def test_a_simplefin_row_that_replaced_nothing_still_raises_its_alert(card):
+    card.file(SOFA)
+    card.sync(SOFA, Row(SOFA.day, SOFA.amount_minor, "SYN SF SECOND SOFA", "", ""))
+    assert large_alerts(card.owner).count() == 2
+
+
+def test_a_purchase_below_the_threshold_when_imported_alerts_if_it_qualifies_at_the_sync(card):
+    card.alert_from(card.owner, 100_000)
+    card.file(SOFA)
+    assert not large_alerts(card.owner).exists()
+
+    card.alert_from(card.owner, 50_000)
+    card.sync(SOFA)
+
+    assert large_alerts(card.owner).get().link == card.edit_link()
+
+
+def test_each_member_is_judged_on_their_own_alerts(card):
+    card.file(SOFA)
+    card.alert_from(card.partner, 50_000)
+
+    card.sync(SOFA)
+
+    assert large_alerts(card.owner).get().link == card.edit_link()
+    assert large_alerts(card.partner).get().link == card.edit_link()
+
+
+# The unusual-spending merchant alerts name a transaction too -----------------
+
+LUNCHES = [Row(date(2026, 9, day), -1000, "SYN DINER", "", "") for day in (3, 8, 13, 18, 23)]
+FEAST = Row(date(2026, 10, 5), -20_000, "SYN DINER", "", "")
+
+
+def raise_unusual(card):
+    october = date(2026, 10, 1)
+    raise_unusual_alerts(card.owner, october, compute_unusual_flags(card.owner, october))
+    alerts = Alert.objects.filter(recipient=card.owner, kind="unusual_spending", link__endswith="/edit/")
+    return list(alerts.values_list("title", "link"))
+
+
+@pytest.mark.parametrize("sent", ["SYN DINER", "SYNDINER DOWNTOWN"], ids=["same-name", "other-name"])
+def test_an_unusual_charge_raises_one_alert(card, sent):
+    card.file(*LUNCHES, FEAST)
+    card.alert_from(card.owner, 15_000)
+    assert [title for title, _link in raise_unusual(card)] == ["Unusual charge at SYN DINER"]
+
+    card.sync(Row(FEAST.day, FEAST.amount_minor, sent, "", ""))
+
+    active = Transaction.objects.get(account=card.account, status="active", transaction_date=FEAST.day)
+    assert raise_unusual(card) == [("Unusual charge at SYN DINER", reverse("transaction-edit", args=[active.pk]))]
+
+
+def test_a_new_merchant_raises_one_alert_though_simplefin_names_it_differently(card):
+    card.file(SOFA)
+    assert len(raise_unusual(card)) == 1
+
+    card.sync(Row(SOFA.day, SOFA.amount_minor, "SYNSOFA HOME STORE", "", ""))
+
+    assert raise_unusual(card) == [
+        ("New merchant SYN SOFA above your large-transaction threshold", card.edit_link())
+    ]
