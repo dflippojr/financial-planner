@@ -43,6 +43,20 @@ def google_only_sign_in_from_env(value, client_id, client_secret):
     return enabled
 
 
+def attempt_limit_from_env(name, default=None):
+    """An attempt limit, window or block length: a whole number of at least 1.
+
+    A lower value stops start-up. Without a default, unset or empty gives None.
+    """
+    value = os.environ.get(name, default or "")
+    if default is None and not value.strip():
+        return None
+    number = int(value)
+    if number < 1:
+        raise ImproperlyConfigured(f"{name} must be at least 1, not {number}.")
+    return number
+
+
 def git_revision_from_env(value):
     """The first 12 hex digits of the GIT_SHA build arg, or "unknown" if it is not a SHA.
 
@@ -250,33 +264,27 @@ SOCIALACCOUNT_PROVIDERS = {
 # Days after an account's newest import coverage ends before it is due for import (#428).
 IMPORT_DUE_DAYS = int(os.environ.get("IMPORT_DUE_DAYS", "35"))
 INVITATION_TTL_HOURS = int(os.environ.get("INVITATION_TTL_HOURS", "48"))
-LOGIN_FAILURE_LIMIT = int(os.environ.get("LOGIN_FAILURE_LIMIT", "5"))
-LOGIN_FAILURE_WINDOW_SECONDS = int(os.environ.get("LOGIN_FAILURE_WINDOW_SECONDS", "900"))
-LOGIN_BLOCK_SECONDS = int(os.environ.get("LOGIN_BLOCK_SECONDS", "900"))
+LOGIN_FAILURE_LIMIT = attempt_limit_from_env("LOGIN_FAILURE_LIMIT", "5")
+LOGIN_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("LOGIN_FAILURE_WINDOW_SECONDS", "900")
+LOGIN_BLOCK_SECONDS = attempt_limit_from_env("LOGIN_BLOCK_SECONDS", "900")
 # A cap per username, whatever the client address, so rotating addresses can't
 # buy unlimited guesses. The block ends with its window to keep any lockout short.
-LOGIN_USERNAME_FAILURE_LIMIT = int(os.environ.get("LOGIN_USERNAME_FAILURE_LIMIT", "20"))
-LOGIN_USERNAME_FAILURE_WINDOW_SECONDS = int(os.environ.get("LOGIN_USERNAME_FAILURE_WINDOW_SECONDS", "900"))
-
-
-def _optional_int(name):
-    value = os.environ.get(name, "").strip()
-    return int(value) if value else None
-
+LOGIN_USERNAME_FAILURE_LIMIT = attempt_limit_from_env("LOGIN_USERNAME_FAILURE_LIMIT", "20")
+LOGIN_USERNAME_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("LOGIN_USERNAME_FAILURE_WINDOW_SECONDS", "900")
 
 # The confirmation step (/reauth/ and passkey confirmations) and account
 # recovery count failures on counters of their own, so failed sign-ins can't
 # block them. Each limit left unset uses the matching LOGIN_ value.
-REAUTH_FAILURE_LIMIT = _optional_int("REAUTH_FAILURE_LIMIT")
-REAUTH_FAILURE_WINDOW_SECONDS = _optional_int("REAUTH_FAILURE_WINDOW_SECONDS")
-REAUTH_BLOCK_SECONDS = _optional_int("REAUTH_BLOCK_SECONDS")
-REAUTH_USERNAME_FAILURE_LIMIT = _optional_int("REAUTH_USERNAME_FAILURE_LIMIT")
-REAUTH_USERNAME_FAILURE_WINDOW_SECONDS = _optional_int("REAUTH_USERNAME_FAILURE_WINDOW_SECONDS")
-RECOVERY_FAILURE_LIMIT = _optional_int("RECOVERY_FAILURE_LIMIT")
-RECOVERY_FAILURE_WINDOW_SECONDS = _optional_int("RECOVERY_FAILURE_WINDOW_SECONDS")
-RECOVERY_BLOCK_SECONDS = _optional_int("RECOVERY_BLOCK_SECONDS")
-RECOVERY_USERNAME_FAILURE_LIMIT = _optional_int("RECOVERY_USERNAME_FAILURE_LIMIT")
-RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS = _optional_int("RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS")
+REAUTH_FAILURE_LIMIT = attempt_limit_from_env("REAUTH_FAILURE_LIMIT")
+REAUTH_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("REAUTH_FAILURE_WINDOW_SECONDS")
+REAUTH_BLOCK_SECONDS = attempt_limit_from_env("REAUTH_BLOCK_SECONDS")
+REAUTH_USERNAME_FAILURE_LIMIT = attempt_limit_from_env("REAUTH_USERNAME_FAILURE_LIMIT")
+REAUTH_USERNAME_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("REAUTH_USERNAME_FAILURE_WINDOW_SECONDS")
+RECOVERY_FAILURE_LIMIT = attempt_limit_from_env("RECOVERY_FAILURE_LIMIT")
+RECOVERY_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("RECOVERY_FAILURE_WINDOW_SECONDS")
+RECOVERY_BLOCK_SECONDS = attempt_limit_from_env("RECOVERY_BLOCK_SECONDS")
+RECOVERY_USERNAME_FAILURE_LIMIT = attempt_limit_from_env("RECOVERY_USERNAME_FAILURE_LIMIT")
+RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS")
 PASSKEY_PENDING_MAX_AGE_SECONDS = int(os.environ.get("PASSKEY_PENDING_MAX_AGE_SECONDS", "300"))
 REAUTH_WINDOW_SECONDS = int(os.environ.get("REAUTH_WINDOW_SECONDS", "600"))
 GOOGLE_REAUTH_MAX_AGE_SECONDS = int(os.environ.get("GOOGLE_REAUTH_MAX_AGE_SECONDS", "300"))
