@@ -21,7 +21,8 @@ nothing here compares amounts (#671, #732).
 
 Every row day here is the date SimpleFIN would give a row: a card export's
 posted date, read from `original_fields`, or the transaction date when that is
-missing.
+missing. It is the day the row was imported with, whatever a member has since
+corrected its date to (#1031).
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from django.db.models import Max
 
 from finance.csv_import.parser import parse_posted_date
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
+from finance.imported_values import imported_days, imported_values
 from finance.models import ImportBatch, Transaction
 
 FILE_IMPORT_SOURCES = (
@@ -59,11 +61,12 @@ def _file_rows(active):
 
 def _card_row_days(rows):
     """The day of each card-export row in `rows`, by its posted date."""
-    card_rows = rows.filter(import_batch__source__in=POSTED_DATE_MAPPINGS).values_list(
-        "import_batch__source", "original_fields", "transaction_date"
-    )
-    for source, original_fields, transaction_date in card_rows.iterator():
-        yield row_day(source, original_fields, transaction_date)
+    card_rows = rows.filter(import_batch__source__in=POSTED_DATE_MAPPINGS)
+    imported = imported_values(card_rows)
+    for pk, source, original_fields, transaction_date in card_rows.values_list(
+        "pk", "import_batch__source", "original_fields", "transaction_date"
+    ).iterator():
+        yield row_day(source, original_fields, imported.day(pk, transaction_date))
 
 
 def latest_file_day(active, *, owned: tuple[date, date] | None = None) -> date | None:
@@ -73,10 +76,8 @@ def latest_file_day(active, *, owned: tuple[date, date] | None = None) -> date |
     the cut-over; their rows cannot collide with a sync, which skips those days.
     """
     rows = _file_rows(active)
-    plain = rows.exclude(import_batch__source__in=POSTED_DATE_MAPPINGS)
-    if owned is not None:
-        plain = plain.exclude(transaction_date__range=owned)
-    latest = plain.aggregate(day=Max("transaction_date"))["day"]
+    span = imported_days(rows.exclude(import_batch__source__in=POSTED_DATE_MAPPINGS), outside=owned)
+    latest = span[1] if span is not None else None
     for day in _card_row_days(rows):
         if owned is not None and owned[0] <= day <= owned[1]:
             continue

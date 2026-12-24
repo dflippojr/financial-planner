@@ -33,6 +33,7 @@ from finance.models import Account, AccountLink, ImportBatch, RefundLink, Transa
 from finance.simplefin_services import save_account_links, sync_connection
 from finance.transaction_export import iter_transaction_csv
 from finance.transaction_filters import visible_transaction_queryset
+from finance.transaction_services import correct_transaction
 from tests.money_helpers import minor_from_decimal_string
 
 from . import harness as ledger
@@ -690,6 +691,94 @@ def test_no_order_of_imports_syncs_cutover_edits_and_undos_counts_a_transaction_
         for key, count in stored.items():
             per_transaction[index_of[key]] += count
         assert all(count == 1 for count in per_transaction.values()), per_transaction
+
+
+# 3b. A correction never makes a purchase count twice, and never hides another one (#1031).
+
+@st.composite
+def correction_cases(draw):
+    """The steps of `cutover_edit_cases` with date and amount corrections among them.
+
+    Few days and amounts, for the purchases and the corrections alike, so
+    equal purchases, and corrections that make one purchase look like another,
+    come up often.
+    """
+    shape = draw(st.sampled_from((HUNTINGTON, CAPITAL_ONE, APPLE_CARD)))
+    anchor = draw(st.dates(date(2025, 3, 1), date(2026, 8, 1)))
+    near = st.integers(-3, 3).map(lambda offset: shifted(anchor, offset))
+    sizes = st.sampled_from((-1500, -1200))
+    world = draw(rows(min_size=1, max_size=5, unique=True, lag_strategy=_card_lags(shape), day_strategy=near,
+                      amount_strategy=sizes))
+    indexes = st.lists(st.integers(0, len(world) - 1), min_size=1, max_size=len(world), unique=True)
+    csv_files = draw(st.lists(indexes, min_size=1, max_size=2))
+    feeds = draw(st.lists(indexes, min_size=1, max_size=2))
+    corrections = draw(st.lists(st.tuples(st.integers(0, 4), near, sizes), min_size=1, max_size=3))
+    operations = ([("csv", i) for i in range(len(csv_files))] + [("sync", i) for i in range(len(feeds))]
+                  + [("link", cutover) for cutover in draw(st.lists(st.one_of(st.none(), near), max_size=2))]
+                  + [("undo", pick) for pick in draw(st.lists(st.integers(0, 3), max_size=1))]
+                  + [("correct", correction) for correction in corrections])
+    first_cutover = draw(st.one_of(st.none(), near))
+    return shape, tuple(world), csv_files, feeds, (("link", first_cutover), *draw(st.permutations(operations)))
+
+
+def _correct_one_row(owner, account, pick, day, amount_minor):
+    """Give the active row at position `pick` (modulo how many there are) another date and amount, if any."""
+    stored = list(ledger.active_rows([account]).order_by("pk"))
+    if stored:
+        row = stored[pick % len(stored)]
+        correct_transaction(owner, row, {"transaction_date": day, "description": row.description,
+                                         "amount": Decimal(amount_minor) / 100})
+
+
+SYN_CAFE = Row(date(2026, 3, 12), -1500, "SYN CAFE N0", "", "SYN-00000")
+CORRECTED_AMOUNT = ("correct", (0, SYN_CAFE.day, -1200))
+CORRECTED_DATE = ("correct", (0, date(2026, 3, 11), -1500))
+
+
+@given(correction_cases())
+@example((HUNTINGTON, (SYN_CAFE,), [[0]], [[0]],
+          (("link", date(2026, 3, 1)), ("sync", 0), CORRECTED_AMOUNT, ("csv", 0))))
+@example((HUNTINGTON, (SYN_CAFE,), [[0]], [[0]],
+          (("link", date(2026, 3, 1)), ("sync", 0), CORRECTED_DATE, ("csv", 0))))
+@example((HUNTINGTON, (SYN_CAFE,), [[0]], [[0]],
+          (("link", date(2026, 3, 1)), ("csv", 0), CORRECTED_AMOUNT, ("sync", 0))))
+# The link comes after the correction, so its default cut-over must follow the imported day.
+@example((HUNTINGTON, (SYN_CAFE,), [[0]], [[0]],
+          (("csv", 0), ("correct", (0, date(2026, 3, 9), -1500)), ("link", None), ("sync", 0))))
+def test_no_correction_makes_a_purchase_count_twice_or_hides_another(case):
+    shape, world, csv_files, feeds, steps = case
+    # What a source sent, by the description it used: a correction here never changes the description.
+    sent = {shape.stored_description(row): (posted_day(row), row.amount_minor) for row in world}
+    sent |= {_feed_row(i, row).payee: (posted_day(row), row.amount_minor) for i, row in enumerate(world)}
+    real = Counter((posted_day(row), row.amount_minor) for row in world)
+    with ledger.isolated():
+        owner = ledger.make_member()
+        ledger.make_household(owner)
+        account = ledger.make_account(owner, shape.account_type)
+        connection = ledger.claim_simplefin(owner)
+        linked = False
+
+        def counted():
+            """The active rows per (day, amount) their source sent."""
+            return Counter(sent[text] for text in ledger.active_rows([account]).values_list("description", flat=True))
+
+        for kind, value in steps:
+            if kind == "csv":
+                ledger.import_rows(owner, account, shape, [world[i] for i in csv_files[value]])
+            elif kind == "link":
+                linked = ledger.save_link(owner, connection, account, value) or linked
+            elif kind == "undo":
+                _undo_one_batch(owner, account, value)
+            elif kind == "correct":
+                _correct_one_row(owner, account, *value)
+            elif linked:
+                ledger.sync(owner, connection, [(i, _feed_row(i, world[i])) for i in feeds[value]])
+            # Purchases of one day and amount are matched one for one, so they are counted together.
+            assert not counted() - real, kind
+
+        # A file with every purchase brings in each one still missing, and no more.
+        ledger.import_rows(owner, account, shape, list(world))
+        assert counted() == real
 
 
 # 4. Transfers net to zero; a refund never reduces spending that was never counted.
