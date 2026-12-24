@@ -370,3 +370,73 @@ def test_the_message_after_saving_promises_the_note_only_when_new_charges_get_it
 
     assert "Note saved." in page
     assert ("New charges in this series will get it." in page) is not mixed
+
+
+EVERY_NEW_CHARGE = "New transactions get the note on their own."
+PRIVATE_ONLY = "New charges on private accounts get the note on their own; new charges on joint accounts do not."
+
+
+def _join_by_hand(home, series, account):
+    """A new charge on `account` that joins the bill, and the note it then has."""
+    charge = home.charge(account, date(2025, 9, 1))
+    add_recurring_members(home.owner, series.pk, [charge.pk])
+    return _notes([charge])
+
+
+@pytest.mark.parametrize("bill", ["mixed", "private"])
+def test_the_note_page_of_a_bill_with_a_private_charge(home, bill):
+    series = _mixed_bill(home)[0] if bill == "mixed" else home.bill(home.card)[0]
+
+    page = " ".join(_save_on_page(home, series).split())
+
+    assert EVERY_NEW_CHARGE not in page
+    assert PRIVATE_ONLY in page
+    assert "each new charge" not in page
+    assert ("New charges like them are left out too." in page) is (bill == "mixed")
+    assert (_join_by_hand(home, series, home.joint), _join_by_hand(home, series, home.card)) == ({""}, {NOTE})
+
+
+def test_the_note_page_of_a_joint_bill(home):
+    series, _rows = home.bill(home.joint)
+
+    page = " ".join(_save_on_page(home, series).split())
+
+    assert EVERY_NEW_CHARGE in page
+    assert PRIVATE_ONLY not in page
+    assert _join_by_hand(home, series, home.joint) == {NOTE}
+
+
+def test_the_note_page_when_a_private_charge_joins_a_joint_bill(home):
+    series, _rows = home.bill(home.joint)
+    set_recurring_series_note(home.owner, series.pk, NOTE)
+    assert _join_by_hand(home, series, home.card) == {NOTE}
+
+    page = " ".join(_note_page(home, series).split())
+
+    assert "3 charges are left out" in page
+    assert EVERY_NEW_CHARGE not in page
+    assert PRIVATE_ONLY in page
+    assert _join_by_hand(home, series, home.joint) == {""}
+
+
+def test_the_note_page_when_a_lone_members_private_charge_joins_a_joint_bill(lone_home):
+    series, _rows = lone_home.bill(lone_home.joint)
+    set_recurring_series_note(lone_home.owner, series.pk, NOTE)
+    assert _join_by_hand(lone_home, series, lone_home.card) == {NOTE}
+
+    page = " ".join(_note_page(lone_home, series).split())
+
+    assert EVERY_NEW_CHARGE in page
+    assert _join_by_hand(lone_home, series, lone_home.joint) == {NOTE}
+
+
+def test_the_note_page_of_a_member_without_a_household():
+    owner = make_person("owner")
+    card = make_account(owner, name="Synthetic Card")
+    rows = add_monthly_charges(owner, card, description=BILL)
+    series = create_manual_series(owner, BILL, "monthly", [row.pk for row in rows])
+    set_recurring_series_note(owner, series.pk, NOTE)
+
+    page = signed_in(owner).get(reverse("recurring-note", args=[series.pk])).content.decode()
+
+    assert EVERY_NEW_CHARGE in page
