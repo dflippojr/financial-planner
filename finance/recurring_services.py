@@ -112,6 +112,8 @@ SHARED_WORDS = frozenset(
     auth pending posted contactless tap signature charge charges fee fees refund return order orders invoice inv
     ref reference number num trace conf confirmation trans tran transaction trn txn terminal
     paypal venmo zelle cash cashapp square stripe toast tst shopify klarna affirm afterpay clover sumup
+    zettle izettle worldpay adyen paddle fastspring sezzle doordash grubhub postmates
+    sale sales purch acct account checking savings debitcard hold
     jan feb mar apr may jun jul aug sep sept oct nov dec
     inc llc ltd corp company intl international usa
     store stores shop shops shopping market markets marketplace mart outlet cafe coffee bar grill restaurant kitchen
@@ -123,6 +125,20 @@ SHARED_WORDS = frozenset(
 # A shorter word may be initials; a shorter mixed token is more likely a name (3M, H2O, A24).
 MIN_MERCHANT_WORD = 3
 MIN_REFERENCE_CODE = 4
+
+
+def _cut_to_key(words):
+    # Cut here, not at save time, so grouping and the stored key always agree.
+    return " ".join(words)[: RecurringSeries._meta.get_field("merchant_key").max_length].rstrip()
+
+
+def letters_key(text):
+    """Every run of letters in a text, codes included, for finding one text inside another.
+
+    What merchant_key drops depends on the words before it, so a name's
+    merchant key need not appear in the key of a description that holds it.
+    """
+    return _cut_to_key(re.findall(r"[a-z]+", text.casefold()))
 
 
 def merchant_key(description):
@@ -145,8 +161,7 @@ def merchant_key(description):
         merchant_named = merchant_named or any(
             len(word) >= MIN_MERCHANT_WORD and word not in SHARED_WORDS for word in letters
         )
-    # Cut here, not at save time, so grouping and the stored key always agree.
-    return " ".join(words)[: RecurringSeries._meta.get_field("merchant_key").max_length].rstrip()
+    return _cut_to_key(words)
 
 
 # A bill due at the end of the month keeps its day after a month too short

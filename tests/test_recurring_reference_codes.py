@@ -6,8 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from finance.fund_draw_downs import _identity_matches
-from finance.models import AlertSettings, Person, RecurringSeries
+from finance.fund_draw_downs import _identity_matches, apply_fund_draw_downs
+from finance.fund_services import assign_to_fund
+from finance.models import Account, AlertSettings, Person, PlannedItem, RecurringSeries
 from finance.recurring_services import (
     MAX_CHARGES_PER_MERCHANT,
     SHARED_WORDS,
@@ -21,10 +22,12 @@ from finance.recurring_services import (
 )
 from finance.unusual_spending import compute_unusual_flags
 from tests.recurring_reference_helpers import AMOUNT, CODES, charge_monthly, held, key_with_codes, setup_member
-from tests.test_recurring import make_transaction
+from tests.test_recurring import make_person, make_transaction
+from tests.test_sinking_funds import TODAY, add_balance, link_item, make_fund, make_item
+from tests.test_sinking_funds import make_account as make_fund_account
 
 # Names that mix letters and digits themselves.
-MIXED_NAMES = ("7ELEVEN", "3M", "H2O", "A24", "24HR", "24HOUR", "F45", "1800FLOWERS", "BEST4LESS", "FOREVER21")
+MIXED_NAMES = ("7ELEVEN", "3M", "H2O", "A24", "24HR", "24HOUR", "Q45", "1800ZQXVILLE", "BEST4LESS", "SYNTHO21")
 
 
 @pytest.mark.django_db
@@ -91,6 +94,13 @@ def test_two_merchants_with_mixed_names_do_not_fall_together(pattern):
         assert merchant_key(pattern.format(left)) != merchant_key(pattern.format(right)), (left, right)
 
 
+def test_known_limits_of_the_rule():
+    # After a word that names a merchant, a longer mixed word reads as a code, even if it is another merchant's name.
+    assert merchant_key("ZQXVILLE 7ELEVEN") == merchant_key("ZQXVILLE 24HOUR") == "zqxville"
+    # A counter that grows to 4 characters starts to read as a code.
+    assert (merchant_key("SYNTHMART A99"), merchant_key("SYNTHMART A100")) == ("synthmart a", "synthmart")
+
+
 @pytest.mark.django_db
 def test_two_mixed_name_merchants_give_two_series():
     owner, account = setup_member()
@@ -135,6 +145,31 @@ def test_a_funds_payment_with_a_new_code_matches_the_series_its_item_replaces():
     other = SimpleNamespace(category_id=None, description="ZQXINSURE K7Q2M4X8")
     assert _identity_matches(item, paid, name_key="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
     assert not _identity_matches(item, other, name_key="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("name, description, draws", [
+    ("BEST4LESS", "SYNTHMART BEST4LESS 0412", True),
+    ("Synthetic Tuition", "SYNTHETIC TUITION K7Q2M4X8", True),
+    ("Tuition FALL2026", "ZQX TUITION 0412", False),
+])
+def test_a_fund_reads_its_items_name_in_a_description_as_before(name, description, draws):
+    """No category and no replaced series, so only the item's name can match."""
+    owner = make_person("owner")
+    savings = make_fund_account(owner)
+    checking = make_fund_account(owner, name="Synthetic Checking", account_type=Account.Type.CHECKING)
+    add_balance(savings, 200_000)
+    fund = make_fund(owner, savings, target=120_000)
+    item = make_item(owner, amount=120_000, start=date(2026, 12, 10))
+    PlannedItem.objects.filter(pk=item.pk).update(name=name)
+    link_item(fund, item, linked_on=date(2026, 11, 1))
+    assign_to_fund(owner, fund, 100_000, today=TODAY)
+    paid = make_transaction(owner, checking, transaction_date=date(2026, 12, 11), amount_minor=-95_000,
+                            description=description)
+
+    created = apply_fund_draw_downs(today=date(2026, 12, 12))
+
+    assert [entry.transaction_id for entry in created] == ([paid.pk] if draws else [])
 
 
 def test_a_series_keeps_its_name_when_every_description_is_as_common():

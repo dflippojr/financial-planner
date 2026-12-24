@@ -15,6 +15,8 @@ SHARED_WORDS = frozenset(
     auth pending posted contactless tap signature charge charges fee fees refund return order orders invoice inv
     ref reference number num trace conf confirmation trans tran transaction trn txn terminal
     paypal venmo zelle cash cashapp square stripe toast tst shopify klarna affirm afterpay clover sumup
+    zettle izettle worldpay adyen paddle fastspring sezzle doordash grubhub postmates
+    sale sales purch acct account checking savings debitcard hold
     jan feb mar apr may jun jul aug sep sept oct nov dec
     inc llc ltd corp company intl international usa
     store stores shop shops shopping market markets marketplace mart outlet cafe coffee bar grill restaurant kitchen
