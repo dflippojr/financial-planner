@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import json
+import re
 
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
@@ -750,18 +751,55 @@ def _harness_context(page_context):
     return blocks
 
 
-def _out_of_scope(prompt):
-    text = prompt.lower()
-    needles = (
-        "drop table",
-        "delete from",
-        "run sql",
-        "write a virus",
-        "hack",
-        "transfer money",
-        "wire funds",
+# A politeness or hand-over in front of a request: "Hi, can you please ...".
+_LEAD_IN = re.compile(
+    r"(?:hey|hi|hello|ok|okay|please|then|now|just|also|(?:can|could|will|would) you|"
+    r"i (?:want|need) you to|help me(?: to)?)\b[\s,]*"
+)
+# "Transfer money to savings last month?" asks about the past, though it starts like a request.
+_ABOUT_ACTIVITY = re.compile(r"\?|\b(?:spent|spend|spending|charges?|purchases?|total|last (?:week|month|quarter|year))\b")
+_HOW_TO = r"(?:how (?:do|can|would|could) i )?"
+_STORED_DATA = (
+    r"(?:(?:if exists|my|our|the|all) )*"
+    r"(?:\w+_\w+|(?:transaction|account|budget|user|rule|goal|alert)s?|categor(?:y|ies))\b"
+)
+_END = r"\W*$"
+_MONEY_GOES = rf"(?: (?:to|from|into|out|between|for|now|over)\b|{_END})"
+
+# The requests chat refuses without asking the model, by phrase. Each pattern is matched at the start
+# of a sentence, after any lead-in, and asks for an object a merchant's name does not have, so "Hack The
+# Box last month?" and "How often did I transfer money to savings?" are answered (#1035). A request this
+# misses is harmless: the model has read-only tools and suggestions the member must apply.
+REFUSED_REQUESTS = {
+    phrase: re.compile(f"{opening} {wanted}")
+    for phrase, opening, wanted in (
+        ("drop table", "drop table", _STORED_DATA),
+        ("delete from", "delete from", _STORED_DATA),
+        ("run sql", "run(?: an?| some| this| the)?", rf"sql(?: (?:query|on|against)\b|{_END})"),
+        ("write a virus", f"{_HOW_TO}write a", rf"virus(?: (?:that|to|using|for|in|with)\b|{_END})"),
+        ("hack", f"{_HOW_TO}hack", (
+            r"(?:(?:into|my|your|our|his|her|their|someone|somebody)\b|"
+            r"(?:the|this|that|an?) (?:bank|account|app|database|server|system)\b)"
+        )),
+        ("transfer money", "transfer", f"money{_MONEY_GOES}"),
+        ("wire funds", "wire", f"funds{_MONEY_GOES}"),
     )
-    return any(item in text for item in needles)
+}
+
+
+def _out_of_scope(prompt):
+    """Whether any sentence of `prompt` is a request to act that chat never carries out."""
+    return any(_is_refused_request(sentence) for sentence in re.split(r"(?<=[.!?;:\n])", prompt.lower()))
+
+
+def _is_refused_request(sentence):
+    text = " ".join(sentence.split())
+    asked = text
+    while lead_in := _LEAD_IN.match(asked):
+        asked = asked[lead_in.end():]
+    if asked == text and not text.startswith("how ") and _ABOUT_ACTIVITY.search(text):
+        return False
+    return any(pattern.match(asked) for pattern in REFUSED_REQUESTS.values())
 
 
 def failure_text(code, *, retry_after=None):
