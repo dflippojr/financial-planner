@@ -34,7 +34,7 @@ from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
-from django.db.models import Max, Q
+from django.db.models import Q
 from django.utils import timezone
 
 from finance.access import DENIED, require_person, visible_rows
@@ -42,7 +42,7 @@ from finance.account_locks import lock_account
 from finance.audit_services import record
 from finance.csv_import.parser import GAP, PROVISIONAL
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
-from finance.imported_values import carry_corrected_amount, imported_values
+from finance.imported_values import carry_corrected_amount, imported_values, latest_imported_days
 from finance.lifecycle_services import lock_actor_household
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 from finance.transaction_alerts import move_alerts_to_replacements
@@ -128,15 +128,19 @@ def _gap_days(account, link, days) -> set[date]:
     """
     if not days:
         return set()
+    # By the day SimpleFIN sent: a member's new date for a row does not change what arrived (#1044).
     synced = _simplefin_rows(account)
-    latest = synced.aggregate(day=Max("transaction_date"))["day"]
+    latest = latest_imported_days(synced).get(account.pk)
     if latest is None:
         return set()
     candidates = {day for day in days if day < latest}
     if not candidates:
         return set()
-    with_rows = set(synced.filter(transaction_date__in=candidates).values_list("transaction_date", flat=True))
-    candidates -= with_rows
+    redated = imported_values(synced).days
+    candidates -= set(redated.values())
+    candidates -= set(
+        synced.filter(transaction_date__in=candidates).exclude(pk__in=redated).values_list("transaction_date", flat=True)
+    )
     if not candidates:
         return set()
     ranges = list(

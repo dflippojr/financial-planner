@@ -70,6 +70,27 @@ def imported_days(rows, *, outside: tuple[date, date] | None = None) -> tuple[da
     return (min(days), max(days)) if days else None
 
 
+def latest_imported_days(rows) -> dict[int, date]:
+    """The latest day the rows of queryset `rows` were imported with, by account id.
+
+    At most three queries, however many rows there are. The date corrections are
+    read first and on their own: inside a query over `rows`, PostgreSQL may look
+    up the history of every row, corrected or not (#1044).
+    """
+    first_days = dict(
+        TransactionCorrectionHistory.objects.filter(field_name=_Field.TRANSACTION_DATE)
+        # Newest first, as in imported_values, so the first correction is the one left standing.
+        .order_by("-recorded_at", "-pk")
+        .values_list("transaction_id", "previous_date")
+    )
+    latest = dict(
+        rows.exclude(pk__in=first_days).order_by().values_list("account_id").annotate(day=Max("transaction_date"))
+    )
+    for pk, account_id in rows.filter(pk__in=first_days).values_list("pk", "account_id"):
+        latest[account_id] = max(latest.get(account_id, date.min), first_days[pk])
+    return latest
+
+
 def carry_corrected_amount(old: Transaction, new: Transaction) -> bool:
     """Put the member's corrected amount of `old` on `new`, the source's own copy of it, with its history.
 

@@ -1,25 +1,38 @@
 """Provisional file rows (#923): the "not matched" flag, read from the ledger, and settling rows no link will retire.
 
-Needs only the models, so list, filter, link and sharing code can use it
+Needs only the models and imported_values, so list, filter, link and sharing code can use it
 without importing the import and sync machinery in provisional_rows.
 """
 
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Q, Value
 from django.utils import timezone
 
+from finance.imported_values import latest_imported_days
 from finance.models import AccountLink, ImportBatch, Transaction
 
 
-def later_simplefin_row_exists():
-    """An Exists() over a provisional row: SimpleFIN sent a later-dated row on its account."""
-    return Exists(
-        Transaction.objects.filter(
-            account_id=OuterRef("account_id"),
-            status=Transaction.Status.ACTIVE,
-            import_batch__source=ImportBatch.Source.SIMPLEFIN,
-            transaction_date__gt=OuterRef("provisional_day"),
-        )
+def _before_the_latest_simplefin_day():
+    """A condition on a provisional row: SimpleFIN sent a row for a later day on its account.
+
+    The latest day is worked out here, once for each account with provisional
+    rows, and by the day SimpleFIN sent, not a member's corrected date (#1044).
+    Each step is a query of its own, so PostgreSQL cannot repeat it for every row.
+    """
+    condition = Q(Value(False))
+    accounts = list(
+        Transaction.objects.filter(status=Transaction.Status.ACTIVE, provisional_day__isnull=False)
+        .order_by().values_list("account_id", flat=True).distinct()
     )
+    if not accounts:
+        return condition
+    synced = Transaction.objects.filter(
+        account_id__in=accounts,
+        status=Transaction.Status.ACTIVE,
+        import_batch__source=ImportBatch.Source.SIMPLEFIN,
+    )
+    for account_id, day in latest_imported_days(synced).items():
+        condition |= Q(account_id=account_id, provisional_day__lt=day)
+    return condition
 
 
 def overtaken_q():
@@ -27,9 +40,11 @@ def overtaken_q():
 
     Gap rows are left out, confirmed or not: their own flag asks the member
     about exactly this, and a confirmed one has been checked.
+
+    Reads the ledger when called, so build it for the query that uses it.
     """
     return Q(
-        later_simplefin_row_exists(),
+        _before_the_latest_simplefin_day(),
         status=Transaction.Status.ACTIVE,
         provisional_day__isnull=False,
         needs_gap_confirmation=False,
