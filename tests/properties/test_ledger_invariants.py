@@ -32,7 +32,7 @@ from finance.lifecycle_services import change_account_share_mode, share_account
 from finance.models import Account, AccountLink, ImportBatch, RefundLink, Transaction, TransferPair
 from finance.simplefin_services import save_account_links, sync_connection
 from finance.transaction_export import iter_transaction_csv
-from finance.transaction_filters import visible_transaction_queryset
+from finance.transaction_filters import visible_transaction_queryset, with_provisional_flags
 from finance.transaction_services import correct_transaction
 from tests.money_helpers import minor_from_decimal_string
 
@@ -779,6 +779,65 @@ def test_no_correction_makes_a_purchase_count_twice_or_hides_another(case):
         # A file with every purchase brings in each one still missing, and no more.
         ledger.import_rows(owner, account, shape, list(world))
         assert counted() == real
+
+
+# 3c. The labels on file rows follow what SimpleFIN sent, whatever a member redates (#1044).
+
+@st.composite
+def redate_cases(draw):
+    """Files, syncs and new dates for SimpleFIN's rows in any order, on a linked account and few days."""
+    shape = draw(st.sampled_from((HUNTINGTON, CAPITAL_ONE, APPLE_CARD)))
+    anchor = draw(st.dates(date(2025, 3, 1), date(2026, 8, 1)))
+    near = st.integers(-3, 3).map(lambda offset: shifted(anchor, offset))
+    world = draw(rows(min_size=2, max_size=6, unique=True, lag_strategy=_card_lags(shape), day_strategy=near,
+                      amount_strategy=st.sampled_from((-1500, -1200))))
+    indexes = st.lists(st.integers(0, len(world) - 1), min_size=1, max_size=len(world), unique=True)
+    operations = ([("csv", picks) for picks in draw(st.lists(indexes, min_size=1, max_size=2))]
+                  + [("sync", picks) for picks in draw(st.lists(indexes, min_size=1, max_size=2))]
+                  + [("redate", redate) for redate in draw(
+                      st.lists(st.tuples(st.integers(0, 4), near), min_size=1, max_size=3))])
+    return shape, tuple(world), shifted(anchor, -4), tuple(draw(st.permutations(operations)))
+
+
+def _labels_after(shape, world, cutover, steps):
+    """Each file row's labels, (description, provisional day, gap, not matched), once `steps` have run."""
+    with ledger.isolated():
+        owner, account = _new_member_with_account(shape)
+        connection = ledger.link_simplefin(owner, account, cutover)
+        for kind, value in steps:
+            if kind == "csv":
+                ledger.import_rows(owner, account, shape, [world[i] for i in value])
+            elif kind == "sync":
+                ledger.sync(owner, connection, [(i, _feed_row(i, world[i])) for i in value])
+            else:
+                pick, day = value
+                sent = list(ledger.active_rows([account]).filter(
+                    import_batch__source=ImportBatch.Source.SIMPLEFIN).order_by("pk"))
+                if sent:
+                    row = sent[pick % len(sent)]
+                    correct_transaction(owner, row, {"transaction_date": day, "description": row.description,
+                                                     "amount": Decimal(row.amount_minor) / 100})
+        rows_with_flags = with_provisional_flags(
+            ledger.active_rows([account]).exclude(import_batch__source=ImportBatch.Source.SIMPLEFIN))
+        return sorted(
+            (row.description, row.provisional_day, row.needs_gap_confirmation, row.provisional_overtaken)
+            for row in rows_with_flags
+        )
+
+
+SYN_BAKERY = Row(date(2026, 3, 12), -700, "SYN BAKERY N1", "", "SYN-00001")
+SYN_BOOKS = Row(date(2026, 3, 14), -900, "SYN BOOKS N2", "", "SYN-00002")
+
+
+@given(redate_cases())
+@example((HUNTINGTON, (SYN_CAFE, SYN_BAKERY, SYN_BOOKS), date(2026, 3, 1),
+          (("sync", [0, 2]), ("redate", (0, date(2026, 3, 13))), ("csv", [1]))))
+@example((HUNTINGTON, (SYN_CAFE, SYN_BAKERY), date(2026, 3, 1),
+          (("csv", [1]), ("sync", [0]), ("redate", (0, date(2026, 3, 13))))))
+def test_redating_a_simplefin_row_changes_no_label_on_a_file_row(case):
+    shape, world, cutover, steps = case
+    untouched = tuple(step for step in steps if step[0] != "redate")
+    assert _labels_after(shape, world, cutover, steps) == _labels_after(shape, world, cutover, untouched)
 
 
 # 4. Transfers net to zero; a refund never reduces spending that was never counted.
