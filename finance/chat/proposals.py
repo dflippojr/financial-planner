@@ -74,6 +74,7 @@ ITEM_UNAVAILABLE = "That item is not available."
 CATEGORY_PROBLEM = "Category: that category is not available."
 DEPENDENCY_UNAVAILABLE = "Buy after: that goal is not available."
 AMOUNT_PROBLEM = "Amount: enter a whole number of cents greater than zero."
+AMOUNT_NOT_SAVABLE = "This suggestion's amount is not one the app can save. Ask again for a fresh one."
 ACTION_UNKNOWN = "Unknown action."
 NOTHING_CHANGES = "Nothing would change."
 SCOPE_UNKNOWN = "Scope must be private or household."
@@ -264,9 +265,18 @@ def _with_dropped(result, asked, kept):
 
 
 def _optional_minor(value):
+    """A rule's amount bound in whole cents of either sign, or None when absent.
+
+    Raises ValueError for a bound that cannot be saved exactly: dropping it would widen the rule.
+    """
     if value is None or value == "":
         return None
-    return int(value)
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("not a whole number of cents")
+    minor = int(value)
+    if abs(minor) > MAX_SIGNED_BIGINT:
+        raise ValueError("too large to save")
+    return minor
 
 
 def _propose_create_rule(person, args, conversation, turn):
@@ -323,12 +333,11 @@ def _budget_for(person, scope, category, *, lock=False):
 def _propose_set_budget(person, args, conversation, turn):
     category = _category_by_name(person, args.get("category"))
     scope = Budget.Scope.PRIVATE if args.get("scope") == "private" else Budget.Scope.HOUSEHOLD
-    try:
-        amount_minor = int(args.get("amount_minor"))
-    except (TypeError, ValueError):
-        amount_minor = 0
-    if category is None or amount_minor <= 0 or (scope == Budget.Scope.HOUSEHOLD and current_household(person) is None):
+    if category is None or (scope == Budget.Scope.HOUSEHOLD and current_household(person) is None):
         return _fail("Nothing could be proposed: that budget is not available.")
+    amount_minor = _whole_minor(args.get("amount_minor"))
+    if amount_minor is None:
+        return _fail(f"Nothing could be proposed. {AMOUNT_PROBLEM}")
     month = parse_month(args.get("month"))
     existing = _budget_for(person, scope, category)
     payload = {
@@ -941,6 +950,11 @@ def _apply_set_category(person, payload):
 
 
 def _apply_create_rule(person, payload):
+    try:
+        _optional_minor(payload["min_amount_minor"])
+        _optional_minor(payload["max_amount_minor"])
+    except ValueError as exc:  # a card stored before the bounds were checked (#1036)
+        raise _Stale(AMOUNT_NOT_SAVABLE) from exc
     rule = unsaved_rule(
         person,
         owner_kind=payload["owner"],
@@ -992,6 +1006,8 @@ def _change_budget(person, category_id, scope, month_text, amount_minor, budget_
 
 
 def _apply_set_budget(person, payload):
+    if _whole_minor(payload["amount_minor"]) is None:  # a card stored before the amount was checked (#1036)
+        raise _Stale(AMOUNT_NOT_SAVABLE)
     budget, _existing, month = _change_budget(
         person, payload["category_id"], payload["scope"], payload["month"], payload["amount_minor"],
         payload["budget_id"], payload["before_amount_minor"],

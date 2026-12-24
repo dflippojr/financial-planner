@@ -9,6 +9,7 @@ from django.utils import timezone
 from finance.budget_services import amount_for
 from finance.category_services import ensure_household_categories
 from finance.chat.proposals import (
+    AMOUNT_NOT_SAVABLE,
     AMOUNT_PROBLEM,
     ProposalError,
     _propose_set_budget,
@@ -25,8 +26,6 @@ from finance.models import (
     CategoryRule,
 )
 from tests.test_chat import add_txn, checking, make_member
-
-AMOUNT_NOT_SAVABLE = "This suggestion's amount is not one the app can save. Ask again for a fresh one."
 
 TOO_LARGE = 10**20
 BIGINT_MAX = 2**63 - 1
