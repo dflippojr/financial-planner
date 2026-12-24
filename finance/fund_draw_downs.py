@@ -10,7 +10,7 @@ A transaction pays an occurrence of the fund's linked planned item when it:
 - is within 25% of the item's amount, the recurring amount band;
 - and shares a sign of identity with the item: the item's category, the
   merchant of the recurring series the item replaces, or the item's name
-  inside the description (compared as merchant keys).
+  inside the description (compared by their letters, reference codes included).
 
 Each occurrence of the linked item draws at most once (a fund relinked to
 another item starts afresh) and each transaction at most once ever. The
@@ -39,7 +39,7 @@ from .models import (
     Transaction,
 )
 from .projection import occurrence_dates
-from .recurring_services import _in_confirmed_amount_band, merchant_key
+from .recurring_services import _in_confirmed_amount_band, letters_key, merchant_key
 
 logger = logging.getLogger(__name__)
 
@@ -77,13 +77,12 @@ def _candidate_transactions(goal, reader, household_only):
     )
 
 
-def _identity_matches(item, txn, *, name_key, series_key):
+def _identity_matches(item, txn, *, name_letters, series_key):
     if item.category_id is not None and txn.category_id == item.category_id:
         return True
-    description_key = f" {merchant_key(txn.description)} "
-    if series_key and description_key.strip() == series_key:
+    if series_key and merchant_key(txn.description) == series_key:
         return True
-    return bool(name_key) and f" {name_key} " in description_key
+    return bool(name_letters) and f" {name_letters} " in f" {letters_key(txn.description)} "
 
 
 def _retire_stale(goal, item, occurrence):
@@ -137,9 +136,9 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
     ]
     if not rows:
         return []
-    name_key = merchant_key(item.name)
+    name_letters = letters_key(item.name)
     series_key = item.replaces_series.merchant_key if item.replaces_series_id and item.replaces_series else ""
-    rows = [txn for txn in rows if _identity_matches(item, txn, name_key=name_key, series_key=series_key)]
+    rows = [txn for txn in rows if _identity_matches(item, txn, name_letters=name_letters, series_key=series_key)]
     taken = drawn_occurrences(goal, item)
     used = set()
     created = []

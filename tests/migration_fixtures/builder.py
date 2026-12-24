@@ -18,6 +18,8 @@ from datetime import UTC, date, datetime, timedelta
 SIZES = {"small": 18, "large": 120}
 START_MONTH = date(2023, 1, 1)
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+# A new reference code each month, in one merchant's descriptions (#925).
+REFERENCE_CODES = ("P3A1F2C9", "K7Q2M4X8", "9B4D1E6A", "ZT58R3W1")
 
 MODELS = (
     "Person", "Household", "Membership", "Category", "Tag", "SavedCsvMapping", "Account", "ImportBatch",
@@ -237,6 +239,9 @@ class _Builder:
         gym = self.txn("home_card", month, 5, -4_500 - (500 if index >= len(self.months) - 2 else 0),
                        "Synthetic Gym", "Shopping")
         self.series.setdefault("gym", []).append(gym)
+        if index < len(REFERENCE_CODES):
+            coded = self.txn("home_card", month, 9, -1_099, f"Synthetic Coded {REFERENCE_CODES[index]}", "Shopping")
+            self.series.setdefault("coded", []).append(coded)
         for _ in range(3):
             self.txn("alex_brokerage", month, rng.randint(1, 28), rng.choice((-1, 1)) * rng.randint(10_000, 90_000),
                      "Synthetic fund activity", "Investing", kind="investment_activity")
@@ -365,6 +370,17 @@ class _Builder:
             )
             self.bulk("RecurringSeriesMember", [self.m["RecurringSeriesMember"](series=series, transaction=row)
                                                 for row in members])
+        # A bill Blair made by hand, whose descriptions carry a new reference code
+        # each month: 0106 recomputes its merchant without them.
+        series = self.create(
+            "RecurringSeries", person=blair, merchant_key="synthetic coded p a f c", display_name="Synthetic coded",
+            cadence="monthly", typical_amount_minor=-1_099, currency="USD", status="confirmed", confidence="low",
+            reasons=["Synthetic"], fingerprint=_digest("series", "coded"), confirmed_at=NOW,
+        )
+        self.bulk("RecurringSeriesMember", [
+            self.m["RecurringSeriesMember"](series=series, transaction=row, source="manual")
+            for row in self.series["coded"]
+        ])
         self.create("RecurringExclusion", person=alex, transaction=self.series["streaming"][0])
 
     def balances(self):

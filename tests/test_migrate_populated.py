@@ -160,6 +160,7 @@ def test_populated_database_migrates_to_head(start):
         ).count()
         assert deleted_chats > 0
         OldSeries = old_apps.get_model("finance", "RecurringSeries")
+        merchants = list(OldSeries.objects.values_list("display_name", "merchant_key"))
         deleted_confirmed = OldSeries.objects.filter(
             display_name=DELETED_SERIES_NAME, status="confirmed", members__isnull=True
         )
@@ -258,8 +259,15 @@ def test_populated_database_migrates_to_head(start):
             # 0103 keeps these two dismissed ones and removes the others.
             "Synthetic dismissed gym": "bill",
             "Synthetic dismissed software": "bill",
+            "Synthetic coded": "bill",
         }
         assert not Series.objects.filter(kind_set_at__isnull=False).exists()
+        # 0106 (#925) drops the changing code from the one merchant that has it, and no other.
+        old_merchants = {name: key for name, key in merchants if name not in DELETED_DISMISSED_NAMES | {DELETED_SERIES_NAME}}
+        assert old_merchants["Synthetic coded"] == "synthetic coded p a f c"
+        assert dict(Series.objects.values_list("display_name", "merchant_key")) == {
+            **old_merchants, "Synthetic coded": "synthetic coded",
+        }
         # Conversations from before #569 record every household plan and budget their member could see.
         quoted = {
             row.member.display_name: (row.used_planned_item_ids, row.used_budget_ids)
@@ -286,5 +294,6 @@ def test_populated_database_migrates_to_head(start):
         for step, step_counts in ((BEFORE_DISMISSED_REPAIR, before_added), (head, settled)):
             MigrationExecutor(connection).migrate(step)
             assert (_counts(), _money(money_queries)) == (step_counts, settled_money)
+        assert Series.objects.get(display_name="Synthetic coded").merchant_key == "synthetic coded"
     finally:
         MigrationExecutor(connection).migrate(head)
