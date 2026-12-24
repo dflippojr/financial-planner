@@ -251,6 +251,10 @@ def _archive_retired(person, pairs, retired_ids):
 def _carry_member_work(pairs):
     """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
 
+    The sync holds the account and both transactions here, so an action that
+    changes one of the moved rows takes `lock_ledger_writer` or the account
+    lock before it locks that row (#1032).
+
     Receipts move, and so does a sinking fund's draw-down, undone or not
     (#1032): it is the same payment, so the fund's money stays as it was and
     the payment never draws a fund again. Every member's place for the charge
@@ -258,10 +262,10 @@ def _carry_member_work(pairs):
     detection, move too (#1033); a charge that was only detected is left for
     the refresh to group again. A corrected amount (#1031), a hand-set
     category, a note, tags and an untracked-transfer mark are copied, so
-    totals, budgets and totals by category do not shift when the row retires.
-    A corrected date or description is not carried (open question on #1037).
-    A split, a refund link and a transfer pair are not carried: the retired
-    row's links are dropped as undo drops them.
+    totals, budgets and totals by category do not shift when the row retires. A
+    corrected date or description is not carried (open question on #1037). A
+    split, a refund link and a transfer pair are not carried: the retired row's
+    links are dropped as undo drops them.
     """
     provisional = {
         row.pk: row

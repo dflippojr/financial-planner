@@ -35,7 +35,10 @@ LEFT_BEHIND = {
     "DeletedRefundLink.original": "records links dropped from rows that were removed",
     "RuleApplicationEntry.transaction": "rules run on the SimpleFIN row in the same sync",
     "CategorySuggestion.transaction": "the sync queues suggestions for the SimpleFIN row",
-    "RecurringPriceAcknowledgement.transaction": "the dismissal is found by its series, which stays",
+    "RecurringPriceAcknowledgement.transaction": (
+        "the dismissal is found by its series, which stays; the match by charge, for a copy that left a household "
+        "bill, still names the retired row (from reading the code, not reproduced)"
+    ),
 }
 
 

@@ -85,10 +85,15 @@ def lock_ledger_writer(person):
     household the membership locks serialize them. A member with none locks
     nothing there and can import only into accounts they alone see, which only
     their own connection syncs; the sync locks that connection row before it
-    reads or writes, so a file import takes it first too. Nothing locks the
-    connection after a ledger or recurring lock, so this adds no lock cycle
-    (a Person row lock would: the recurring refresh updates the member after
-    locking their series). Returns what lock_actor_household returns.
+    reads or writes, so a file import takes it first too. So does an action on
+    a row that a sync moves to the SimpleFIN copy of its transaction, such as a
+    fund's draw-down or a charge's place in a recurring bill: the sync holds
+    the account and the transactions by then, and an action that locked the
+    moved row first and then needed one of those would deadlock with it
+    (#1032, #1033). Nothing locks the connection after a ledger or recurring lock,
+    so this adds no lock cycle (a Person row lock would: the recurring refresh
+    updates the member after locking their series). Returns what
+    lock_actor_household returns.
     """
     own, memberships = lock_actor_household(person)
     if own is None:
