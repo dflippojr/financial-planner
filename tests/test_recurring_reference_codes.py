@@ -1,5 +1,6 @@
 """Merchants whose descriptions carry a changing reference code (#925). Synthetic data only."""
 
+import calendar
 from datetime import date
 from itertools import combinations
 from types import SimpleNamespace
@@ -28,6 +29,25 @@ from tests.test_sinking_funds import make_account as make_fund_account
 
 # Names that mix letters and digits themselves.
 MIXED_NAMES = ("7ELEVEN", "3M", "H2O", "A24", "24HR", "24HOUR", "Q45", "1800ZQXVILLE", "BEST4LESS", "SYNTHO21")
+
+
+# Written out here and not read from SHARED_WORDS, so a word missing there fails.
+WORDS_MANY_MERCHANTS_SHARE = {
+    "months": [*calendar.month_name[1:], *calendar.month_abbr[1:], "sept"],
+    "weekdays": [*calendar.day_name, *calendar.day_abbr, "tues", "thur", "thurs"],
+    "company forms": """inc incorporated llc llp plc ltd limited corp corporation company gmbh pty pte pvt sarl sas srl spa
+        bhd oyj aps holdings""".split(),
+    "payment services": """paypal venmo zelle cashapp aplpay applepay apple gpay googlepay google samsungpay amazonpay
+        amazon shoppay shopify wepay alipay wechatpay square stripe toast clover sumup zettle klarna affirm afterpay
+        sezzle worldpay adyen skrill etsy ebay doordash grubhub""".split(),
+    "payment words": """purchase payment debit credit directdebit directdep directdeposit billpay billpayment autopay
+        autopayment recur recurr recurring preauth pymt pmt epay epayment checkcard debitcard visa mastercard amex
+        contactless internet withdrawal transfer refund invoice reference""".split(),
+    "kinds of place": """store shop market supermarket superstore grocery bakery butcher deli cafe coffee bar pub brewery
+        restaurant bistro diner pizzeria steakhouse gas petrol station hotel motel hostel resort gym fitness studio salon
+        barber spa pharmacy clinic theater theatre cinema museum parking garage laundry bookstore school library florist
+        boutique mall plaza warehouse""".split(),
+}
 
 
 @pytest.mark.django_db
@@ -94,6 +114,30 @@ def test_two_merchants_with_mixed_names_do_not_fall_together(pattern):
         assert merchant_key(pattern.format(left)) != merchant_key(pattern.format(right)), (left, right)
 
 
+@pytest.mark.parametrize("category, word", [
+    (category, word) for category, words in WORDS_MANY_MERCHANTS_SHARE.items() for word in words
+])
+def test_two_mixed_names_after_a_word_many_merchants_share_keep_two_keys(category, word):
+    first, second = merchant_key(f"{word} 4VEXOR"), merchant_key(f"{word} *9TARNS")
+    assert first != second
+    assert (first, second) == (key_with_codes(f"{word} 4VEXOR"), key_with_codes(f"{word} *9TARNS"))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("prefix", ["PAYPAL *", "APLPAY ", "JANUARY "])
+def test_mixed_names_after_a_shared_word_stay_two_merchants(prefix):
+    owner, account = setup_member()
+    AlertSettings.objects.update_or_create(person=owner, defaults={"large_transaction_minor": 50_000})
+    charge_monthly(owner, account, [prefix + "4VEXOR"] * 3, amount_minor=-90_000)
+    charge_monthly(owner, account, [prefix + "9TARNS"] * 3, amount_minor=-90_000, start=date(2026, 4, 15))
+
+    refresh_recurring_series(owner)
+
+    flags = compute_unusual_flags(owner, date(2026, 4, 1))
+    assert RecurringSeries.objects.count() == 2
+    assert [flag["name"] for flag in flags if flag["kind"] == "new_merchant"] == [prefix + "9TARNS"]
+
+
 def test_known_limits_of_the_rule():
     # After a word that names a merchant, a longer mixed word reads as a code, even if it is another merchant's name.
     assert merchant_key("ZQXVILLE 7ELEVEN") == merchant_key("ZQXVILLE 24HOUR") == "zqxville"
@@ -116,10 +160,12 @@ def test_two_mixed_name_merchants_give_two_series():
 
 
 def test_the_charge_cap_counts_a_merchants_coded_charges_together():
+    # No two codes have the same letters, so each charge had a key of its own before.
     rows = [
-        SimpleNamespace(pk=index, description=f"SYNTHSTREAM {index:04d}A{index:04d}B")
+        SimpleNamespace(pk=index, description=f"SYNTHSTREAM 1{chr(65 + index // 26)}2{chr(65 + index % 26)}")
         for index in range(MAX_CHARGES_PER_MERCHANT + 1)
     ]
+    assert len({key_with_codes(row.description) for row in rows}) == len(rows)
     assert detect_recurring_series_with_skips(rows) == ([], ["synthstream"])
 
 
