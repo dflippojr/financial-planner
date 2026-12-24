@@ -235,8 +235,11 @@ def retire_matched_provisional_rows(person, account, synced_rows):
 
 def _archive_retired(person, pairs, retired_ids):
     """Archive the retired rows the way undo archives a batch's rows, each pointing at its SimpleFIN row."""
+    from finance.alert_services import move_alerts_to_replacements
+
     now = timezone.now()
     _carry_member_work(pairs)
+    move_alerts_to_replacements(pairs)
     with track_deleted_refund_counting(retired_ids, person):
         for provisional, synced in pairs:
             Transaction.objects.filter(pk=provisional, status=Transaction.Status.ACTIVE).update(

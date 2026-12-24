@@ -1,15 +1,18 @@
-"""Class-level check for #1032 and #1033 (escaped-defect): nothing tied to a transaction is forgotten when its row retires.
+"""Class-level check for #1032, #1033 and #1034 (escaped-defect): nothing tied to a transaction is forgotten when its row retires.
 
 SimpleFIN's copy of a purchase replaces the provisional file row (#923). #986
 decided what follows the purchase for receipts, tags, splits and links, and
 missed the fund draw-downs and recurring choices that already pointed at transactions. This lists
 every relation to a transaction and fails until each one is either carried by
 `_carry_member_work` or left behind for a stated reason. A new model that
-points at a transaction fails here until someone decides.
+points at a transaction fails here until someone decides, and so does a new
+module that links to a transaction by its id.
 """
 
 import ast
 import inspect
+import re
+from pathlib import Path
 
 from finance import provisional_rows
 from finance.models import Transaction
@@ -53,3 +56,31 @@ def test_the_retirement_code_handles_every_relation_listed_as_carried():
     tree = ast.parse(inspect.getsource(provisional_rows._carry_member_work))
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     assert {entry.split(".")[0] for entry in CARRIED} <= names
+
+
+# A link or key that names a transaction by id outside a foreign key (#1034) --
+
+LINK_BUILDERS = {
+    "alert_services.py": "stored on alerts; move_alerts_to_replacements points them at the SimpleFIN row",
+    "unusual_spending.py": "stored on alerts, which move_alerts_to_replacements covers; one alert per linked charge",
+    "monthly_review.py": "a review is a snapshot; it says when newer rows arrived and Regenerate rebuilds it",
+    "bills_calendar.py": "built for each request",
+    "weekly_digest.py": "built for each digest",
+    "chat/cleanup_cards.py": "a card is checked against the ledger again before it is applied",
+}
+
+
+def test_every_module_that_links_to_a_transaction_by_id_says_what_happens_when_its_row_retires():
+    root = Path(provisional_rows.__file__).parent
+    found = {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*.py")
+        if re.search(r"""reverse\(\s*["']transaction-edit["'],\s*(args|kwargs)=""", path.read_text(encoding="utf-8"))
+    }
+    assert found == set(LINK_BUILDERS)
+
+
+def test_alerts_move_with_the_rows_they_name():
+    names = {node.id for node in ast.walk(ast.parse(inspect.getsource(provisional_rows._archive_retired)))
+             if isinstance(node, ast.Name)}
+    assert "move_alerts_to_replacements" in names
