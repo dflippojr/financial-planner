@@ -8,7 +8,9 @@ imports and retires (archives) exactly one provisional row, so identical
 purchases match one for one (owner decision 1, 2026-12-15).
 
 Matching a file row with a SimpleFIN row compares (day, amount) buckets and
-never descriptions, which differ between a bank's file and SimpleFIN. Matching
+never descriptions, which differ between a bank's file and SimpleFIN. The day
+and amount are the ones each row was imported with, never a member's
+correction (#1031), so a corrected row still meets its other copy. Matching
 it with a row an earlier file stored compares the fingerprint too, as before
 the cut-over, so two files that each hold a different purchase of the same day
 and amount keep both (#999). A file row is new only for the copies beyond the
@@ -32,7 +34,7 @@ from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
 
 from finance.access import DENIED, require_person, visible_rows
@@ -40,6 +42,7 @@ from finance.account_locks import lock_account
 from finance.audit_services import record
 from finance.csv_import.parser import GAP, PROVISIONAL
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
+from finance.imported_values import carry_corrected_amount, imported_values
 from finance.lifecycle_services import lock_actor_household
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 from finance.transfer_pairing import revalidate_pairs_for_leg_ids
@@ -58,10 +61,18 @@ def _simplefin_rows(account):
 
 
 def _standing_simplefin_rows(account, cutover: date) -> Counter:
-    """The account's active SimpleFIN rows on or after `cutover`, by (day, amount)."""
-    return Counter(
-        _simplefin_rows(account).filter(transaction_date__gte=cutover).values_list("transaction_date", "amount_minor")
-    )
+    """The account's active SimpleFIN rows on or after `cutover`, by the (day, amount) SimpleFIN sent (#1031)."""
+    rows = _simplefin_rows(account)
+    imported = imported_values(rows)
+    counts = Counter()
+    # A row a member moved to before the cut-over still stands for the day SimpleFIN sent.
+    for pk, current_day, current_amount in rows.filter(
+        Q(transaction_date__gte=cutover) | Q(pk__in=imported.days)
+    ).values_list("pk", "transaction_date", "amount_minor"):
+        day = imported.day(pk, current_day)
+        if day >= cutover:
+            counts[(day, imported.amount(pk, current_amount))] += 1
+    return counts
 
 
 def _standing_file_rows(account, cutover: date) -> Counter:
@@ -83,10 +94,15 @@ def _standing_file_rows(account, cutover: date) -> Counter:
         status=Transaction.Status.ACTIVE,
         provisional_day__isnull=True,
         import_batch__source__in=FILE_IMPORT_SOURCES,
-        transaction_date__gte=cutover - _POSTING_SLACK,
-    ).values_list("import_batch__source", "original_fields", "transaction_date", "fingerprint")
-    for source, original_fields, transaction_date, fingerprint in older.iterator():
-        day = row_day(source, original_fields, transaction_date) if source in POSTED_DATE_MAPPINGS else transaction_date
+    )
+    imported = imported_values(older)
+    near = older.filter(Q(transaction_date__gte=cutover - _POSTING_SLACK) | Q(pk__in=imported.days))
+    for pk, source, original_fields, transaction_date, fingerprint in near.values_list(
+        "pk", "import_batch__source", "original_fields", "transaction_date", "fingerprint"
+    ).iterator():
+        day = imported.day(pk, transaction_date)
+        if source in POSTED_DATE_MAPPINGS:
+            day = row_day(source, original_fields, day)
         if day >= cutover:
             counts[(day, fingerprint)] += 1
     return counts
@@ -164,7 +180,11 @@ def classify_after_cutover(account, link, rows, fingerprints):
 
 
 def retire_matched_provisional_rows(person, account, synced_rows):
-    """Archive one active provisional row for each new SimpleFIN row with the same day and amount.
+    """Archive one active provisional row for each new SimpleFIN row with the same day and imported amount.
+
+    A corrected provisional row matches by the amount its file held (#1031).
+    A SimpleFIN row that equals only the corrected amount may be another
+    purchase, so it retires nothing and both stay visible.
 
     `synced_rows` are this sync's new rows on `account`, already saved. The
     oldest provisional row in a bucket retires first. Returns the retired
@@ -177,18 +197,17 @@ def retire_matched_provisional_rows(person, account, synced_rows):
     if not wanted:
         return []
     candidates = defaultdict(list)
+    on_these_days = Transaction.objects.filter(
+        account=account, status=Transaction.Status.ACTIVE, provisional_day__in={day for day, _amount in wanted}
+    )
+    imported = imported_values(on_these_days)
     for pk, day, amount in (
-        Transaction.objects.select_for_update()
-        .filter(
-            account=account,
-            status=Transaction.Status.ACTIVE,
-            provisional_day__in={day for day, _amount in wanted},
-            amount_minor__in={amount for _day, amount in wanted},
-        )
+        on_these_days.select_for_update()
+        .filter(Q(amount_minor__in={amount for _day, amount in wanted}) | Q(pk__in=imported.amounts))
         .order_by("pk")
         .values_list("pk", "provisional_day", "amount_minor")
     ):
-        candidates[(day, amount)].append(pk)
+        candidates[(day, imported.amount(pk, amount))].append(pk)
     pairs = [
         (provisional, synced)
         for bucket, synced_ids in wanted.items()
@@ -220,9 +239,10 @@ def _archive_retired(person, pairs, retired_ids):
 def _carry_member_work(pairs):
     """Move what a member added to a provisional row onto the SimpleFIN row that replaces it.
 
-    Receipts move. A hand-set category, a note, tags and an untracked-transfer
-    mark are copied, so totals by category and budgets do not shift when the
-    row retires. A split, a refund link and a transfer pair are not carried:
+    Receipts move. A corrected amount (#1031), a hand-set category, a note, tags
+    and an untracked-transfer mark are copied, so totals, budgets and totals by
+    category do not shift when the row retires. A corrected date or description
+    is not carried (open question on #1037). A split, a refund link and a transfer pair are not carried:
     the retired row's links are dropped as undo drops them.
     """
     provisional = {
@@ -238,6 +258,8 @@ def _carry_member_work(pairs):
     for provisional_id, synced_id in pairs:
         old, new = provisional[provisional_id], synced_rows[synced_id]
         fields = []
+        if carry_corrected_amount(old, new):
+            fields.append("amount_minor")
         if old.category_source == Transaction.CategorySource.MANUAL and old.category is not None:
             new.category, new.category_source = old.category, Transaction.CategorySource.MANUAL
             fields += ["category", "category_source"]
