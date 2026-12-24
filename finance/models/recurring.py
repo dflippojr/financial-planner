@@ -6,7 +6,7 @@ from django.db import models
 from django.db.models import Q
 
 from .base import sha256_validator, validate_reason_list
-from .people import Membership, Person, person_for
+from .people import Household, Membership, Person, person_for
 from .accounts import Account
 from .ledger import Transaction
 
@@ -62,6 +62,12 @@ class RecurringSeries(models.Model):
     # line on their own, so setting or editing it never changes past notes.
     note = models.CharField(max_length=AUTO_NOTE_MAX_CHARS, blank=True, default="")
     note_updated_at = models.DateTimeField(null=True, blank=True)
+    # The household whose joint accounts held every charge when the note was last
+    # saved. None when the bill then held a private charge, and for notes from
+    # before this field: such a note is written only on charges of the owner's private accounts.
+    note_household = models.ForeignKey(
+        Household, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
     # Subscription or bill (#859). The default is written once, when the series
     # is confirmed, from its charges' dominant category. kind_set_at is when a
     # member chose the kind; a chosen kind wins over a default across the

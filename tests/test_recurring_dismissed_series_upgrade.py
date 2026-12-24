@@ -21,17 +21,22 @@ BEFORE = [("finance", "0102_recurring_series_name_typed")]
 
 @pytest.fixture
 def upgrade(transactional_db):
-    """Start at the version before the change; each call upgrades to the latest one."""
+    """Each call upgrades from the version before the change to the latest one, or goes to `target`.
+
+    A test sets its rows up at the latest version, whose columns the current
+    models need; going back to BEFORE keeps the rows.
+    """
     head = MigrationExecutor(connection).loader.graph.leaf_nodes()
 
-    def migrate(target=head):
-        MigrationExecutor(connection).migrate(target)
+    def migrate(target=None):
+        MigrationExecutor(connection).migrate(target or BEFORE)
+        if target is None:
+            MigrationExecutor(connection).migrate(head)
 
-    migrate(BEFORE)
     try:
         yield migrate
     finally:
-        migrate()
+        MigrationExecutor(connection).migrate(head)
 
 
 def dismissed(person, account, *, description=NAME, amount_minor=AMOUNT_MINOR):
@@ -110,8 +115,12 @@ def test_the_upgrade_goes_back_and_forward_again_with_the_kept_rows_in_place(upg
     without_charges(builder, name="Synthetic Own Stream", merchant_key="synthetic own stream", fingerprint="b")
     dismissed(builder, lent, description="Synthetic Lent Box", amount_minor=-2599)
 
+    # The columns both versions have.
+    earlier = MigrationExecutor(connection).loader.project_state(BEFORE).apps.get_model("finance", "RecurringSeries")
+    columns = [field.attname for field in earlier._meta.concrete_fields]
+
     def rows():
-        return list(RecurringSeries.objects.order_by("pk").values()), RecurringSeriesMember.objects.count()
+        return list(RecurringSeries.objects.order_by("pk").values(*columns)), RecurringSeriesMember.objects.count()
 
     upgrade()
     settled = rows()
