@@ -42,6 +42,7 @@ from .models import (
     WEEK_STEP_DAYS,
     Account,
     AuditEvent,
+    Household,
     Membership,
     Person,
     PlannedItem,
@@ -927,15 +928,21 @@ def _note_joined_charges(actor, series, transaction_ids, *, had_ids=()):
 
 
 def _without_note(series, rows, *, had_ids=()):
-    """The ids among `rows` that do not get the series' note: another household member sees the charge, not the bill.
+    """The ids among `rows` that do not get the series' note.
 
-    Judged from the stored members, so callers add a joining charge first, and
-    from had_ids, charges that may be off the bill since: the note was written
-    for a bill that had them, so a member must be able to see those too.
+    A joint charge gets it only when the note was saved while every charge was
+    joint (note_household), however many members the household has now, and when
+    every other member who can see the charge can see the bill. The bill is
+    judged from the stored members, so callers add a joining charge first, and
+    from had_ids, charges that may be off the bill since: a member must be able
+    to see those too.
     """
     ids = [txn.pk for txn in rows]
     if not ids:
         return set()
+    if not _note_saved_for_household(series):
+        joint = Transaction.objects.filter(pk__in=ids, account__scope=Account.Scope.HOUSEHOLD)
+        return set(joint.values_list("pk", flat=True))
     person = series.person
     households = Membership.objects.filter(person=person, ended_at__isnull=True).values("household_id")
     others = Person.objects.filter(
@@ -952,6 +959,26 @@ def _without_note(series, rows, *, had_ids=()):
         if in_household.count() < len(had) or not bills_shared_with(other, [series.pk]):
             left_out |= seen
     return left_out
+
+
+def _bill_household(series):
+    """The owner's current household when every charge the series holds is on its joint accounts, else None."""
+    household = Household.objects.filter(
+        memberships__person=series.person, memberships__ended_at__isnull=True
+    ).first()
+    if household is None:
+        return None
+    joint = Account.objects.filter(scope=Account.Scope.HOUSEHOLD, household=household)
+    if series.members.exclude(transaction__account__in=joint).exists():
+        return None
+    return household
+
+
+def _note_saved_for_household(series):
+    """Whether the note was last saved while every charge was joint, in the owner's current household."""
+    return series.note_household is not None and Membership.objects.filter(
+        person=series.person, household=series.note_household, ended_at__isnull=True
+    ).exists()
 
 
 def _fingerprint_taken(person, fingerprint, *, exclude_pk):
@@ -1615,8 +1642,10 @@ def _hand_over(source, target):
         target.save(update_fields=fields)
     if not target.note and source.note:
         # The surviving series keeps its own note; one without takes the merged series' note.
+        # It goes to the charges it went to on the series it was saved on.
         target.note, target.note_updated_at = source.note, source.note_updated_at
-        target.save(update_fields=("note", "note_updated_at", "updated_at"))
+        target.note_household = source.note_household
+        target.save(update_fields=("note", "note_updated_at", "note_household", "updated_at"))
     _carry_price_acknowledgements(source, target)
 
 
@@ -1756,15 +1785,20 @@ def note_version(series):
 
 @transaction.atomic
 def set_recurring_series_note(principal, series_id, note):
-    """Set, edit or clear a confirmed series' note. Existing charges keep their notes (#684)."""
+    """Set, edit or clear a confirmed series' note. Existing charges keep their notes (#684).
+
+    Saving the same text again counts as setting it when that changes which
+    charges it goes to (note_household).
+    """
     person = require_person(principal)
     line = validate_note_line(note)
     lock_actor_household(person)
     series = _own_confirmed_series(person, series_id, lock=True)
-    if series.note != line:
-        series.note = line
+    household = _bill_household(series) if line else None
+    if (series.note, series.note_household) != (line, household):
+        series.note, series.note_household = line, household
         series.note_updated_at = timezone.now()
-        series.save(update_fields=("note", "note_updated_at", "updated_at"))
+        series.save(update_fields=("note", "note_updated_at", "note_household", "updated_at"))
         record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.RECURRING, series.pk,
                audience=personal_audience(person), fields=("note",))
     return series
@@ -1788,17 +1822,23 @@ def _charges_needing_note(series, rows):
 
 def recurring_note_preview(principal, series_id):
     """(series, the series' current charges its note would be added to); none without a note."""
-    series, rows, _left_out = recurring_note_page(principal, series_id)
+    series, rows, _left_out, _save_again = recurring_note_page(principal, series_id)
     return series, rows
 
 
 def recurring_note_page(principal, series_id):
-    """`recurring_note_preview` plus the number of charges left out (see `_without_note`)."""
+    """`recurring_note_preview` plus the number of charges left out (see `_without_note`) and `save_again`.
+
+    save_again: every charge is joint now, but the note was not saved for the
+    household, so joint charges get it only once it is saved again.
+    """
     person = require_person(principal)
     series = _own_confirmed_series(person, series_id)
     if not series.note:
-        return series, [], 0
-    return series, *_charges_needing_note(series, _series_charges(person, series))
+        return series, [], 0, False
+    rows, left_out = _charges_needing_note(series, _series_charges(person, series))
+    save_again = not _note_saved_for_household(series) and _bill_household(series) is not None
+    return series, rows, left_out, save_again
 
 
 @transaction.atomic

@@ -122,8 +122,9 @@ class AutoNoteForm(forms.Form):
         max_length=AUTO_NOTE_MAX_CHARS,
         label="Note for new charges",
         help_text=(
-            "One line added below the note of each new charge that joins this series, visible to "
-            "everyone who can see that charge. Leave empty to stop adding a note. Existing charges "
+            "One line added below the note of new charges that join this series, visible to everyone "
+            "who can see that charge. New charges on joint accounts get it only if every charge in the "
+            "series is on a joint account when you save. Leave empty to stop adding a note. Existing charges "
             "get it only when you add it to them below."
         ),
     )

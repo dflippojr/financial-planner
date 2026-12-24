@@ -327,6 +327,7 @@ def test_the_rule_page_says_how_many_charges_are_left_out(home):
     page = rule_page(home.owner, rule)
     assert "Add the note to existing transactions (1)" in page
     assert "2 charges are left out: another household member can see them, but not this rule." in page
+    assert "New transactions get the note on their own." in page
 
     page = rule_page(home.owner, rule, {
         "action": "apply_note", "rule_version": rule.updated_at.isoformat(), "preview_token": preview_token([own]),
