@@ -1,0 +1,174 @@
+"""A dismissed recurring suggestion stays dismissed when SimpleFIN replaces its charges (#1047).
+
+The SimpleFIN row is the same charge, so the dismissal covers it as before. A
+dismissal still says nothing about charges that came later. All data is synthetic.
+"""
+
+from datetime import date
+
+import pytest
+
+from finance.models import RecurringSeries, RecurringSeriesMember, Transaction
+from finance.recurring_services import dismiss_recurring_series, refresh_recurring_series
+from tests.properties import harness as ledger
+from tests.properties.strategies import APPLE_CARD, Row
+from tests.sync_races import run_during_sync
+
+NAME = "SYN GYM"
+OTHER_NAME = "SYNFIT CLUB DOWNTOWN"
+FILED = (7, 8, 9, 10)
+
+
+def gym(month, description=NAME):
+    return Row(date(2026, month, 5), -4000, description, "", "")
+
+
+class Card:
+    """A card with four monthly charges from a file, all provisional, and the suggestion they make."""
+
+    def __init__(self, *, alone=False):
+        self.owner = ledger.make_member()
+        self.partner = ledger.make_member("partner")
+        self.account = ledger.make_account(
+            self.owner, "credit_card", household=None if alone else ledger.make_household(self.owner, self.partner)
+        )
+        self.connection = ledger.link_simplefin(self.owner, self.account, date(2026, 7, 1))
+        self.file(*FILED)
+
+    def file(self, *months):
+        ledger.import_rows(self.owner, self.account, APPLE_CARD, [gym(month) for month in months])
+
+    def sync(self, *months, description=NAME):
+        ledger.sync(self.owner, self.connection, [(f"m{month}", gym(month, description)) for month in months])
+
+    def suggestion(self, person):
+        refresh_recurring_series(person)
+        return RecurringSeries.objects.get(person=person, status="suggested")
+
+    def ids(self):
+        rows = Transaction.objects.filter(account=self.account, status="active").order_by("transaction_date")
+        return list(rows.values_list("pk", flat=True))
+
+
+def shown(person):
+    """The series a member still sees as suggestions or bills."""
+    return list(RecurringSeries.objects.filter(person=person).exclude(status="dismissed"))
+
+
+def charges(series):
+    rows = RecurringSeriesMember.objects.filter(series=series).order_by("transaction__transaction_date")
+    return list(rows.values_list("transaction_id", flat=True))
+
+
+@pytest.fixture
+def card(db):
+    return Card()
+
+
+@pytest.mark.parametrize("description", [NAME, OTHER_NAME], ids=["same-name", "other-name"])
+@pytest.mark.parametrize("months", [(7,), (10,), (8, 9), FILED], ids=["first", "last", "two", "all"])
+def test_a_dismissed_suggestion_stays_dismissed_whichever_charges_are_replaced(card, months, description):
+    dismissed = card.suggestion(card.owner)
+    dismiss_recurring_series(card.owner, dismissed.pk)
+
+    card.sync(*months, description=description)
+    refresh_recurring_series(card.owner)
+
+    assert shown(card.owner) == []
+    dismissed.refresh_from_db()
+    assert (dismissed.status, charges(dismissed)) == ("dismissed", card.ids())
+
+
+def test_it_stays_dismissed_when_the_charges_are_replaced_one_sync_at_a_time(card):
+    dismissed = card.suggestion(card.owner)
+    dismiss_recurring_series(card.owner, dismissed.pk)
+    for count in range(1, len(FILED) + 1):
+        card.sync(*FILED[:count])
+        assert shown(card.owner) == []
+    assert charges(dismissed) == card.ids()
+
+
+def test_each_members_own_answer_counts_when_another_member_syncs(card):
+    """The partner dismissed it and the owner, who syncs, did not."""
+    kept = card.suggestion(card.owner)
+    dismiss_recurring_series(card.partner, card.suggestion(card.partner).pk)
+
+    card.sync(10)
+    refresh_recurring_series(card.partner)
+
+    assert shown(card.partner) == []
+    assert shown(card.owner) == [kept]
+    assert charges(kept) == card.ids()
+
+
+@pytest.mark.parametrize("months", [(), (10,), FILED], ids=["none", "last", "all"])
+def test_a_later_charge_is_judged_the_same_with_and_without_a_replaced_charge(card, months):
+    """Today a new charge after a dismissed run suggests the longer run again; a sync must not change that."""
+    dismissed = card.suggestion(card.owner)
+    dismiss_recurring_series(card.owner, dismissed.pk)
+    if months:
+        card.sync(*months)
+
+    card.file(11)
+    refresh_recurring_series(card.owner)
+
+    (again,) = shown(card.owner)
+    assert (again.status, charges(again)) == ("suggested", card.ids())
+    assert RecurringSeries.objects.get(pk=dismissed.pk).status == "dismissed"
+
+
+def test_a_different_bill_from_the_same_merchant_is_still_suggested(card):
+    dismissed = card.suggestion(card.owner)
+    dismiss_recurring_series(card.owner, dismissed.pk)
+    card.sync(10)
+
+    lessons = [Row(date(2026, month, 20), -15_000, NAME, "", "") for month in FILED]
+    ledger.import_rows(card.owner, card.account, APPLE_CARD, lessons)
+    refresh_recurring_series(card.owner)
+
+    (suggested,) = shown(card.owner)
+    assert suggested.typical_amount_minor == -15_000
+    assert not set(charges(suggested)) & set(charges(dismissed))
+
+
+def test_a_replaced_charge_keeps_what_simplefin_sent(card):
+    """Following a dismissal changes no amount, date or category."""
+    dismiss_recurring_series(card.owner, card.suggestion(card.owner).pk)
+    values = ("transaction_date", "amount_minor", "category_id", "status")
+    filed = list(Transaction.objects.filter(pk__in=card.ids()).order_by("pk").values_list(*values[:3]))
+
+    card.sync(*FILED)
+
+    active = Transaction.objects.filter(status="active").order_by("transaction_date").values_list(*values[:3])
+    retired = Transaction.objects.filter(status="archived").order_by("transaction_date").values_list(*values[:3])
+    assert list(active) == filed
+    assert list(retired) == filed
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("pause_at", ["_carry_member_work", "move_alerts_to_replacements"])
+@pytest.mark.parametrize("alone", [True, False], ids=["no-household", "household"])
+def test_dismissing_during_the_sync_that_replaces_a_charge(alone, pause_at):
+    """Also just after the sync moved what members chose, when a dismissal would come too late to move."""
+    card = Card(alone=alone)
+    suggestion = card.suggestion(card.owner)
+
+    outcomes = run_during_sync(
+        lambda: dismiss_recurring_series(card.owner, suggestion.pk), lambda: card.sync(10), pause_at=pause_at
+    )
+
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    refresh_recurring_series(card.owner)
+    assert shown(card.owner) == []
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("alone", [True, False], ids=["no-household", "household"])
+def test_a_page_that_refreshes_during_the_sync_does_not_bring_it_back(alone):
+    card = Card(alone=alone)
+    dismiss_recurring_series(card.owner, card.suggestion(card.owner).pk)
+    assert run_during_sync(lambda: refresh_recurring_series(card.owner), lambda: card.sync(10)) == {
+        "action": "ok", "sync": "ok",
+    }
+    refresh_recurring_series(card.owner)
+    assert shown(card.owner) == []

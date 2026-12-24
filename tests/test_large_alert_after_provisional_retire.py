@@ -4,27 +4,30 @@ An alert names a transaction by id. The SimpleFIN row that replaces a file row
 has a new id, so the alert must follow the purchase to it. All data is synthetic.
 """
 
+from contextlib import contextmanager
 from datetime import date
 
 import pytest
 from django.urls import reverse
 
-from finance.alert_services import evaluate_recent_large_transactions, mark_alert_read
+from finance import alert_services
+from finance.alert_services import after_new_transactions, evaluate_recent_large_transactions, mark_alert_read
 from finance.models import Alert, AlertSettings, Transaction
 from finance.unusual_spending import compute_unusual_flags, raise_unusual_alerts
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
+from tests.sync_races import run_during_sync, run_sync_during
 
 SOFA = Row(date(2026, 10, 5), -90_000, "SYN SOFA", "", "")
 
 
 class Card:
-    def __init__(self, run_on_commit):
+    def __init__(self, run_on_commit, *, alone=False):
         self.run_on_commit = run_on_commit
         self.owner = ledger.make_member()
         self.partner = ledger.make_member("partner")
         self.account = ledger.make_account(
-            self.owner, "credit_card", household=ledger.make_household(self.owner, self.partner)
+            self.owner, "credit_card", household=None if alone else ledger.make_household(self.owner, self.partner)
         )
         self.connection = ledger.link_simplefin(self.owner, self.account, date(2026, 10, 1))
         self.alert_from(self.owner, 50_000)
@@ -138,3 +141,42 @@ def test_a_new_merchant_raises_one_alert_though_simplefin_names_it_differently(c
     assert raise_unusual(card) == [
         ("New merchant SYN SOFA above your large-transaction threshold", card.edit_link())
     ]
+
+
+# The alert step while a sync replaces the row (#1047) -----------------------
+
+
+@contextmanager
+def really_commits(*, execute):
+    """In a transaction=True test the alert steps run on their own when a file or sync commits."""
+    yield
+
+
+def _step_starts_during_the_sync(card):
+    """The import is in, and its alert step starts just before the sync moves the row's alerts."""
+    card.alert_from(card.owner, None)
+    card.file(SOFA)
+    card.alert_from(card.owner, 50_000)
+    imported = Transaction.objects.filter(account=card.account)
+    return run_during_sync(lambda: after_new_transactions(imported), lambda: card.sync(SOFA))
+
+
+def _sync_starts_during_the_step(card):
+    """The import's alert step has read the row as active and has not written the alert."""
+    return run_sync_during(
+        lambda: card.file(SOFA), lambda: card.sync(SOFA), module=alert_services, pause_at="_raise_large_alerts"
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("race", [_step_starts_during_the_sync, _sync_starts_during_the_step])
+@pytest.mark.parametrize("alone", [True, False], ids=["no-household", "household"])
+def test_an_import_alert_step_during_a_sync_raises_one_alert(alone, race):
+    card = Card(really_commits, alone=alone)
+
+    assert race(card) == {"action": "ok", "sync": "ok"}
+
+    alert = large_alerts(card.owner).get()
+    assert (alert.link, alert.dedupe_key) == (card.edit_link(), f"large:{alert.link.split('/')[-3]}")
+    evaluate_recent_large_transactions()
+    assert large_alerts(card.owner).count() == 1
