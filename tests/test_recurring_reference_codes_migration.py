@@ -15,10 +15,11 @@ from finance.models import (
     Person, RecurringExclusion, RecurringPriceAcknowledgement, RecurringSeries, RecurringSeriesMember,
 )
 from finance.recurring_services import (
-    SHARED_WORDS, add_recurring_members, cancel_recurring_series, confirm_recurring_series, create_manual_series,
+    add_recurring_members, cancel_recurring_series, confirm_recurring_series, create_manual_series,
     dismiss_recurring_series, merchant_key, merge_recurring_series, refresh_recurring_series, remove_recurring_member, set_recurring_series_kind,
     set_recurring_series_note,
 )
+from finance.shared_words import SHARED_WORDS, SHARED_WORDS_BY_CATEGORY
 from tests.recurring_reference_helpers import CODES, charge_monthly, held, key_with_codes, setup_member
 from tests.test_recurring import make_account, make_transaction
 
@@ -239,8 +240,10 @@ def test_a_stored_merchant_no_charge_carries_is_left_alone():
 
 
 def test_the_upgrade_reads_descriptions_as_detection_does():
+    """A later change to the list needs a new migration; this test then moves to that one's copy."""
     assert upgrade.SHARED_WORDS == SHARED_WORDS
-    names = ("SYNTHSTREAM", "7ELEVEN", "A24", "Synthé Café", "THE", "PAYPAL *", "", "X" * 199 + " Y")
+    assert upgrade.SHARED_WORDS_BY_CATEGORY == SHARED_WORDS_BY_CATEGORY
+    names = ("SYNTHSTREAM", "7ELEVEN", "A24", "Synthé Café", "THE", "PAYPAL *", "APLPAY", "JANUARY", "BAKERY", "", "X" * 199 + " Y")
     for name in names:
         for tail in ("", " 0412", *(f" {code}" for code in (*CODES, *STEADY, "T2"))):
             for text in (name + tail, f"SQ *{name}{tail}", f"{tail} {name} STORE"):

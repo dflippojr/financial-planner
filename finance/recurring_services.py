@@ -56,6 +56,7 @@ from .models import (
 )
 from .months import add_months, month_end
 from .recurring_kinds import bill_kind, default_kind
+from .shared_words import SHARED_WORDS
 
 MANUAL_REASON = "grouping edited manually"
 MANUAL_CREATED_REASON = "created manually by the member, not detected"
@@ -96,32 +97,6 @@ def cadence_tolerance_days(cadence):
     return CADENCE_DAYS[cadence][1]
 
 
-# Words that say how money moved or what sort of place it went to, never which
-# merchant it was. A reference code is dropped only after some other word, so
-# "PAYPAL *7ELEVEN" and "PAYPAL *24HOUR", or "MARKET 7ELEVEN" and "MARKET
-# 24HOUR", stay apart (#925). Adding a word only keeps more descriptions as
-# they were. After a change here, bump DETECTION_VERSION and recompute the
-# stored keys, as migration 0106 does.
-SHARED_WORDS = frozenset(
-    """
-    the and for with from via new www com net org http https
-    ach atm pos pin web tel ppd ccd eft wire bank card cards debit credit check checkcard chkcard visa mastercard amex
-    discover purchase purchases payment payments paymt pymt pmt pmts pay paid autopay epay billpay bill bills billing
-    recurring subscription subscriptions subscr membership member monthly annual online mobile digital direct deposit
-    withdrawal withdrawl transfer transfers xfer electronic external internal preauthorized authorized authorization
-    auth pending posted contactless tap signature charge charges fee fees refund return order orders invoice inv
-    ref reference number num trace conf confirmation trans tran transaction trn txn terminal
-    paypal venmo zelle cash cashapp square stripe toast tst shopify klarna affirm afterpay clover sumup
-    zettle izettle worldpay adyen paddle fastspring sezzle doordash grubhub postmates
-    sale sales purch acct account checking savings debitcard hold
-    jan feb mar apr may jun jul aug sep sept oct nov dec
-    inc llc ltd corp company intl international usa
-    store stores shop shops shopping market markets marketplace mart outlet cafe coffee bar grill restaurant kitchen
-    pizza deli food foods gas fuel station hotel motel inn gym fitness club studio studios salon spa pharmacy
-    parking garage car auto wash service services center centre group film films media music video entertainment
-    games gaming rental rentals travel tickets hour
-    """.split()
-)
 # A shorter word may be initials; a shorter mixed token is more likely a name (3M, H2O, A24).
 MIN_MERCHANT_WORD = 3
 MIN_REFERENCE_CODE = 4

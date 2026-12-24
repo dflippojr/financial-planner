@@ -12,7 +12,6 @@ from finance.fund_services import assign_to_fund
 from finance.models import Account, AlertSettings, Person, PlannedItem, RecurringSeries
 from finance.recurring_services import (
     MAX_CHARGES_PER_MERCHANT,
-    SHARED_WORDS,
     _display_name,
     confirm_recurring_series,
     create_manual_series,
@@ -21,6 +20,7 @@ from finance.recurring_services import (
     merchant_key,
     refresh_recurring_series,
 )
+from finance.shared_words import SHARED_WORDS, SHARED_WORDS_BY_CATEGORY
 from finance.unusual_spending import compute_unusual_flags
 from tests.recurring_reference_helpers import AMOUNT, CODES, charge_monthly, held, key_with_codes, setup_member
 from tests.test_recurring import make_person, make_transaction
@@ -124,7 +124,7 @@ def test_two_mixed_names_after_a_word_many_merchants_share_keep_two_keys(categor
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("prefix", ["PAYPAL *", "APLPAY ", "JANUARY "])
+@pytest.mark.parametrize("prefix", ["PAYPAL *", "APLPAY ", "APPLE PAY ", "GOOGLE PAY ", "JANUARY "])
 def test_mixed_names_after_a_shared_word_stay_two_merchants(prefix):
     owner, account = setup_member()
     AlertSettings.objects.update_or_create(person=owner, defaults={"large_transaction_minor": 50_000})
@@ -138,9 +138,21 @@ def test_mixed_names_after_a_shared_word_stay_two_merchants(prefix):
     assert [flag["name"] for flag in flags if flag["kind"] == "new_merchant"] == [prefix + "9TARNS"]
 
 
+def test_the_shared_word_list_has_no_word_twice_and_none_too_short_to_matter():
+    words = [word for category in SHARED_WORDS_BY_CATEGORY.values() for word in category.split()]
+    assert len(words) == len(SHARED_WORDS)
+    assert all(word.isascii() and word.isalpha() and word.islower() and len(word) >= 3 for word in words)
+
+
 def test_known_limits_of_the_rule():
     # After a word that names a merchant, a longer mixed word reads as a code, even if it is another merchant's name.
     assert merchant_key("ZQXVILLE 7ELEVEN") == merchant_key("ZQXVILLE 24HOUR") == "zqxville"
+    # A general word that is not in the list reads as a merchant's name in the same way.
+    assert merchant_key("PLINTHPAY 4VEXOR") == merchant_key("PLINTHPAY 9TARNS") == "plinthpay"
+    # Codes after a brand that also stands before other merchants' names stay ungrouped.
+    assert merchant_key("APPLE P3A1F2C9") != merchant_key("APPLE K7Q2M4X8")
+    # An accented letter ends a word, so a short accented name has no 3 letters in a row.
+    assert (merchant_key("ZOÉ P3A1F2C9"), merchant_key("ZOÉ K7Q2M4X8")) == ("zo p a f c", "zo k q m x")
     # A counter that grows to 4 characters starts to read as a code.
     assert (merchant_key("SYNTHMART A99"), merchant_key("SYNTHMART A100")) == ("synthmart a", "synthmart")
 
