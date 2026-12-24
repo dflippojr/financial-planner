@@ -1,4 +1,4 @@
-"""A member's recurring actions queue behind a sync that is replacing the charge they act on (#1033).
+"""A member's recurring actions queue behind a sync that is replacing the charge they act on (#1033, #1043).
 
 The sync moves a charge's memberships and exclusions to the SimpleFIN row while
 it holds the transactions. A member with no household has no membership lock to
@@ -7,19 +7,29 @@ sync, or wrote the member's choice to the row being retired. All data is
 synthetic.
 """
 
+import ast
+import inspect
 from datetime import UTC, date, datetime
 
 import pytest
 
+from finance import recurring_services
 from finance.access import DENIED
+from finance.auto_notes import preview_token
 from finance.models import RecurringExclusion, RecurringSeries, RecurringSeriesMember, Transaction
 from finance.recurring_services import (
     add_recurring_members,
+    apply_recurring_note_to_existing,
+    confirm_recurring_series,
     create_manual_series,
+    dismiss_recurring_series,
     keep_cancelled_recurring_series,
     merge_recurring_series,
+    note_version,
+    recurring_note_preview,
     refresh_recurring_series,
     remove_recurring_member,
+    set_recurring_series_note,
 )
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
@@ -111,3 +121,60 @@ def test_a_page_that_refreshes_the_bills():
     bill = card.bill("Gym", card.ids())
     assert card.during_sync(lambda: refresh_recurring_series(card.owner), 10) == OK
     assert charges(bill) == card.ids()
+
+
+def test_adding_a_note_to_past_charges_is_refused_when_one_was_replaced():
+    card = Card(8, 9, 10)
+    bill = card.bill("Gym", card.ids())
+    set_recurring_series_note(card.owner, bill.pk, "Synthetic note")
+    series, rows = recurring_note_preview(card.owner, bill.pk)
+    version, token = note_version(series), preview_token(rows)
+
+    outcomes = card.during_sync(
+        lambda: apply_recurring_note_to_existing(
+            card.owner, bill.pk, previewed_version=version, expected_token=token
+        ), 10,
+    )
+
+    assert outcomes["sync"] == "ok"
+    assert "changed since the preview" in outcomes["action"]
+    assert not Transaction.objects.filter(note__contains="Synthetic note").exists()
+
+
+# These three lock the bill and then need nothing the sync holds.
+
+
+def test_saving_a_note_during_a_sync_keeps_the_note():
+    card = Card(8, 9, 10)
+    bill = card.bill("Gym", card.ids())
+    assert card.during_sync(lambda: set_recurring_series_note(card.owner, bill.pk, "Synthetic note"), 10) == OK
+    assert RecurringSeries.objects.get(pk=bill.pk).note == "Synthetic note"
+
+
+@pytest.mark.parametrize("answer, status", [
+    (confirm_recurring_series, "confirmed"), (dismiss_recurring_series, "dismissed"),
+])
+def test_answering_a_suggestion_during_a_sync_keeps_the_answer(answer, status):
+    card = Card(7, 8, 9, 10)
+    refresh_recurring_series(card.owner)
+    suggestion = RecurringSeries.objects.get(person=card.owner)
+    assert card.during_sync(lambda: answer(card.owner, suggestion.pk), 10) == OK
+    assert RecurringSeries.objects.get(pk=suggestion.pk).status == status
+
+
+ONLY_THE_HOUSEHOLD_LOCK = {
+    "_set_open_series_status": "locks the suggestion, then only reads charges and writes the suggestion",
+    "set_recurring_series_note": "locks the bill, then only reads charges and writes the bill",
+}
+
+
+def test_every_recurring_action_waits_for_a_sync_or_says_why_it_need_not():
+    """Class-level check for #1043: an action that needs a charge or account takes lock_ledger_writer."""
+    module = ast.parse(inspect.getsource(recurring_services))
+    found = {
+        function.name
+        for function in module.body if isinstance(function, ast.FunctionDef)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "lock_actor_household"
+    }
+    assert found == set(ONLY_THE_HOUSEHOLD_LOCK)
