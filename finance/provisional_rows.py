@@ -45,6 +45,7 @@ from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
 from finance.imported_values import carry_corrected_amount, imported_values
 from finance.lifecycle_services import lock_actor_household
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
+from finance.transaction_alerts import move_alerts_to_replacements
 from finance.transfer_pairing import revalidate_pairs_for_leg_ids
 from finance.models import (
     Account,
@@ -235,8 +236,6 @@ def retire_matched_provisional_rows(person, account, synced_rows):
 
 def _archive_retired(person, pairs, retired_ids):
     """Archive the retired rows the way undo archives a batch's rows, each pointing at its SimpleFIN row."""
-    from finance.alert_services import move_alerts_to_replacements
-
     now = timezone.now()
     _carry_member_work(pairs)
     move_alerts_to_replacements(pairs)
@@ -257,11 +256,12 @@ def _carry_member_work(pairs):
     the payment never draws a fund again. Every member's place for the charge
     in a recurring bill they chose it for, and their removal of it from
     detection, move too (#1033); a charge that was only detected is left for
-    the refresh to group again. A corrected amount (#1031), a hand-set category, a note, tags
-    and an untracked-transfer mark are copied, so totals, budgets and totals by
-    category do not shift when the row retires. A corrected date or description
-    is not carried (open question on #1037). A split, a refund link and a transfer pair are not carried:
-    the retired row's links are dropped as undo drops them.
+    the refresh to group again. A corrected amount (#1031), a hand-set
+    category, a note, tags and an untracked-transfer mark are copied, so
+    totals, budgets and totals by category do not shift when the row retires.
+    A corrected date or description is not carried (open question on #1037).
+    A split, a refund link and a transfer pair are not carried: the retired
+    row's links are dropped as undo drops them.
     """
     provisional = {
         row.pk: row

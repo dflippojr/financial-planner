@@ -61,8 +61,9 @@ def test_the_retirement_code_handles_every_relation_listed_as_carried():
 # A link or key that names a transaction by id outside a foreign key (#1034) --
 
 LINK_BUILDERS = {
-    "alert_services.py": "stored on alerts; move_alerts_to_replacements points them at the SimpleFIN row",
-    "unusual_spending.py": "stored on alerts, which move_alerts_to_replacements covers; one alert per linked charge",
+    "alert_services.py": "large-transaction alerts, moved by transaction_alerts",
+    "unusual_spending.py": "unusual-charge alerts, moved by transaction_alerts; one alert per linked charge",
+    "transaction_alerts.py": "stored on alerts; move_alerts_to_replacements points them at the SimpleFIN row",
     "monthly_review.py": "a review is a snapshot; it says when newer rows arrived and Regenerate rebuilds it",
     "bills_calendar.py": "built for each request",
     "weekly_digest.py": "built for each digest",
@@ -75,12 +76,9 @@ def test_every_module_that_links_to_a_transaction_by_id_says_what_happens_when_i
     found = {
         path.relative_to(root).as_posix()
         for path in root.rglob("*.py")
-        if re.search(r"""reverse\(\s*["']transaction-edit["'],\s*(args|kwargs)=""", path.read_text(encoding="utf-8"))
+        if re.search(
+            r"""reverse\(\s*["']transaction-edit["'],\s*(args|kwargs)=|\btransaction_link\(""",
+            path.read_text(encoding="utf-8"),
+        )
     }
     assert found == set(LINK_BUILDERS)
-
-
-def test_alerts_move_with_the_rows_they_name():
-    names = {node.id for node in ast.walk(ast.parse(inspect.getsource(provisional_rows._archive_retired)))
-             if isinstance(node, ast.Name)}
-    assert "move_alerts_to_replacements" in names

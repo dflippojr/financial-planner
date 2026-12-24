@@ -35,6 +35,7 @@ from .models import (
 )
 from .months import month_start
 from .pass_isolation import for_each_member, run_step
+from .transaction_alerts import large_alert_key, transaction_link
 
 logger = logging.getLogger(__name__)
 
@@ -103,32 +104,6 @@ def raise_alert(recipients, kind, title, link, dedupe_key, account=None, source_
             created.append(alert)
             outcome(recipient, "alert_delivery", alert.pk, account=account)
     return created
-
-
-def _transaction_link(transaction_id):
-    return reverse("transaction-edit", args=[transaction_id])
-
-
-def _large_key(transaction_id):
-    return f"large:{transaction_id}"
-
-
-def move_alerts_to_replacements(pairs):
-    """Point every alert about a retired row at the row that replaces it, for every recipient (#1034).
-
-    `pairs` are (retired id, replacement id). The replacement is the same
-    purchase, so an alert keeps its title and its read state, and the dedupe
-    key follows, so the alert step finds the purchase already alerted on.
-    """
-    replaced = {_transaction_link(old): (old, new) for old, new in pairs}
-    alerts = list(Alert.objects.filter(link__in=replaced))
-    for alert in alerts:
-        old, new = replaced[alert.link]
-        alert.link = _transaction_link(new)
-        if alert.dedupe_key == _large_key(old):
-            alert.dedupe_key = _large_key(new)
-    if alerts:
-        Alert.objects.bulk_update(alerts, ("link", "dedupe_key"))
 
 
 def _budget_id_from_dedupe(dedupe_key):
@@ -423,7 +398,7 @@ def _raise_large_alerts(rows, accounts, bounds):
             threshold = prefs.large_transaction_minor
             if not prefs.large_transaction_enabled or threshold is None or threshold <= 0 or amount < threshold:
                 continue
-            key = (person.pk, _large_key(pk))
+            key = (person.pk, large_alert_key(pk))
             if key in pending:
                 continue
             if counts.get(person.pk, 0) >= MAX_LARGE_ALERTS:
@@ -433,7 +408,7 @@ def _raise_large_alerts(rows, accounts, bounds):
             pending[key] = Alert(
                 recipient=person, kind=Alert.Kind.LARGE_TRANSACTION,
                 title=f"Large transaction of {format_minor(amount, currency)}",
-                link=_transaction_link(pk), dedupe_key=key[1], account=accounts[account_id],
+                link=transaction_link(pk), dedupe_key=key[1], account=accounts[account_id],
             )
     # One summary per recipient; it is tied to an account so revoked access
     # cannot leave an accountless large-transaction alert visible.
