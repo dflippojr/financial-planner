@@ -1952,7 +1952,7 @@ def apply_recurring_note_to_existing(principal, series_id, *, previewed_version,
     from the preview page; if the note or the previewed rows moved, nothing is written. Returns (changed rows, undo record).
     """
     person = require_person(principal)
-    lock_actor_household(person)
+    lock_ledger_writer(person)
     series = _own_confirmed_series(person, series_id, lock=True)
     if note_version(series) != previewed_version:
         raise ValidationError("This note changed since its preview. Check the preview and apply again.")
