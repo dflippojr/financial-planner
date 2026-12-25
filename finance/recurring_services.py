@@ -1899,9 +1899,10 @@ def take_lost_replacements(principal):
     item may have replaced another member's bill, also if it is private now (#1057).
     """
     person = require_person(principal)
-    # Locked, so that two pages opened at once do not both name an item.
+    # Locked, so that two pages opened at once do not both name an item, and by
+    # planned item, the order _note_lost_replacements writes them in.
     waiting = dict(
-        LostReplacementNotice.objects.select_for_update().filter(person=person).order_by("pk")
+        LostReplacementNotice.objects.select_for_update().filter(person=person).order_by("planned_item_id")
         .values_list("planned_item_id", "own_private_item")
     )
     if not waiting:
