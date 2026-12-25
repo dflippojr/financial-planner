@@ -710,7 +710,7 @@ def test_suggestion_deleted_while_waiting_for_the_lock_is_denied(monkeypatch, ac
     add_monthly_charges(owner, account, description="Synthetic Stream")
     refresh_recurring_series(owner)
     series = RecurringSeries.objects.get(person=owner)
-    real_lock = recurring_services.lock_actor_household
+    real_lock = recurring_services.lock_ledger_writer
 
     def lock_after_a_concurrent_refresh(person):
         result = real_lock(person)
@@ -718,7 +718,7 @@ def test_suggestion_deleted_while_waiting_for_the_lock_is_denied(monkeypatch, ac
         RecurringSeries.objects.filter(pk=series.pk).delete()
         return result
 
-    monkeypatch.setattr(recurring_services, "lock_actor_household", lock_after_a_concurrent_refresh)
+    monkeypatch.setattr(recurring_services, "lock_ledger_writer", lock_after_a_concurrent_refresh)
 
     with pytest.raises(PermissionDenied):
         action(owner, series.pk)

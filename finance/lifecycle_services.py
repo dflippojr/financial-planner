@@ -41,10 +41,12 @@ LENT_CHOICES = (LENT_HANDOVER, LENT_DELETE)
 
 
 # Lock order, for every operation in this module: the household's current
-# memberships (in primary-key order), then accounts in primary-key order
-# (including counterpart accounts of transfer pairs and refund links), then
-# the rows being changed or deleted. delete_member_data locks the memberships
-# of every household it writes, then every account it will touch, each in one
+# memberships (in primary-key order), then the member's SimpleFIN connection
+# where it is needed (lock_ledger_writer, delete_member_data), then accounts
+# in primary-key order (including counterpart accounts of transfer pairs and
+# refund links), then the rows being changed or deleted. delete_member_data
+# locks the memberships of every household it writes, then the member's
+# connection, then every account it will touch, each in one
 # pk-ordered pass; any later account lock outside that pass, from any module,
 # restarts it (finance.account_locks, #810). Two transactions that take the same locks
 # in a different order can each hold what the other awaits, and PostgreSQL then
@@ -90,16 +92,23 @@ def lock_ledger_writer(person):
     fund's draw-down or a charge's place in a recurring bill: the sync holds
     the account and the transactions by then, and an action that locked the
     moved row first and then needed one of those would deadlock with it
-    (#1032, #1033). Nothing waits for the connection after a ledger or recurring
-    lock, so this adds no lock cycle: a sync's own recurring refresh takes it
-    again there, but the sync already holds it. (A Person row lock would add
+    (#1032, #1033). An answer to a recurring suggestion and the daily draw-down
+    take it as well, so neither writes about a row the sync is replacing
+    (#1047). Whatever needs the connection takes it before any account, fund or
+    recurring lock, so this adds no lock cycle: delete_member_data, which
+    deletes it last, locks it first, and a sync's own recurring refresh takes
+    it again, but the sync already holds it. (A Person row lock would add
     one: the refresh updates the member after locking their series.) Returns
     what lock_actor_household returns.
     """
     own, memberships = lock_actor_household(person)
     if own is None:
-        list(SimpleFinConnection.objects.select_for_update().filter(owner=person).order_by("pk").values_list("pk"))
+        _lock_simplefin_connection(person)
     return own, memberships
+
+
+def _lock_simplefin_connection(person):
+    list(SimpleFinConnection.objects.select_for_update().filter(owner=person).order_by("pk").values_list("pk"))
 
 
 def _visible_account_for_update(principal, account_id, **annotations):
@@ -1086,10 +1095,11 @@ def delete_member_data(principal, lent_choices=None):
     """Remove this member's private data and login, keeping shared household rows.
 
     Each attempt is one transaction. It locks the memberships of every
-    household it writes, then every account it will touch, in one pk-ordered
-    pass each, and reads both sets again. If either grew, or a later step asks
-    for an account the first pass does not hold, the attempt rolls back,
-    releasing every lock, and starts again with a fresh first pass (#810).
+    household it writes, then the member's SimpleFIN connection, then every
+    account it will touch, each in one pk-ordered pass, and reads the
+    households and accounts again. If either grew, or a later step asks for an
+    account the first pass does not hold, the attempt rolls back, releasing
+    every lock, and starts again with a fresh first pass (#810).
     After MEMBER_DELETION_ATTEMPTS it fails loudly instead.
     """
     known_accounts, known_households = set(), set()
@@ -1136,6 +1146,8 @@ def _delete_member_data_once(principal, lent_choices, known_accounts, known_hous
         person, reference_household_id, guessed_accounts
     )
     own_membership, _memberships = _lock_memberships_of_households(reference_id, household_ids)
+    # Deleted last, locked here: a sync, a draw-down or a recurring answer holds it before the rows deleted below (#1047).
+    _lock_simplefin_connection(person)
     household_id = reference_household_id if own_membership is not None else None
     remaining = []
     if own_membership is not None:

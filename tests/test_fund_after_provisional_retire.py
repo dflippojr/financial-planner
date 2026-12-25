@@ -8,6 +8,7 @@ from datetime import date
 
 import pytest
 
+from finance import fund_draw_downs
 from finance.csv_import.services import undo_import_batch
 from finance.fund_draw_downs import apply_fund_draw_downs
 from finance.fund_services import fund_history, undo_draw_down
@@ -16,16 +17,16 @@ from finance.models import BalanceSnapshot, FundEntry, ImportBatch, PlannedItem,
 from finance.savings_goal_services import set_savings_goal_archived, set_savings_goal_completed
 from tests.properties import harness as ledger
 from tests.properties.strategies import HUNTINGTON, Row
-from tests.sync_races import run_during_sync
+from tests.sync_races import run_during_sync, run_sync_during
 
 DAY = date(2026, 10, 5)
 PAYMENT = Row(DAY, -5000, "SYN INSURANCE", "", "")
 
 
 class PaidFund:
-    """A 50.00 fund whose bill was paid by a provisional file row, so it holds 0.00."""
+    """A 50.00 fund whose bill was paid by a provisional file row, so it holds 0.00 once the daily pass has run."""
 
-    def __init__(self, *, alone=False):
+    def __init__(self, *, alone=False, drawn=True):
         self.owner = ledger.make_member()
         self.household = None if alone else ledger.make_household(self.owner)
         self.account = ledger.make_account(self.owner, "checking", household=self.household)
@@ -40,8 +41,9 @@ class PaidFund:
         FundEntry.objects.create(goal=self.fund, kind="assign", reason="manual", amount_minor=5000,
                                  entry_date=date(2026, 10, 1), actor=self.owner)
         self.batch = ledger.import_rows(self.owner, self.account, HUNTINGTON, [PAYMENT]).batch
-        apply_fund_draw_downs(today=date(2026, 10, 8))
-        assert assigned_minor(self.fund) == 0
+        if drawn:
+            self.daily_pass()
+            assert assigned_minor(self.fund) == 0
 
     @property
     def shared(self):
@@ -52,6 +54,9 @@ class PaidFund:
     def new_item(self, name):
         return PlannedItem.objects.create(name=name, kind="expense", amount_minor=5000, start_date=DAY,
                                           cadence="one_time", **self.shared)
+
+    def daily_pass(self):
+        apply_fund_draw_downs(today=date(2026, 10, 8))
 
     def sync(self):
         ledger.sync(self.owner, self.connection, [("payment", PAYMENT)])
@@ -154,3 +159,31 @@ def test_undoing_a_draw_down_waits_for_a_sync_that_is_moving_it(alone):
     assert entry.undone_by == paid.owner
     assert entry.transaction == Transaction.objects.get(account=paid.account, status="active")
     assert assigned_minor(paid.fund) == 5000
+
+
+def _pass_starts_during_the_sync(paid):
+    return run_during_sync(paid.daily_pass, paid.sync)
+
+
+def _sync_starts_during_the_pass(paid):
+    # The pass has chosen the payment's file row and has not written the draw-down.
+    return run_sync_during(paid.daily_pass, paid.sync, module=fund_draw_downs, pause_at="_retire_stale")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("race", [_pass_starts_during_the_sync, _sync_starts_during_the_pass])
+@pytest.mark.parametrize("change", [_nothing, _archive, _unlink])
+@pytest.mark.parametrize("alone", [True, False], ids=["no-household", "household"])
+def test_a_daily_draw_down_during_a_sync_lands_on_the_active_row(alone, change, race):
+    """The draw-down landed on the row the sync was retiring, so the fund held money it had paid out (#1047)."""
+    paid = PaidFund(alone=alone, drawn=False)
+
+    assert race(paid) == {"action": "ok", "sync": "ok"}
+    change(paid)
+    apply_fund_draw_downs(today=date(2026, 10, 9))
+
+    active = Transaction.objects.get(account=paid.account, status="active")
+    assert active.import_batch.source == ImportBatch.Source.SIMPLEFIN
+    entry = FundEntry.objects.get(kind="draw_down")
+    assert (entry.transaction, entry.undone_at, entry.amount_minor) == (active, None, -5000)
+    assert assigned_minor(paid.fund) == 0

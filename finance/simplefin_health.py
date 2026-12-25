@@ -237,23 +237,17 @@ def _link_bank_key(simplefin_account_id: str) -> str:
 
 
 def last_synced_days(account_ids) -> dict:
-    """Each account's newest active SimpleFIN transaction date, in one grouped query."""
-    from django.db.models import Max
-
+    """The newest day SimpleFIN sent an active row for, by account, whatever a member corrected its date to (#1047)."""
+    from finance.imported_values import latest_imported_days
     from finance.models import ImportBatch, Transaction
 
     if not account_ids:
         return {}
-    rows = (
-        Transaction.objects.filter(
-            account_id__in=account_ids,
-            status=Transaction.Status.ACTIVE,
-            import_batch__source=ImportBatch.Source.SIMPLEFIN,
-        )
-        .values("account_id")
-        .annotate(latest=Max("transaction_date"))
-    )
-    return {row["account_id"]: row["latest"] for row in rows}
+    return latest_imported_days(Transaction.objects.filter(
+        account_id__in=account_ids,
+        status=Transaction.Status.ACTIVE,
+        import_batch__source=ImportBatch.Source.SIMPLEFIN,
+    ))
 
 
 def link_is_failing(link, now=None) -> bool:
