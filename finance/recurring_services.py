@@ -227,13 +227,17 @@ def projection_anchor_day(dates, cadence):
 def _charge_order(row):
     """Detection's order of charges, and what decides every tie between two of them (#1050).
 
-    By date, amount (the larger first), currency and account before the id: a
-    sync gives the same purchases new ids, and that must not move a charge from
-    one bill to another, nor swap it for another member's. The id only picks
-    between charges that are alike in all of these, where either one gives the
-    same bill, and it keeps the one stored first.
+    By date, amount (the larger first), currency, account and description
+    before the id: a sync gives the same purchases new ids, and that must not
+    move a charge from one bill to another, nor swap it for another member's.
+    The id only picks between charges that are alike in all of these, where
+    either one gives the same bill, and it keeps the one stored first.
+
+    The limit: two charges alike in all but their description, such as two
+    memberships at one merchant, stay apart only while their descriptions sort
+    the same way. SimpleFIN's can sort the other way round than the file's.
     """
-    return row.transaction_date, -abs(row.amount_minor), row.currency, row.account_id, row.pk
+    return row.transaction_date, -abs(row.amount_minor), row.currency, row.account_id, row.description, row.pk
 
 
 def _median_minor(values):

@@ -330,7 +330,7 @@ def test_a_dismissed_half_keeps_its_charges_next_to_a_suggested_half():
 
 def _history(dates):
     return [
-        SimpleNamespace(transaction_date=value, amount_minor=AMOUNT, currency="USD", account_id=1, pk=index)
+        SimpleNamespace(transaction_date=value, amount_minor=AMOUNT, currency="USD", account_id=1, description="", pk=index)
         for index, value in enumerate(dates)
     ]
 
