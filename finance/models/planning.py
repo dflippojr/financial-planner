@@ -108,7 +108,7 @@ class LostReplacementNotice(models.Model):
 
     person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="lost_replacement_notices")
     planned_item = models.ForeignKey(PlannedItem, on_delete=models.CASCADE, related_name="lost_replacement_notices")
-    own_private_item = models.BooleanField(default=False)
+    own_private_item = models.BooleanField(default=False, db_default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
