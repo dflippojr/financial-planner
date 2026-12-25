@@ -1,6 +1,6 @@
-"""Keep one failing step or member from stopping the rest of a scheduled pass.
+"""Keep one failing step, member or household from stopping the rest of a scheduled pass.
 
-Logs name the step or member id and the error type only: a message could quote
+Logs name the step, or the id of the member or household, and the error type only: a message could quote
 financial values. Database-unavailable errors still propagate, so the
 background process exits and Docker restarts it.
 """
@@ -24,10 +24,10 @@ def database_unavailable(exc):
 
 
 class MemberFailures(Exception):
-    """Some members failed; every other member's work was done and kept."""
+    """Some members or households failed; every other one's work was done and kept."""
 
-    def __init__(self, label, count):
-        super().__init__(f"{label} failed for {count} member(s)")
+    def __init__(self, label, count, unit="member"):
+        super().__init__(f"{label} failed for {count} {unit}(s)")
 
 
 def for_each_member(people, work, *, label, logger):
@@ -37,19 +37,29 @@ def for_each_member(people, work, *, label, logger):
     every member has run, raises MemberFailures if any failed, so the caller
     can record the run as failed.
     """
+    return _for_each(((f"member {person.pk}", person) for person in people), work, label=label, logger=logger)
+
+
+def for_each_household(groups, work, *, label, logger):
+    """for_each_member for work done per household: groups maps (kind, id), the kind "household" or "member", to its work item."""
+    items = ((f"{kind} {pk}", item) for (kind, pk), item in groups.items())
+    return _for_each(items, work, label=label, logger=logger, unit="household")
+
+
+def _for_each(items, work, *, label, logger, unit="member"):
     results = []
     failures = 0
-    for person in people:
+    for name, item in items:
         try:
             with transaction.atomic():
-                results.append(work(person))
-        except Exception as exc:  # The pass must reach every member.
+                results.append(work(item))
+        except Exception as exc:  # The pass must reach every one.
             if database_unavailable(exc):
                 raise
             failures += 1
-            logger.error("%s for member %s failed (%s).", label, person.pk, type(exc).__name__)
+            logger.error("%s for %s failed (%s).", label, name, type(exc).__name__)
     if failures:
-        raise MemberFailures(label, failures)
+        raise MemberFailures(label, failures, unit)
     return results
 
 
