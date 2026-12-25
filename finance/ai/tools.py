@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 from datetime import date, datetime
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -30,6 +31,8 @@ from ..models import Account, Category, PlannedItem, RecurringSeries, RecurringS
 from ..net_worth import net_worth_report
 from ..planning_services import confine_recurring_series_to_accounts, projected_months_for
 from ..policy_services import household_ai_allowed, may_use_ai
+
+logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROWS = 50
 # Names the app itself gives categories. Any other category name is the
@@ -282,7 +285,9 @@ def run_tool(person, tools, name, args):
         if isinstance(output, ToolResult):
             return output
         return ToolResult(text=str(output), ok=True)
-    except Exception:
+    except Exception as exc:
+        # Name and type only: the message or arguments could quote financial data (#949).
+        logger.error("AI tool %s failed (%s).", spec.name, type(exc).__name__)
         return ToolResult(text="That tool could not run.", ok=False)
 
 

@@ -130,8 +130,8 @@ def _run_claimed_turn(pk, token, *, sleep=None, monotonic=None):
     except AiConversation.DoesNotExist:
         # The conversation was deleted or expired while the harness answered.
         return False
-    except Exception:
-        logger.error("Chat turn execution failed")
+    except Exception as exc:
+        logger.error("Chat turn execution failed (%s).", type(exc).__name__)
         reply = failed_reply(failure_text(PROVIDER_ERROR), backend=turn.backend)
     return _finish(pk, token, reply)
 
@@ -234,8 +234,8 @@ class ChatLane:
     def _run(self, pk):
         try:
             run_claimed_turn(pk, self.token)
-        except Exception:
-            logger.error("Chat turn could not be stored")
+        except Exception as exc:
+            logger.error("Chat turn could not be stored (%s).", type(exc).__name__)
         finally:
             with self._lock:
                 self._inflight.discard(pk)
@@ -248,6 +248,6 @@ class ChatLane:
             close_old_connections()
             try:
                 self.tick()
-            except Exception:
-                logger.error("Chat lane poll failed")
+            except Exception as exc:
+                logger.error("Chat lane poll failed (%s).", type(exc).__name__)
             stop_event.wait(poll_seconds())
