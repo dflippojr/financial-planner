@@ -10,9 +10,10 @@ from datetime import date
 import pytest
 from django.urls import reverse
 
-from finance import alert_services
+from finance import alert_services, unusual_spending
 from finance.alert_services import after_new_transactions, evaluate_recent_large_transactions, mark_alert_read
-from finance.models import Alert, AlertSettings, Transaction
+from finance.models import Alert, AlertSettings, MonthlyReview, Transaction
+from finance.monthly_review import store_monthly_review
 from finance.unusual_spending import compute_unusual_flags, raise_unusual_alerts
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
@@ -180,3 +181,51 @@ def test_an_import_alert_step_during_a_sync_raises_one_alert(alone, race):
     assert (alert.link, alert.dedupe_key) == (card.edit_link(), f"large:{alert.link.split('/')[-3]}")
     evaluate_recent_large_transactions()
     assert large_alerts(card.owner).count() == 1
+
+
+# The monthly review while a sync replaces the row (#1051) --------------------
+
+OCTOBER = date(2026, 10, 1)
+
+
+def _review(card):
+    return store_monthly_review(card.owner, OCTOBER, today=date(2026, 11, 3), force=True)
+
+
+def _review_starts_during_the_sync(card):
+    """The sync has moved the row's alerts and has not retired the row: an alert written now stays behind."""
+    return run_during_sync(
+        lambda: _review(card), lambda: card.sync(FEAST), pause_at="track_deleted_refund_counting"
+    )
+
+
+def _sync_starts_during_the_review(card):
+    """The review has worked out the unusual charges and has not written their alerts."""
+    return run_sync_during(
+        lambda: _review(card), lambda: card.sync(FEAST), module=unusual_spending, pause_at="raise_unusual_alerts"
+    )
+
+
+def unusual_charge_links(person):
+    return list(
+        Alert.objects.filter(recipient=person, kind="unusual_spending", link__endswith="/edit/")
+        .values_list("link", flat=True)
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("race", [_review_starts_during_the_sync, _sync_starts_during_the_review])
+@pytest.mark.parametrize("alone", [True, False], ids=["no-household", "household"])
+def test_a_monthly_review_during_a_sync_raises_one_unusual_charge_alert(alone, race, caplog):
+    card = Card(really_commits, alone=alone)
+    card.alert_from(card.owner, None)
+    card.file(*LUNCHES, FEAST)
+
+    assert race(card) == {"action": "ok", "sync": "ok"}
+
+    active = Transaction.objects.get(account=card.account, status="active", transaction_date=FEAST.day)
+    assert unusual_charge_links(card.owner) == [reverse("transaction-edit", args=[active.pk])]
+    _review(card)
+    assert unusual_charge_links(card.owner) == [reverse("transaction-edit", args=[active.pk])]
+    assert MonthlyReview.objects.filter(person=card.owner).count() == 1
+    assert "DINER" not in caplog.text and "200.00" not in caplog.text and "20000" not in caplog.text
