@@ -1,17 +1,23 @@
-from datetime import date
+import itertools
+import re
+from datetime import date, datetime, UTC
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import Client
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from tests.helpers import stamp_recent_auth
+from finance.account_views import _visible_accounts
 from finance.lifecycle_services import archive_account
 from finance.models import Account, Household, ImportBatch, Membership, Person, Transaction
+from tests.helpers import stamp_recent_auth
 
 
 PASSWORD = "Synthetic-passphrase-42!"
+_row_numbers = itertools.count(1)
 
 
 def make_person(username):
@@ -37,6 +43,40 @@ def make_account(owner, *, name="Synthetic Checking", account_type=Account.Type.
         household=household,
         share_mode=share_mode,
     )
+
+
+def make_batch(account, imported_day, *, source=ImportBatch.Source.HUNTINGTON, status=ImportBatch.Status.ACTIVE):
+    batch = ImportBatch.objects.create(
+        account=account,
+        imported_by=account.owner,
+        source=source,
+        source_file_sha256="d" * 64,
+        date_range_start=date(2026, 1, 1),
+        date_range_end=date(2026, 1, 31),
+        status=status,
+        archived_at=timezone.now() if status == ImportBatch.Status.ARCHIVED else None,
+    )
+    # imported_at is set on creation, so an exact time needs an update.
+    imported_at = datetime(2026, 1, imported_day, 12, tzinfo=UTC)
+    ImportBatch.objects.filter(pk=batch.pk).update(imported_at=imported_at)
+    return batch, imported_at
+
+
+def make_transactions(batch, count, *, status=Transaction.Status.ACTIVE):
+    for _ in range(count):
+        number = next(_row_numbers)
+        Transaction.objects.create(
+            account=batch.account,
+            import_batch=batch,
+            transaction_date=date(2026, 1, 15),
+            amount_minor=-100,
+            description="Synthetic purchase",
+            source_row_number=number,
+            fingerprint=f"{number:064x}",
+            original_fields={},
+            status=status,
+            archived_at=timezone.now() if status == Transaction.Status.ARCHIVED else None,
+        )
 
 
 def signed_in(person):
@@ -385,6 +425,51 @@ def test_share_unshare_and_archive_use_lifecycle_rules():
     assert archive.status_code == 302
     assert already_shared.status == Account.Status.ARCHIVED
     assert already_shared.archived_at is not None
+
+
+@pytest.mark.django_db
+def test_accounts_query_does_not_join_batches_with_transactions():
+    """Joined, the database works through batches times transactions rows per account (#957)."""
+    owner = make_person("owner")
+    with CaptureQueriesContext(connection) as queries:
+        list(_visible_accounts(owner.user))
+
+    (sql,) = [query["sql"] for query in queries]
+    joined = set(re.findall(r'JOIN "(\w+)"', sql))
+    assert joined.isdisjoint({ImportBatch._meta.db_table, Transaction._meta.db_table})
+
+
+@pytest.mark.django_db
+def test_accounts_page_counts_active_transactions_and_the_last_real_import():
+    owner = make_person("owner")
+    mixed = make_account(owner, name="A mixed")
+    manual_only = make_account(owner, name="B manual only")
+    archived_only = make_account(owner, name="C archived only")
+    make_account(owner, name="D empty")
+    first, _ = make_batch(mixed, 3)
+    second, last_import = make_batch(mixed, 9, source=ImportBatch.Source.SIMPLEFIN)
+    undone, _ = make_batch(mixed, 20, status=ImportBatch.Status.ARCHIVED)
+    by_hand, _ = make_batch(mixed, 25, source=ImportBatch.Source.MANUAL)
+    make_transactions(first, 2)
+    make_transactions(second, 1)
+    make_transactions(second, 2, status=Transaction.Status.ARCHIVED)
+    make_transactions(undone, 1, status=Transaction.Status.ARCHIVED)
+    make_transactions(by_hand, 1)
+    make_transactions(make_batch(manual_only, 5, source=ImportBatch.Source.MANUAL)[0], 3)
+    make_transactions(
+        make_batch(archived_only, 6, status=ImportBatch.Status.ARCHIVED)[0], 2, status=Transaction.Status.ARCHIVED
+    )
+
+    rows = [
+        (account.name, account.last_import_at, account.transaction_count) for account in _visible_accounts(owner.user)
+    ]
+
+    assert rows == [
+        ("A mixed", last_import, 4),
+        ("B manual only", None, 3),
+        ("C archived only", None, 0),
+        ("D empty", None, 0),
+    ]
 
 
 @pytest.mark.django_db
