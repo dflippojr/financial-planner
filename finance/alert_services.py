@@ -35,7 +35,7 @@ from .models import (
     TransactionSplit,
 )
 from .months import month_start
-from .pass_isolation import for_each_member, run_step
+from .pass_isolation import for_each_household, for_each_member, run_step
 from .transaction_alerts import large_alert_key, transaction_link
 
 logger = logging.getLogger(__name__)
@@ -349,6 +349,29 @@ def _smallest_large_threshold():
     ).aggregate(smallest=Min("large_transaction_minor"))["smallest"]
 
 
+def _large_alert_groups(account_ids):
+    """Split accounts by who hears about them: one household with its members' own accounts, or one member without one.
+
+    A member hears about their household's accounts and their own, so all of a
+    member's accounts are in one group. Read before any lock: someone who joins
+    or leaves a household in between can be in two groups for that run, and
+    then get two summaries, but never two alerts for one purchase.
+    """
+    accounts = list(
+        Account.objects.filter(pk__in=account_ids).order_by("pk").values_list("pk", "scope", "household_id", "owner_id")
+    )
+    homes = dict(
+        Membership.objects.filter(person_id__in={owner for *_rest, owner in accounts}, ended_at__isnull=True)
+        .values_list("person_id", "household_id")
+    )
+    groups = {}
+    for pk, scope, household_id, owner_id in accounts:
+        home = household_id if scope == Account.Scope.HOUSEHOLD else homes.get(owner_id)
+        key = ("member", owner_id) if home is None else ("household", home)
+        groups.setdefault(key, []).append(pk)
+    return groups
+
+
 def _raise_large_alerts_for(rows):
     """Raise large-transaction alerts for active rows of a queryset.
 
@@ -361,6 +384,10 @@ def _raise_large_alerts_for(rows):
     finds the row retired and leaves the purchase to the sync's own alert step
     (#1047). The accounts, not the rows: an alert also names its account, so
     waiting for that while holding a row the sync wants would deadlock.
+
+    Each household is locked, alerted and committed by itself, so that waiting
+    for one household's sync holds up nobody else's work, and one that fails
+    does not stop the later ones; MemberFailures is raised after the last (#1051).
     """
     smallest = _smallest_large_threshold()
     if smallest is None:
@@ -370,14 +397,22 @@ def _raise_large_alerts_for(rows):
     account_ids = set(large.order_by().values_list("account_id", flat=True).distinct())
     if not account_ids:
         return []
-    with transaction.atomic():
-        locked = lock_accounts(account_ids, pks_only=True)
+
+    def raise_for(group):
+        locked = lock_accounts(group, pks_only=True)
         # A new statement: a locking one that also joins the household can return it as it was before the wait.
         accounts = Account.objects.filter(pk__in=locked).select_related("owner", "household").in_bulk()
         candidates = list(
             large.filter(account_id__in=accounts).values_list("pk", "account_id", "amount_minor", "currency")
         )
         return _raise_large_alerts_on(rows, candidates, accounts)
+
+    created: list[Alert] = []
+    for alerts in for_each_household(
+        _large_alert_groups(account_ids), raise_for, label="Large-transaction alerts", logger=logger
+    ):
+        created.extend(alerts)
+    return created
 
 
 def _raise_large_alerts_on(rows, candidates, accounts):
@@ -401,17 +436,17 @@ def _raise_large_alerts(rows, accounts, bounds):
         audience[account.pk] = audience_for_account(account)
         people.update({person.pk: person for person in audience[account.pk]})
     preferences = {prefs.person_id: prefs for prefs in AlertSettings.objects.filter(person_id__in=people)}
-    missing = [AlertSettings(person=person) for pk, person in people.items() if pk not in preferences]
-    AlertSettings.objects.bulk_create(missing, ignore_conflicts=True)
-    if missing:
-        preferences = {prefs.person_id: prefs for prefs in AlertSettings.objects.filter(person_id__in=people)}
     pending = {}
     counts = {}
     omitted = {}
     for pk, account_id, amount_minor, currency in rows:
         amount = abs(amount_minor)
         for person in audience[account_id]:
-            prefs = preferences[person.pk]
+            # No row means no threshold. Never add the row here, where the accounts are
+            # locked: a review that adds it and then needs an account would deadlock (#1051).
+            prefs = preferences.get(person.pk)
+            if prefs is None:
+                continue
             threshold = prefs.large_transaction_minor
             if not prefs.large_transaction_enabled or threshold is None or threshold <= 0 or amount < threshold:
                 continue

@@ -329,7 +329,10 @@ def test_a_dismissed_half_keeps_its_charges_next_to_a_suggested_half():
 
 
 def _history(dates):
-    return [SimpleNamespace(transaction_date=value, amount_minor=AMOUNT, pk=index) for index, value in enumerate(dates)]
+    return [
+        SimpleNamespace(transaction_date=value, amount_minor=AMOUNT, currency="USD", account_id=1, description="", pk=index)
+        for index, value in enumerate(dates)
+    ]
 
 
 def test_every_other_month_history_is_still_flagged_irregular_for_a_monthly_series():
