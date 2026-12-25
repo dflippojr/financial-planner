@@ -1,4 +1,4 @@
-"""A refresh that removes a bill a planned item stands in for tells the member at their next visit.
+"""A refresh, or a deleted account, that removes a bill a planned item stands in for tells the member at their next visit.
 
 Synthetic data only.
 """
@@ -9,8 +9,14 @@ import pytest
 from django.urls import reverse
 
 from finance.alert_services import run_daily_alert_pass
-from finance.lifecycle_services import archive_account, delete_member_data, leave_household, unshare_account
-from finance.models import Account, PlannedItem, RecurringSeries
+from finance.lifecycle_services import (
+    archive_account,
+    delete_account,
+    delete_member_data,
+    leave_household,
+    unshare_account,
+)
+from finance.models import Account, LostReplacementNotice, PlannedItem, RecurringSeries
 from finance.recurring_services import (
     confirm_recurring_series,
     create_manual_series,
@@ -18,7 +24,7 @@ from finance.recurring_services import (
 )
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
 from tests.test_alerts import signed_in
-from tests.test_recurring import make_transaction
+from tests.test_recurring import make_account, make_transaction
 from tests.test_recurring_planned_item_notice import NOTICE, PLAN_NAME, _bill_on, _plan
 
 pytestmark = pytest.mark.django_db
@@ -230,3 +236,86 @@ def test_a_member_with_a_waiting_notice_can_delete_their_data():
     # The household item stays, with its new owner, who was not the one to tell.
     assert PlannedItem.objects.get(pk=item.pk).owner_id == owner.pk
     assert NOTICE not in _visit(owner)
+
+
+# Deleting the account the bill was built on (#1049) --------------------------
+
+
+def _delete_after_unsharing(owner, account_id):
+    unshare_account(owner, account_id)
+    delete_account(owner, account_id)
+
+
+@pytest.mark.parametrize("delete", [delete_account, _delete_after_unsharing], ids=["shared", "unshared_first"])
+@pytest.mark.parametrize("plan_scope", ["private", "household"])
+def test_deleting_the_account_a_replaced_bill_was_built_on_tells_its_member_once(plan_scope, delete):
+    owner, builder, series, rows = _bill_on("joint", share_mode=Account.ShareMode.LENT)
+    item = _plan(builder, series, scope=plan_scope)
+
+    delete(owner, rows[0].account_id)
+
+    _assert_unlinked(series, item)
+    # The member who deleted the account is told nothing, and does not use up the builder's notice.
+    assert NOTICE not in _visit(owner)
+    # A later refresh, before the member looks, neither repeats nor drops it.
+    refresh_recurring_series(builder)
+    page = _visit(builder)
+    assert page.count(NOTICE) == 1
+    assert PLAN_NAME.encode() in page
+    assert b"zqx" not in page.lower()
+    assert NOTICE not in _visit(builder)
+
+
+def test_a_member_who_deletes_their_data_leaves_the_notice_for_the_member_whose_bill_went():
+    owner, builder, series, rows = _bill_on("joint", share_mode=Account.ShareMode.LENT)
+    item = _plan(builder, series)
+
+    delete_member_data(owner, {rows[0].account_id: "delete"})
+
+    _assert_unlinked(series, item)
+    assert _visit(builder).count(NOTICE) == 1
+
+
+def test_deleting_an_account_never_names_an_item_the_bills_member_cannot_see():
+    owner, builder, series, rows = _bill_on("joint")
+    item = _plan(owner, None)
+    # However the link came about, the builder cannot see this item.
+    PlannedItem.objects.filter(pk=item.pk).update(replaces_series=series)
+
+    delete_account(owner, rows[0].account_id)
+
+    _assert_unlinked(series, item)
+    assert not LostReplacementNotice.objects.exists()
+
+
+def test_deleting_an_account_whose_bill_no_planned_item_replaces_writes_no_notice():
+    owner, builder, series, rows = _bill_on("joint")
+    unlinked = _plan(builder, None)
+
+    delete_account(owner, rows[0].account_id)
+
+    _assert_unlinked(series, unlinked)
+    assert not LostReplacementNotice.objects.exists()
+
+
+def test_deleting_an_account_no_bill_depends_on_writes_no_notice():
+    owner, builder, series, rows = _bill_on("joint")
+    item = _plan(builder, series)
+    unrelated = make_account(owner, name="Synthetic Unrelated", scope=Account.Scope.HOUSEHOLD,
+                             household=rows[0].account.household, share_mode=Account.ShareMode.LENT)
+    make_transaction(owner, unrelated, transaction_date=date(2026, 3, 3), amount_minor=-777, description="Synthetic Shop")
+
+    delete_account(owner, unrelated.pk)
+
+    assert PlannedItem.objects.get(pk=item.pk).replaces_series_id == series.pk
+    assert not LostReplacementNotice.objects.exists()
+
+
+def test_deleting_the_members_own_account_keeps_their_emptied_bill_and_writes_no_notice():
+    _owner, builder, series, rows = _bill_on("own_card")
+    item = _plan(builder, series)
+
+    delete_account(builder, rows[0].account_id)
+
+    assert PlannedItem.objects.get(pk=item.pk).replaces_series_id == series.pk
+    assert not LostReplacementNotice.objects.exists()
