@@ -674,13 +674,16 @@ def test_unchanged_formatted_amount_saves_no_correction():
 
 
 def _unnamed_forms(html):
-    """Actions of the main content's POST forms that take input but have no section name for the warning (#941)."""
+    """Attributes of the main content's forms that take input but have no section name for the warning (#941).
+
+    _form_field.html wraps every visible field in a form-field box, which is how a form with input is spotted.
+    """
     main = html[html.index('<main id="main-content"'):html.index("</main>")]
     forms = re.findall(r"<form\b([^>]*)>(.*?)</form>", main, flags=re.DOTALL)
     assert forms
     return [
         attributes for attributes, body in forms
-        if 'method="post"' in attributes and "form-field" in body and "data-unsaved-section=" not in attributes
+        if "form-field" in body and "data-unsaved-section=" not in attributes
     ]
 
 
@@ -707,6 +710,23 @@ def test_every_section_with_input_is_named_for_the_unsaved_changes_warning():
     for html in (whole, linked, split):
         assert 'id="unsaved-sections"' in html
         assert _unnamed_forms(html) == []
+
+
+@pytest.mark.django_db
+def test_a_selected_refund_purchase_and_a_refused_search_are_marked_as_unsaved():
+    owner = make_person("owner")
+    purchase = make_transaction(owner)
+    refund = make_transaction(owner, account=purchase.account, amount_minor=1234, fingerprint="c" * 64)
+    client = Client()
+    client.force_login(owner.user)
+    url = reverse("transaction-edit", args=(refund.pk,))
+    chosen = 'data-unsaved="Selected purchase"'
+    refused = 'data-unsaved-section="Link a refund" data-unsaved>'
+
+    plain, ran = (client.get(url + query).content.decode() for query in ("", "?refund_search=Synthetic"))
+    assert not [page for page in (plain, ran) if chosen in page or refused in page]
+    assert chosen in client.get(f"{url}?original={purchase.pk}").content.decode()
+    assert refused in client.get(url + "?refund_search=&refund_amount=wrong").content.decode()
 
 
 @pytest.mark.django_db

@@ -66,6 +66,80 @@ test('The warning names every other section with typed input, and a refused sect
   await expect(lost(page)).toHaveText(['Split']);
 });
 
+// The deposit's edit page with a purchase chosen under "Link a refund"; the choice is only in the address and a hidden field.
+async function chooseRefundPurchase(page: Page) {
+  await page.goto('/transactions/');
+  await page.getByRole('link', { name: /Payroll deposit$/ }).filter({ visible: true }).first().click();
+  await expect(page.getByRole('heading', { name: 'Correct transaction', exact: true })).toBeVisible();
+  const edit = new URL(page.url()).pathname;
+  await page.goto(edit + '?refund_search=Shell');
+  await submit(page, purchaseLink(page));
+  await expect(page.getByRole('button', { name: 'Link refund', exact: true })).toBeVisible();
+  return edit;
+}
+const purchaseLink = (page: Page) => page.getByRole('link', { name: /Shell Oil 5741 · / });
+const searchText = (page: Page) => page.getByLabel('Purchase description', { exact: true });
+const searchButton = (page: Page) => page.getByRole('button', { name: 'Search purchases', exact: true });
+
+test('Saving the category warns about a selected refund purchase (#941)', async ({ page }) => {
+  await signIn(page);
+  await chooseRefundPurchase(page);
+  await categoryForm(page).getByLabel('Category', { exact: true }).selectOption({ index: 1 });
+  await saveCategory(page).click();
+  await expect(dialog(page)).toBeVisible();
+  await expect(lost(page)).toHaveText(['Link a refund: Selected purchase']);
+  await dialog(page).getByRole('button', { name: 'Go back', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Link refund', exact: true })).toBeVisible();
+
+  await note(page).fill('Synthetic unsaved note');
+  await saveCategory(page).click();
+  await expect(lost(page)).toHaveText(['Note and tags: Note', 'Link a refund: Selected purchase']);
+});
+
+test('Typed purchase search text is named, and a search that ran is not (#941)', async ({ page }) => {
+  await signIn(page);
+  const edit = await chooseRefundPurchase(page);
+  await page.goto(edit);
+  await searchText(page).fill('Shell');
+  await saveCategory(page).click();
+  await expect(lost(page)).toHaveText(['Link a refund: Purchase description']);
+  await dialog(page).getByRole('button', { name: 'Go back', exact: true }).click();
+  await submit(page, searchButton(page));
+  await expect(purchaseLink(page)).toBeVisible();
+  await submit(page, saveCategory(page));
+  await expect(page).toHaveURL(new RegExp(edit + '$'));
+});
+
+test('Link a refund never warns about itself (#941)', async ({ page }) => {
+  await signIn(page);
+  const edit = await chooseRefundPurchase(page);
+  // Searching again and choosing again replace the selected purchase on purpose.
+  await searchText(page).fill('Shell');
+  await submit(page, searchButton(page));
+  await submit(page, purchaseLink(page));
+  await searchText(page).fill('Synthetic other search');
+  await submit(page, page.getByRole('button', { name: 'Link refund', exact: true }));
+  await expect(page.getByText('This refund is linked to a purchase on')).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(edit + '$'));
+});
+
+test('Choosing a refund purchase warns about a typed note (#941)', async ({ page }) => {
+  await signIn(page);
+  const edit = await chooseRefundPurchase(page);
+  await page.goto(edit + '?refund_search=Shell');
+  await note(page).fill('Synthetic unsaved note');
+  await purchaseLink(page).click();
+  await expect(lost(page)).toHaveText(['Note and tags: Note']);
+  await page.keyboard.press('Escape');
+  await expect(note(page)).toHaveValue('Synthetic unsaved note');
+  await searchButton(page).click();
+  await expect(lost(page)).toHaveText(['Note and tags: Note']);
+  await page.keyboard.press('Escape');
+  await purchaseLink(page).click();
+  await submit(page, dialog(page).getByRole('button', { name: 'Continue without them', exact: true }));
+  await expect(page).toHaveURL(/\?original=\d+$/);
+});
+
 test('One changed section saves without a warning (#941)', async ({ page }) => {
   await signIn(page);
   const edit = await openShellCorrection(page);
