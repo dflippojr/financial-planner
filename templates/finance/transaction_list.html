@@ -298,6 +298,8 @@ the bulk-edit panel stay visible from md up, as they were before Select mode (is
   </nav>
   {% endif %}
 </section>
+{# Always the same link, with no count, so it never hints at what the page holds (#1058). #}
+<p class="mt-4 text-sm"><a class="link inline-block py-2" href="{% url 'possible-double-counts' %}">Find possible double counts</a></p>
 </div>
 </div>
 </div>

@@ -111,6 +111,7 @@ def _nav_current(request):
         "transaction-unsplit",
         "transaction-split-part-category",
         "transaction-note-tags",
+        "possible-double-counts",
     }:
         return "transaction-list"
     if name.startswith("csv-import"):

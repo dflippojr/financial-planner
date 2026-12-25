@@ -275,6 +275,11 @@ urlpatterns = [
         name="suggestion-reject",
     ),
     path("transactions/add/", manual_entry_views.manual_transaction_add, name="transaction-add"),
+    path(
+        "transactions/possible-double-counts/",
+        transaction_views.possible_double_count_list,
+        name="possible-double-counts",
+    ),
     path("transactions/<int:transaction_id>/edit/", transaction_views.transaction_edit, name="transaction-edit"),
     path(
         "transactions/<int:transaction_id>/delete/",
