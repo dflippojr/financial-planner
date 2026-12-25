@@ -912,3 +912,80 @@ def test_postgres_unsplit_without_a_household_waiting_on_a_committed_link_moves_
     assert RefundLink.objects.get(refund=refund).original_part_id is None
     assert refund.category_id is None
     assert refund.category_source == Transaction.CategorySource.INHERITED
+
+
+def _split_page():
+    owner = make_person("owner")
+    household = make_household(owner)
+    txn = make_transaction(owner, make_account(owner), amount_minor=-10000)
+    client = Client()
+    client.force_login(owner.user)
+    return owner, household, txn, client
+
+
+@pytest.mark.django_db
+def test_split_form_reads_the_number_of_parts_before_it_builds_its_fields():
+    from finance.forms import SplitTransactionForm
+
+    owner, _household, txn, _client = _split_page()
+
+    def bound(part_count):
+        return SplitTransactionForm({"part_count": part_count}, principal=owner, transaction=txn)
+
+    largest = bound("20")
+    assert largest.part_indexes == list(range(20))
+    assert "part_count" not in largest.errors
+
+    refused = bound("500")
+    assert len(refused.fields) <= len(largest.fields)
+    assert refused.errors["part_count"] == ["Ensure this value is less than or equal to 20."]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("part_count", ["9" * 30, "9" * 5000, "21", "1", "0", "-3", "two", ""])
+def test_split_page_answers_a_refused_number_of_parts_with_the_form(part_count):
+    _owner, _household, txn, client = _split_page()
+
+    response = client.post(reverse("transaction-split", args=(txn.pk,)), {"part_count": part_count})
+
+    assert response.status_code == 200
+    form = response.context["split_form"]
+    assert "part_count" in form.errors
+    assert form.part_indexes == [0, 1]
+    txn.refresh_from_db()
+    assert txn.category_source != Transaction.CategorySource.SPLIT
+
+
+@pytest.mark.django_db
+def test_refused_number_of_parts_keeps_the_fields_of_the_saved_split():
+    owner, household, txn, client = _split_page()
+    groceries = household.categories.get(name="Groceries")
+    split_transaction(
+        owner,
+        txn.pk,
+        [{"category_id": groceries.pk, "amount_minor": amount} for amount in (-5000, -3000, -2000)],
+    )
+
+    response = client.post(reverse("transaction-split", args=(txn.pk,)), {"part_count": "21"})
+
+    assert response.status_code == 200
+    assert response.context["split_form"].part_indexes == [0, 1, 2]
+    assert txn.splits.count() == 3
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("part_count", [2, 3, 20])
+def test_split_page_saves_every_allowed_number_of_parts(part_count):
+    _owner, household, txn, client = _split_page()
+    groceries = household.categories.get(name="Groceries")
+    amounts = [-100] * (part_count - 1)
+    amounts.append(-10000 - sum(amounts))
+    data = {"part_count": str(part_count)}
+    for index, amount in enumerate(amounts):
+        data[f"part_{index}_category"] = str(groceries.pk)
+        data[f"part_{index}_amount"] = f"{amount / 100:.2f}"
+
+    response = client.post(reverse("transaction-split", args=(txn.pk,)), data)
+
+    assert response.status_code == 302
+    assert list(txn.splits.order_by("position").values_list("amount_minor", flat=True)) == amounts

@@ -142,12 +142,7 @@ class SplitTransactionForm(forms.Form):
                     .select_related("refund_link")
                     .order_by("pk")
                 )
-        count = max(2, len(existing))
-        if self.data:
-            try:
-                count = max(2, int(self.data.get("part_count", count)))
-            except (TypeError, ValueError):
-                count = 2
+        count = self._part_count(max(2, len(existing)))
         self.part_indexes = list(range(count))
         self.fields["part_count"].initial = count
         for index in self.part_indexes:
@@ -184,6 +179,15 @@ class SplitTransactionForm(forms.Form):
                 initial=initial,
             )
             self.refund_fields.append(name)
+
+    def _part_count(self, saved):
+        """The submitted number of parts, read before any part field is built; `saved` when there is none or the field refuses it."""
+        if not self.is_bound:
+            return saved
+        try:
+            return self.fields["part_count"].clean(self["part_count"].data)
+        except ValidationError:
+            return saved
 
     def parts_payload(self):
         parts = []
