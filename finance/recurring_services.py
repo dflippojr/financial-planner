@@ -227,12 +227,13 @@ def projection_anchor_day(dates, cadence):
 def _charge_order(row):
     """Detection's order of charges, and what decides every tie between two of them (#1050).
 
-    By date, amount (the larger first) and currency before the id: a sync
-    gives the same purchases new ids, and that must not move a charge from one
-    bill to another. The id only picks between charges that are alike in all of
-    these, where either one gives the same bill, and it keeps the one stored first.
+    By date, amount (the larger first), currency and account before the id: a
+    sync gives the same purchases new ids, and that must not move a charge from
+    one bill to another, nor swap it for another member's. The id only picks
+    between charges that are alike in all of these, where either one gives the
+    same bill, and it keeps the one stored first.
     """
-    return row.transaction_date, -abs(row.amount_minor), row.currency, row.pk
+    return row.transaction_date, -abs(row.amount_minor), row.currency, row.account_id, row.pk
 
 
 def _median_minor(values):
@@ -762,7 +763,7 @@ def _inputs_signature(person):
     rows = (
         _candidate_queryset(person)
         .order_by("pk")
-        .values_list("pk", "transaction_date", "amount_minor", "currency", "description")
+        .values_list("pk", "transaction_date", "amount_minor", "currency", "description", "account_id")
     )
     for row in rows.iterator(chunk_size=5000):
         digest.update(repr(row).encode("utf-8"))

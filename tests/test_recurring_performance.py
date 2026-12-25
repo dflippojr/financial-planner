@@ -17,7 +17,7 @@ from tests.test_recurring import add_monthly_charges, make_account, make_househo
 
 def _row(pk, day, amount_minor, description="Synthetic Merchant"):
     return SimpleNamespace(
-        pk=pk, description=description, transaction_date=day, amount_minor=-amount_minor, currency="USD"
+        pk=pk, description=description, transaction_date=day, amount_minor=-amount_minor, currency="USD", account_id=1
     )
 
 
