@@ -1603,11 +1603,13 @@ def refresh_recurring_series(principal, *, only_if_changed=False, today=None, mu
             return _write_detected(person, candidates, detected, skipped, signature, stored, today=today)
         except _ChargesChanged:
             continue
-        except IntegrityError:
+        except IntegrityError as exc:
             # Another refresh stored the same new series first, which only the locks of
             # lock_ledger_writer prevent. The next attempt finds it; any other cause comes back.
             if attempt == _DETECTION_ATTEMPTS - 1:
                 raise
+            # The error's text can hold stored values. Production logs only errors.
+            logger.error("Recurring refresh for member %s detects again (%s).", person.pk, type(exc).__name__)
     if must_finish:
         raise RefreshUnfinished
     logger.error("Recurring refresh for member %s stopped: the charges kept changing.", person.pk)

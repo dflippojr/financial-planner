@@ -439,8 +439,11 @@ def test_a_refresh_no_lock_protects_does_not_undo_a_newer_one(confirmed, in_call
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("stored", ["empty", "current"])
-def test_two_refreshes_from_the_same_signature_store_one_suggestion(stored):
-    """One stores the suggestion as the other is about to; with a current signature neither write changes it."""
+def test_two_refreshes_from_the_same_signature_store_one_suggestion(stored, caplog):
+    """One stores the suggestion as the other is about to; with a current signature neither write changes it.
+
+    The one that detects again logs whose refresh it was and the error's type, not its text.
+    """
     member = Importer(7, 8, 9, 10)
     if stored == "current":
         signature = recurring_services._inputs_signature(member.owner)
@@ -455,6 +458,12 @@ def test_two_refreshes_from_the_same_signature_store_one_suggestion(stored):
 
     assert outcomes == {"action": "ok", "sync": "ok"}
     assert charges(only_series(member.owner)) == member.ids()
+    retries = [record for record in caplog.records if record.name == "finance.recurring_services"]
+    assert [record.getMessage() for record in retries] == [
+        f"Recurring refresh for member {member.owner.pk} detects again (IntegrityError)."
+    ]
+    assert retries[0].levelno == logging.ERROR
+    assert retries[0].exc_info is None
 
 
 @pytest.mark.django_db(transaction=True)
