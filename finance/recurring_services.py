@@ -1588,7 +1588,7 @@ def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
         except _ChargesChanged:
             continue
     logger.error("Recurring refresh for member %s stopped: the charges kept changing.", person.pk)
-    return RecurringSeries.objects.visible_to(person)
+    return visible_rows(RecurringSeries, person)
 
 
 @transaction.atomic
