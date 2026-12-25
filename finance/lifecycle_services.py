@@ -97,9 +97,9 @@ def lock_ledger_writer(person):
     (#1047), and so does a monthly review, which alerts on unusual charges
     (#1051). Whatever needs the connection takes it before any account, fund or
     recurring lock, so this adds no lock cycle: delete_member_data, which
-    deletes it last, locks it first, and a sync's own recurring refresh takes
-    it again, but the sync already holds it. (A Person row lock would add
-    one: the refresh updates the member after locking their series.) Returns
+    deletes it last, locks it first, and the recurring refresh a sync ends
+    with takes it anew after the sync's commit (#958). (A Person row lock would
+    add one: the refresh updates the member after locking their series.) Returns
     what lock_actor_household returns.
     """
     own, memberships = lock_actor_household(person)

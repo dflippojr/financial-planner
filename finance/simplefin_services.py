@@ -974,7 +974,25 @@ def sync_connection(principal, connection_id, *, ignore_rate_limit=False, schedu
     if failure is not None or result is None:
         raise failure or SimpleFinError(UNEXPECTED_FAILURE)
     _refresh_calculated(person, result.pop("_synced_account_ids"))
+    # The daily pass that follows a scheduled sync refreshes every active member once.
+    if not (scheduled and person.user.is_active):
+        _refresh_recurring(person)
     return result
+
+
+def _refresh_recurring(person):
+    """Bring the member's recurring series in line with the synced charges (#958).
+
+    Runs after the sync's commit, so detection holds none of its locks. The
+    sync stays saved if this fails: the next page view or daily pass sees that
+    the charges changed and refreshes then.
+    """
+    from finance.recurring_services import refresh_recurring_series
+
+    try:
+        refresh_recurring_series(person, only_if_changed=True)
+    except Exception as exc:  # The sync's result must stand, whatever went wrong here.
+        logger.error("Recurring refresh after a SimpleFIN sync failed (%s).", type(exc).__name__)
 
 
 def _start_epoch(cutover_dates):
@@ -1194,7 +1212,6 @@ def _apply_sync(person, connection_id, plan, payload, rates, *, ignore_rate_limi
 def _refresh_after_sync(person, syncable_ids, now):
     from finance.transfer_pairing import refresh_transfer_pairs
     from finance.category_suggestion_services import queue_category_suggestions_for
-    from finance.recurring_services import refresh_recurring_series
     from finance.rule_services import apply_enabled_rules_to_transactions
 
     synced = list(
@@ -1207,7 +1224,6 @@ def _refresh_after_sync(person, syncable_ids, now):
     refresh_transfer_pairs(person, transaction_ids=[row.pk for row in synced])
     apply_enabled_rules_to_transactions(person, synced)
     queue_category_suggestions_for(person, synced)
-    refresh_recurring_series(person)
     return synced
 
 

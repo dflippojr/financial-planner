@@ -1229,12 +1229,45 @@ def move_dismissed_charges(pairs):
     for member in moving:
         member.transaction_id = replacements[member.transaction_id]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     RecurringSeriesMember.objects.bulk_update(moving, ("transaction",))
-    # The sync's own refresh settles the other series; a dismissed one is never refreshed.
+    # The refresh after the sync settles the other series; a dismissed one is never refreshed.
     moved = {member.series_id for member in dismissed}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     for series in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=moved).order_by("pk"):
         members = RecurringSeriesMember.objects.filter(series=series)
         _assign_fingerprint(series, members.values_list("transaction_id", flat=True))
         series.save(update_fields=("fingerprint", "updated_at"))
+
+
+def _follow_replaced_charges(rows):
+    """Move these locked series' places for charges a sync has replaced to the SimpleFIN rows (#958).
+
+    The sync moves only the places a member chose; the refresh after it groups
+    the detected ones again. Between the two, and for another member's bills
+    until their own next refresh, a series still holds the replaced row. An
+    action that judged that row would dismiss or remove a charge that is gone,
+    or settle the bill without it, so each action that judges a series' charges
+    calls this first, under its locks.
+    """
+    held = RecurringSeriesMember.objects.filter(series__in=rows)
+    replaced = list(held.filter(transaction__retired_by__isnull=False).select_related("transaction"))
+    if not replaced:
+        return
+    taken = set(held.values_list("series_id", "transaction_id"))
+    moving, spare = [], []
+    for member in replaced:
+        replacement_id = member.transaction.retired_by_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        if (member.series_id, replacement_id) in taken:  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+            spare.append(member.pk)
+        else:
+            member.transaction_id = replacement_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+            moving.append(member)
+    RecurringSeriesMember.objects.filter(pk__in=spare).delete()
+    RecurringSeriesMember.objects.bulk_update(moving, ("transaction",))
+    touched = {member.series_id for member in replaced}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    for series in rows:
+        if series.pk in touched:
+            series._member_transaction_ids = None
+            _assign_fingerprint(series, held.filter(series=series).values_list("transaction_id", flat=True))
+            series.save(update_fields=("fingerprint", "updated_at"))
 
 
 def _dismissed_holders(person):
@@ -1497,6 +1530,7 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     if not ids:
         return
     locked = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("pk"))
+    _follow_replaced_charges(locked)
     by_owner = defaultdict(list)
     for series in locked:
         by_owner[series.person].append(series)
@@ -1519,7 +1553,8 @@ def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
     dismissed charges next to a skipped period is cut and its parts re-detected
     under the lock, since which charges are dismissed is read there.
     With only_if_changed, a call is cheap when none of the charges detection
-    reads changed since the last run (the page view and daily pass use this).
+    reads changed since the last run (the page view, the daily pass, a sync and
+    an answer that changes no charge use this).
     today sets the date review alerts are judged on (default: local today).
     """
     person = require_person(principal)
@@ -1611,6 +1646,7 @@ def _set_open_series_status(principal, series_id, status):
     series = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk=series_id).first()
     if series is None or series.status not in _OPEN_STATUSES:
         raise PermissionDenied(DENIED)
+    _follow_replaced_charges([series])
     series.status = status
     fields = ["status", "updated_at"]
     if status == RecurringSeries.Status.CONFIRMED:
@@ -1686,6 +1722,7 @@ def _lock_visible_series_rows(person, series_ids):
     for series in rows:
         if series.person_id != person.pk:
             raise PermissionDenied(DENIED)
+    _follow_replaced_charges(rows)
     return rows
 
 
@@ -2514,6 +2551,7 @@ def _lock_confirmed_series(principal, series_id, *, own_only=False):
     series = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk=series_id).first()
     if series is None or series.status != RecurringSeries.Status.CONFIRMED or not series.is_active:
         raise PermissionDenied(DENIED)
+    _follow_replaced_charges([series])
     return person, series
 
 
