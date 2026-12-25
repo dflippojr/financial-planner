@@ -1,0 +1,39 @@
+{% extends "finance/base.html" %}
+{% load ui %}
+{% block title %}Possible double counts · Financial Planner{% endblock %}
+{% block content %}
+<div class="mx-auto max-w-[55rem]">
+{% include "finance/_page_header.html" with title="Possible double counts" helper="Purchases that may be stored twice: once from SimpleFIN and once from a file." more="A pair is listed when both sources sent the same day and amount for one account, and the date or amount of at least one of the two was corrected later. The two can also be separate purchases, so compare them before you change anything. A card's day is the day the charge posted." %}
+{% if pairs %}
+<p class="mb-3">Nothing on this page changes your transactions. Open one to correct it.</p>
+<ul class="flex flex-col gap-3" aria-label="Possible double counts">
+  {% for pair, copies in pairs %}
+  <li class="card app-card px-4 py-3">
+    <h2 class="font-semibold wrap-anywhere">{{ copies.0.0.account.name }}</h2>
+    <p class="text-sm opacity-80">Both sources sent <span class="whitespace-nowrap tabular-nums">{{ pair.amount_display|amount_text:"" }}</span> for <span class="whitespace-nowrap">{{ pair.day|date:"M j, Y" }}</span>.</p>
+    <ul class="mt-2 divide-y divide-base-300">
+      {% for transaction, corrected in copies %}
+      <li class="flex items-baseline gap-x-4 py-2">
+        <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+          <a class="link wrap-anywhere py-1" href="{% url 'transaction-edit' transaction.pk %}">{{ transaction.description }}</a>
+          <span class="text-sm opacity-80">{{ transaction.import_batch.get_source_display }}{% if transaction.import_batch.source != "simplefin" %} file{% endif %} · now {{ transaction.transaction_date|date:"M j, Y" }}{% if corrected %} · corrected{% endif %}</span>
+        </span>
+        <span class="whitespace-nowrap font-semibold tabular-nums">{% include "finance/_amount.html" with value=transaction.amount_display tone="" %}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </li>
+  {% endfor %}
+</ul>
+{% if page.paginator.num_pages > 1 %}
+<nav aria-label="Possible double count pages" class="mt-4 flex flex-wrap items-center gap-2">
+  <span class="text-sm opacity-80">Page {{ page.number }} of {{ page.paginator.num_pages }}</span>
+  {% if page.has_previous %}<a class="btn btn-sm max-md:min-h-11" href="?page={{ page.previous_page_number }}">Previous</a>{% endif %}
+  {% if page.has_next %}<a class="btn btn-sm max-md:min-h-11" href="?page={{ page.next_page_number }}">Next page</a>{% endif %}
+</nav>
+{% endif %}
+{% else %}
+<p class="card app-card p-4">No possible double counts.</p>
+{% endif %}
+</div>
+{% endblock %}

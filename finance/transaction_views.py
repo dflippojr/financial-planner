@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.paginator import Paginator
 from django.db import transaction as database_transaction
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
@@ -65,6 +66,7 @@ from .transaction_filters import (
     with_provisional_flags,
 )
 from .category_services import assign_category
+from .possible_double_counts import PAIRS_PER_PAGE, possible_double_counts, with_rows
 from .provisional_flags import overtaken_q
 from .provisional_rows import confirm_gap_row
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for, income_and_spending_totals, with_transfer_state
@@ -219,6 +221,18 @@ def transaction_saved_filter_apply(request, filter_id):
     url = service_or_404(lambda: apply_saved_filter_url(request.user, filter_id))
     return redirect(url)
 
+
+
+@require_GET
+@never_cache
+def possible_double_count_list(request):
+    """The pairs of rows that may be one purchase stored twice (#1058). Reads only."""
+    page = Paginator(possible_double_counts(request.user), PAIRS_PER_PAGE).get_page(request.GET.get("page"))
+    return render(
+        request,
+        "finance/possible_double_counts.html",
+        {"page": page, "pairs": with_rows(request.user, page.object_list)},
+    )
 
 
 def visible_active_transaction(principal, transaction_id):
