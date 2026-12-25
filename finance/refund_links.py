@@ -1,4 +1,4 @@
-"""Refund links: link a refund, inherit its original's category, and drop or restore links.
+"""Refund links: link or unlink a refund, inherit its original's category, and drop or restore links.
 
 A link lasts only while its original counts (#570): archiving the original
 deletes it, and marking the original as a transfer leg drops it for the
@@ -46,6 +46,7 @@ from .models import (
 REFUND_LINK_RULE = (
     "A refund must be a positive amount linked to a negative original purchase of the same kind."
 )
+REFUND_NOT_LINKED = "There is no refund link here to undo. It may have been unlinked already."
 REFUND_LINK_STANDS = "Another member's link for this refund still stands, so it can't be relinked here."
 SPLIT_PART_REQUIRED = "Choose a split part for each linked refund."
 SPLIT_PART_MISMATCH = "A refund linked to a split purchase must use a part of that purchase."
@@ -739,3 +740,63 @@ def link_refund(principal, refund_id, original_id, original_part_id=None):
     # it; otherwise it keeps its own, and the link still counts.
     apply_inherited_category(person, refund, inherited)
     return refund
+
+
+def _visible_refund_link(person, refund_id):
+    """The refund's link while this member may undo it: they see both rows and the link counts for them."""
+    return visible_rows(RefundLink, person).filter(refund_id=refund_id).select_related("refund", "original").first()
+
+
+@refund_dependency_transaction
+def unlink_refund(principal, refund_id):
+    """Undo one refund link, for a member who could make it (#1071).
+
+    The refund counts for every viewer as if it had never been linked, and the
+    original's other refunds stay linked. A drop caused by a transfer keeps its
+    refund neutral through `DeletedRefundLink`; a member's unlink says the two
+    rows never belonged together, so it stores no such provenance and its
+    history names no original, which `repair_refund_links` would classify.
+
+    A link that is gone, whose purchase this member cannot see, or that was
+    dropped for them alone gets the same refusal, so none reveals the others.
+    """
+    person = require_person(principal)
+    if not visible_rows(Transaction, person).filter(pk=refund_id, status=Transaction.Status.ACTIVE).exists():
+        raise PermissionDenied(DENIED)
+    link = _visible_refund_link(person, refund_id)
+    if link is None:
+        raise ValidationError(REFUND_NOT_LINKED)
+    # The locks and order of link_refund: household, accounts, both rows, then the link.
+    locked = lock_accounts_and_transactions(person, [link.refund, link.original])
+    still_linked = {item.pk for item in locked_refund_links([link.original_id])}
+    # Read again under the locks: another request may have unlinked or relinked the refund,
+    # or marked a pair that dropped the link for this member.
+    if link.pk not in still_linked or _visible_refund_link(person, refund_id) != link:
+        raise ValidationError(REFUND_NOT_LINKED)
+    refund = next(item for item in locked if item.pk == refund_id)
+    RefundLink.objects.filter(pk=link.pk).delete()
+    record_text_history(refund, person, TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked")
+    _remove_inherited_category(person, refund)
+    from .alert_services import schedule_after_category_change
+
+    schedule_after_category_change([refund.pk])
+    return refund
+
+
+def _remove_inherited_category(person, refund):
+    """Take back the category an unlinked refund copied from its purchase; one set since then stays.
+
+    The category it had before the link is not stored, so the row becomes
+    uncategorized, which rules and suggestions can reach again.
+    """
+    if refund.category_source != Transaction.CategorySource.INHERITED:
+        # Still a change to the row: undoing an older bulk edit must not relink it.
+        refund.save(update_fields=("updated_at",))
+        return
+    copied_id = refund.category_id
+    CategoryBoundary(person).write(refund, None, Transaction.CategorySource.UNSET)
+    # A refund that is itself a marked transfer leg must not get the copy back when the pair is undone.
+    for leg in ("leg_a", "leg_b"):
+        _marked_pairs_touching([refund.pk]).filter(
+            **{f"{leg}_id": refund.pk, f"{leg}_category_id_at_mark": copied_id}
+        ).update(**{f"{leg}_category_id_at_mark": None})

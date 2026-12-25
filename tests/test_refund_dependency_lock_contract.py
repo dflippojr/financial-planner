@@ -30,6 +30,7 @@ TRANSACTION_CALLERS = {
     "finance/lifecycle_services.py:unshare_account", "finance/lifecycle_services.py:archive_account",
     "finance/lifecycle_services.py:end_current_membership", "finance/lifecycle_services.py:delete_account",
     "finance/refund_links.py:repair_shared_account_refund_links", "finance/refund_links.py:link_refund",
+    "finance/refund_links.py:unlink_refund",
     "finance/rule_services.py:apply_rule", "finance/rule_services.py:apply_enabled_rules_to_transactions",
     "finance/rule_services.py:reverse_application", "finance/simplefin_services.py:_apply_sync",
     "finance/splits.py:split_transaction", "finance/splits.py:unsplit_transaction",

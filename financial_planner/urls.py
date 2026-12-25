@@ -317,6 +317,7 @@ urlpatterns = [
         name="transaction-untracked-transfer",
     ),
     path("transactions/<int:transaction_id>/refund/", transaction_views.transaction_link_refund, name="transaction-link-refund"),
+    path("transactions/<int:transaction_id>/refund/unlink/", transaction_views.transaction_unlink_refund, name="transaction-unlink-refund"),
     path("categories/", RedirectView.as_view(pattern_name="category-list", permanent=True, query_string=True)),
     path(
         "categories/rules/",
