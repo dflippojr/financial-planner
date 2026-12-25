@@ -33,8 +33,8 @@ def run_ai_jobs(stop_event):
             close_old_connections()
             try:
                 lane.tick()
-            except Exception:
-                logger.error("AI job poll failed")
+            except Exception as exc:
+                logger.error("AI job poll failed (%s).", type(exc).__name__)
             finally:
                 connections.close_all()
             stop_event.wait(poll)

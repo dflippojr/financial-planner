@@ -199,8 +199,8 @@ class AiJobLane:
             job = AiJob.objects.select_related("member").filter(pk=pk).first()
             if job is not None:
                 _process_safely(job, moment)
-        except Exception:
-            logger.error("AI job could not be stored")
+        except Exception as exc:
+            logger.error("AI job could not be stored (%s).", type(exc).__name__)
         finally:
             connections.close_all()
 
