@@ -7,6 +7,7 @@ from itertools import pairwise
 from typing import NamedTuple
 from decimal import Decimal
 from hashlib import sha256
+import logging
 import re
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -57,6 +58,8 @@ from .models import (
 from .months import add_months, month_end
 from .recurring_kinds import bill_kind, default_kind
 from .shared_words import SHARED_WORDS
+
+logger = logging.getLogger(__name__)
 
 MANUAL_REASON = "grouping edited manually"
 MANUAL_CREATED_REASON = "created manually by the member, not detected"
@@ -1546,6 +1549,14 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
         _note_lost_replacements(owner, items)
 
 
+# How often one refresh detects before it leaves the bills to the next one.
+_DETECTION_ATTEMPTS = 3
+
+
+class _ChargesChanged(Exception):
+    """The charges are no longer the ones detection read."""
+
+
 def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
     """Detect recurring series and bring the stored ones in line.
 
@@ -1556,21 +1567,37 @@ def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
     reads changed since the last run (the page view, the daily pass, a sync and
     an answer that changes no charge use this).
     today sets the date review alerts are judged on (default: local today).
+
+    If the charges change while detection runs, its result is dropped and it
+    runs again, so a slow refresh never undoes a newer one (#958). After
+    _DETECTION_ATTEMPTS the stored series and their signature stay as they
+    are, with no alert from them: the signature does not match the charges, so
+    the next page view or daily pass refreshes.
     """
     person = require_person(principal)
-    signature = _inputs_signature(person)
-    if only_if_changed and signature == Person.objects.values_list("recurring_inputs_signature", flat=True).get(
-        pk=person.pk
-    ):
-        return _raise_review_alerts(person, today=today)
-    candidates = candidate_transactions(person)
-    detected, skipped = detect_recurring_series_with_skips(candidates)
-    return _write_detected(person, candidates, detected, skipped, signature, today=today)
+    for _attempt in range(_DETECTION_ATTEMPTS):
+        signature = _inputs_signature(person)
+        if only_if_changed and signature == Person.objects.values_list("recurring_inputs_signature", flat=True).get(
+            pk=person.pk
+        ):
+            return _raise_review_alerts(person, today=today)
+        candidates = candidate_transactions(person)
+        detected, skipped = detect_recurring_series_with_skips(candidates)
+        try:
+            return _write_detected(person, candidates, detected, skipped, signature, today=today)
+        except _ChargesChanged:
+            continue
+    logger.error("Recurring refresh for member %s stopped: the charges kept changing.", person.pk)
+    return RecurringSeries.objects.visible_to(person)
 
 
 @transaction.atomic
 def _write_detected(person, candidates, detected, skipped, signature, *, today=None):
     lock_ledger_writer(person)
+    if _inputs_signature(person) != signature:
+        # Raised, not returned: rolling back to the savepoint frees the locks above, also inside a
+        # caller's transaction (the daily pass), so detection does not run again under them.
+        raise _ChargesChanged
     existing = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(person=person).order_by("pk"))
     # Read before anything is removed: removing a bill clears the planned items' link.
     replaced = _replaced_by_planned_items(person, existing)

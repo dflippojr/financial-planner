@@ -8,19 +8,24 @@ replaced; a member's choice made then must last. All data is synthetic.
 
 import logging
 import re
+import threading
 from datetime import UTC, date, datetime
+from functools import partial
 from unittest.mock import patch
 
 import pytest
 from django.core.exceptions import PermissionDenied
 from django.core.management import call_command
 from django.db import connection as database
+from django.db import connections, transaction
 from django.test import Client
 from django.urls import reverse
 
 from finance import recurring_services, simplefin_services
+from finance.lifecycle_services import lock_ledger_writer
 from finance.models import (
     Alert,
+    Person,
     RecurringExclusion,
     RecurringSeries,
     RecurringSeriesMember,
@@ -39,6 +44,7 @@ from finance.recurring_services import (
 )
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row, simplefin_payload
+from tests.sync_races import run_during_sync
 from tests.test_recurring import add_monthly_charges, make_account, make_household, make_person, make_transaction
 
 NAME = "SYN GYM"
@@ -255,6 +261,115 @@ def test_a_failed_refresh_keeps_the_sync_and_the_next_page_view_catches_up(caplo
     assert len(charges(only_series(card.owner))) == 4
     client.get(reverse("recurring-review"))
     assert charges(only_series(card.owner)) == card.ids()
+
+
+# Charges that change while a refresh detects ---------------------------------
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_syncs_refresh_does_not_undo_a_newer_one():
+    """The sync's refresh has detected, then an import and another refresh finish before it writes."""
+    card = Card()
+    bill = only_series(card.owner)
+    confirm_recurring_series(card.owner, bill.pk)
+
+    def import_december():
+        ledger.import_rows(card.owner, card.account, APPLE_CARD, [gym(12)])
+        refresh_recurring_series(card.owner)
+
+    outcomes = run_during_sync(
+        import_december, lambda: card.sync(11), module=recurring_services, pause_at="_write_detected"
+    )
+
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    assert len(card.ids()) == 6
+    assert charges(bill) == card.ids()
+
+
+def in_another_connection(work):
+    """Run work and commit it from its own connection; SQLite, which has no row locks, runs it in this one."""
+    if database.vendor != "postgresql":
+        work()
+        return
+    errors = []
+
+    def run():
+        try:
+            with transaction.atomic():
+                with database.cursor() as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '2s'")
+                work()
+        except Exception as exc:  # Raised in the test's own thread below.
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if errors:
+        raise errors[0]
+
+
+def before_detections(monkeypatch, *steps):
+    """Before the nth detection, run the nth step in another connection. Returns a list that counts detections."""
+    runs = []
+    real = recurring_services.detect_recurring_series_with_skips
+
+    def hooked(rows):
+        runs.append(len(rows))
+        if len(runs) <= len(steps):
+            in_another_connection(steps[len(runs) - 1])
+        return real(rows)
+
+    monkeypatch.setattr(recurring_services, "detect_recurring_series_with_skips", hooked)
+    return runs
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("alone", [True, False], ids=["no household", "household"])
+def test_detection_runs_again_without_locks_inside_a_callers_transaction(alone, monkeypatch):
+    """The daily pass holds a transaction per member; the locks of the refused write must not outlive it."""
+    owner = ledger.make_member()
+    card = Card(owner, None if alone else ledger.make_household(owner))
+    card.sync_without_refresh(11)
+    runs = before_detections(
+        monkeypatch,
+        lambda: ledger.import_rows(owner, card.account, APPLE_CARD, [gym(12)]),
+        lambda: lock_ledger_writer(owner),
+    )
+
+    with transaction.atomic():
+        refresh_recurring_series(owner)
+
+    assert runs == [5, 6]
+    assert charges(only_series(owner)) == card.ids()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_refresh_whose_charges_keep_changing_writes_nothing_and_the_next_one_catches_up(monkeypatch, caplog):
+    card = Card()
+    bill = only_series(card.owner)
+    held, stored = charges(bill), Person.objects.get(pk=card.owner.pk).recurring_inputs_signature
+    Alert.objects.all().delete()
+    steps = [
+        partial(ledger.import_rows, card.owner, card.account, APPLE_CARD, [Row(date(2026, 11, day), -700, "SYN CAFE", "", "")])
+        for day in (3, 11, 24)
+    ]
+    runs = before_detections(monkeypatch, *steps)
+    ledger.import_rows(card.owner, card.account, APPLE_CARD, [gym(11)])
+
+    refresh_recurring_series(card.owner)
+
+    assert len(runs) == 3
+    assert charges(bill) == held
+    assert Person.objects.get(pk=card.owner.pk).recurring_inputs_signature == stored
+    assert not Alert.objects.exists()
+    assert "kept changing" in caplog.text
+    refresh_recurring_series(card.owner, only_if_changed=True)
+    assert len(runs) == 4
+    gym_ids = Transaction.objects.filter(account=card.account, description=NAME).order_by("transaction_date")
+    assert charges(bill) == list(gym_ids.values_list("pk", flat=True))
 
 
 def daily_run(*months):
