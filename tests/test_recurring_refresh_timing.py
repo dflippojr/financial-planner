@@ -9,6 +9,7 @@ replaced; a member's choice made then must last. All data is synthetic.
 import logging
 import re
 import threading
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from functools import partial
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from django.test import Client
 from django.urls import reverse
 
 from finance import recurring_services, simplefin_services
+from finance.alert_services import refresh_all_recurring_series
 from finance.auto_notes import preview_token
 from finance.lifecycle_services import lock_ledger_writer
 from finance.models import (
@@ -33,6 +35,7 @@ from finance.models import (
     SimpleFinConnection,
     Transaction,
 )
+from finance.pass_isolation import MemberFailures
 from finance.recurring_services import (
     add_recurring_members,
     apply_recurring_note_to_existing,
@@ -375,6 +378,142 @@ def test_a_refresh_whose_charges_keep_changing_writes_nothing_and_the_next_one_c
     assert len(runs) == 4
     gym_ids = Transaction.objects.filter(account=card.account, description=NAME).order_by("transaction_date")
     assert charges(bill) == list(gym_ids.values_list("pk", flat=True))
+
+
+class Importer:
+    """A member with no household and no bank connection, so lock_ledger_writer locks nothing for them."""
+
+    def __init__(self, *months, confirmed=False):
+        self.owner = ledger.make_member()
+        self.account = ledger.make_account(self.owner, "credit_card")
+        self.file(*months)
+        if confirmed:
+            refresh_recurring_series(self.owner)
+            confirm_recurring_series(self.owner, only_series(self.owner).pk)
+
+    def file(self, *months):
+        ledger.import_rows(self.owner, self.account, APPLE_CARD, [gym(month) for month in months])
+
+    def file_and_refresh(self, *months):
+        self.file(*months)
+        refresh_recurring_series(self.owner, only_if_changed=True)
+
+    def ids(self):
+        rows = Transaction.objects.filter(account=self.account).order_by("transaction_date")
+        return list(rows.values_list("pk", flat=True))
+
+
+def after_the_check(monkeypatch, work):
+    """Run work in another connection once, right after a refresh has checked the charges under its locks."""
+    real = recurring_services._inputs_signature
+    pending = [work]
+
+    def checked(person):
+        signature = real(person)
+        # Only the check runs inside the write's transaction.
+        if database.in_atomic_block and pending:
+            in_another_connection(pending.pop())
+        return signature
+
+    monkeypatch.setattr(recurring_services, "_inputs_signature", checked)
+    return pending
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("in_callers_transaction", [True, False], ids=["callers transaction", "own transaction"])
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed bill", "first refresh"])
+def test_a_refresh_no_lock_protects_does_not_undo_a_newer_one(confirmed, in_callers_transaction, monkeypatch):
+    member = Importer(7, 8, 9, 10, confirmed=confirmed)
+    member.file(11)
+    Alert.objects.all().delete()
+
+    pending = after_the_check(monkeypatch, partial(member.file_and_refresh, 12))
+
+    with transaction.atomic() if in_callers_transaction else nullcontext():
+        refresh_recurring_series(member.owner)
+
+    assert not pending
+    assert charges(only_series(member.owner)) == member.ids()
+    assert not Alert.objects.filter(title__contains="2026-12-05").exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("stored", ["empty", "current"])
+def test_two_refreshes_from_the_same_signature_store_one_suggestion(stored):
+    """One stores the suggestion as the other is about to; with a current signature neither write changes it."""
+    member = Importer(7, 8, 9, 10)
+    if stored == "current":
+        signature = recurring_services._inputs_signature(member.owner)
+        Person.objects.filter(pk=member.owner.pk).update(recurring_inputs_signature=signature)
+
+    outcomes = run_during_sync(
+        lambda: refresh_recurring_series(member.owner),
+        lambda: refresh_recurring_series(member.owner),
+        module=recurring_services,
+        pause_at="_create_series",
+    )
+
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    assert charges(only_series(member.owner)) == member.ids()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_charge_marked_only_while_the_refresh_reads_is_not_lost(monkeypatch):
+    """Marked as a transfer as detection reads the charges, and unmarked before the write checks them."""
+    card = Card()
+    october = card.ids()[-1]
+
+    def mark(untracked):
+        Transaction.objects.filter(pk=october).update(untracked_transfer=untracked)
+
+    real = recurring_services.candidate_transactions
+    reads = []
+
+    def marked_while_read(person):
+        reads.append(1)
+        if len(reads) > 1:
+            return real(person)
+        in_another_connection(partial(mark, True))
+        rows = real(person)
+        in_another_connection(partial(mark, False))
+        return rows
+
+    monkeypatch.setattr(recurring_services, "candidate_transactions", marked_while_read)
+    refresh_recurring_series(card.owner)
+
+    assert len(reads) == 2
+    assert charges(only_series(card.owner)) == card.ids()
+
+
+def test_the_signature_of_the_charges_read_is_the_stored_one():
+    """The two ways to compute it agree, so a deploy makes nobody detect again."""
+    page = Page()
+    rows = recurring_services.candidate_transactions(page.owner)
+    assert len(rows) == 18
+    assert recurring_services._signature_of(rows) == recurring_services._inputs_signature(page.owner)
+    assert recurring_services._signature_of([]) == recurring_services._inputs_signature(make_person("newcomer"))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_daily_pass_counts_a_member_whose_charges_kept_changing_as_failed(monkeypatch, caplog):
+    first = Importer(7, 8, 9, 10)
+    second = ledger.make_member("partner")
+    other_card = ledger.make_account(second, "credit_card", name="Synthetic Other Card")
+    ledger.import_rows(second, other_card, APPLE_CARD, [gym(month) for month in (7, 8, 9, 10)])
+    real = recurring_services._inputs_signature
+
+    def never_the_same(person):
+        return "changed" if person.pk == first.owner.pk else real(person)
+
+    monkeypatch.setattr(recurring_services, "_inputs_signature", never_the_same)
+
+    with pytest.raises(MemberFailures, match=r"failed for 1 member"):
+        refresh_all_recurring_series()
+
+    assert not RecurringSeries.objects.filter(person=first.owner).exists()
+    assert only_series(second).members.count() == 4
+    assert caplog.text.count(f"member {first.owner.pk} failed (RefreshUnfinished)") == 1
+    assert "kept changing" not in caplog.text
 
 
 def daily_run(*months):

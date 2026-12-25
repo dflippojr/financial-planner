@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from functools import lru_cache
 from itertools import pairwise
+from operator import attrgetter
 from typing import NamedTuple
 from decimal import Decimal
 from hashlib import sha256
@@ -11,7 +12,7 @@ import logging
 import re
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
@@ -764,15 +765,23 @@ def candidate_transactions(principal):
     return list(_candidate_queryset(person).select_related("account").order_by("transaction_date", "pk"))
 
 
+_DETECTION_FIELDS = ("pk", "transaction_date", "amount_minor", "currency", "description", "account_id")
+
+
 def _inputs_signature(person):
     """Fingerprint of everything detection reads from a person's charges."""
+    return _digest(_candidate_queryset(person).order_by("pk").values_list(*_DETECTION_FIELDS).iterator(chunk_size=5000))
+
+
+def _signature_of(candidates):
+    """_inputs_signature of the charges in candidates, without reading them again."""
+    values = attrgetter(*_DETECTION_FIELDS)
+    return _digest(values(row) for row in sorted(candidates, key=attrgetter("pk")))
+
+
+def _digest(rows):
     digest = sha256(DETECTION_VERSION.encode("utf-8"))
-    rows = (
-        _candidate_queryset(person)
-        .order_by("pk")
-        .values_list("pk", "transaction_date", "amount_minor", "currency", "description", "account_id")
-    )
-    for row in rows.iterator(chunk_size=5000):
+    for row in rows:
         digest.update(repr(row).encode("utf-8"))
     return digest.hexdigest()
 
@@ -1554,10 +1563,14 @@ _DETECTION_ATTEMPTS = 3
 
 
 class _ChargesChanged(Exception):
-    """The charges are no longer the ones detection read."""
+    """The charges, or the stored result, are no longer the ones this detection started from."""
 
 
-def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
+class RefreshUnfinished(Exception):
+    """The charges kept changing, so a refresh stored nothing."""
+
+
+def refresh_recurring_series(principal, *, only_if_changed=False, today=None, must_finish=False):
     """Detect recurring series and bring the stored ones in line.
 
     Detection runs before the household lock is taken, except that a chain with
@@ -1568,31 +1581,45 @@ def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
     an answer that changes no charge use this).
     today sets the date review alerts are judged on (default: local today).
 
-    If the charges change while detection runs, its result is dropped and it
-    runs again, so a slow refresh never undoes a newer one (#958). After
+    If the charges change while detection runs, or another refresh stores its
+    result first, this result is dropped and detection runs again, so a slow
+    refresh never undoes a newer one (#958). After
     _DETECTION_ATTEMPTS the stored series and their signature stay as they
     are, with no alert from them: the signature does not match the charges, so
-    the next page view or daily pass refreshes.
+    the next page view or daily pass refreshes. That is logged, or with
+    must_finish raised as RefreshUnfinished: the daily pass counts it as this
+    member's failure.
     """
     person = require_person(principal)
-    for _attempt in range(_DETECTION_ATTEMPTS):
-        signature = _inputs_signature(person)
-        if only_if_changed and signature == Person.objects.values_list("recurring_inputs_signature", flat=True).get(
-            pk=person.pk
-        ):
+    for attempt in range(_DETECTION_ATTEMPTS):
+        stored = _stored_signature(person)
+        if only_if_changed and _inputs_signature(person) == stored:
             return _raise_review_alerts(person, today=today)
         candidates = candidate_transactions(person)
+        # Of the charges read, not of a second query, which could see others.
+        signature = _signature_of(candidates)
         detected, skipped = detect_recurring_series_with_skips(candidates)
         try:
-            return _write_detected(person, candidates, detected, skipped, signature, today=today)
+            return _write_detected(person, candidates, detected, skipped, signature, stored, today=today)
         except _ChargesChanged:
             continue
+        except IntegrityError:
+            # Another refresh stored the same new series first, which only the locks of
+            # lock_ledger_writer prevent. The next attempt finds it; any other cause comes back.
+            if attempt == _DETECTION_ATTEMPTS - 1:
+                raise
+    if must_finish:
+        raise RefreshUnfinished
     logger.error("Recurring refresh for member %s stopped: the charges kept changing.", person.pk)
     return visible_rows(RecurringSeries, person)
 
 
+def _stored_signature(person):
+    return Person.objects.values_list("recurring_inputs_signature", flat=True).get(pk=person.pk)
+
+
 @transaction.atomic
-def _write_detected(person, candidates, detected, skipped, signature, *, today=None):
+def _write_detected(person, candidates, detected, skipped, signature, stored, *, today=None):
     lock_ledger_writer(person)
     if _inputs_signature(person) != signature:
         # Raised, not returned: rolling back to the savepoint frees the locks above, also inside a
@@ -1635,9 +1662,12 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
     _drop_stale_open_rows(open_rows, kept_ids)
     _reconcile_unmatched_confirmed(confirmed, kept_ids)
     _note_lost_replacements(person, replaced)
-    Person.objects.filter(pk=person.pk).update(
+    # A member with no household and no SimpleFIN connection has nothing lock_ledger_writer could
+    # lock, so a newer refresh can finish after the check above. It changed the stored signature.
+    if not Person.objects.filter(pk=person.pk, recurring_inputs_signature=stored).update(
         recurring_inputs_signature=signature, recurring_skipped_merchants=skipped
-    )
+    ):
+        raise _ChargesChanged
     return _raise_review_alerts(person, today=today)
 
 
