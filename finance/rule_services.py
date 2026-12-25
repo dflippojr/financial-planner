@@ -984,11 +984,13 @@ def reverse_application(principal, application_id):
     # (for example an account made private since) stay pending for their owner.
     entries = list(
         RuleApplicationEntry.objects.visible_to(person)
-        .select_related("transaction", "previous_category")
+        .select_related("transaction__retired_by", "previous_category")
         .filter(application=application, reversed_at__isnull=True)
         .order_by("transaction_id")
     )
-    locked = _lock_transactions(person, [entry.transaction for entry in entries])
+    # The row each entry's change is on now, by entry id.
+    row_ids = {entry.pk: _row_holding_change(entry).pk for entry in entries}
+    locked = _lock_transactions(person, [_row_holding_change(entry) for entry in entries])
     # Recheck visibility once locked: an account made private meanwhile keeps
     # its rows and their entries pending for the owner.
     visible_ids = set(
@@ -999,14 +1001,14 @@ def reverse_application(principal, application_id):
     # same thing: a category, or the untracked-transfer mark (#642).
     superseded = set(
         RuleApplicationEntry.objects.filter(
-            transaction_id__in=[entry.transaction_id for entry in entries],
+            transaction_id__in=row_ids.values(),
             application_id__gt=application.pk,
             reversed_at__isnull=True,
         ).values_list("transaction_id", "marked_untracked")
     )
-    remarked_ids = _marks_changed_since(application, entries)
+    remarked_ids = _marks_changed_since(application, entries, row_ids)
     now = timezone.now()
-    live = [entry for entry in entries if entry.transaction_id in by_id]
+    live = [entry for entry in entries if row_ids[entry.pk] in by_id]
     # Every reachable entry is marked reversed, whatever happens to its row.
     RuleApplicationEntry.objects.filter(pk__in=[entry.pk for entry in live]).update(reversed_at=now)
     category_entries = [entry for entry in live if not entry.marked_untracked]
@@ -1027,7 +1029,7 @@ def reverse_application(principal, application_id):
     skipped_manual = 0
     with origin(per_row=False):
         for entry in live:
-            txn = by_id[entry.transaction_id]
+            txn = by_id[row_ids[entry.pk]]
             entry.reversed_at = now
             if (txn.pk, entry.marked_untracked) in superseded:
                 # A later rule application changed this row; reversing this older
@@ -1079,25 +1081,42 @@ def reverse_application(principal, application_id):
                    audience={"private_owner": person}, metadata=reversal)
     if restored:
         schedule_after_category_change(
-            [entry.transaction_id for entry in live], previous_category_ids=previous_category_ids,
+            [row_ids[entry.pk] for entry in live], previous_category_ids=previous_category_ids,
         )
     return ReverseResult(restored=restored, skipped_manual=skipped_manual)
 
 
-def _marks_changed_since(application, entries):
+def _row_holding_change(entry):
+    """The row an application entry's change is on now.
+
+    When SimpleFIN's row replaces a provisional file row, the untracked-transfer
+    mark moves to it and the entry keeps naming the file row, so a marking entry
+    follows `retired_by` (#1075). A rule's category does not move (rules run on
+    the new row), so a category entry never follows.
+    """
+    row = entry.transaction
+    if entry.marked_untracked and row.status != Transaction.Status.ACTIVE and row.retired_by is not None:
+        return row.retired_by
+    return row
+
+
+def _marks_changed_since(application, entries, row_ids):
     """Rows whose untracked-transfer mark a member or another rule changed after this
     application marked them. Reversing must leave such a mark alone: it is no
-    longer the one this application made."""
-    marked_ids = [entry.transaction_id for entry in entries if entry.marked_untracked]
-    if not marked_ids:
+    longer the one this application made. `row_ids` holds the row each entry's mark
+    is on now; a change on the file row it replaced counts as well (#1075)."""
+    now_on = {}
+    for entry in entries:
+        if entry.marked_untracked:
+            now_on[entry.transaction_id] = now_on[row_ids[entry.pk]] = row_ids[entry.pk]
+    if not now_on:
         return set()
-    return set(
-        TransactionCorrectionHistory.objects.filter(
-            transaction_id__in=marked_ids,
-            field_name=TransactionCorrectionHistory.Field.UNTRACKED,
-            recorded_at__gt=application.applied_at,
-        ).values_list("transaction_id", flat=True)
-    )
+    changed = TransactionCorrectionHistory.objects.filter(
+        transaction_id__in=now_on,
+        field_name=TransactionCorrectionHistory.Field.UNTRACKED,
+        recorded_at__gt=application.applied_at,
+    ).values_list("transaction_id", flat=True)
+    return {now_on[transaction_id] for transaction_id in changed}
 
 
 def _category_key_field():
