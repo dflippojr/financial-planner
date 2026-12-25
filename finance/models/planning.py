@@ -97,7 +97,7 @@ class PlannedItem(models.Model):
 
 
 class LostReplacementNotice(models.Model):
-    """A planned item whose bill a refresh removed, until person is told on the Recurring page.
+    """A planned item whose bill a refresh or a deleted account removed, until person is told on the Recurring page.
 
     Holds no name or amount: the page names the item only if person can see it
     then and it still replaces no bill. Goes with the planned item or the person.

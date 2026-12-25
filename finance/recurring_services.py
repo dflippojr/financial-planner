@@ -1471,17 +1471,29 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     before it removed their members: one left with no charge is then removed,
     not kept inactive. One of any status but confirmed takes its name and
     merchant anew from the charges it keeps, whoever owned the lost ones.
+
+    A series can be another member's. Whoever's bill is removed gets the notice
+    a refresh of theirs would leave, about the planned items they can see
+    (#1049); principal is told nothing about it.
     """
     require_person(principal)
     ids = sorted({pk for pk in series_ids if pk is not None})
     if not ids:
         return
-    for series in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("pk"):
+    locked = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("pk"))
+    by_owner = defaultdict(list)
+    for series in locked:
+        by_owner[series.person].append(series)
+    # Read before anything is removed: removing a bill clears the planned items' link.
+    replaced = [(owner, _replaced_by_planned_items(owner, owned)) for owner, owned in by_owner.items()]
+    for series in locked:
         _settle_series(
             series,
             others=series.pk in others_ids,
             anew=series.status != RecurringSeries.Status.CONFIRMED,
         )
+    for owner, items in replaced:
+        _note_lost_replacements(owner, items)
 
 
 def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
@@ -1814,9 +1826,10 @@ def _replaced_by_planned_items(person, series_list):
 
 
 def _note_lost_replacements(person, replaced):
-    """Keep a notice for each planned item in replaced whose series this refresh removed.
+    """Keep a notice for person for each planned item in replaced whose series was removed.
 
-    A refresh can run with no page open (the daily pass, after a sync), so the
+    A refresh can run with no page open (the daily pass, after a sync), and
+    another member can delete the account a bill was built on (#1049), so the
     notice waits for the member's next visit (take_lost_replacements).
     """
     if not replaced:
@@ -1837,7 +1850,7 @@ def _note_lost_replacements(person, replaced):
 
 @transaction.atomic
 def take_lost_replacements(principal):
-    """Names of the planned items that lost their bill to a refresh, each given once.
+    """Names of the planned items that lost their bill to a refresh or a deleted account, each given once.
 
     An item the member can no longer see, or that replaces a bill again, is
     dropped without being named.
