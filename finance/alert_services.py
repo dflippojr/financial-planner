@@ -436,17 +436,17 @@ def _raise_large_alerts(rows, accounts, bounds):
         audience[account.pk] = audience_for_account(account)
         people.update({person.pk: person for person in audience[account.pk]})
     preferences = {prefs.person_id: prefs for prefs in AlertSettings.objects.filter(person_id__in=people)}
-    missing = [AlertSettings(person=person) for pk, person in people.items() if pk not in preferences]
-    AlertSettings.objects.bulk_create(missing, ignore_conflicts=True)
-    if missing:
-        preferences = {prefs.person_id: prefs for prefs in AlertSettings.objects.filter(person_id__in=people)}
     pending = {}
     counts = {}
     omitted = {}
     for pk, account_id, amount_minor, currency in rows:
         amount = abs(amount_minor)
         for person in audience[account_id]:
-            prefs = preferences[person.pk]
+            # No row means no threshold. Never add the row here, where the accounts are
+            # locked: a review that adds it and then needs an account would deadlock (#1051).
+            prefs = preferences.get(person.pk)
+            if prefs is None:
+                continue
             threshold = prefs.large_transaction_minor
             if not prefs.large_transaction_enabled or threshold is None or threshold <= 0 or amount < threshold:
                 continue
