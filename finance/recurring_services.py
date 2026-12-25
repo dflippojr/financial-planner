@@ -11,7 +11,7 @@ import re
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from .access import DENIED
@@ -1488,9 +1488,9 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     not kept inactive. One of any status but confirmed takes its name and
     merchant anew from the charges it keeps, whoever owned the lost ones.
 
-    A series can be another member's. Whoever's bill is removed gets the notice
-    a refresh of theirs would leave, about the planned items they can see
-    (#1049); principal is told nothing about it.
+    A series can be another member's. Its removal leaves the notices a refresh
+    of theirs would leave (#1049): principal is told only about a household
+    planned item they can see, as every member of that household is (#1057).
     """
     require_person(principal)
     ids = sorted({pk for pk in series_ids if pk is not None})
@@ -1834,57 +1834,83 @@ def planned_items_replacing(principal, series_id):
 
 
 def _replaced_by_planned_items(person, series_list):
-    """(planned item id, series id) for the items person can see that stand in for one of series_list."""
+    """(planned item id, its household id or None, series id) for the items that stand in for person's series_list.
+
+    Of the private items, person's own only: a notice about another member's
+    would reveal the bill. A household item counts whether or not person still
+    belongs to its household, since the others there are told too (#1057).
+    """
     return list(
-        visible_rows(PlannedItem, person).filter(replaces_series__in=series_list)
-        .values_list("pk", "replaces_series_id")
+        PlannedItem.objects.filter(replaces_series__in=series_list)
+        .filter(Q(scope=PlannedItem.Scope.PRIVATE, owner=person) | Q(scope=PlannedItem.Scope.HOUSEHOLD))
+        .order_by("pk")
+        .values_list("pk", "household_id", "replaces_series_id")
     )
 
 
 def _note_lost_replacements(person, replaced):
-    """Keep a notice for person for each planned item in replaced whose series was removed.
+    """Keep a notice for each planned item in replaced whose series, a bill of person's, was removed.
 
-    A refresh can run with no page open (the daily pass, after a sync), and
-    another member can delete the account a bill was built on (#1049), so the
-    notice waits for the member's next visit (take_lost_replacements).
+    A private item's is for person, a household item's for every current member
+    of its household (#1057). A refresh can run with no page open (the daily
+    pass, after a sync), and another member can delete the account a bill was
+    built on (#1049), so a notice waits for its member's next visit
+    (take_lost_replacements), which judges again what they may see.
     """
     if not replaced:
         return
     left = set(
-        RecurringSeries.objects.filter(pk__in={series_id for _item_id, series_id in replaced})
+        RecurringSeries.objects.filter(pk__in={series_id for _item_id, _household_id, series_id in replaced})
         .values_list("pk", flat=True)
     )
+    lost = [(item_id, household_id) for item_id, household_id, series_id in replaced if series_id not in left]
+    household_ids = {household_id for _item_id, household_id in lost if household_id is not None}
+    members = defaultdict(list)
+    if household_ids:
+        for household_id, person_id in (
+            Membership.objects.filter(household_id__in=household_ids, ended_at__isnull=True)
+            .order_by("pk").values_list("household_id", "person_id")
+        ):
+            members[household_id].append(person_id)
+    notices = []
+    for item_id, household_id in lost:
+        private = household_id is None
+        notices += [
+            LostReplacementNotice(person_id=person_id, planned_item_id=item_id, own_private_item=private)
+            for person_id in ([person.pk] if private else members[household_id])
+        ]
+    # A notice still waiting from an earlier loss takes this loss's answer: the item may have changed hands between.
     LostReplacementNotice.objects.bulk_create(
-        (
-            LostReplacementNotice(person=person, planned_item_id=item_id)
-            for item_id, series_id in replaced
-            if series_id not in left
-        ),
-        ignore_conflicts=True,
+        notices,
+        update_conflicts=True,
+        unique_fields=("person", "planned_item"),
+        update_fields=("own_private_item",),
     )
 
 
 @transaction.atomic
 def take_lost_replacements(principal):
-    """Names of the planned items that lost their bill to a refresh or a deleted account, each given once.
+    """(name, whether the bill was theirs) of the planned items that lost their bill
+    to a refresh or a deleted account, each given once.
 
     An item the member can no longer see, or that replaces a bill again, is
-    dropped without being named.
+    dropped without being named. The bill was the member's own when the item was
+    their private one as the bill went, whatever they changed since. A household
+    item may have replaced another member's bill, also if it is private now (#1057).
     """
     person = require_person(principal)
-    # Locked, so that two pages opened at once do not both name an item.
+    # Locked, so that two pages opened at once do not both name an item, and by
+    # planned item, the order _note_lost_replacements writes them in.
     waiting = dict(
-        LostReplacementNotice.objects.select_for_update().filter(person=person).order_by("pk")
-        .values_list("pk", "planned_item_id")
+        LostReplacementNotice.objects.select_for_update().filter(person=person).order_by("planned_item_id")
+        .values_list("planned_item_id", "own_private_item")
     )
     if not waiting:
         return []
-    names = list(
-        visible_rows(PlannedItem, person).filter(pk__in=waiting.values(), replaces_series__isnull=True)
-        .order_by("name", "pk").values_list("name", flat=True)
-    )
-    LostReplacementNotice.objects.filter(pk__in=waiting).delete()
-    return names
+    items = visible_rows(PlannedItem, person).filter(pk__in=waiting, replaces_series__isnull=True)
+    lost = [(name, waiting[pk]) for pk, name in items.order_by("name", "pk").values_list("pk", "name")]
+    LostReplacementNotice.objects.filter(person=person, planned_item__in=waiting).delete()
+    return lost
 
 
 @transaction.atomic
