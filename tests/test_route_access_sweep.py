@@ -714,6 +714,8 @@ PAGE_ROUTES = {
     "account-list": PageRoute(owner_canary=True, post_reason="adds an account for the signed-in member"),
     "csv-import": PageRoute(form=("account_id",), owner_canary=True),
     "transaction-list": PageRoute(query=(*FILTERS, "category"), baseline=WINDOW, owner_canary=True),
+    # Lists only corrected pairs, which this world has none of; tests/test_possible_double_counts.py has its privacy cases.
+    "possible-double-counts": PageRoute(),
     "transaction-export": PageRoute(form=("account",)),
     "transaction-saved-filter-create": PageRoute(form=("account",), extra={"name": "SYN filter"}),
     "transaction-bulk-preview": PageRoute(
