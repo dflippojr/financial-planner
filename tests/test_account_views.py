@@ -110,6 +110,21 @@ def test_account_row_shows_import_and_a_menu_with_the_other_actions():
 
 
 @pytest.mark.django_db
+def test_archive_dialog_says_past_totals_change_and_archiving_cannot_be_undone():
+    owner = make_person("owner")
+    account = make_account(owner, name="Synthetic Checking")
+    page = signed_in(owner).get(reverse("account-list")).content.decode()
+    start = page.index(f'<dialog id="archive-{account.pk}"')
+    dialog = " ".join(page[start:page.index("</dialog>", start)].split())
+
+    # Archiving takes the rows out of past months and nothing restores them (#961).
+    assert "Transactions are kept" not in dialog
+    assert "stop counting in income and spending totals for every month, past months included" in dialog
+    assert "Net worth still counts the account for periods that ended before today" in dialog
+    assert "Archiving cannot be undone in the app" in dialog
+
+
+@pytest.mark.django_db
 def test_accounts_are_grouped_by_type_and_the_add_form_follows_the_list():
     owner = make_person("owner")
     make_account(owner, name="Synthetic Card", account_type=Account.Type.CREDIT_CARD)
