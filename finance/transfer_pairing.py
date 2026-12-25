@@ -974,8 +974,9 @@ def _delete_competing_suggestions(pair):
     excluded leg. Delete it rather than retire it: a suggestion holds no refund
     drops or history, and refresh can suggest it again if this pair is undone.
     """
-    competing = _pairs_on_legs(pair, (TransferPair.Status.SUGGESTED,)).select_for_update(of=("self",)).order_by("pk")
-    ids = {item.pk for item in competing}
+    competing = _pairs_on_legs(pair, (TransferPair.Status.SUGGESTED,)).values("pk")
+    locked = TransferPair.objects.select_for_update(of=("self",)).filter(pk__in=competing).order_by("pk")
+    ids = {item.pk for item in locked}
     TransferPair.objects.filter(pk__in=ids).delete()
     return ids
 
