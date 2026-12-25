@@ -65,7 +65,7 @@
 {% endif %}
 <p class="mb-8 max-w-lg text-sm"><a class="btn btn-link min-h-11" href="{% url 'category-list' %}">Manage categories</a></p>
 {% endif %}
-<form method="post" class="mb-8 max-w-lg" data-unsaved-section="Correction"{% if form.is_bound %} data-unsaved{% endif %}>
+<form method="post" action="{% url 'transaction-edit' transaction.pk %}" class="mb-8 max-w-lg" data-unsaved-section="Correction"{% if form.is_bound %} data-unsaved{% endif %}>
   {% csrf_token %}
   {% include "finance/_form_fields.html" %}
   <div class="flex flex-wrap gap-2">

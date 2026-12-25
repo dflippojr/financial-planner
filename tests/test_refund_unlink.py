@@ -15,6 +15,7 @@ from django.core.management import call_command
 from django.db import connection
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
 from finance import refund_links
 from finance.ai.tools import default_tools
@@ -280,6 +281,21 @@ def test_the_category_copied_from_the_purchase_goes_and_a_rule_can_set_one_again
 
 
 @pytest.mark.django_db
+def test_a_category_from_before_the_link_does_not_come_back_but_the_totals_do():
+    # The link replaced it, and only its name is in the history.
+    owner = make_person("owner")
+    household = make_household(owner)
+    account = make_account(owner)
+    purchase = make_transaction(owner, account, amount_minor=-52_000)
+    deposit = make_transaction(owner, account, amount_minor=50_000)
+    assign_category(owner, deposit.pk, household.categories.get(name="Income").pk)
+    link_refund(owner, deposit.pk, purchase.pk)
+    unlink_refund(owner, deposit.pk)
+    assert _totals(owner) == (50_000, 52_000)
+    assert Transaction.objects.get(pk=deposit.pk).category_id is None
+
+
+@pytest.mark.django_db
 def test_a_category_set_by_hand_after_the_link_stays():
     owner, _purchase, deposit = _linked()
     income = owner.memberships.get().household.categories.get(name="Income")
@@ -417,6 +433,9 @@ def test_a_refusal_on_the_refunds_page_links_to_its_unlink_button(message):
     assert _unlink_links(page) == [_place(deposit)]
     assert 'id="linked-refund"' in page and _has_button(page)
     assert response.context["nav_current"] == "transaction-list"
+    # The page now sits at the refused form's address, and its own form must still save a correction.
+    correction = re.search(r'<form method="post"([^>]*)data-unsaved-section="Correction"', page)
+    assert f'action="{reverse("transaction-edit", args=[deposit.pk])}"' in correction.group(1)
 
 
 def _correct_to_income(person, purchase):
@@ -434,6 +453,13 @@ def test_a_refusal_on_the_purchases_page_links_to_each_refund():
     link_refund(owner, second.pk, purchase.pk)
     page = _correct_to_income(owner, purchase)
     assert sorted(_unlink_links(page)) == sorted([_place(deposit), _place(second)])
+
+
+@pytest.mark.django_db
+def test_a_refusal_links_to_no_archived_refund():
+    owner, purchase, deposit = _linked()
+    Transaction.objects.filter(pk=deposit.pk).update(status=Transaction.Status.ARCHIVED, archived_at=timezone.now())
+    assert _unlink_links(_correct_to_income(owner, purchase)) == []
 
 
 @pytest.mark.django_db

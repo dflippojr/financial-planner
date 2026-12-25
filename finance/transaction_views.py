@@ -304,7 +304,10 @@ def _refunds_to_unlink(principal, financial_transaction):
     """The refunds this member can unlink that hold the row: itself, or those linked to it."""
     links = (
         visible_rows(RefundLink, principal)
-        .filter(Q(refund=financial_transaction) | Q(original=financial_transaction))
+        .filter(
+            Q(refund=financial_transaction) | Q(original=financial_transaction),
+            refund__status=Transaction.Status.ACTIVE,
+        )
         .select_related("refund")
         .order_by("-refund__transaction_date", "-refund_id")
     )
