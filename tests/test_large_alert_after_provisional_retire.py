@@ -268,3 +268,39 @@ def test_only_a_regenerated_review_is_built_again_after_the_wait(card, monkeypat
     review, wrote = store_monthly_review(card.owner, OCTOBER, today=date(2026, 11, 3), force=force)
 
     assert (wrote, review.ai_paragraph) == ((True, "") if force else (False, "Synthetic summary."))
+
+
+# The monthly review while the large-purchase pass writes alerts about the same account (#1051) ---
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_review_and_the_large_purchase_pass_do_not_deadlock_over_a_missing_settings_row():
+    """The review adds the member's settings row and then needs the account; the pass holds the account."""
+    card = Card(really_commits)
+    card.alert_from(card.owner, None)
+    card.file(*LUNCHES, FEAST)
+    card.alert_from(card.owner, 15_000)
+    # Someone who has just joined: a settings row is only made on first use.
+    AlertSettings.objects.filter(person=card.partner).delete()
+
+    outcomes = run_sync_during(
+        lambda: _review(card.partner), evaluate_recent_large_transactions,
+        module=unusual_spending, pause_at="raise_unusual_alerts",
+    )
+
+    # The pass stands where the helper has a sync.
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    assert large_alerts(card.owner).count() == 1
+    assert not large_alerts(card.partner).exists()
+    assert len(unusual_charge_links(card.partner)) == 1
+
+
+def test_the_large_purchase_pass_writes_no_settings(card):
+    card.file(SOFA)
+    AlertSettings.objects.filter(person=card.partner).delete()
+    Alert.objects.all().delete()
+
+    evaluate_recent_large_transactions()
+
+    assert large_alerts(card.owner).count() == 1
+    assert not AlertSettings.objects.filter(person=card.partner).exists()

@@ -36,10 +36,12 @@ CLOSER_DAYS = [
 ]
 # Two members of one gym pay the same fee on the same day, each from another account.
 TWO_ACCOUNTS = [_charge(month, 5, 1500, "SYN GYM", account=account) for account in (1, 2) for month in range(4, 8)]
+# Two memberships on one card, told apart only by the reference code merchant_key drops.
+TWO_CODES = [_charge(month, 5, 1500, f"SYN GYM {code}") for code in ("ANN1234", "BEN5678") for month in range(4, 8)]
 
 
 def _detected(charges, ids):
-    """The bills found among charges with these ids: cadence, usual amount, and each charge's date, amount and account."""
+    """The bills found among charges with these ids: cadence, usual amount, name, and all of each charge but its id."""
     rows = [
         SimpleNamespace(
             pk=pk, transaction_date=day, amount_minor=amount, description=description, currency=currency, account_id=account
@@ -58,7 +60,11 @@ def _detected(charges, ids):
             series.typical_amount_minor,
             series.currency,
             series.reasons,
-            [(by_pk[pk].transaction_date, by_pk[pk].amount_minor, by_pk[pk].account_id) for pk in series.transaction_ids],
+            series.display_name,
+            [
+                (row.transaction_date, row.amount_minor, row.account_id, row.description)
+                for row in (by_pk[pk] for pk in series.transaction_ids)
+            ],
         )
         for series in detected
     ]
@@ -75,11 +81,22 @@ def test_a_charge_with_a_new_id_stays_in_the_bill_of_its_own_account():
     # The first account's July row is the one a sync replaced.
     bills = _detected(TWO_ACCOUNTS, [1, 3, 5, 9, 2, 4, 6, 8])
 
-    assert [[account for _day, _amount, account in bill[-1]] for bill in bills] == [[1] * 4, [2] * 4]
+    assert [[account for _day, _amount, account, _text in bill[-1]] for bill in bills] == [[1] * 4, [2] * 4]
+
+
+def test_a_charge_with_a_new_id_stays_with_the_charges_of_its_own_reference_code():
+    # April and May of the first membership are the rows a sync replaced.
+    bills = _detected(TWO_CODES, [9, 10, 5, 7, 2, 4, 6, 8])
+
+    assert [{text for _day, _amount, _account, text in bill[-1]} for bill in bills] == [
+        {"SYN GYM ANN1234"}, {"SYN GYM BEN5678"},
+    ]
 
 
 @pytest.mark.parametrize(
-    "charges", [AS_REPORTED, CLOSER_DAYS, TWO_ACCOUNTS], ids=["as_reported", "closer_days", "two_accounts"]
+    "charges",
+    [AS_REPORTED, CLOSER_DAYS, TWO_ACCOUNTS, TWO_CODES],
+    ids=["as_reported", "closer_days", "two_accounts", "two_codes"],
 )
 def test_every_order_of_ids_gives_the_same_bills(charges):
     # Every 41st of the 40320 orders: about a thousand, spread over all of them.
@@ -101,12 +118,13 @@ def _history(rng):
             step = rng.choice([14, 30, 30, 30])
             start = date(2026, 4, 1) + timedelta(days=day)
             account = rng.randint(1, 2)
+            text = description + rng.choice(["", " ANN1234", " BEN5678"])
             for index in range(6):
                 if rng.random() < 0.75:
                     when = start + timedelta(days=index * step + rng.randint(-2, 2))
-                    charges.append((when, -amount, description, currency, account))
+                    charges.append((when, -amount, text, currency, account))
                     if rng.random() < 0.1:
-                        charges.append((when, -amount, description, currency, rng.randint(1, 2)))
+                        charges.append((when, -amount, f"{description} CAT9012", currency, rng.randint(1, 2)))
     return charges
 
 
@@ -137,7 +155,8 @@ def test_the_usual_amount_does_not_depend_on_which_of_two_charges_on_a_day_has_t
     def usual(ids):
         return typical_amount_minor_from(
             SimpleNamespace(
-                pk=pk, transaction_date=date(2026, month, 5), amount_minor=-amount, currency="USD", account_id=1
+                pk=pk, transaction_date=date(2026, month, 5), amount_minor=-amount, currency="USD", account_id=1,
+                description=SHOP,
             )
             for pk, (month, amount) in zip(ids, charges, strict=True)
         )
