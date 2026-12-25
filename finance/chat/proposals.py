@@ -297,8 +297,11 @@ def _propose_create_rule(person, args, conversation, turn):
         )
     except (ValidationError, PermissionDenied, TypeError, ValueError):
         return _fail("Nothing could be proposed: that rule is not valid for this member.")
+    # The card shows the member every row the rule would change, and Apply compares that same full
+    # list (#1074). The model is told only about rows in the accounts it may read now.
+    matches = preview_unsaved_rule(person, rule)
     usable = set(visible_accounts(person).values_list("pk", flat=True))
-    matches = [txn for txn in preview_unsaved_rule(person, rule) if txn.account_id in usable]
+    told = [txn for txn in matches if txn.account_id in usable]
     payload = {
         "owner": owner,
         "description_contains": rule.description_contains,
@@ -308,9 +311,9 @@ def _propose_create_rule(person, args, conversation, turn):
         "max_amount_minor": rule.max_amount_minor,
         "match_ids": [txn.pk for txn in matches],
     }
-    result = _store(conversation, turn, AiProposal.Kind.CREATE_RULE, payload, [t.account_id for t in matches])
+    result = _store(conversation, turn, AiProposal.Kind.CREATE_RULE, payload, [t.account_id for t in told])
     return ToolResult(
-        text=f"{result.text} The rule would categorize {len(matches)} transactions now.",
+        text=f"{result.text} The rule would categorize {len(told)} transactions now.",
         account_ids=result.account_ids,
     )
 
@@ -1218,6 +1221,12 @@ def _category_name(person, category_id):
     return category_names(person, [category_id])(category_id)
 
 
+def _account_name(person, account_id):
+    """The name of an account the member may see, as the balance cards read it."""
+    account = rows_by_pk(visible_rows(Account, person), [account_id]).get(account_id)
+    return account.name if account is not None else "an unavailable account"
+
+
 def _visible_card_rows(person, items):
     return visible_rows(Transaction, person).filter(
         pk__in=[item["id"] for item in items], account_id__in=visible_accounts(person).values("pk"))
@@ -1260,6 +1269,7 @@ def _card_create_rule(person, proposal, payload, card):
     card["description_contains"] = payload["description_contains"]
     card["category_name"] = _category_name(person, payload["category_id"])
     card["owner_label"] = "Household rule" if payload["owner"] == "household" else "Personal rule"
+    card["account_name"] = "" if payload["account_id"] is None else _account_name(person, payload["account_id"])
     card["amount_range"] = _amount_range(payload)
     if proposal.status == AiProposal.Status.PENDING:
         try:

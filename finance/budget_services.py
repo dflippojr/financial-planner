@@ -458,7 +458,7 @@ def dashboard_budget_summary(principal, *, today=None):
         # The fallback (#847): spending within category budgets against their sum, each
         # category once (#866). A private budget already measures household accounts, so
         # where both scopes budget a category the private one counts, as coverage does (#725).
-        counted = _one_budget_per_category(cards)
+        counted = one_budget_per_category(cards)
         over_category_count = sum(1 for card in counted if card.over_budget)
         meters = [_budget_meter(sum(card.spent_minor for card in counted),
                                 sum(card.available_minor for card in counted), today,
@@ -479,7 +479,7 @@ def dashboard_budget_summary(principal, *, today=None):
     )
 
 
-def _one_budget_per_category(cards):
+def one_budget_per_category(cards):
     """Category budget cards with one per category: the private budget where both scopes have one."""
     private_categories = {card.budget.category_id for card in cards if card.budget.scope == Budget.Scope.PRIVATE}
     return [
