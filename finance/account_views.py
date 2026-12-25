@@ -2,7 +2,8 @@ from urllib.parse import urlencode
 
 from django.contrib import messages
 from django.db import transaction
-from django.db.models import Count, Max, OuterRef, Q, Subquery
+from django.db.models import Count, Max, OuterRef, Subquery
+from django.db.models.functions import Coalesce
 from django.http import Http404, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -55,19 +56,28 @@ def _visible_accounts(user):
         source_rank_expression().desc(),
         "-pk",
     )
+    # Each value has its own subquery. Joined to the account, batches and transactions
+    # would multiply, and every daily sync adds a batch (#957).
+    last_import = (
+        ImportBatch.objects.filter(account_id=OuterRef("pk"), status=ImportBatch.Status.ACTIVE)
+        .exclude(source=ImportBatch.Source.MANUAL)
+        .order_by()
+        .values("account_id")
+        .annotate(latest=Max("imported_at"))
+        .values("latest")
+    )
+    active_transactions = (
+        Transaction.objects.filter(account_id=OuterRef("pk"), status=Transaction.Status.ACTIVE)
+        .order_by()
+        .values("account_id")
+        .annotate(total=Count("pk"))
+        .values("total")
+    )
     return (
         Account.objects.visible_to(user)
         .annotate(
-            last_import_at=Max(
-                "import_batches__imported_at",
-                filter=Q(import_batches__status=ImportBatch.Status.ACTIVE)
-                & ~Q(import_batches__source=ImportBatch.Source.MANUAL),
-            ),
-            transaction_count=Count(
-                "transactions",
-                distinct=True,
-                filter=Q(transactions__status=Transaction.Status.ACTIVE),
-            ),
+            last_import_at=Subquery(last_import),
+            transaction_count=Coalesce(Subquery(active_transactions), 0),
             last_snapshot_date=Subquery(latest.values("snapshot_date")[:1]),
             last_snapshot_amount=Subquery(latest.values("amount_minor")[:1]),
             last_snapshot_source=Subquery(latest.values("source")[:1]),

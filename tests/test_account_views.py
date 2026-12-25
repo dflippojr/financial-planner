@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, UTC
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -7,6 +7,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from tests.helpers import stamp_recent_auth
+from finance.account_views import _visible_accounts
 from finance.lifecycle_services import archive_account
 from finance.models import Account, Household, ImportBatch, Membership, Person, Transaction
 
@@ -370,6 +371,84 @@ def test_share_unshare_and_archive_use_lifecycle_rules():
     assert archive.status_code == 302
     assert already_shared.status == Account.Status.ARCHIVED
     assert already_shared.archived_at is not None
+
+
+def add_batch(account, imported_day, *, source=ImportBatch.Source.HUNTINGTON, status=ImportBatch.Status.ACTIVE):
+    batch = ImportBatch.objects.create(
+        account=account,
+        imported_by=account.owner,
+        source=source,
+        source_file_sha256="d" * 64,
+        date_range_start=date(2026, 1, 1),
+        date_range_end=date(2026, 1, 31),
+        status=status,
+        archived_at=timezone.now() if status == ImportBatch.Status.ARCHIVED else None,
+    )
+    # imported_at is set on creation, so an exact time needs an update.
+    imported_at = datetime(2026, 1, imported_day, 12, tzinfo=UTC)
+    ImportBatch.objects.filter(pk=batch.pk).update(imported_at=imported_at)
+    return batch, imported_at
+
+
+def add_transactions(batch, count, *, status=Transaction.Status.ACTIVE):
+    for _ in range(count):
+        number = Transaction.objects.count()
+        Transaction.objects.create(
+            account=batch.account,
+            import_batch=batch,
+            transaction_date=date(2026, 1, 15),
+            amount_minor=-100,
+            description="Synthetic purchase",
+            source_row_number=number + 1,
+            fingerprint=f"{number:064x}",
+            original_fields={},
+            status=status,
+            archived_at=timezone.now() if status == Transaction.Status.ARCHIVED else None,
+        )
+
+
+@pytest.mark.django_db
+def test_accounts_query_does_not_join_batches_with_transactions():
+    """Joined, the database works through batches times transactions rows per account (#957)."""
+    query = _visible_accounts(make_person("owner").user).query
+    str(query)  # Compiling adds the joins.
+    joined = {table.table_name for alias, table in query.alias_map.items() if query.alias_refcount[alias]}
+
+    assert joined == {Account._meta.db_table}
+    assert not query.group_by
+
+
+@pytest.mark.django_db
+def test_accounts_page_counts_active_transactions_and_the_last_real_import():
+    owner = make_person("owner")
+    mixed = make_account(owner, name="A mixed")
+    manual_only = make_account(owner, name="B manual only")
+    archived_only = make_account(owner, name="C archived only")
+    make_account(owner, name="D empty")
+    first, _ = add_batch(mixed, 3)
+    second, last_import = add_batch(mixed, 9, source=ImportBatch.Source.SIMPLEFIN)
+    undone, _ = add_batch(mixed, 20, status=ImportBatch.Status.ARCHIVED)
+    by_hand, _ = add_batch(mixed, 25, source=ImportBatch.Source.MANUAL)
+    add_transactions(first, 2)
+    add_transactions(second, 1)
+    add_transactions(second, 2, status=Transaction.Status.ARCHIVED)
+    add_transactions(undone, 1, status=Transaction.Status.ARCHIVED)
+    add_transactions(by_hand, 1)
+    add_transactions(add_batch(manual_only, 5, source=ImportBatch.Source.MANUAL)[0], 3)
+    add_transactions(
+        add_batch(archived_only, 6, status=ImportBatch.Status.ARCHIVED)[0], 2, status=Transaction.Status.ARCHIVED
+    )
+
+    rows = [
+        (account.name, account.last_import_at, account.transaction_count) for account in _visible_accounts(owner.user)
+    ]
+
+    assert rows == [
+        ("A mixed", last_import, 4),
+        ("B manual only", None, 3),
+        ("C archived only", None, 0),
+        ("D empty", None, 0),
+    ]
 
 
 @pytest.mark.django_db
