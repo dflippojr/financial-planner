@@ -99,12 +99,16 @@ class PlannedItem(models.Model):
 class LostReplacementNotice(models.Model):
     """A planned item whose bill a refresh or a deleted account removed, until person is told on the Recurring page.
 
-    Holds no name or amount: the page names the item only if person can see it
-    then and it still replaces no bill. Goes with the planned item or the person.
+    A household item's bill leaves one row for each member of the household
+    (#1057). own_private_item records whether the item was person's private one
+    when the bill went, and so whether the bill was theirs; a later edit or
+    change of scope does not change it. Holds no name or amount: the page names the item only if person can
+    see it then and it still replaces no bill. Goes with the planned item or the person.
     """
 
     person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="lost_replacement_notices")
     planned_item = models.ForeignKey(PlannedItem, on_delete=models.CASCADE, related_name="lost_replacement_notices")
+    own_private_item = models.BooleanField(default=False, db_default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

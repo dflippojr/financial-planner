@@ -81,11 +81,13 @@ def _notice_unreplaced_planned_items(request, series_id, planned_names, reason="
     _say_no_longer_replaces(request, planned_names, reason)
 
 
-def _say_no_longer_replaces(request, planned_names, reason):
+def _say_no_longer_replaces(request, planned_names, reason=""):
+    """reason says what happened to the bill, so it is only for the member whose bill it was."""
+    why = f": the bill was {reason}" if reason else ""
     for name in planned_names:
         messages.info(
             request,
-            f"The planned item \u201c{name}\u201d no longer replaces a bill: the bill was {reason}. "
+            f"The planned item \u201c{name}\u201d no longer replaces a bill{why}. "
             "Edit the planned item to choose another.",
         )
 
@@ -326,11 +328,10 @@ def recurring_review(request):
         series.next_charge = next_charge(series, today=today)
     cancellable_ids = cancellable_series_ids(request.user, [item.series for item in missed])
     # Last, since a name is given only once and this page has to show it.
-    _say_no_longer_replaces(
-        request,
-        service_or_404(lambda: take_lost_replacements(request.user)),
-        reason="removed because none of its charges count any more",
-    )
+    for name, own_bill in service_or_404(lambda: take_lost_replacements(request.user)):
+        _say_no_longer_replaces(
+            request, [name], reason="removed because none of its charges count any more" if own_bill else ""
+        )
     return render(
         request,
         "finance/recurring_review.html",
