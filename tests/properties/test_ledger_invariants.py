@@ -24,7 +24,12 @@ from hypothesis import strategies as st
 
 from finance.cash_flow import selected_accounts
 from finance.refund_links import link_refund
-from finance.transfer_pairing import confirm_transfer_pair, restore_transfer_pair, undo_transfer_pair
+from finance.transfer_pairing import (
+    confirm_transfer_pair,
+    restore_transfer_pair,
+    set_transfer_window_days,
+    undo_transfer_pair,
+)
 from finance.csv_import.parser import Mapping
 from finance.csv_import.services import undo_import_batch
 from finance.export import money_decimal
@@ -947,6 +952,31 @@ def test_undoing_then_restoring_transfers_leaves_every_total_where_it_was(case, 
 
         assert TransferPair.objects.excluding_income_and_spending().count() == len(pairs)
         assert every_total() == before
+
+
+@given(transfer_cases(), st.lists(st.integers(0, 4), min_size=1, max_size=3))
+@example(((Transfer("checking", "savings", 50000, date(2026, 1, 1), 3),), ()), [0])
+def test_narrowing_the_match_window_and_putting_it_back_changes_no_total(case, windows):
+    """A pair the app un-paired returns with the status it had (#1067), whatever windows came between."""
+    transfers, background = case
+    legs = [leg for transfer in transfers for leg in transfer.legs()]
+    with ledger.isolated():
+        owner = ledger.make_member()
+        _household_ledger(owner, list(background) + legs)
+
+        def settled():
+            pairs = TransferPair.objects.excluding_income_and_spending().order_by("pk")
+            household = selected_accounts(owner, scope=Account.Scope.HOUSEHOLD, cash_flow_only=True)
+            return (list(pairs.values_list("pk", "status", "reasons")), ledger.totals(owner),
+                    ledger.report_income_and_spending(owner, household))
+
+        before = settled()
+        assert len(before[0]) == len(transfers)
+        for days in windows:
+            set_transfer_window_days(owner, days)
+        set_transfer_window_days(owner, 5)
+
+        assert settled() == before
 
 
 @st.composite

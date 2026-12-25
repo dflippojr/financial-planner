@@ -472,7 +472,8 @@ class TransferPair(models.Model):
     leg_a_category_id_at_mark = models.PositiveIntegerField(null=True, blank=True)
     leg_b_category_id_at_mark = models.PositiveIntegerField(null=True, blank=True)
     # Set only when a member undoes the pair (#635), so only those pairs can be
-    # restored; a suggestion that revalidation retires as UNDONE leaves them null.
+    # restored; a pair revalidation retires as UNDONE leaves them null, and its
+    # reasons say which status it had, so refresh can bring it back (#1067).
     undone_at = models.DateTimeField(null=True, blank=True)
     undone_by = models.ForeignKey(Person, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
