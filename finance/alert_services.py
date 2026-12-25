@@ -394,7 +394,7 @@ def _raise_large_alerts_for(rows):
     account_ids = set(large.order_by().values_list("account_id", flat=True).distinct())
     if not account_ids:
         return []
-    created = []
+    created: list[Alert] = []
     for group in _large_alert_groups(account_ids):
         with transaction.atomic():
             locked = lock_accounts(group, pks_only=True)
