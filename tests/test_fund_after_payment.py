@@ -17,12 +17,12 @@ from finance.monthly_review import review_for_viewer
 from finance.planning_services import visible_savings_goal_dates
 from finance.savings_goal_plan import build_funding_plan, set_savings_buffer
 from finance.savings_goal_services import goal_progress
+from tests.test_chat import make_member
 from tests.test_sinking_funds import (
     add_balance,
     link_item,
     make_account,
     make_fund,
-    make_household,
     make_item,
     make_person,
     make_transaction,
@@ -38,8 +38,7 @@ TODAY = date(2026, 12, 12)
 def paid(request, db, monkeypatch):
     """A full, time-sensitive fund whose 1,200.00 bill was paid two days ago, and a trip after it."""
     monkeypatch.setattr("django.utils.timezone.localdate", lambda *args, **kwargs: TODAY)
-    owner = make_person("owner")
-    make_household(owner)
+    _user, owner, _household = make_member("owner")
     set_savings_buffer(owner, 0)
     savings = make_account(owner)
     checking = make_account(owner, name="Synthetic Checking", account_type=Account.Type.CHECKING)
@@ -99,7 +98,7 @@ def test_home_chat_and_the_goals_page_show_the_same_date(paid):
     row = next(row for row in json.loads(result.text)["rows"] if row["id"] == fund.pk)
     assert row["target_date"] == (due.isoformat() if due else None)
     assert ("projected_completion" in row) == (due is not None)
-    assert "2026-12-10" not in result.text + "".join(figure.label for figure in result.figures)
+    assert "2026-12-10" not in result.text + "".join(figure["label"] for figure in result.figures)
     # The date is the planned item's, so the conversation is tied to that item.
     assert item.pk in result.planned_item_ids
 

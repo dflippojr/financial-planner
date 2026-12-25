@@ -460,28 +460,34 @@ def projected_months_for(
 
 
 def visible_savings_goal_dates(principal, *, today, scope=""):
-    """Active visible goals with a target date, with the remaining amount and percent saved."""
+    """Active visible goals with a date, soonest first, with the remaining amount and percent saved.
+
+    The date is the one Savings goals shows: a fund for a planned item is due at
+    the item's next unpaid date, and is left out once none is left (#1072).
+    """
     goals = SavingsGoal.objects.visible_to(principal).filter(
+        Q(target_date__isnull=False) | Q(share_of_account=True, funds_planned_item__isnull=False),
         status=SavingsGoal.Status.ACTIVE,
         completed_at__isnull=True,
-        target_date__isnull=False,
     )
     if scope:
         goals = goals.filter(scope=scope)
     # As in the Savings plan, a household view ignores a private balance behind a goal.
     household_only = scope == SavingsGoal.Scope.HOUSEHOLD
     rows = []
-    for goal in goals.order_by("target_date", "name", "pk"):
+    for goal in goals.select_related("funds_planned_item").order_by("name", "pk"):
         progress = goal_progress(principal, goal, today=today, household_only=household_only)
+        if progress.due_date is None:
+            continue
         rows.append(
             SimpleNamespace(
                 name=goal.name,
-                target_date=goal.target_date,
+                target_date=progress.due_date,
                 remaining_display=progress.remaining_display,
                 percent=progress.percent,
             )
         )
-    return tuple(rows)
+    return tuple(sorted(rows, key=lambda row: row.target_date))
 
 
 def cash_flow_with_projection(

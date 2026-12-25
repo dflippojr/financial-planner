@@ -37,8 +37,8 @@ def months_left(today, target_date):
     return months
 
 
-def _fund_amount(principal, goal, *, household_only):
-    """A share goal's assigned amount; the account is named only when the viewer can see it."""
+def _fund_amount(principal, goal, *, as_of, household_only):
+    """A share goal's assigned amount on `as_of`; the account is named only when the viewer can see it."""
     from .funds import assigned_minor
 
     accounts = visible_rows(Account, principal)
@@ -47,12 +47,12 @@ def _fund_amount(principal, goal, *, household_only):
     visible_account = None
     if goal.linked_account_id is not None:
         visible_account = accounts.filter(pk=goal.linked_account_id).first()
-    return assigned_minor(goal), SOURCE_FUND, None, visible_account
+    return assigned_minor(goal, as_of=as_of), SOURCE_FUND, None, visible_account
 
 
 def _current_amount(principal, goal, *, as_of, household_only=False):
     if goal.share_of_account:
-        return _fund_amount(principal, goal, household_only=household_only)
+        return _fund_amount(principal, goal, as_of=as_of, household_only=household_only)
     visible_account = None
     if goal.linked_account_id is not None:
         accounts = Account.objects.visible_to(principal)
@@ -118,6 +118,8 @@ def goal_progress(principal, goal, *, today, household_only=False):
     if not reached and not past_due and dated:
         months = months_left(today, ask_by)
         monthly_needed_minor = -(-remaining_minor // months)
+    # Every occurrence of the item it saves for is paid or past: it asks for nothing more.
+    finished = funded_item is not None and due_date is None
     return SimpleNamespace(
         goal=goal,
         current_amount_minor=current_minor,
@@ -141,6 +143,7 @@ def goal_progress(principal, goal, *, today, household_only=False):
         share_of_account=goal.share_of_account,
         due_date=due_date,
         funded_item=funded_item,
+        finished=finished,
     )
 
 
