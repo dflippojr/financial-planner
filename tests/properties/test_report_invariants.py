@@ -794,6 +794,16 @@ STEP_DAYS = {PlannedItem.Cadence.WEEKLY: 7, PlannedItem.Cadence.BIWEEKLY: 14}
 # docs/requirements.md "Early income" (#508): a weekly, biweekly or monthly paycheck may
 # post up to 3 days early and still be the expected one; a one-time item only on its day.
 EARLY_DAYS = 3
+# docs/requirements.md "Late planned expenses" (#1069): an unpaid one stays due as many days
+# as a series of its cadence, and a one-time item five.
+ONE_TIME_LATE_DAYS = 5
+
+
+def _late(plan):
+    """The plan's occurrence that is late on TODAY, or None: only an expense can be."""
+    days = ONE_TIME_LATE_DAYS if plan.cadence == PlannedItem.Cadence.ONE_TIME else EARLY_DAYS
+    due = plan.occurrences(TODAY - timedelta(days=days), TODAY - timedelta(days=1))
+    return due[0] if due and plan.kind == PlannedItem.Kind.EXPENSE else None
 
 
 @dataclass(frozen=True)
@@ -830,6 +840,7 @@ class ProjectionCase:
     actuals: tuple  # Rows on the checking account, none after today
     plans: tuple
     early: tuple  # (plan index, expected date) whose deposit already posted
+    paid_late: tuple  # Indexes of late expense plans whose payment already posted
 
 
 @st.composite
@@ -847,9 +858,12 @@ def projection_cases(draw):
     snapshot_day = draw(st.dates(TODAY - timedelta(days=30), TODAY))
     actuals = [_row(i, draw(st.dates(snapshot_day - timedelta(days=10), TODAY)), _signed(draw, size), "ACTUAL")
                for i, size in enumerate(sizes[plan_count:])]
-    early = []
+    early, paid_late = [], []
     for index, plan in enumerate(plans):
         if plan.kind != PlannedItem.Kind.INCOME:
+            if (due := _late(plan)) and draw(st.booleans()):
+                actuals.append(_row(len(actuals), draw(st.dates(due, TODAY)), plan.signed, "PAYMENT"))
+                paid_late.append(index)
             continue
         tolerance = 0 if plan.cadence == PlannedItem.Cadence.ONE_TIME else EARLY_DAYS
         due = plan.occurrences(TODAY, TODAY + timedelta(days=tolerance))
@@ -857,7 +871,8 @@ def projection_cases(draw):
             posted = draw(st.dates(due[0] - timedelta(days=tolerance), min(due[0], TODAY)))
             actuals.append(_row(len(actuals), posted, plan.amount_minor, "PAYCHECK"))
             early.append((index, due[0]))
-    return ProjectionCase(snapshot_day, draw(amounts), tuple(actuals), tuple(plans), tuple(early))
+    return ProjectionCase(snapshot_day, draw(amounts), tuple(actuals), tuple(plans), tuple(early),
+                          tuple(paid_late))
 
 
 def _save_plan(person, index, plan, *, scope=PRIVATE, replaces=None, name=None):
@@ -880,16 +895,20 @@ def test_each_planned_occurrence_counts_once_and_day_zero_is_the_actual_balance(
 
         # The snapshot already holds what posted on or before its day.
         actual = case.balance_minor + sum(row.amount_minor for row in case.actuals if row.day > case.snapshot_day)
+        # An expense a few days late that has not posted counts today, beside the regular occurrences.
+        late = {i for i, plan in enumerate(case.plans) if _late(plan) and i not in case.paid_late}
+        overdue = sum(case.plans[i].signed for i in late)
         horizon = [add_months(TODAY.replace(day=1), offset) for offset in range(3)]
         for first in horizon[:2]:
             calendar = build_month(viewer, year=first.year, month=first.month, today=TODAY, account_ids=[checking.pk])
             assert calendar.start_balance_minor == actual
             for day in (row for row in calendar.days if row.date >= TODAY):
-                expected = {saved[i].pk for i, plan in enumerate(case.plans) if plan.occurrences(day.date, day.date)}
+                expected = {saved[i].pk for i, plan in enumerate(case.plans) if plan.occurrences(day.date, day.date)
+                            or (day.date == TODAY and i in late)}
                 listed = Counter(item.source_id for item in day.items if item.source == "planned")
                 assert listed == Counter(expected), day.date
                 skipped = sum(case.plans[i].signed for i, due in case.early if due <= day.date)
-                assert day.balance_minor == actual - skipped + sum(
+                assert day.balance_minor == actual + overdue - skipped + sum(
                     len(plan.occurrences(TODAY, day.date)) * plan.signed for plan in case.plans
                 ), day.date
 
