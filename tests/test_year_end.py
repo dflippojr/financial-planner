@@ -435,7 +435,7 @@ def test_the_last_day_of_the_year_is_its_end():
     report = year_end_report(owner, year=2026, today=date(2026, 12, 31))
     assert len(report.cash_flow.periods) == 12
     assert report.net_worth.end_as_of == date(2026, 12, 31)
-    assert report.net_worth.year_over
+    assert not report.net_worth.end_is_today
 
 
 @pytest.mark.django_db

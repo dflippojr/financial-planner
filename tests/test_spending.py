@@ -383,7 +383,7 @@ def test_uncategorized_drilldown_lists_a_split_purchase_with_an_uncategorized_pa
     # Once, though two of its parts are Uncategorized; the other split purchase has none.
     assert list(listed.context["transactions"]) == [purchase]
     assert ids == [str(purchase.pk)]
-    assert [item["id"] for item in asked["transactions"]] == [purchase.pk]
+    assert [item["id"] for item in asked["rows"]] == [purchase.pk]
 
 
 @pytest.mark.django_db
