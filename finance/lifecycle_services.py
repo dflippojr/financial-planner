@@ -94,7 +94,8 @@ def lock_ledger_writer(person):
     moved row first and then needed one of those would deadlock with it
     (#1032, #1033). An answer to a recurring suggestion and the daily draw-down
     take it as well, so neither writes about a row the sync is replacing
-    (#1047). Whatever needs the connection takes it before any account, fund or
+    (#1047), and so does a monthly review, which alerts on unusual charges
+    (#1051). Whatever needs the connection takes it before any account, fund or
     recurring lock, so this adds no lock cycle: delete_member_data, which
     deletes it last, locks it first, and a sync's own recurring refresh takes
     it again, but the sync already holds it. (A Person row lock would add

@@ -39,7 +39,7 @@
   "file": "finance/alert_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"person_id\" for class \"AlertSettings\"",
-  "count": 2
+  "count": 1
  },
  {
   "file": "finance/alert_services.py",

@@ -32,7 +32,9 @@ RENT_DATES = (date(2029, 10, 31), date(2029, 11, 30), date(2029, 12, 31), date(2
 
 def _rows(dates, description="Synthetic Rent"):
     return [
-        SimpleNamespace(pk=index, description=description, transaction_date=day, amount_minor=-150000, currency="USD")
+        SimpleNamespace(
+            pk=index, description=description, transaction_date=day, amount_minor=-150000, currency="USD", account_id=1
+        )
         for index, day in enumerate(dates, start=1)
     ]
 

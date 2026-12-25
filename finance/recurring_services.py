@@ -72,7 +72,7 @@ MAX_AMOUNT_VARIANCE = Decimal("0.25")
 # the page) rather than holding a request for minutes.
 MAX_CHARGES_PER_MERCHANT = 600
 # Bump when detection rules change so every household detects again.
-DETECTION_VERSION = "5"
+DETECTION_VERSION = "6"
 CADENCE_DAYS = {
     RecurringSeries.Cadence.WEEKLY: (7, 3),
     RecurringSeries.Cadence.BIWEEKLY: (14, 3),
@@ -224,6 +224,22 @@ def projection_anchor_day(dates, cadence):
     return _anchored(dates[-1], cadence, anchor_day)[1]
 
 
+def _charge_order(row):
+    """Detection's order of charges, and what decides every tie between two of them (#1050).
+
+    By date, amount (the larger first), currency, account and description
+    before the id: a sync gives the same purchases new ids, and that must not
+    move a charge from one bill to another, nor swap it for another member's.
+    The id only picks between charges that are alike in all of these, where
+    either one gives the same bill, and it keeps the one stored first.
+
+    The limit: two charges alike in all but their description, such as two
+    memberships at one merchant, stay apart only while their descriptions sort
+    the same way. SimpleFIN's can sort the other way round than the file's.
+    """
+    return row.transaction_date, -abs(row.amount_minor), row.currency, row.account_id, row.description, row.pk
+
+
 def _median_minor(values):
     ordered = sorted(abs(value) for value in values)
     return ordered[len(ordered) // 2]
@@ -255,7 +271,7 @@ def _in_confirmed_amount_band(confirmed_typical, detected_typical):
 
 
 def typical_amount_minor_from(transactions):
-    ordered = sorted(transactions, key=lambda row: (row.transaction_date, row.pk))
+    ordered = sorted(transactions, key=_charge_order)
     window = ordered[-3:] if len(ordered) > 3 else ordered
     return -_median_minor(item.amount_minor for item in window)
 
@@ -278,7 +294,7 @@ def _current_level(accepted):
 
 
 def _evaluate_rolling_chain(chain):
-    ordered = sorted(chain, key=lambda row: (row.transaction_date, row.pk))
+    ordered = sorted(chain, key=_charge_order)
     accepted = []
     breakers = []
     for index, item in enumerate(ordered):
@@ -300,7 +316,7 @@ def _evaluate_rolling_chain(chain):
             continue
         center = Decimal(abs(level)) or Decimal(1)
         score = abs(Decimal(abs(item.amount_minor)) - Decimal(abs(level))) / center
-        breakers.append((score, item.pk, item))
+        breakers.append((score, _charge_order(item), item))
     return not breakers, breakers
 
 
@@ -326,9 +342,9 @@ def _same_day_key(item):
 
 def _collapse_same_day(transactions):
     by_key = {}
-    for item in sorted(transactions, key=lambda row: (row.transaction_date, abs(row.amount_minor), row.pk)):
+    for item in sorted(transactions, key=_charge_order):
         by_key.setdefault((item.transaction_date, abs(item.amount_minor)), item)
-    return sorted(by_key.values(), key=lambda row: (row.transaction_date, row.pk))
+    return list(by_key.values())
 
 
 def _day_class(value, cadence):
@@ -351,7 +367,7 @@ def _ranked_states(by_key):
 
 
 def _longest_chain(ordered, dates, cadence):
-    """Longest cadence chain. `ordered` is sorted by (date, pk); `dates` is its dates.
+    """Longest cadence chain. `ordered` is sorted by _charge_order; `dates` is its dates.
 
     A month-end bill's next date depends on its anchor day, which comes from
     the chain's latest charges, so each charge keeps its best chain for every
@@ -522,7 +538,7 @@ class DetectedSeries:
 def _cluster_by_amount(transactions):
     clusters = []
     sizes = []
-    for item in sorted(transactions, key=lambda row: (abs(row.amount_minor), row.pk)):
+    for item in sorted(transactions, key=lambda row: (abs(row.amount_minor), _charge_order(row))):
         value = abs(item.amount_minor)
         for cluster, size in zip(clusters, sizes, strict=True):
             # Same test as amounts_within_tolerance on cluster + item. Items
@@ -541,7 +557,7 @@ def _cluster_by_amount(transactions):
 
 
 def _detected_series(key, cadence, chain):
-    ordered = sorted(chain, key=lambda row: (row.transaction_date, row.pk))
+    ordered = sorted(chain, key=_charge_order)
     confidence, reasons, status = _confidence_and_reasons(ordered, cadence)
     typical = typical_amount_minor_from(ordered)
     ids = tuple(item.pk for item in ordered)
@@ -630,7 +646,7 @@ def _pick_cadence_chain(cluster):
 
 def _farthest_from_chain_median(chain):
     median = Decimal(_median_minor(item.amount_minor for item in chain))
-    return max(chain, key=lambda item: (abs(Decimal(abs(item.amount_minor)) - median), -item.pk))
+    return min(chain, key=lambda item: (-abs(Decimal(abs(item.amount_minor)) - median), _charge_order(item)))
 
 
 def _pick_tolerant_cadence_chain(candidates):
@@ -751,7 +767,7 @@ def _inputs_signature(person):
     rows = (
         _candidate_queryset(person)
         .order_by("pk")
-        .values_list("pk", "transaction_date", "amount_minor", "currency", "description")
+        .values_list("pk", "transaction_date", "amount_minor", "currency", "description", "account_id")
     )
     for row in rows.iterator(chunk_size=5000):
         digest.update(repr(row).encode("utf-8"))
@@ -820,7 +836,7 @@ def _drop_uncounted(series):
     """
     held = set(series.members.values_list("transaction_id", flat=True))
     counted = _candidate_queryset(series.person).filter(pk__in=held)
-    kept = list(counted.order_by("transaction_date", "pk")) if held else []
+    kept = sorted(counted, key=_charge_order) if held else []
     lost = held - {row.pk for row in kept}
     if not lost:
         return kept, False
@@ -864,7 +880,7 @@ def _settle_series(series, *, others=False, anew=False, extra_reasons=()):
 
 def _recompute_series_from_members(series, transactions, *, extra_reasons=()):
     """Set a series' usual amount, reasons and fingerprint from its charges; only _settle_series calls this."""
-    ordered = sorted(transactions, key=lambda row: (row.transaction_date, row.pk))
+    ordered = sorted(transactions, key=_charge_order)
     confidence, reasons, status = _confidence_and_reasons(ordered, series.cadence)
     reason_list = list(reasons)
     for reason in extra_reasons:
@@ -1471,17 +1487,29 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     before it removed their members: one left with no charge is then removed,
     not kept inactive. One of any status but confirmed takes its name and
     merchant anew from the charges it keeps, whoever owned the lost ones.
+
+    A series can be another member's. Whoever's bill is removed gets the notice
+    a refresh of theirs would leave, about the planned items they can see
+    (#1049); principal is told nothing about it.
     """
     require_person(principal)
     ids = sorted({pk for pk in series_ids if pk is not None})
     if not ids:
         return
-    for series in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("pk"):
+    locked = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("pk"))
+    by_owner = defaultdict(list)
+    for series in locked:
+        by_owner[series.person].append(series)
+    # Read before anything is removed: removing a bill clears the planned items' link.
+    replaced = [(owner, _replaced_by_planned_items(owner, owned)) for owner, owned in by_owner.items()]
+    for series in locked:
         _settle_series(
             series,
             others=series.pk in others_ids,
             anew=series.status != RecurringSeries.Status.CONFIRMED,
         )
+    for owner, items in replaced:
+        _note_lost_replacements(owner, items)
 
 
 def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
@@ -1814,9 +1842,10 @@ def _replaced_by_planned_items(person, series_list):
 
 
 def _note_lost_replacements(person, replaced):
-    """Keep a notice for each planned item in replaced whose series this refresh removed.
+    """Keep a notice for person for each planned item in replaced whose series was removed.
 
-    A refresh can run with no page open (the daily pass, after a sync), so the
+    A refresh can run with no page open (the daily pass, after a sync), and
+    another member can delete the account a bill was built on (#1049), so the
     notice waits for the member's next visit (take_lost_replacements).
     """
     if not replaced:
@@ -1837,7 +1866,7 @@ def _note_lost_replacements(person, replaced):
 
 @transaction.atomic
 def take_lost_replacements(principal):
-    """Names of the planned items that lost their bill to a refresh, each given once.
+    """Names of the planned items that lost their bill to a refresh or a deleted account, each given once.
 
     An item the member can no longer see, or that replaces a bill again, is
     dropped without being named.

@@ -10,9 +10,10 @@ from datetime import date
 import pytest
 from django.urls import reverse
 
-from finance import alert_services
+from finance import alert_services, monthly_review, unusual_spending
 from finance.alert_services import after_new_transactions, evaluate_recent_large_transactions, mark_alert_read
-from finance.models import Alert, AlertSettings, Transaction
+from finance.models import Alert, AlertSettings, MonthlyReview, Transaction
+from finance.monthly_review import store_monthly_review
 from finance.unusual_spending import compute_unusual_flags, raise_unusual_alerts
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
@@ -180,3 +181,126 @@ def test_an_import_alert_step_during_a_sync_raises_one_alert(alone, race):
     assert (alert.link, alert.dedupe_key) == (card.edit_link(), f"large:{alert.link.split('/')[-3]}")
     evaluate_recent_large_transactions()
     assert large_alerts(card.owner).count() == 1
+
+
+# The monthly review while a sync replaces the row (#1051) --------------------
+
+OCTOBER = date(2026, 10, 1)
+
+
+def _review(person):
+    return store_monthly_review(person, OCTOBER, today=date(2026, 11, 3), force=True)
+
+
+def _review_starts_during_the_sync(card, reader):
+    """The sync has moved the row's alerts and has not retired the row: an alert written now stays behind."""
+    return run_during_sync(
+        lambda: _review(reader), lambda: card.sync(FEAST), pause_at="track_deleted_refund_counting"
+    )
+
+
+def _sync_starts_during_the_review(card, reader):
+    """The review has worked out the unusual charges and has not written their alerts."""
+    return run_sync_during(
+        lambda: _review(reader), lambda: card.sync(FEAST), module=unusual_spending, pause_at="raise_unusual_alerts"
+    )
+
+
+def unusual_charge_links(person):
+    return list(
+        Alert.objects.filter(recipient=person, kind="unusual_spending", link__endswith="/edit/")
+        .values_list("link", flat=True)
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("race", [_review_starts_during_the_sync, _sync_starts_during_the_review])
+@pytest.mark.parametrize("who", ["no-household", "owner", "partner"])
+def test_a_monthly_review_during_a_sync_raises_one_unusual_charge_alert(who, race, caplog):
+    card = Card(really_commits, alone=who == "no-household")
+    card.alert_from(card.owner, None)
+    reader = card.partner if who == "partner" else card.owner
+    card.file(*LUNCHES, FEAST)
+
+    assert race(card, reader) == {"action": "ok", "sync": "ok"}
+
+    active = Transaction.objects.get(account=card.account, status="active", transaction_date=FEAST.day)
+    assert unusual_charge_links(reader) == [reverse("transaction-edit", args=[active.pk])]
+    # A later review finds the purchase already alerted on.
+    _review(reader)
+    assert unusual_charge_links(reader) == [reverse("transaction-edit", args=[active.pk])]
+    assert "DINER" not in caplog.text and "200.00" not in caplog.text and "20000" not in caplog.text
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_opened_review_that_waited_for_another_returns_it_and_builds_none():
+    card = Card(really_commits)
+    card.file(*LUNCHES, FEAST)
+    opened = {}
+
+    def open_review(name):
+        opened[name] = store_monthly_review(card.owner, OCTOBER, today=date(2026, 11, 3))
+
+    # The first has worked out its facts and has not finished; the second found no review and waits.
+    outcomes = run_sync_during(
+        lambda: open_review("first"), lambda: open_review("second"),
+        module=unusual_spending, pause_at="raise_unusual_alerts",
+    )
+
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    assert {name: wrote for name, (_review, wrote) in opened.items()} == {"first": True, "second": False}
+    assert opened["second"][0].generated_at == opened["first"][0].generated_at
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["opened", "regenerated"])
+def test_only_a_regenerated_review_is_built_again_after_the_wait(card, monkeypatch, force):
+    card.file(*LUNCHES, FEAST)
+    real = monthly_review.lock_ledger_writer
+
+    def wait_while_another_request_stores_the_review(person):
+        monkeypatch.setattr(monthly_review, "lock_ledger_writer", real)
+        review, _wrote = store_monthly_review(person, OCTOBER, today=date(2026, 11, 3))
+        MonthlyReview.objects.filter(pk=review.pk).update(ai_paragraph="Synthetic summary.")
+        return real(person)
+
+    monkeypatch.setattr(monthly_review, "lock_ledger_writer", wait_while_another_request_stores_the_review)
+
+    review, wrote = store_monthly_review(card.owner, OCTOBER, today=date(2026, 11, 3), force=force)
+
+    assert (wrote, review.ai_paragraph) == ((True, "") if force else (False, "Synthetic summary."))
+
+
+# The monthly review while the large-purchase pass writes alerts about the same account (#1051) ---
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_review_and_the_large_purchase_pass_do_not_deadlock_over_a_missing_settings_row():
+    """The review adds the member's settings row and then needs the account; the pass holds the account."""
+    card = Card(really_commits)
+    card.alert_from(card.owner, None)
+    card.file(*LUNCHES, FEAST)
+    card.alert_from(card.owner, 15_000)
+    # Someone who has just joined: a settings row is only made on first use.
+    AlertSettings.objects.filter(person=card.partner).delete()
+
+    outcomes = run_sync_during(
+        lambda: _review(card.partner), evaluate_recent_large_transactions,
+        module=unusual_spending, pause_at="raise_unusual_alerts",
+    )
+
+    # The pass stands where the helper has a sync.
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    assert large_alerts(card.owner).count() == 1
+    assert not large_alerts(card.partner).exists()
+    assert len(unusual_charge_links(card.partner)) == 1
+
+
+def test_the_large_purchase_pass_writes_no_settings(card):
+    card.file(SOFA)
+    AlertSettings.objects.filter(person=card.partner).delete()
+    Alert.objects.all().delete()
+
+    evaluate_recent_large_transactions()
+
+    assert large_alerts(card.owner).count() == 1
+    assert not AlertSettings.objects.filter(person=card.partner).exists()
