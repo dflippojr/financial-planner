@@ -416,6 +416,7 @@ def test_a_refusal_on_the_refunds_page_links_to_its_unlink_button(message):
     assert response.context["unlink_first"] == message
     assert _unlink_links(page) == [_place(deposit)]
     assert 'id="linked-refund"' in page and _has_button(page)
+    assert response.context["nav_current"] == "transaction-list"
 
 
 def _correct_to_income(person, purchase):
