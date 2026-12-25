@@ -349,6 +349,27 @@ def _smallest_large_threshold():
     ).aggregate(smallest=Min("large_transaction_minor"))["smallest"]
 
 
+def _large_alert_groups(account_ids):
+    """Split accounts by who hears about them: one household with its members' own accounts, or one member without one.
+
+    A member hears about their household's accounts and their own, so all of a
+    member's accounts are in one group.
+    """
+    accounts = list(
+        Account.objects.filter(pk__in=account_ids).order_by("pk").values_list("pk", "scope", "household_id", "owner_id")
+    )
+    homes = dict(
+        Membership.objects.filter(person_id__in={owner for *_rest, owner in accounts}, ended_at__isnull=True)
+        .values_list("person_id", "household_id")
+    )
+    groups = {}
+    for pk, scope, household_id, owner_id in accounts:
+        home = household_id if scope == Account.Scope.HOUSEHOLD else homes.get(owner_id)
+        key = ("owner", owner_id) if home is None else ("household", home)
+        groups.setdefault(key, []).append(pk)
+    return list(groups.values())
+
+
 def _raise_large_alerts_for(rows):
     """Raise large-transaction alerts for active rows of a queryset.
 
@@ -361,6 +382,9 @@ def _raise_large_alerts_for(rows):
     finds the row retired and leaves the purchase to the sync's own alert step
     (#1047). The accounts, not the rows: an alert also names its account, so
     waiting for that while holding a row the sync wants would deadlock.
+
+    Each household is locked, alerted and committed by itself, so that waiting
+    for one household's sync holds up nobody else's work (#1051).
     """
     smallest = _smallest_large_threshold()
     if smallest is None:
@@ -370,14 +394,17 @@ def _raise_large_alerts_for(rows):
     account_ids = set(large.order_by().values_list("account_id", flat=True).distinct())
     if not account_ids:
         return []
-    with transaction.atomic():
-        locked = lock_accounts(account_ids, pks_only=True)
-        # A new statement: a locking one that also joins the household can return it as it was before the wait.
-        accounts = Account.objects.filter(pk__in=locked).select_related("owner", "household").in_bulk()
-        candidates = list(
-            large.filter(account_id__in=accounts).values_list("pk", "account_id", "amount_minor", "currency")
-        )
-        return _raise_large_alerts_on(rows, candidates, accounts)
+    created = []
+    for group in _large_alert_groups(account_ids):
+        with transaction.atomic():
+            locked = lock_accounts(group, pks_only=True)
+            # A new statement: a locking one that also joins the household can return it as it was before the wait.
+            accounts = Account.objects.filter(pk__in=locked).select_related("owner", "household").in_bulk()
+            candidates = list(
+                large.filter(account_id__in=accounts).values_list("pk", "account_id", "amount_minor", "currency")
+            )
+            created.extend(_raise_large_alerts_on(rows, candidates, accounts))
+    return created
 
 
 def _raise_large_alerts_on(rows, candidates, accounts):

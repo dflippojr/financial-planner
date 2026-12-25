@@ -298,6 +298,11 @@ def _dedupe_key(stamp, item_id):
 
 
 def raise_unusual_alerts(person, month, flags):
+    """Raise an alert for each flag not alerted on before.
+
+    The caller holds the locks lock_ledger_writer takes since before it worked
+    out the flags, so no sync has replaced a charge they name (#1051).
+    """
     month = month_start(month)
     stamp = month.isoformat()[:7]
     created = []

@@ -27,6 +27,7 @@ from .cash_flow import (
 )
 from .ledger_counting import excluded_transfer_ids as _excluded_transfer_ids
 from .ledger_counting import income_and_spending_by_window
+from .lifecycle_services import lock_ledger_writer
 from .models import (
     Account,
     Alert,
@@ -498,6 +499,12 @@ def store_monthly_review(principal, month, *, force=False, today=None, raise_inb
         and (existing.facts or {}).get("unusual_settings") == unusual_settings_signature(person)
     ):
         return existing, False
+    # A sync that replaces a file row moves the alerts that name it. So the
+    # charges are read and their alerts written before that sync or after it,
+    # never around it: the alert would stay on the retired row, and the new row
+    # would get another (#1051). Taken before anything is written, as a sync does.
+    lock_ledger_writer(person)
+    key = visibility_key(person)
     facts = compute_monthly_review_facts(person, month, today=today)
     now = timezone.now()
     review, _created = MonthlyReview.objects.update_or_create(
