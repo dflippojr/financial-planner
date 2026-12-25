@@ -99,7 +99,8 @@ DIRECTION_OK = "money moves in the expected direction"
 DIRECTION_WRONG = "card pair runs the wrong way (bank credit with card debit), so it needs confirmation"
 # Added to the reasons of a pair the app itself un-pairs, and taken off when it returns (#1067).
 # Each names the status the pair had. An undone pair without one was undone by a member, or
-# before the app recorded this, and refresh leaves it alone.
+# before the app recorded this, and refresh leaves it alone. Stored on pairs and compared
+# exactly: rewording one would strand every pair that holds the old text.
 _UNPAIRED = "un-paired by the app because the rows stopped matching"
 UNPAIRED_REASONS = {
     TransferPair.Status.CONFIRMED: f"{_UNPAIRED}; a member had confirmed it",
@@ -626,7 +627,9 @@ def _revalidate_marked_pairs(existing, locked_by_id, person):
             pair.status = TransferPair.Status.UNDONE
             pair.save(update_fields=("status", "updated_at"))
             restore_refund_links_for_pair(pair, person)
-        _record_app_unpairing(pair, previous_status)
+        if _both_legs_active(left, right):
+            # An archived row never becomes active again, so its pair cannot return.
+            _record_app_unpairing(pair, previous_status)
 
 
 def downgrade_unevidenced_auto_marked_pairs():

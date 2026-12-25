@@ -11,13 +11,16 @@ from datetime import date
 import pytest
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
 from finance import ai_tools
 from finance.cash_flow import cash_flow_report
 from finance.category_services import assign_category
 from finance.export import collect_export_tables
 from finance.ledger_counting import income_and_spending_totals
-from finance.models import Account, Category, Transaction, TransferPair
+from finance.lifecycle_services import share_account, unshare_account
+from finance.models import Account, Category, RefundLinkDrop, Transaction, TransferPair
+from finance.refund_links import link_refund
 from finance.splits import split_transaction, unsplit_transaction
 from finance.transfer_pairing import (
     confirm_transfer_pair,
@@ -223,6 +226,40 @@ def test_a_confirmed_pair_returns_when_a_split_is_removed():
 
     assert world.pair.status == CONFIRMED
     assert world.totals() == (0, 0)
+
+
+def test_a_pair_un_paired_by_unsharing_returns_at_the_next_refresh_after_sharing_again():
+    """The refund link the pair drops for the member who sees both legs is dropped again with it (#570)."""
+    world = World(wording=False)
+    share = {"scope": Account.Scope.HOUSEHOLD, "household": world.household, "share_mode": Account.ShareMode.CO_OWNED}
+    joint = make_account(world.member, name="Synthetic Joint", **share)
+    Transaction.objects.filter(pk=world.out.pk).update(account=joint)
+    refund = make_transaction(world.member, joint, transaction_date=date(2026, 1, 2), amount_minor=1500)
+    link_refund(world.member, refund.pk, world.out.pk)
+    confirm_transfer_pair(world.owner, world.pair.pk)
+
+    def dropped_for():
+        return list(RefundLinkDrop.objects.filter(pair=world.pair).values_list("person_id", flat=True))
+
+    assert dropped_for() == [world.owner.pk]
+
+    unshare_account(world.member, joint.pk)
+    assert world.pair.status == UNDONE
+    assert dropped_for() == []
+    share_account(world.member, joint.pk, Account.ShareMode.CO_OWNED)
+    refresh_transfer_pairs(world.owner, transaction_ids=[world.into.pk])
+
+    assert world.pair.status == CONFIRMED
+    assert dropped_for() == [world.owner.pk]
+    assert world.totals() == (0, 0)
+
+
+def test_a_pair_with_an_archived_row_never_returns_and_keeps_no_record():
+    world = World()
+    Transaction.objects.filter(pk=world.out.pk).update(status=Transaction.Status.ARCHIVED, archived_at=timezone.now())
+    refresh_transfer_pairs(world.owner)
+    assert world.pair.status == UNDONE
+    assert not any("un-paired by the app" in reason for reason in world.pair.reasons)
 
 
 def test_a_suggestion_the_app_retired_is_suggested_again():
