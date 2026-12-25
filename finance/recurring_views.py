@@ -93,7 +93,10 @@ def _say_no_longer_replaces(request, planned_names, reason=""):
 
 
 # Actions that change no charge, so detection would find what it found before (#958).
-_KEEPS_CHARGES = {"confirm", "dismiss", "cancel", "undo_cancel", "confirm_resume", "set_kind", "dismiss_price"}
+# The others (add, remove, merge, keep_cancelled) change a bill's charges and need the full refresh.
+_KEEPS_CHARGES = frozenset(
+    ("confirm", "dismiss", "cancel", "undo_cancel", "confirm_resume", "set_kind", "dismiss_price")
+)
 
 
 def _handle_recurring_post(request):

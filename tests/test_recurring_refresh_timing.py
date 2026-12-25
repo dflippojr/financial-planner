@@ -146,6 +146,21 @@ def test_an_action_that_changes_charges_still_runs_detection(detections):
         assert len(detections) == 1, action
 
 
+def test_keeping_a_bill_cancelled_still_runs_detection(detections):
+    page = Page()
+    gap = page.series("Synthetic Gap", 4200)
+    confirm_recurring_series(page.owner, gap.pk)
+    cancel_recurring_series(page.owner, gap.pk)
+    # Cancelled in June, so July's charge came later.
+    RecurringSeries.objects.filter(pk=gap.pk).update(cancelled_at=datetime(2026, 6, 20, 12, tzinfo=UTC))
+    detections.clear()
+
+    page.post("keep_cancelled", gap)
+
+    assert len(detections) == 1
+    assert len(charges(gap)) == 5
+
+
 # Syncs ----------------------------------------------------------------------
 
 

@@ -974,7 +974,8 @@ def sync_connection(principal, connection_id, *, ignore_rate_limit=False, schedu
     if failure is not None or result is None:
         raise failure or SimpleFinError(UNEXPECTED_FAILURE)
     _refresh_calculated(person, result.pop("_synced_account_ids"))
-    # The daily pass that follows a scheduled sync refreshes every active member once.
+    # The daily pass that follows a scheduled sync refreshes every active member once. Only a
+    # caller that says scheduled=True has that pass; ignore_rate_limit alone does not promise it.
     if not (scheduled and person.user.is_active):
         _refresh_recurring(person)
     return result
