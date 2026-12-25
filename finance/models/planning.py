@@ -99,8 +99,9 @@ class PlannedItem(models.Model):
 class LostReplacementNotice(models.Model):
     """A planned item whose bill a refresh or a deleted account removed, until person is told on the Recurring page.
 
-    Holds no name or amount: the page names the item only if person can see it
-    then and it still replaces no bill. Goes with the planned item or the person.
+    A household item's bill leaves one row for each member of the household
+    (#1057). Holds no name or amount: the page names the item only if person can
+    see it then and it still replaces no bill. Goes with the planned item or the person.
     """
 
     person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="lost_replacement_notices")
