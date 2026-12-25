@@ -407,6 +407,7 @@ def projection_inputs_and_ended(
         )
         # The bill is judged whole, from the same current charges as its Recurring row.
         history = {row.pk: row.charge_dates for row in series_rows}
+        item_starts = {row.pk: row.item_start for row in series_rows}
     else:
         item_starts = _item_starts_by_bill(principal, series_rows, item_starts)
         ids = [row.pk for row in series_rows]
@@ -415,10 +416,11 @@ def projection_inputs_and_ended(
         history = _charge_dates(ids, all_eligible)
         for row in series_rows:
             row.charge_dates = recent.get(row.pk, [])
-            row.item_start = item_starts.get(row.pk)
     ended = 0
     for series in series_rows:
-        item = _series_input(series, series.charge_dates, getattr(series, "last_charge", None), series.item_start)
+        item = _series_input(
+            series, series.charge_dates, getattr(series, "last_charge", None), item_starts.get(series.pk)
+        )
         # None when there is no charge, when the next one would fall past the
         # calendar's end, so it cannot appear in any projection window, or when
         # a planned item has taken over by then.
