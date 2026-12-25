@@ -1339,6 +1339,89 @@ def _categories_before(entries, application):
     return result
 
 
+def without_rules_reversed_since(rows, since):
+    """Bulk-edit snapshot rows as they would read without the rules reversed after `since` (#1076).
+
+    A snapshot taken at `since` may hold a category or an untracked-transfer mark
+    that a rule had made. If that application was reversed later, reversal could
+    not take it off the row, which held the bulk edit's value by then, so undo
+    must not bring it back. A value a member set, or one from a rule still in
+    force, is returned as stored. The caller holds the rows' locks.
+    """
+    categories = _categories_without_reversed(
+        [item["id"] for item in rows if item["previous_category_source"] == Transaction.CategorySource.RULE], since
+    )
+    unmarked = _marks_of_reversed_rules([item["id"] for item in rows if item.get("previous_untracked_transfer")], since)
+    result = []
+    for item in rows:
+        changes = {}
+        if item["id"] in categories:
+            category, source = categories[item["id"]]
+            changes = {"previous_category_id": _category_pk(category), "previous_category_source": source}
+        if item["id"] in unmarked:
+            changes["previous_untracked_transfer"] = False
+        result.append({**item, **changes})
+    return result
+
+
+def _categories_without_reversed(transaction_ids, since):
+    """{row id: (category, source)} before the rule in force at `since`, for rows whose rule was reversed later."""
+    if not transaction_ids:
+        return {}
+    in_force = {}
+    for entry in (
+        RuleApplicationEntry.objects.filter(
+            Q(reversed_at__isnull=True) | Q(reversed_at__gt=since),
+            transaction_id__in=transaction_ids, application__applied_at__lte=since, marked_untracked=False,
+        )
+        .select_related("application", "previous_category")
+        .order_by("application_id")
+    ):
+        # The latest application wins, as it did on the row.
+        in_force[entry.transaction_id] = entry  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    by_application = {}
+    for entry in in_force.values():
+        if entry.reversed_at is not None:
+            by_application.setdefault(entry.application, []).append(entry)
+    result = {}
+    for application, entries in by_application.items():
+        result.update(_categories_before(entries, application))
+    return result
+
+
+def _marks_of_reversed_rules(transaction_ids, since):
+    """The rows whose mark at `since` was made by a rule application that was reversed later.
+
+    `since` is just after a bulk edit cleared the mark, so the only mark history
+    after the application must be that edit's own; any other means a member or
+    another rule had set the mark by then. A mark on a file row SimpleFIN
+    replaced is the replacing row's mark (#1075).
+    """
+    if not transaction_ids:
+        return set()
+    entries = list(
+        RuleApplicationEntry.objects.filter(
+            Q(transaction_id__in=transaction_ids) | Q(transaction__retired_by_id__in=transaction_ids),
+            marked_untracked=True, application__applied_at__lte=since, reversed_at__gt=since,
+        ).values_list("transaction_id", "transaction__retired_by_id", "application__applied_at")
+    )
+    if not entries:
+        return set()
+    changed_at = {}
+    for transaction_id, recorded_at in TransactionCorrectionHistory.objects.filter(
+        transaction_id__in={pk for entry in entries for pk in entry[:2] if pk is not None},
+        field_name=TransactionCorrectionHistory.Field.UNTRACKED, recorded_at__lte=since,
+    ).values_list("transaction_id", "recorded_at"):
+        changed_at.setdefault(transaction_id, []).append(recorded_at)
+    marked = set()
+    for transaction_id, retired_by_id, applied_at in entries:
+        row_id = retired_by_id or transaction_id
+        later = [at for pk in {transaction_id, row_id} for at in changed_at.get(pk, ()) if at > applied_at]
+        if len(later) == 1:
+            marked.add(row_id)
+    return marked
+
+
 def list_visible_rules(principal):
     person = require_person(principal)
     rules = list(
