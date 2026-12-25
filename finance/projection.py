@@ -84,6 +84,12 @@ def occurrence_dates(start, end, cadence, window_start, window_end, anchor_day=N
     return dates
 
 
+def has_occurrence(start, end, cadence, on_or_after, anchor_day=None):
+    """Whether a repeating cadence has a representable date from `on_or_after` through `end`."""
+    first = _first_on_or_after(start, cadence, on_or_after, anchor_day)
+    return first is not None and first <= end
+
+
 def _contribution(item, count):
     total = item.amount_minor * count
     return SimpleNamespace(

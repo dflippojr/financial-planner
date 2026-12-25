@@ -921,13 +921,15 @@ def bill_cases(draw):
     for size in sizes[:count]:
         confirmed = tuple(sorted(draw(st.sets(st.sampled_from(("owner", "member")), min_size=1))))
         bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed)), draw(st.booleans())))
-    plan_days = tuple(draw(st.integers(1, 28)) for _ in bills)
-    return tuple(bills), tuple(sizes[count:]), plan_days
+    # A plan takes over in any of the three projected months, before or after the bill's own day.
+    plan_starts = tuple(date(2026, 11, 1) + timedelta(days=draw(st.integers(0, 91))) for _ in bills)
+    plan_starts = tuple(start.replace(day=min(start.day, 28)) for start in plan_starts)
+    return tuple(bills), tuple(sizes[count:]), plan_starts
 
 
 @given(bill_cases())
 def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(case):
-    bills, plan_sizes, plan_days = case
+    bills, plan_sizes, plan_starts = case
     with ledger.isolated():
         people = {"owner": ledger.make_member("owner"), "member": ledger.make_member("member")}
         household = ledger.make_household(*people.values())
@@ -944,20 +946,24 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
             copies.append(mine)
             if bill.replaced_by is not None:
                 plan = Plan(PlannedItem.Kind.EXPENSE, plan_sizes[index], PlannedItem.Cadence.MONTHLY,
-                            date(2026, 11, plan_days[index]))
+                            plan_starts[index])
                 plans[index] = _save_plan(people[bill.replaced_by], index, plan, scope=HOUSEHOLD,
                                           replaces=mine[bill.replaced_by], name=f"Synthetic Plan N{index}")
 
-        def expected(viewer, scope):
-            # A replaced bill is its plan; any other bill counts once, and a
+        def expected(viewer, scope, first_month, last_month=None):
+            # A replaced bill is itself until the month its plan starts and the
+            # plan from then on (#1068); any other bill counts once, and a
             # combined view holds only the viewer's own copies. A bill that may
             # have ended is left out and counted as such, once (#975).
             names = Counter()
             ended = 0
             for index, bill in enumerate(bills):
-                if index in plans:
+                plan_month = plan_starts[index].replace(day=1) if index in plans else None
+                if plan_month and (last_month is None or plan_month <= last_month):
                     names[(f"Synthetic Plan N{index}", plan_sizes[index])] += 1
-                elif scope == HOUSEHOLD or viewer in bill.confirmed_by:
+                if plan_month and plan_month <= first_month:
+                    continue
+                if scope == HOUSEHOLD or viewer in bill.confirmed_by:
                     if bill.ended:
                         ended += 1
                     else:
@@ -966,17 +972,22 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
 
         for viewer, person in people.items():
             for scope in ("", HOUSEHOLD):
-                want, ended = expected(viewer, scope)
+                # The projection counts from next month, the calendar from today, before any plan starts.
+                want, ended = expected(viewer, scope, date(2026, 11, 1))
                 inputs, left_out = projection_inputs_and_ended(person, today=TODAY, scope=scope)
                 assert Counter((item.name, item.amount_minor) for item in inputs) == want
                 assert left_out == ended
+                want, ended = expected(viewer, scope, date(2026, 10, 1))
                 calendar, calendar_left_out = calendar_inputs_and_ended(person, scope=scope, today=TODAY)
                 assert Counter((item.name, item.amount_minor) for item in calendar) == want
                 assert calendar_left_out == ended
                 for month in projected_months_for(person, today=TODAY, horizon=3, scope=scope):
+                    want, _ended = expected(viewer, scope, month.start, month.start)
                     seen = Counter((c.name, c.amount_minor // c.occurrence_count) for c in month.contributions)
                     assert seen == want, month.start
                     assert all(c.occurrence_count == 1 for c in month.contributions)
+                    listed = build_month(person, year=month.start.year, month=month.start.month, today=TODAY, scope=scope)
+                    assert Counter((item.name, -item.amount_minor) for day in listed.days for item in day.items) == want
 
 
 # 6. Scope: a private account never changes a household-scope total another member sees.

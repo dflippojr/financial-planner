@@ -137,7 +137,7 @@ def calendar_inputs_and_ended(principal, *, scope="", today=None):
 
     today = today or timezone.localdate()
     rows = []
-    sources, ended = projection_inputs_and_ended(principal, scope=scope, today=today)
+    sources, ended = projection_inputs_and_ended(principal, scope=scope, today=today, first_day=today)
     series_ids = [item.source_id for item in sources if item.source == SOURCE_SERIES]
     last_charges = _last_charges(series_ids)
     # A household bill another member confirmed is not on the viewer's own
