@@ -14,7 +14,7 @@ from functools import partial
 from unittest.mock import patch
 
 import pytest
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management import call_command
 from django.db import connection as database
 from django.db import connections, transaction
@@ -22,6 +22,7 @@ from django.test import Client
 from django.urls import reverse
 
 from finance import recurring_services, simplefin_services
+from finance.auto_notes import preview_token
 from finance.lifecycle_services import lock_ledger_writer
 from finance.models import (
     Alert,
@@ -34,13 +35,17 @@ from finance.models import (
 )
 from finance.recurring_services import (
     add_recurring_members,
+    apply_recurring_note_to_existing,
     cancel_recurring_series,
     confirm_recurring_series,
     dismiss_recurring_series,
     keep_cancelled_recurring_series,
     merge_recurring_series,
+    note_version,
+    recurring_note_preview,
     refresh_recurring_series,
     remove_recurring_member,
+    set_recurring_series_note,
 )
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row, simplefin_payload
@@ -476,6 +481,52 @@ def test_keeping_a_bill_cancelled_removes_the_replacement(replaced):
     refresh_recurring_series(member)
 
     assert charges(bill) == card.ids()[:3]
+
+
+def test_a_note_applied_to_past_charges_reaches_the_replacement(replaced):
+    member, card = replaced
+    bill = only_series(member)
+    confirm_recurring_series(member, bill.pk)
+    card.sync_without_refresh(10)
+    client = Client()
+    client.force_login(member.user)
+    page = reverse("recurring-note", args=(bill.pk,))
+    client.post(page, {"action": "save", "note": "Synthetic note"})
+    shown = client.get(page).context
+
+    client.post(
+        page, {"action": "apply", "note_version": shown["note_version"], "preview_token": shown["preview_token"]}
+    )
+
+    assert sorted(row.pk for row in shown["rows"]) == sorted(card.ids())
+    noted = Transaction.objects.filter(note__contains="Synthetic note")
+    assert sorted(noted.values_list("pk", flat=True)) == sorted(card.ids())
+
+
+def test_a_note_preview_from_before_a_replacement_is_still_refused(replaced):
+    member, card = replaced
+    bill = only_series(member)
+    confirm_recurring_series(member, bill.pk)
+    set_recurring_series_note(member, bill.pk, "Synthetic note")
+    series, rows = recurring_note_preview(member, bill.pk)
+    version, token = note_version(series), preview_token(rows)
+    card.sync_without_refresh(10)
+
+    with pytest.raises(ValidationError, match="changed since the preview"):
+        apply_recurring_note_to_existing(member, bill.pk, previewed_version=version, expected_token=token)
+    assert not Transaction.objects.filter(note__contains="Synthetic note").exists()
+    client = Client()
+    client.force_login(member.user)
+    page = client.post(
+        reverse("recurring-note", args=(bill.pk,)),
+        {"action": "apply", "note_version": version, "preview_token": token},
+    )
+
+    assert "changed since the preview" in page.context["apply_error"]
+    # The refused apply wrote nothing: the replacement came after the note was set, so it got the note on joining.
+    *older, october = card.ids()
+    assert list(Transaction.objects.filter(note__contains="Synthetic note").values_list("pk", flat=True)) == [october]
+    assert sorted(row.pk for row in page.context["rows"]) == older
 
 
 @pytest.mark.parametrize("change", ["remove", "add", "merge"])

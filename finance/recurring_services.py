@@ -2085,8 +2085,13 @@ def recurring_note_page(principal, series_id):
 
     save_again: every charge is joint now, but the note was not saved for the
     household, so joint charges get it only once it is saved again.
+
+    Refreshes the member's series first: until then a bill can hold a charge a
+    sync has replaced, and the preview would leave out its replacement (#958).
     """
     person = require_person(principal)
+    _own_confirmed_series(person, series_id)  # No refresh for a series that is not theirs.
+    refresh_recurring_series(person, only_if_changed=True)
     series = _own_confirmed_series(person, series_id)
     if not series.note:
         return series, [], 0, False
