@@ -213,25 +213,30 @@ def _expected_on_day(sources, on_date):
     return hits
 
 
-def _actuals_on_day(principal, on_date, *, scope=""):
+def _actuals_by_day(principal, month_start, last, *, today, scope=""):
+    """The visible posted rows of the month's days before `today`, as {date: items in id order}, from one query."""
+    if month_start >= today:
+        return {}
     query = (
         Transaction.objects.visible_to(principal)
         .filter(
             status=Transaction.Status.ACTIVE,
             kind=Transaction.Kind.CASH_FLOW,
-            transaction_date=on_date,
+            transaction_date__gte=month_start,
+            transaction_date__lte=last,
+            transaction_date__lt=today,
             account__status=Account.Status.ACTIVE,
             account__archived_at__isnull=True,
         )
         .select_related("account")
-        .order_by("pk")
+        .order_by("transaction_date", "pk")
     )
     if scope:
         accounts = selected_accounts(principal, scope=scope, cash_flow_only=True)
         query = query.filter(account__in=accounts)
-    hits = []
+    by_day = {}
     for txn in query:
-        hits.append(
+        by_day.setdefault(txn.transaction_date, []).append(
             SimpleNamespace(
                 name=txn.description,
                 kind="actual",
@@ -244,7 +249,7 @@ def _actuals_on_day(principal, on_date, *, scope=""):
                 expected=False,
             )
         )
-    return hits
+    return by_day
 
 
 def _latest_snapshots(accounts, *, as_of):
@@ -473,10 +478,11 @@ def build_month(
             # Running balances stop at the forecast horizon, so a far-future month is cheap.
             through_date=min(max(through, today + timedelta(days=7)), today + timedelta(days=MAX_FORECAST_DAYS)),
         )
+    actuals = _actuals_by_day(principal, month_start, last, today=today, scope=scope)
     days = []
     for day in (month_start + timedelta(days=offset) for offset in range((last - month_start).days + 1)):
         if day < today:
-            items = _actuals_on_day(principal, day, scope=scope)
+            items = actuals.get(day, [])
         else:
             items = _expected_on_day(sources, day)
         balance = balances.get(day) if day >= today else None
