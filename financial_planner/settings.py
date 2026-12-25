@@ -43,17 +43,21 @@ def google_only_sign_in_from_env(value, client_id, client_secret):
     return enabled
 
 
-def attempt_limit_from_env(name, default=None):
-    """An attempt limit, window or block length: a whole number of at least 1.
+def positive_int_from_env(name, default=None):
+    """A limit or duration: a whole number of at least 1.
 
-    A lower value stops start-up. Without a default, unset or empty gives None.
+    Anything else stops start-up with a message that names the variable but not
+    its value. Without a default, unset or empty gives None.
     """
     value = os.environ.get(name, default or "")
     if default is None and not value.strip():
         return None
-    number = int(value)
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0  # Refused below, where the ValueError that quotes the value is not chained.
     if number < 1:
-        raise ImproperlyConfigured(f"{name} must be at least 1, not {number}.")
+        raise ImproperlyConfigured(f"{name} must be at least 1, as a whole number.")
     return number
 
 
@@ -177,7 +181,7 @@ AUTHENTICATION_BACKENDS = [
 ]
 LOGIN_URL = "login"
 LOGIN_REDIRECT_URL = "home"
-SESSION_COOKIE_AGE = int(os.environ.get("DJANGO_SESSION_COOKIE_AGE", 60 * 60 * 24 * 28))
+SESSION_COOKIE_AGE = positive_int_from_env("DJANGO_SESSION_COOKIE_AGE", str(60 * 60 * 24 * 28))
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 SESSION_SAVE_EVERY_REQUEST = False
 SESSION_COOKIE_HTTPONLY = True
@@ -263,31 +267,31 @@ SOCIALACCOUNT_PROVIDERS = {
 }
 # Days after an account's newest import coverage ends before it is due for import (#428).
 IMPORT_DUE_DAYS = int(os.environ.get("IMPORT_DUE_DAYS", "35"))
-INVITATION_TTL_HOURS = int(os.environ.get("INVITATION_TTL_HOURS", "48"))
-LOGIN_FAILURE_LIMIT = attempt_limit_from_env("LOGIN_FAILURE_LIMIT", "5")
-LOGIN_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("LOGIN_FAILURE_WINDOW_SECONDS", "900")
-LOGIN_BLOCK_SECONDS = attempt_limit_from_env("LOGIN_BLOCK_SECONDS", "900")
+INVITATION_TTL_HOURS = positive_int_from_env("INVITATION_TTL_HOURS", "48")
+LOGIN_FAILURE_LIMIT = positive_int_from_env("LOGIN_FAILURE_LIMIT", "5")
+LOGIN_FAILURE_WINDOW_SECONDS = positive_int_from_env("LOGIN_FAILURE_WINDOW_SECONDS", "900")
+LOGIN_BLOCK_SECONDS = positive_int_from_env("LOGIN_BLOCK_SECONDS", "900")
 # A cap per username, whatever the client address, so rotating addresses can't
 # buy unlimited guesses. The block ends with its window to keep any lockout short.
-LOGIN_USERNAME_FAILURE_LIMIT = attempt_limit_from_env("LOGIN_USERNAME_FAILURE_LIMIT", "20")
-LOGIN_USERNAME_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("LOGIN_USERNAME_FAILURE_WINDOW_SECONDS", "900")
+LOGIN_USERNAME_FAILURE_LIMIT = positive_int_from_env("LOGIN_USERNAME_FAILURE_LIMIT", "20")
+LOGIN_USERNAME_FAILURE_WINDOW_SECONDS = positive_int_from_env("LOGIN_USERNAME_FAILURE_WINDOW_SECONDS", "900")
 
 # The confirmation step (/reauth/ and passkey confirmations) and account
 # recovery count failures on counters of their own, so failed sign-ins can't
 # block them. Each limit left unset uses the matching LOGIN_ value.
-REAUTH_FAILURE_LIMIT = attempt_limit_from_env("REAUTH_FAILURE_LIMIT")
-REAUTH_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("REAUTH_FAILURE_WINDOW_SECONDS")
-REAUTH_BLOCK_SECONDS = attempt_limit_from_env("REAUTH_BLOCK_SECONDS")
-REAUTH_USERNAME_FAILURE_LIMIT = attempt_limit_from_env("REAUTH_USERNAME_FAILURE_LIMIT")
-REAUTH_USERNAME_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("REAUTH_USERNAME_FAILURE_WINDOW_SECONDS")
-RECOVERY_FAILURE_LIMIT = attempt_limit_from_env("RECOVERY_FAILURE_LIMIT")
-RECOVERY_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("RECOVERY_FAILURE_WINDOW_SECONDS")
-RECOVERY_BLOCK_SECONDS = attempt_limit_from_env("RECOVERY_BLOCK_SECONDS")
-RECOVERY_USERNAME_FAILURE_LIMIT = attempt_limit_from_env("RECOVERY_USERNAME_FAILURE_LIMIT")
-RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS = attempt_limit_from_env("RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS")
-PASSKEY_PENDING_MAX_AGE_SECONDS = int(os.environ.get("PASSKEY_PENDING_MAX_AGE_SECONDS", "300"))
-REAUTH_WINDOW_SECONDS = int(os.environ.get("REAUTH_WINDOW_SECONDS", "600"))
-GOOGLE_REAUTH_MAX_AGE_SECONDS = int(os.environ.get("GOOGLE_REAUTH_MAX_AGE_SECONDS", "300"))
+REAUTH_FAILURE_LIMIT = positive_int_from_env("REAUTH_FAILURE_LIMIT")
+REAUTH_FAILURE_WINDOW_SECONDS = positive_int_from_env("REAUTH_FAILURE_WINDOW_SECONDS")
+REAUTH_BLOCK_SECONDS = positive_int_from_env("REAUTH_BLOCK_SECONDS")
+REAUTH_USERNAME_FAILURE_LIMIT = positive_int_from_env("REAUTH_USERNAME_FAILURE_LIMIT")
+REAUTH_USERNAME_FAILURE_WINDOW_SECONDS = positive_int_from_env("REAUTH_USERNAME_FAILURE_WINDOW_SECONDS")
+RECOVERY_FAILURE_LIMIT = positive_int_from_env("RECOVERY_FAILURE_LIMIT")
+RECOVERY_FAILURE_WINDOW_SECONDS = positive_int_from_env("RECOVERY_FAILURE_WINDOW_SECONDS")
+RECOVERY_BLOCK_SECONDS = positive_int_from_env("RECOVERY_BLOCK_SECONDS")
+RECOVERY_USERNAME_FAILURE_LIMIT = positive_int_from_env("RECOVERY_USERNAME_FAILURE_LIMIT")
+RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS = positive_int_from_env("RECOVERY_USERNAME_FAILURE_WINDOW_SECONDS")
+PASSKEY_PENDING_MAX_AGE_SECONDS = positive_int_from_env("PASSKEY_PENDING_MAX_AGE_SECONDS", "300")
+REAUTH_WINDOW_SECONDS = positive_int_from_env("REAUTH_WINDOW_SECONDS", "600")
+GOOGLE_REAUTH_MAX_AGE_SECONDS = positive_int_from_env("GOOGLE_REAUTH_MAX_AGE_SECONDS", "300")
 
 # Transfer pairing (issue #8). High confidence means each leg has exactly one
 # counterpart in the window. Override per household when a window is stored there.
