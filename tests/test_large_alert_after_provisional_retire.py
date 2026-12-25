@@ -10,9 +10,9 @@ from datetime import date
 import pytest
 from django.urls import reverse
 
-from finance import alert_services, unusual_spending
+from finance import alert_services, monthly_review, unusual_spending
 from finance.alert_services import after_new_transactions, evaluate_recent_large_transactions, mark_alert_read
-from finance.models import Alert, AlertSettings, Transaction
+from finance.models import Alert, AlertSettings, MonthlyReview, Transaction
 from finance.monthly_review import store_monthly_review
 from finance.unusual_spending import compute_unusual_flags, raise_unusual_alerts
 from tests.properties import harness as ledger
@@ -230,3 +230,41 @@ def test_a_monthly_review_during_a_sync_raises_one_unusual_charge_alert(who, rac
     _review(reader)
     assert unusual_charge_links(reader) == [reverse("transaction-edit", args=[active.pk])]
     assert "DINER" not in caplog.text and "200.00" not in caplog.text and "20000" not in caplog.text
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_opened_review_that_waited_for_another_returns_it_and_builds_none():
+    card = Card(really_commits)
+    card.file(*LUNCHES, FEAST)
+    opened = {}
+
+    def open_review(name):
+        opened[name] = store_monthly_review(card.owner, OCTOBER, today=date(2026, 11, 3))
+
+    # The first has worked out its facts and has not finished; the second found no review and waits.
+    outcomes = run_sync_during(
+        lambda: open_review("first"), lambda: open_review("second"),
+        module=unusual_spending, pause_at="raise_unusual_alerts",
+    )
+
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    assert {name: wrote for name, (_review, wrote) in opened.items()} == {"first": True, "second": False}
+    assert opened["second"][0].generated_at == opened["first"][0].generated_at
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["opened", "regenerated"])
+def test_only_a_regenerated_review_is_built_again_after_the_wait(card, monkeypatch, force):
+    card.file(*LUNCHES, FEAST)
+    real = monthly_review.lock_ledger_writer
+
+    def wait_while_another_request_stores_the_review(person):
+        monkeypatch.setattr(monthly_review, "lock_ledger_writer", real)
+        review, _wrote = store_monthly_review(person, OCTOBER, today=date(2026, 11, 3))
+        MonthlyReview.objects.filter(pk=review.pk).update(ai_paragraph="Synthetic summary.")
+        return real(person)
+
+    monkeypatch.setattr(monthly_review, "lock_ledger_writer", wait_while_another_request_stores_the_review)
+
+    review, wrote = store_monthly_review(card.owner, OCTOBER, today=date(2026, 11, 3), force=force)
+
+    assert (wrote, review.ai_paragraph) == ((True, "") if force else (False, "Synthetic summary."))

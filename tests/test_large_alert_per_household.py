@@ -7,12 +7,13 @@ import threading
 from unittest.mock import patch
 
 import pytest
-from django.db import DatabaseError, connection, connections, transaction
+from django.db import DatabaseError, InterfaceError, OperationalError, connection, connections, transaction
 
 from finance import alert_services
 from finance.alert_services import evaluate_recent_large_transactions
 from finance.input_limits import MAX_LARGE_ALERTS
 from finance.models import Account, Alert, AlertSettings
+from finance.pass_isolation import MemberFailures
 from tests.lock_races import backend_pid, wait_until_blocked_by
 from tests.test_recurring import make_account, make_household, make_person, make_transaction
 
@@ -131,3 +132,50 @@ def test_a_member_gets_one_summary_for_all_of_their_accounts():
         alerts = _large_alerts(person)
         assert alerts.filter(dedupe_key__startswith="large-summary:").count() == 1, person.user.username
         assert alerts.count() == MAX_LARGE_ALERTS + 1
+
+
+def _failing_for(account, error):
+    real = alert_services.lock_accounts
+
+    def lock(account_ids, **options):
+        if account.pk in account_ids:
+            raise error
+        return real(account_ids, **options)
+
+    return patch.object(alert_services, "lock_accounts", lock)
+
+
+def _three_members_with_a_large_purchase():
+    people = [_member(name) for name in ("ann", "ben", "cat")]
+    accounts = [_joint(make_household(people[0]), people[0])]
+    accounts += [make_account(person, name="Synthetic Own") for person in people[1:]]
+    for person, account in zip(people, accounts, strict=True):
+        _large(person, account)
+    return people, accounts
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("failing", [0, 1], ids=["household", "member_alone"])
+def test_a_failing_household_does_not_stop_the_later_ones(failing, caplog):
+    people, accounts = _three_members_with_a_large_purchase()
+
+    with _failing_for(accounts[failing], OperationalError("SYN SOFA 900.00")), pytest.raises(MemberFailures):
+        evaluate_recent_large_transactions()
+
+    assert [_large_alerts(person).count() for person in people] == [int(index != failing) for index in range(3)]
+    # The failure is logged by its type only.
+    assert "OperationalError" in caplog.text
+    assert "SOFA" not in caplog.text and "900" not in caplog.text
+    # The next pass makes up for it.
+    evaluate_recent_large_transactions()
+    assert [_large_alerts(person).count() for person in people] == [1, 1, 1]
+
+
+@pytest.mark.django_db
+def test_a_lost_database_connection_stops_the_pass_at_once():
+    people, accounts = _three_members_with_a_large_purchase()
+
+    with _failing_for(accounts[0], InterfaceError("synthetic")), pytest.raises(InterfaceError):
+        evaluate_recent_large_transactions()
+
+    assert not any(_large_alerts(person).exists() for person in people)

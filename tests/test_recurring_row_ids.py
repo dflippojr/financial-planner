@@ -10,20 +10,22 @@ from random import Random
 from types import SimpleNamespace
 
 import pytest
+from django.utils import timezone
 
-from finance.models import RecurringSeries, Transaction
+from finance.models import Account, RecurringSeries, Transaction
 from finance.recurring_services import (
+    _inputs_signature,
     detect_recurring_series_with_skips,
     refresh_recurring_series,
     typical_amount_minor_from,
 )
-from tests.test_recurring import make_account, make_person, make_transaction
+from tests.test_recurring import make_account, make_household, make_person, make_transaction
 
 SHOP = "SYN SHOP"
 
 
-def _charge(month, day, amount_minor, description=SHOP, currency="USD"):
-    return (date(2026, month, day), -amount_minor, description, currency)
+def _charge(month, day, amount_minor, description=SHOP, currency="USD", account=1):
+    return (date(2026, month, day), -amount_minor, description, currency, account)
 
 
 # As the issue states them, and with the two prices closer together in some months.
@@ -32,13 +34,17 @@ CLOSER_DAYS = [
     *(_charge(month, day, 4000) for month, day in ((4, 13), (5, 13), (6, 17), (7, 16), (8, 17))),
     *(_charge(month, day, 15000) for month, day in ((5, 13), (6, 11), (8, 11))),
 ]
+# Two members of one gym pay the same fee on the same day, each from another account.
+TWO_ACCOUNTS = [_charge(month, 5, 1500, "SYN GYM", account=account) for account in (1, 2) for month in range(4, 8)]
 
 
 def _detected(charges, ids):
-    """The bills found among charges with these ids: cadence, usual amount, and each charge's date and amount."""
+    """The bills found among charges with these ids: cadence, usual amount, and each charge's date, amount and account."""
     rows = [
-        SimpleNamespace(pk=pk, transaction_date=day, amount_minor=amount, description=description, currency=currency)
-        for pk, (day, amount, description, currency) in zip(ids, charges, strict=True)
+        SimpleNamespace(
+            pk=pk, transaction_date=day, amount_minor=amount, description=description, currency=currency, account_id=account
+        )
+        for pk, (day, amount, description, currency, account) in zip(ids, charges, strict=True)
     ]
     # As candidate_transactions reads them.
     rows.sort(key=lambda row: (row.transaction_date, row.pk))
@@ -52,7 +58,7 @@ def _detected(charges, ids):
             series.typical_amount_minor,
             series.currency,
             series.reasons,
-            [(by_pk[pk].transaction_date, by_pk[pk].amount_minor) for pk in series.transaction_ids],
+            [(by_pk[pk].transaction_date, by_pk[pk].amount_minor, by_pk[pk].account_id) for pk in series.transaction_ids],
         )
         for series in detected
     ]
@@ -65,7 +71,16 @@ def test_the_order_of_ids_does_not_move_a_month_out_of_a_suggested_bill():
     assert after_a_sync == in_file_order
 
 
-@pytest.mark.parametrize("charges", [AS_REPORTED, CLOSER_DAYS], ids=["as_reported", "closer_days"])
+def test_a_charge_with_a_new_id_stays_in_the_bill_of_its_own_account():
+    # The first account's July row is the one a sync replaced.
+    bills = _detected(TWO_ACCOUNTS, [1, 3, 5, 9, 2, 4, 6, 8])
+
+    assert [[account for _day, _amount, account in bill[-1]] for bill in bills] == [[1] * 4, [2] * 4]
+
+
+@pytest.mark.parametrize(
+    "charges", [AS_REPORTED, CLOSER_DAYS, TWO_ACCOUNTS], ids=["as_reported", "closer_days", "two_accounts"]
+)
 def test_every_order_of_ids_gives_the_same_bills(charges):
     # Every 41st of the 40320 orders: about a thousand, spread over all of them.
     orders = islice(permutations(range(1, len(charges) + 1)), 0, None, 41)
@@ -85,10 +100,13 @@ def _history(rng):
                 currency = "EUR"
             step = rng.choice([14, 30, 30, 30])
             start = date(2026, 4, 1) + timedelta(days=day)
+            account = rng.randint(1, 2)
             for index in range(6):
                 if rng.random() < 0.75:
                     when = start + timedelta(days=index * step + rng.randint(-2, 2))
-                    charges += [(when, -amount, description, currency)] * (2 if rng.random() < 0.1 else 1)
+                    charges.append((when, -amount, description, currency, account))
+                    if rng.random() < 0.1:
+                        charges.append((when, -amount, description, currency, rng.randint(1, 2)))
     return charges
 
 
@@ -118,7 +136,9 @@ def test_the_usual_amount_does_not_depend_on_which_of_two_charges_on_a_day_has_t
 
     def usual(ids):
         return typical_amount_minor_from(
-            SimpleNamespace(pk=pk, transaction_date=date(2026, month, 5), amount_minor=-amount, currency="USD")
+            SimpleNamespace(
+                pk=pk, transaction_date=date(2026, month, 5), amount_minor=-amount, currency="USD", account_id=1
+            )
             for pk, (month, amount) in zip(ids, charges, strict=True)
         )
 
@@ -131,7 +151,7 @@ def test_a_refresh_stores_the_same_bills_after_rows_got_new_ids():
         owner = make_person(f"owner{order[0]}")
         account = make_account(owner, name="Synthetic Card")
         for index in order:
-            day, amount, description, _currency = CLOSER_DAYS[index]
+            day, amount, description, _currency, _account = CLOSER_DAYS[index]
             make_transaction(owner, account, transaction_date=day, amount_minor=amount, description=description)
         refresh_recurring_series(owner)
         return sorted(
@@ -148,3 +168,43 @@ def test_a_refresh_stores_the_same_bills_after_rows_got_new_ids():
 
     # Positions in CLOSER_DAYS in the order their rows are made: by date, and as after a sync.
     assert stored([5, 1, 6, 7, 3, 2, 0, 4]) == stored([0, 1, 5, 6, 2, 3, 7, 4])
+
+
+@pytest.mark.django_db
+def test_a_replaced_row_does_not_mix_two_members_bills():
+    owner, partner = make_person("owner"), make_person("partner")
+    shared = make_account(partner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD,
+                          household=make_household(owner, partner), share_mode=Account.ShareMode.CO_OWNED)
+    accounts = [make_account(owner, name="Synthetic Own"), shared]
+    rows = [
+        make_transaction(owner, account, transaction_date=date(2026, month, 5), amount_minor=-1500, description="SYN GYM")
+        for month in range(4, 8) for account in accounts
+    ]
+
+    def accounts_per_bill():
+        refresh_recurring_series(owner)
+        return sorted(
+            sorted(series.members.values_list("transaction__account_id", flat=True))
+            for series in RecurringSeries.objects.filter(person=owner)
+        )
+
+    unmixed = sorted([account.pk] * 4 for account in accounts)
+    assert accounts_per_bill() == unmixed
+    # July on the first account, as a sync does: the same charge under a new id.
+    replaced = rows[6]
+    make_transaction(owner, accounts[0], transaction_date=replaced.transaction_date, amount_minor=-1500, description="SYN GYM")
+    Transaction.objects.filter(pk=replaced.pk).update(status=Transaction.Status.ARCHIVED, archived_at=timezone.now())
+    RecurringSeries.objects.filter(person=owner).delete()
+
+    assert accounts_per_bill() == unmixed
+
+
+@pytest.mark.django_db
+def test_a_charge_that_changes_account_is_detected_again():
+    owner = make_person("owner")
+    row = make_transaction(owner, make_account(owner, name="Synthetic First"), description="SYN GYM")
+    before = _inputs_signature(owner)
+
+    Transaction.objects.filter(pk=row.pk).update(account=make_account(owner, name="Synthetic Second"))
+
+    assert _inputs_signature(owner) != before
