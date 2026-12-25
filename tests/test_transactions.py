@@ -1,3 +1,4 @@
+import re
 import threading
 from datetime import date
 from unittest.mock import patch
@@ -12,8 +13,9 @@ from django.urls import reverse
 from finance import transaction_views
 from finance.forms import TransactionCorrectionForm
 from finance.lifecycle_services import archive_account
+from finance.splits import split_transaction
 from finance.transaction_services import correct_transaction
-from finance.models import Account, Household, ImportBatch, Membership, Person, Transaction, TransactionCorrectionHistory
+from finance.models import Account, Category, Household, ImportBatch, Membership, Person, Transaction, TransactionCorrectionHistory
 from tests.lock_races import backend_pid, wait_until_blocked_by
 
 
@@ -669,6 +671,76 @@ def test_unchanged_formatted_amount_saves_no_correction():
     financial_transaction.refresh_from_db()
     assert financial_transaction.amount_minor == -123450
     assert not TransactionCorrectionHistory.objects.filter(transaction=financial_transaction).exists()
+
+
+def _unnamed_forms(html):
+    """Attributes of the main content's forms that take input but have no section name for the warning (#941).
+
+    _form_field.html wraps every visible field in a form-field box, which is how a form with input is spotted.
+    """
+    main = html[html.index('<main id="main-content"'):html.index("</main>")]
+    forms = re.findall(r"<form\b([^>]*)>(.*?)</form>", main, flags=re.DOTALL)
+    assert forms
+    return [
+        attributes for attributes, body in forms
+        if "form-field" in body and "data-unsaved-section=" not in attributes
+    ]
+
+
+@pytest.mark.django_db
+def test_every_section_with_input_is_named_for_the_unsaved_changes_warning():
+    owner = make_person("owner")
+    purchase = make_transaction(owner)
+    refund = make_transaction(owner, account=purchase.account, amount_minor=1234, fingerprint="c" * 64)
+    client = Client()
+    client.force_login(owner.user)
+    edit = reverse("transaction-edit", args=(purchase.pk,))
+    linking = reverse("transaction-edit", args=(refund.pk,)) + f"?original={purchase.pk}"
+
+    whole, linked = client.get(edit).content.decode(), client.get(linking).content.decode()
+    household = Household.objects.create(name="Synthetic Household")
+    Membership.objects.create(person=owner, household=household)
+    category = Category.objects.create(household=household, name="Synthetic Category")
+    split_transaction(owner.user, purchase.pk, [
+        {"category_id": category.pk, "amount_minor": -1000}, {"category_id": category.pk, "amount_minor": -234},
+    ])
+    split = client.get(edit).content.decode()
+
+    assert "Link refund" in linked and "Save part category" in split
+    for html in (whole, linked, split):
+        assert 'id="unsaved-sections"' in html
+        assert _unnamed_forms(html) == []
+
+
+@pytest.mark.django_db
+def test_a_selected_refund_purchase_and_a_refused_search_are_marked_as_unsaved():
+    owner = make_person("owner")
+    purchase = make_transaction(owner)
+    refund = make_transaction(owner, account=purchase.account, amount_minor=1234, fingerprint="c" * 64)
+    client = Client()
+    client.force_login(owner.user)
+    url = reverse("transaction-edit", args=(refund.pk,))
+    chosen = 'data-unsaved="Selected purchase"'
+    refused = 'data-unsaved-section="Link a refund" data-unsaved>'
+
+    plain, ran = (client.get(url + query).content.decode() for query in ("", "?refund_search=Synthetic"))
+    assert not [page for page in (plain, ran) if chosen in page or refused in page]
+    assert chosen in client.get(f"{url}?original={purchase.pk}").content.decode()
+    assert refused in client.get(url + "?refund_search=&refund_amount=wrong").content.decode()
+
+
+@pytest.mark.django_db
+def test_a_refused_correction_comes_back_marked_as_unsaved():
+    owner = make_person("owner")
+    financial_transaction = make_transaction(owner)
+    client = Client()
+    client.force_login(owner.user)
+    url = reverse("transaction-edit", args=(financial_transaction.pk,))
+    mark = 'data-unsaved-section="Correction" data-unsaved>'
+
+    assert mark not in client.get(url).content.decode()
+    refused = client.post(url, {"transaction_date": "", "description": "Synthetic typed text", "amount": "-12.34"})
+    assert mark in refused.content.decode()
 
 
 @pytest.mark.django_db

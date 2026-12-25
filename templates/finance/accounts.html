@@ -97,7 +97,9 @@
           <dialog id="archive-{{ account.pk }}" class="modal">
             <div class="modal-box">
               <h3 class="font-bold text-lg">Archive {{ account.name }}?</h3>
-              <p class="py-4">Transactions are kept. This does not erase the account or its history.</p>
+              <p class="pt-4">The account's transactions stop counting in income and spending totals for every month, past months included.</p>
+              <p class="pt-2">Net worth still counts the account for periods that ended before today.</p>
+              <p class="pt-2">Archiving cannot be undone in the app.</p>
               <div class="modal-action">
                 <form method="dialog">
                   <button class="btn">Cancel</button>
