@@ -479,6 +479,19 @@ def _raise_review_alert(person, month):
     )
 
 
+def _current_review(person, month):
+    """The stored review of a month when it still fits what the member can see and their settings, else None."""
+    from .unusual_spending import unusual_settings_signature
+
+    review = MonthlyReview.objects.filter(person=person, month=month).first()
+    if review is None or review.visibility_key != visibility_key(person):
+        return None
+    facts = review.facts or {}
+    if "unusual" not in facts or "unusual_omitted_count" not in facts:
+        return None
+    return review if facts.get("unusual_settings") == unusual_settings_signature(person) else None
+
+
 @transaction.atomic
 def store_monthly_review(principal, month, *, force=False, today=None, raise_inbox=True):
     from .models import person_for
@@ -486,24 +499,21 @@ def store_monthly_review(principal, month, *, force=False, today=None, raise_inb
     person = person_for(principal)
     month = month_start(month)
     today = today or timezone.localdate()
-    key = visibility_key(person)
-    existing = MonthlyReview.objects.filter(person=person, month=month).first()
-    from .unusual_spending import unusual_settings_signature
-
-    if (
-        existing is not None
-        and not force
-        and existing.visibility_key == key
-        and "unusual" in (existing.facts or {})
-        and "unusual_omitted_count" in (existing.facts or {})
-        and (existing.facts or {}).get("unusual_settings") == unusual_settings_signature(person)
-    ):
-        return existing, False
+    current = None if force else _current_review(person, month)
+    if current is not None:
+        return current, False
     # A sync that replaces a file row moves the alerts that name it. So the
     # charges are read and their alerts written before that sync or after it,
     # never around it: the alert would stay on the retired row, and the new row
     # would get another (#1051). Taken before anything is written, as a sync does.
     lock_ledger_writer(person)
+    # Another request may have stored it during the wait. Building it again would
+    # also drop its written summary.
+    current = None if force else _current_review(person, month)
+    if current is not None:
+        return current, False
+    # Read before the facts: were it read after them, facts from accounts the
+    # member has just lost sight of could pass as current.
     key = visibility_key(person)
     facts = compute_monthly_review_facts(person, month, today=today)
     now = timezone.now()
