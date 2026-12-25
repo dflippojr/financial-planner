@@ -5,6 +5,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 from unittest.mock import patch
 
@@ -458,7 +459,7 @@ THROTTLE_WINDOWS = sorted(throttle_window_names())
 
 
 def run_settings_module(name, value):
-    """Run settings.py as start-up does, with one of the attempt limits set."""
+    """Run settings.py as start-up does, with one of the tuning variables set."""
     root = Path(__file__).resolve().parent.parent
     env = {key: current for key, current in os.environ.items() if key not in AUTH_TUNING_VARIABLES} | {name: value}
     with patch.dict(os.environ, env, clear=True):
@@ -481,6 +482,22 @@ def test_an_attempt_limit_below_one_stops_start_up(name, value):
 @pytest.mark.parametrize("name", ATTEMPT_LIMITS)
 def test_the_smallest_attempt_limit_is_accepted(name):
     assert run_settings_module(name, "1")[name] == 1
+
+
+@pytest.mark.parametrize("value", ["0", "-7391", "ten-minutes"])
+@pytest.mark.parametrize("name", AUTH_TUNING_VARIABLES)
+def test_a_limit_or_duration_that_is_not_a_whole_number_of_at_least_one_stops_start_up(name, value):
+    with pytest.raises(ImproperlyConfigured, match=rf"^{name} must be at least 1\b") as raised:
+        run_settings_module(name, value)
+
+    assert value not in str(raised.value)
+    if value != "0":  # A traceback's line numbers can contain a 0.
+        assert value not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("name", AUTH_TUNING_VARIABLES)
+def test_the_smallest_limit_or_duration_is_accepted(name):
+    assert run_settings_module(name, "1")[SETTINGS_ATTRIBUTE.get(name, name)] == 1
 
 
 @pytest.mark.parametrize("name", THROTTLE_WINDOWS)
