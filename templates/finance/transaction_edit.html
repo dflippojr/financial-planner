@@ -143,9 +143,9 @@
 {% elif refund_link_stands %}
 <div role="status" class="alert alert-info mb-8">{{ refund_link_stands }}</div>
 {% elif can_link_refund %}
-<section class="mb-8 max-w-lg">
+<section class="mb-8 max-w-lg" data-unsaved-group>
 <h2 class="mb-3 text-xl font-semibold">Link a refund</h2>
-<form method="get" action="{% url 'transaction-edit' transaction.pk %}" class="mb-4">
+<form method="get" action="{% url 'transaction-edit' transaction.pk %}" class="mb-4" data-unsaved-section="Link a refund"{% if refund_search_form.errors %} data-unsaved{% endif %}>
   {% include "finance/_form_fields.html" with form=refund_search_form %}
   <button type="submit" class="btn btn-outline">Search purchases</button>
 </form>
@@ -153,7 +153,7 @@
 <p class="mb-3 text-sm">Up to 25 matching purchases, newest first. Refine the search to find an older purchase.</p>
 <ul class="mb-4 space-y-2">
   {% for purchase in refund_results %}
-  <li><a class="link" href="{% url 'transaction-edit' transaction.pk %}?original={{ purchase.pk }}">{{ purchase.transaction_date }} · {{ purchase.description }} · {{ purchase.amount_display|amount_text }} · {{ purchase.account.name }}</a></li>
+  <li><a class="link" data-unsaved-ask href="{% url 'transaction-edit' transaction.pk %}?original={{ purchase.pk }}">{{ purchase.transaction_date }} · {{ purchase.description }} · {{ purchase.amount_display|amount_text }} · {{ purchase.account.name }}</a></li>
   {% empty %}<li>No matching purchases.</li>{% endfor %}
 </ul>
 {% endif %}
@@ -161,7 +161,7 @@
 <p class="mb-3">Selected purchase: {{ selected_original.transaction_date }} · {{ selected_original.description }} · {{ selected_original.amount_display|amount_text }} · {{ selected_original.account.name }}</p>
 {% endif %}
 {% if selected_original or refund_form.is_bound %}
-<form method="post" action="{% url 'transaction-link-refund' transaction.pk %}" class="mb-8 max-w-lg" data-unsaved-section="Refund link"{% if refund_form.is_bound %} data-unsaved{% endif %}>
+<form method="post" action="{% url 'transaction-link-refund' transaction.pk %}" class="mb-8 max-w-lg" data-unsaved-section="Link a refund" data-unsaved="{% if selected_original %}Selected purchase{% endif %}">
   {% csrf_token %}
   {% if refund_form.original.errors %}<p role="alert" class="text-error">{{ refund_form.original.errors.0 }}</p>{% endif %}
   {% include "finance/_form_fields.html" with form=refund_form %}
