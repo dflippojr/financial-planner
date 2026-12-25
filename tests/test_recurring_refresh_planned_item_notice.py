@@ -18,7 +18,7 @@ from finance.lifecycle_services import (
     unshare_account,
 )
 from finance.models import Account, LostReplacementNotice, Membership, PlannedItem, RecurringSeries
-from finance.planning_services import save_planned_item
+from finance.planning_services import save_planned_item, set_planned_item_enabled
 from finance.recurring_services import (
     confirm_recurring_series,
     create_manual_series,
@@ -455,6 +455,16 @@ def test_somebody_who_joins_after_the_item_lost_its_bill_is_told_nothing():
     assert _told(third) == [HOUSEHOLD_NOTICE]
 
 
+def _edit(person, item, **changes):
+    """Save the item the way its edit page does, with some of its values changed."""
+    item.refresh_from_db()
+    values = {
+        name: getattr(item, name)
+        for name in ("scope", "name", "kind", "amount_minor", "start_date", "end_date", "cadence", "category")
+    }
+    save_planned_item(person, values | changes, item=item)
+
+
 def test_a_private_item_beside_a_household_one_is_named_to_its_own_member_only():
     owner, builder, third, series, rows, _item = _household_item()
     private = _plan(builder, series)
@@ -477,19 +487,112 @@ def test_a_household_item_its_owner_made_private_before_the_visit_does_not_say_w
     item = _plan(owner, None, scope="household")
     PlannedItem.objects.filter(pk=item.pk).update(replaces_series=series, name="Synthetic owner plan")
     _lose_to_a_refresh(owner, builder, rows)
-    item.refresh_from_db()
-    save_planned_item(
-        owner,
-        {
-            "scope": "private", "name": item.name, "kind": item.kind, "amount_minor": item.amount_minor,
-            "start_date": item.start_date, "cadence": item.cadence,
-        },
-        item=item,
-    )
+    _edit(owner, item, scope="private")
 
     told = _told(owner)
 
     # The bill was the builder's, so its owner learns no more than while the item was shared.
     assert HOUSEHOLD_NOTICE.replace(PLAN_NAME, "Synthetic owner plan") in told
     assert not any("charges" in text for text in told)
+    assert _told(builder) == [HOUSEHOLD_NOTICE]
+
+
+# What the notice says goes by what the item was when the bill went -----------
+
+OWN_NOTICE = HOUSEHOLD_NOTICE.replace(
+    "a bill.", "a bill: the bill was removed because none of its charges count any more."
+)
+EDITS = {
+    "paused": lambda person, item: set_planned_item_enabled(person, item, False),
+    "renamed": lambda person, item: _edit(person, item, name="Synthetic Renamed Plan"),
+    "new_price": lambda person, item: _edit(person, item, amount_minor=5555),
+}
+every_edit = pytest.mark.parametrize("edit", list(EDITS.values()), ids=list(EDITS))
+
+
+def _with_name_of(notice, item):
+    item.refresh_from_db()
+    return notice.replace(PLAN_NAME, item.name)
+
+
+@every_way
+@every_edit
+def test_a_private_item_edited_after_the_loss_keeps_its_reason(edit, lose):
+    owner, builder, series, rows = _bill_on("joint", share_mode=Account.ShareMode.LENT)
+    item = _plan(builder, series)
+    lose(owner, builder, rows)
+    item.refresh_from_db()
+
+    edit(builder, item)
+
+    assert _told(builder) == [_with_name_of(OWN_NOTICE, item)]
+
+
+def test_a_private_item_shared_and_taken_back_after_the_loss_keeps_its_reason():
+    owner, builder, series, rows = _bill_on("joint")
+    item = _plan(builder, series)
+    _lose_to_a_refresh(owner, builder, rows)
+    _edit(builder, item, scope="household")
+    _edit(builder, item, scope="private")
+
+    assert _told(builder) == [OWN_NOTICE]
+    assert _told(owner) == []
+
+
+def _owners_household_item(owner, series):
+    """The owner's household item that replaces the builder's bill, so its reason is not the owner's to know."""
+    item = _plan(owner, None, scope="household")
+    PlannedItem.objects.filter(pk=item.pk).update(replaces_series=series)
+    return item
+
+
+@every_edit
+@pytest.mark.parametrize("scopes", [["private"], ["private", "household", "private"]], ids=["once", "and_back"])
+def test_a_household_item_made_private_and_edited_after_the_loss_gives_no_reason(scopes, edit):
+    owner, builder, series, rows = _bill_on("joint")
+    item = _owners_household_item(owner, series)
+    _lose_to_a_refresh(owner, builder, rows)
+    for scope in scopes:
+        _edit(owner, item, scope=scope)
+
+    edit(owner, item)
+
+    assert _told(owner) == [_with_name_of(HOUSEHOLD_NOTICE, item)]
+
+
+def test_an_item_shared_only_while_the_bill_went_gives_no_reason():
+    owner, builder, series, rows = _bill_on("joint")
+    item = _plan(owner, None)
+    _edit(owner, item, scope="household")
+    PlannedItem.objects.filter(pk=item.pk).update(replaces_series=series)
+    _lose_to_a_refresh(owner, builder, rows)
+    _edit(owner, item, scope="private")
+
+    assert _told(owner) == [HOUSEHOLD_NOTICE]
+
+
+@pytest.mark.parametrize("private_first", [True, False])
+def test_a_second_loss_before_the_visit_decides_what_the_waiting_notice_says(private_first):
+    owner, builder, series, rows = _bill_on("joint")
+    item = _plan(builder, series)
+    if not private_first:
+        _edit(builder, item, scope="household", replaces_series=series)
+    _lose_to_a_refresh(owner, builder, rows)
+    for row in rows:
+        unmark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(builder)
+    again = RecurringSeries.objects.get(person=builder)
+    _edit(builder, item, scope="household" if private_first else "private", replaces_series=again)
+
+    _lose_to_a_refresh(owner, builder, rows)
+
+    assert _told(builder) == [HOUSEHOLD_NOTICE if private_first else OWN_NOTICE]
+
+
+def test_a_notice_from_before_the_column_gives_no_reason():
+    _owner, builder, _series, _rows = _bill_on("joint")
+    item = _plan(builder, None)
+    # As the migration leaves a row that was already waiting: with the column's default.
+    LostReplacementNotice.objects.create(person=builder, planned_item=item)
+
     assert _told(builder) == [HOUSEHOLD_NOTICE]
