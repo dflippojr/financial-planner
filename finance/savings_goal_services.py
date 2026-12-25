@@ -118,7 +118,7 @@ def goal_progress(principal, goal, *, today, household_only=False):
     if not reached and not past_due and dated:
         months = months_left(today, ask_by)
         monthly_needed_minor = -(-remaining_minor // months)
-    # Every occurrence of the item it saves for is paid or past: it asks for nothing more.
+    # The item it saves for has no date left that can still be paid: it asks for nothing more.
     finished = funded_item is not None and due_date is None
     return SimpleNamespace(
         goal=goal,

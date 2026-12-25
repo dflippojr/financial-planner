@@ -131,8 +131,10 @@ def _late_planned_expenses(sources, today, selected_ids):
     planned item has no link to its payment, so, as for early income, the
     amount decides: an outflow of exactly the item's amount on a selected
     account, on or after the occurrence, pays it. Each outflow pays one
-    occurrence. With no account selected, whether it was paid is unknown and
-    there is no expected balance, so nothing is late.
+    occurrence. A wrong match drops a bill that is still to come and leaves the
+    forecast high (owner's choice of matching). With no account selected,
+    whether it was paid is unknown and there is no expected balance, so nothing
+    is late.
     """
     if not selected_ids:
         return set()
@@ -427,7 +429,8 @@ def _early_income(sources, on_date, selected_ids):
 def _posted_on(sources, on_date, selected_ids):
     """Expected items already counted in the starting balance, as (source, id, date) keys.
 
-    The forecast only ever errs low, so a shortfall is never hidden:
+    The forecast errs low, so a shortfall is not hidden (one exception: a wrong
+    match in `_late_planned_expenses`):
     - recurring series link to their transactions, so a charge posted today is skipped exactly;
     - planned income is skipped on its expected day when a deposit of the same amount already
       posted, today or up to its cadence tolerance early (see `_early_income`; a wrong match
