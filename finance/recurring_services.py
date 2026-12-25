@@ -1865,21 +1865,26 @@ def _note_lost_replacements(person, replaced):
     )
     lost = [(item_id, household_id) for item_id, household_id, series_id in replaced if series_id not in left]
     household_ids = {household_id for _item_id, household_id in lost if household_id is not None}
-    told = defaultdict(list)
-    told[None].append(person.pk)
+    members = defaultdict(list)
     if household_ids:
         for household_id, person_id in (
             Membership.objects.filter(household_id__in=household_ids, ended_at__isnull=True)
             .order_by("pk").values_list("household_id", "person_id")
         ):
-            told[household_id].append(person_id)
+            members[household_id].append(person_id)
+    notices = []
+    for item_id, household_id in lost:
+        private = household_id is None
+        notices += [
+            LostReplacementNotice(person_id=person_id, planned_item_id=item_id, own_private_item=private)
+            for person_id in ([person.pk] if private else members[household_id])
+        ]
+    # A notice still waiting from an earlier loss takes this loss's answer: the item may have changed hands between.
     LostReplacementNotice.objects.bulk_create(
-        (
-            LostReplacementNotice(person_id=person_id, planned_item_id=item_id)
-            for item_id, household_id in lost
-            for person_id in told[household_id]
-        ),
-        ignore_conflicts=True,
+        notices,
+        update_conflicts=True,
+        unique_fields=("person", "planned_item"),
+        update_fields=("own_private_item",),
     )
 
 
@@ -1889,23 +1894,20 @@ def take_lost_replacements(principal):
     to a refresh or a deleted account, each given once.
 
     An item the member can no longer see, or that replaces a bill again, is
-    dropped without being named. Only a private item is known to have replaced
-    the member's own bill, and only while nobody changed it since: before that
-    it may have been a household item that replaced another member's (#1057).
+    dropped without being named. The bill was the member's own when the item was
+    their private one as the bill went, whatever they changed since. A household
+    item may have replaced another member's bill, also if it is private now (#1057).
     """
     person = require_person(principal)
     # Locked, so that two pages opened at once do not both name an item.
     waiting = dict(
         LostReplacementNotice.objects.select_for_update().filter(person=person).order_by("pk")
-        .values_list("planned_item_id", "created_at")
+        .values_list("planned_item_id", "own_private_item")
     )
     if not waiting:
         return []
     items = visible_rows(PlannedItem, person).filter(pk__in=waiting, replaces_series__isnull=True)
-    lost = [
-        (item.name, item.scope == PlannedItem.Scope.PRIVATE and item.updated_at <= waiting[item.pk])
-        for item in items.order_by("name", "pk")
-    ]
+    lost = [(name, waiting[pk]) for pk, name in items.order_by("name", "pk").values_list("pk", "name")]
     LostReplacementNotice.objects.filter(person=person, planned_item__in=waiting).delete()
     return lost
 
