@@ -2,7 +2,7 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-    """The category a refund had before its link, and where it came from (#1091).
+    """The refund's own category that its purchase's replaced, and where it came from (#1091).
 
     An empty source means unknown. Links from before this migration stay that
     way: nothing is filled in or guessed. The previous release can still write

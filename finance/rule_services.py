@@ -1137,7 +1137,7 @@ def _linked_since_the_rule(transactions):
 
 
 def _carry_into_link(refund_id, category, source):
-    """Keep a linked refund's earlier category in step with a reversal, for its unlink to put back (#1091).
+    """Keep the category a link stores for its refund in step with a reversal, for the unlink to put back (#1091).
 
     The refund itself holds its purchase's category, so the reversal leaves the
     row alone.
@@ -1166,6 +1166,7 @@ class _PendingReversal:
         self.boundary = boundary
         self.writes = []
         self.current = {}
+        self.replaced = {}
         self.unmarked = []
         self.history = []
 
@@ -1185,7 +1186,7 @@ class _PendingReversal:
     def restore(self, transaction_id, previous, category, source):
         """Write a row's category; `previous` labels its history row."""
         self.writes.append((transaction_id, _category_pk(category), source))
-        self.current[transaction_id] = category
+        self.current[transaction_id] = (category, source)
         previous_label, new_label = self._label(previous), self._label(category)
         if previous_label != new_label:
             self.history.append(self._history(
@@ -1201,8 +1202,10 @@ class _PendingReversal:
         if not self.visible(category):
             # The boundary refuses a category the reverser cannot see: the refund keeps its own.
             return
-        previous = self.current.get(refund.pk, refund.category)
+        previous, source = self.current.get(refund.pk, (refund.category, refund.category_source))
         if _category_pk(previous) != _category_pk(category):
+            if source != Transaction.CategorySource.INHERITED:
+                self.replaced.setdefault((_category_pk(previous), source), []).append(refund.pk)
             self.restore(refund.pk, previous, category, Transaction.CategorySource.INHERITED)
 
     def unmark(self, txn):
@@ -1241,6 +1244,11 @@ class _PendingReversal:
                 Transaction.objects.filter(pk__in=unmarked_ids).update(untracked_transfer=False, updated_at=stamp)
         if self.writes:
             self._write_categories(stamp)
+        for (category_id, source), refund_ids in self.replaced.items():
+            # The refund's own category, for its unlink to put back, as apply_inherited_category does (#1091).
+            RefundLink.objects.filter(refund_id__in=refund_ids).update(
+                category_id_before_link=category_id, category_source_before_link=source,
+            )
         history = []
         for item in self.history:
             history.append(item)
@@ -1250,7 +1258,7 @@ class _PendingReversal:
             history.extend(remaining)
         TransactionCorrectionHistory.objects.bulk_create(history)
         # `current` stays: it still tells what each written row now holds.
-        self.writes, self.unmarked, self.history = [], [], []
+        self.writes, self.unmarked, self.replaced, self.history = [], [], {}, []
 
     def _write_categories(self, stamp):
         last = {}

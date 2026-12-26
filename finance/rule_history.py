@@ -56,10 +56,15 @@ def without_rules_reversed_since(rows, since, mark_actions):
     not take it off the row, which held the bulk edit's value by then, so undo
     must not bring it back. A value a member set, or one from a rule still in
     force, is returned as stored. `mark_actions` are the bulk actions that change
-    the mark. The caller holds the rows' locks.
+    the mark. The categories saved with a dropped refund link, for its unlink to
+    put back (#1091), are corrected the same way. The caller holds the rows' locks.
     """
     categories = _categories_without_reversed(
         [item["id"] for item in rows if item["previous_category_source"] == Transaction.CategorySource.RULE], since
+    )
+    refunds = _categories_without_reversed(
+        [link["refund_id"] for item in rows for link in item.get("dropped_refund_links", [])
+         if link.get("category_source_before_link") == Transaction.CategorySource.RULE], since
     )
     unmarked = _marks_of_reversed_rules(
         [item["id"] for item in rows if item.get("previous_untracked_transfer")], since, mark_actions
@@ -75,8 +80,19 @@ def without_rules_reversed_since(rows, since, mark_actions):
             }
         if item["id"] in unmarked:
             changes["previous_untracked_transfer"] = False
+        if refunds and item.get("dropped_refund_links"):
+            changes["dropped_refund_links"] = [
+                {**link, **_stored_on_link(*refunds[link["refund_id"]])} if link["refund_id"] in refunds else link
+                for link in item["dropped_refund_links"]
+            ]
         result.append({**item, **changes})
     return result
+
+
+def _stored_on_link(category, source):
+    return {
+        "category_id_before_link": None if category is None else category.pk, "category_source_before_link": source,
+    }
 
 
 def _categories_without_reversed(transaction_ids, since):

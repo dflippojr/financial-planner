@@ -15,15 +15,25 @@ from django.core.exceptions import ValidationError
 
 from finance.bulk_edit_services import ACTION_CATEGORY, ACTION_UNMARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category, rename_category
-from finance.models import CategoryRule, RefundLink, Transaction, TransferPair
+from finance.models import (
+    CategoryRule,
+    DeletedRefundLink,
+    RefundLink,
+    RefundLinkDrop,
+    Transaction,
+    TransferPair,
+)
 from finance.refund_links import link_refund, unlink_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule, set_rule_enabled
 from finance.splits import split_transaction
-from finance.transfer_pairing import restore_transfer_pair, undo_transfer_pair
+from finance.transfer_pairing import confirm_transfer_pair, refresh_transfer_pairs, restore_transfer_pair, undo_transfer_pair
 from tests import test_untracked_transfers as untracked
 from tests.test_refund_totals import _totals
 from tests.test_refund_unlink import _client, _linked, _mark_as_transfer, _named, _unlink_then_undo_the_pair
 from tests.test_transaction_splits import make_transaction
+from tests.test_transfer_decisions import _arrives, _bare_world
+from tests.test_transfer_pair_guesses import RentWorld, _assert_settled, _between, _fix, _legs, _marked, _row, _typo
+from tests.test_transfer_pair_returns import World
 
 pytestmark = pytest.mark.django_db
 world = untracked.world
@@ -305,3 +315,119 @@ def test_a_bulk_unmark_undone_after_the_rule_was_reversed_and_a_refund_unlinked(
     assert not RefundLink.objects.exists()
     assert _held(deposit) == (None, "")
     assert _totals(owner) == (50_000, 52_000)
+
+
+# 4. A pair that gives way to another one and comes back (docs/requirements.md, "Which transfer pair holds a row") ---
+
+
+def _confirmed_pair_that_waits(chosen):
+    """The refund's confirmed pair waits while its other row is mistyped; the app pairs the refund with a rent cheque."""
+    world = RentWorld()
+    undo_transfer_pair(world.owner, world.pair.pk)
+    purchase = _wrongly_linked(world, world.into, chosen)
+    restore_transfer_pair(world.owner, world.pair.pk)
+    return world, purchase, world.into, world.out, _legs(world.out, world.into), _legs(world.into, world.rent)
+
+
+def _app_pair_that_gives_way(chosen):
+    """The app's pair d-e gives way to its older a-d while the row a was confirmed with is mistyped."""
+    world = _bare_world()
+    a, b = _arrives(world, "a", -50000), _arrives(world, "b", 50000)
+    confirm_transfer_pair(world.owner, _between(a, b).pk)
+    _typo(world, b)
+    d = _row(world, "d", date(2026, 1, 5), 50000, "Synthetic online transfer")
+    purchase = _wrongly_linked(world, d, chosen)
+    refresh_transfer_pairs(world.owner, transaction_ids=[d.pk])
+    _typo(world, a, times=7)
+    e = _arrives(world, "e", -50000)
+    _fix(world, b)
+    _fix(world, a, times=7)
+    return world, purchase, d, b, _legs(d, e), _legs(a, d)
+
+
+def _wrongly_linked(world, refund, chosen):
+    purchase = make_transaction(world.owner, world.checking, amount_minor=-52_000, description="SYN STORE")
+    assign_category(world.owner, purchase.pk, _named(world.owner, "Groceries").pk)
+    income = _named(world.owner, "Income").pk
+    if chosen == "before the link":
+        assign_category(world.owner, refund.pk, income)
+    link_refund(world.owner, refund.pk, purchase.pk)
+    if chosen == "while linked":
+        assign_category(world.owner, refund.pk, income)
+    return purchase
+
+
+@pytest.mark.parametrize("build", [_confirmed_pair_that_waits, _app_pair_that_gives_way])
+@pytest.mark.parametrize("chosen", [None, "before the link", "while linked"])
+@pytest.mark.parametrize("unlinked", ["before the typo", "while it waits", "after it came back"])
+@pytest.mark.parametrize("purchase_moves", [None, "before the typo", "while it waits", "after it came back"])
+def test_a_refund_whose_pair_gives_way_and_comes_back(build, chosen, unlinked, purchase_moves):
+    world, purchase, refund, mistyped, pair, instead = build(chosen)
+    marked = _marked()
+    assert pair in marked
+
+    def at(moment):
+        if purchase_moves == moment:
+            assign_category(world.owner, purchase.pk, _named(world.owner, "Dining").pk)
+        if unlinked == moment:
+            unlink_refund(world.owner, refund.pk)
+
+    at("before the typo")
+    _typo(world, mistyped)
+    assert instead in _marked() and pair not in _marked()
+    at("while it waits")
+    _fix(world, mistyped)
+    assert _marked() == marked
+    at("after it came back")
+    _assert_settled(world)
+
+    own = (None, "") if chosen is None else ("Income", "manual")
+    assert _held(refund) == own
+    before = world.totals()[0]
+    undo_transfer_pair(world.owner, next(p.pk for p in TransferPair.objects.all() if {p.leg_a_id, p.leg_b_id} == pair))
+    assert _held(refund) == own
+    assert world.totals()[0] == before + 50_000
+    assert not RefundLink.objects.exists() and not DeletedRefundLink.objects.exists()
+
+
+@pytest.mark.parametrize("who", ["owner", "member"])
+@pytest.mark.parametrize("unlinked", ["while marked", "while it waits", "after it came back"])
+def test_a_refund_whose_purchases_pair_waits_and_comes_back(unlinked, who):
+    """The pair drops the link for the owner, who sees both its rows, and leaves the member's."""
+    world = World(wording=False)
+    shared = untracked.make_account(
+        world.owner, name="Synthetic Joint", scope="household", household=world.household, share_mode="co_owned",
+    )
+    Transaction.objects.filter(pk=world.out.pk).update(account=shared)
+    refund = make_transaction(world.owner, shared, amount_minor=5_000, description="SYN RETURN")
+    assign_category(world.owner, world.out.pk, _named(world.owner, "Groceries").pk)
+    assign_category(world.owner, refund.pk, _named(world.owner, "Income").pk)
+    link_refund(world.member, refund.pk, world.out.pk)
+    refresh_transfer_pairs(world.owner)
+    confirm_transfer_pair(world.owner, world.pair.pk)
+    assert RefundLinkDrop.objects.count() == 1
+    person = {"owner": world.owner, "member": world.member}[who]
+
+    def at(moment):
+        if unlinked == moment:
+            if who == "owner" and moment != "while it waits":
+                with pytest.raises(ValidationError):
+                    unlink_refund(person, refund.pk)  # The link does not count for the owner now.
+                unlink_refund(world.member, refund.pk)
+            else:
+                unlink_refund(person, refund.pk)
+
+    at("while marked")
+    _typo(world, world.into)
+    assert not RefundLinkDrop.objects.exists()
+    at("while it waits")
+    _fix(world, world.into)
+    assert _marked() == {_legs(world.out, world.into)}
+    at("after it came back")
+    _assert_settled(world)
+    undo_transfer_pair(world.owner, world.pair.pk)
+
+    assert _held(refund) == ("Income", "manual")
+    assert _held(world.out) == ("Groceries", "manual")
+    for left in (RefundLink, RefundLinkDrop, DeletedRefundLink):
+        assert not left.objects.exists()

@@ -332,7 +332,8 @@ transactions.csv / transactions.json
   original is split and the chosen part is on a visible transaction.
   category_id_before_refund_link, its name and its source (manual, rule, split,
   or blank for a refund that had no category) are what a linked refund had
-  before the link, and gets back if it is unlinked. In JSON the source is null
+  before the link, or was given since, before its purchase's category replaced it.
+  It gets that back if it is unlinked. In JSON the source is null
   when the row has no link here, or a link from before this was stored. note is the
   member-entered free-text note. import_source is the source of the row's
   import batch; "manual" marks a transaction a member entered by hand.

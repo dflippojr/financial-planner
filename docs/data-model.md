@@ -196,8 +196,11 @@ decides who may do it. A category with any other source than `inherited`
 stays.
 
 `RefundLink.category_id_before_link` and `category_source_before_link` (#1091,
-migration 0110) hold the refund's own category from before the link, and the
-unlink writes them back. A source of null means unknown: the link is from before
+migration 0110) hold the refund's own category that its purchase's replaced, and
+the unlink writes them back: the one from before the link, or a newer one given
+to the refund while it was linked. A linked refund still follows its purchase at
+once, also over such a category (#567); `apply_inherited_category` and rule
+reversal then store it here. A source of null means unknown: the link is from before
 the migration, nothing was filled in, and the unlink leaves the refund
 uncategorized. An empty string means that it had no category. Both columns are
 also in the undo record of a bulk mark, which can bring a deleted link back; if

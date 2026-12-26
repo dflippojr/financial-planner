@@ -130,11 +130,16 @@ def transaction_is_linked_refund(txn):
 def apply_inherited_category(person, refund, category, record_history=record_text_history, *, boundary=None):
     """Make a linked refund follow its original's category, through the actor's category boundary.
 
-    A category the actor cannot see is refused: the refund keeps its own. Returns
-    whether the refund now holds `category`.
+    A category the actor cannot see is refused: the refund keeps its own. One that
+    was given to the refund itself and is replaced here goes to the link, for the
+    unlink to put back (#1091). Returns whether the refund now holds `category`.
     """
     boundary = boundary or CategoryBoundary(person)
-    return boundary.write(refund, category, Transaction.CategorySource.INHERITED, record_history)
+    own = None if refund.category_source == Transaction.CategorySource.INHERITED else _own_category(refund)
+    written = boundary.write(refund, category, Transaction.CategorySource.INHERITED, record_history)
+    if written and own is not None:
+        RefundLink.objects.filter(refund=refund).update(**own)
+    return written
 
 
 def locked_refund_links(original_ids):
@@ -681,7 +686,7 @@ def account_ids_in_refunds_touching_transactions(transaction_ids):
 
 
 def _own_category(refund):
-    """The category a refund has before a link, as the link stores it for the unlink.
+    """The category a refund has of its own, as its link stores it for the unlink.
 
     A copy that an ended link left behind (an archived purchase, a transfer
     mark) is not the refund's own, so it is stored as none.
@@ -808,7 +813,7 @@ def unlink_refund(principal, refund_id):
 
 
 def _restore_category_from_before_link(person, refund, link):
-    """Give an unlinked refund back its own category from before the link (#1091); one set since then stays.
+    """Give an unlinked refund back the category of its own that the purchase's replaced (#1091); one it holds stays.
 
     It becomes uncategorized, which rules and suggestions can reach again, when
     it had none, when nothing is stored (a link from before #1091), and when the

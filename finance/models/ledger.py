@@ -611,9 +611,10 @@ class RefundLink(models.Model):
         blank=True,
         related_name="refund_links",
     )
-    # The refund's own category from before the link, for the unlink to put back
-    # (#1091). A source of None means unknown: the link is from before this was
-    # stored. A plain id, so it never holds up a deletion.
+    # The refund's own category that its purchase's replaced, for the unlink to put
+    # back (#1091): from before the link, or one given to the refund since. A source
+    # of None means unknown: the link is from before this was stored. A plain id,
+    # so it never holds up a deletion.
     category_id_before_link = models.PositiveIntegerField(null=True, blank=True)
     category_source_before_link = models.CharField(max_length=9, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
