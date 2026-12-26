@@ -1295,7 +1295,7 @@ def _confirmed_charges(person):
     """
     held = {}
     own = RecurringSeries.objects.filter(person=person, status=RecurringSeries.Status.CONFIRMED)
-    others = RecurringSeries.objects.shared_with(person).filter(cancelled_at__isnull=False)
+    others = RecurringSeries.objects.shared_with(person).filter(cancelled_at__isnull=False)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other shared_with call in the baseline
     for bills in (own, others):
         for pk, replacement, series_id, cancelled_at in RecurringSeriesMember.objects.filter(
             series__in=bills
