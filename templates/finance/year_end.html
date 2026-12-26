@@ -57,6 +57,8 @@
             <td class="text-right">{% include "finance/_amount.html" with value=period.spending_display tone="out" %}</td>
             <td class="text-right">{% include "finance/_amount.html" with value=period.net_display tone="" %}</td>
           </tr>
+        {% empty %}
+          <tr><td colspan="4">No month of this year has started.</td></tr>
         {% endfor %}
         </tbody>
       </table>
@@ -237,7 +239,7 @@
         </dd>
       </div>
       <div>
-        <dt class="opacity-80">End of year ({{ report.net_worth.end_as_of|date:"Y-m-d" }})</dt>
+        <dt class="opacity-80">{% if report.net_worth.end_is_today %}Today{% else %}End of year{% endif %} ({{ report.net_worth.end_as_of|date:"Y-m-d" }})</dt>
         <dd class="text-lg font-semibold">
           {% if report.net_worth.end %}
             {% include "finance/_amount.html" with value=report.net_worth.end.net_display tone="" %}

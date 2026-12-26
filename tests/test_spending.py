@@ -1,3 +1,6 @@
+import csv
+import io
+import json
 from datetime import date
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
@@ -7,6 +10,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client
 from django.urls import reverse
 
+from finance.ai.tools import search_transactions
 from finance.cash_flow import (
     cash_flow_report,
     date_range_presets,
@@ -18,8 +22,11 @@ from tests.page_payload import json_script_payload
 from finance.category_services import assign_category
 from finance.ledger_counting import income_and_spending_totals
 from finance.refund_links import link_refund
+from finance.splits import split_transaction
 from finance.transfer_pairing import refresh_transfer_pairs
-from finance.models import Account, Household, ImportBatch, Membership, Person, Transaction
+from finance.models import Account, Category, Household, ImportBatch, Membership, Person, Transaction
+
+from tests.helpers import stamp_recent_auth
 
 
 PASSWORD = "Synthetic-passphrase-42!"
@@ -332,6 +339,73 @@ def test_uncategorized_drilldown_lists_charges_whose_category_is_no_longer_visib
 
     assert uncategorized.spending_minor == 2200
     assert list(listed.context["transactions"]) == [grocery_tx]
+
+
+def _split_purchase(owner, account, parts):
+    purchase = make_transaction(
+        owner, account, amount_minor=sum(amount for _category, amount in parts),
+        description=f"Synthetic warehouse {len(parts)} {parts[0][1]}",
+    )
+    split_transaction(
+        owner, purchase.pk, tuple({"category_id": category.pk, "amount_minor": amount} for category, amount in parts)
+    )
+    return purchase
+
+
+@pytest.mark.django_db
+def test_uncategorized_drilldown_lists_a_split_purchase_with_an_uncategorized_part():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    uncategorized = household.categories.get(code=Category.Code.UNCATEGORIZED)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    purchase = _split_purchase(
+        owner, checking, ((uncategorized, -2500), (uncategorized, -1500), (groceries, -6000))
+    )
+    _split_purchase(owner, checking, ((groceries, -700), (housing, -300)))
+    period = {"date_from": "2026-01-01", "date_to": "2026-01-31"}
+
+    report = spending_by_category_report(owner, date_from=date(2026, 1, 1), date_to=date(2026, 1, 31))
+    row = next(row for row in report.rows if row.name == "Uncategorized")
+    client = Client()
+    client.force_login(owner.user)
+    listed = client.get(row.drilldown_url)
+    exported = stamp_recent_auth(client).post(
+        reverse("transaction-export"), {**period, "category": "uncategorized"}
+    )
+    ids = [line["transaction_id"] for line in csv.DictReader(
+        io.StringIO(b"".join(exported.streaming_content).decode("utf-8"))
+    )]
+    asked = json.loads(search_transactions(owner, {**period, "category": "uncategorized"}).text)
+
+    assert row.spending_minor == 4000
+    # Once, though two of its parts are Uncategorized; the other split purchase has none.
+    assert list(listed.context["transactions"]) == [purchase]
+    assert ids == [str(purchase.pk)]
+    assert [item["id"] for item in asked["rows"]] == [purchase.pk]
+
+
+@pytest.mark.django_db
+def test_uncategorized_drilldown_lists_a_split_part_whose_category_is_no_longer_visible():
+    from finance.lifecycle_services import leave_household
+
+    owner = make_person("owner")
+    member = make_person("member")
+    household = make_household(owner, member)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    purchase = _split_purchase(owner, checking, ((groceries, -700), (housing, -300)))
+    leave_household(owner)
+
+    report = spending_by_category_report(owner, date_from=date(2026, 1, 1), date_to=date(2026, 1, 31))
+    row = next(row for row in report.rows if row.name == "Uncategorized")
+    client = Client()
+    client.force_login(owner.user)
+
+    assert row.spending_minor == 1000
+    assert list(client.get(row.drilldown_url).context["transactions"]) == [purchase]
 
 
 @pytest.mark.django_db

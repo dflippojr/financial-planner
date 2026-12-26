@@ -271,6 +271,7 @@ These rules replace the whole-chain median band above. Prices drift with inflati
 - A Trends tab on the spending-by-category page uses the same range presets, account and private/household filters, and default range as the overview. Grouping matches cash flow: month by default, with week, quarter, and year available.
 - Each period's per-category totals come from `spending_by_category_report`, so they reconcile with the overview and with cash flow spending for that period, including refunds and excluded transfers.
 - The stacked bar chart shows the top 8 categories by spending in the selected range plus an Other group. The accessible table lists every category, including Uncategorized. Chart data is on the page (`json_script`).
+- The transaction list a category row links to has every purchase that row counts, a split purchase by its parts, Uncategorized parts included (#1077).
 - Category tiles and table names link to `/spending/category/<id>/` (or `uncategorized`). That page shows the category's trend for the selected grouping, its average per period, its change against the previous equal-length range, and a link to the transaction list.
 - Colors use the existing stable category color mapping.
 
@@ -703,6 +704,7 @@ Owner decisions:
   - A short paragraph of three to five plain sentences sits above the facts, labeled AI-generated with the backend named.
   - Every number must match a computed fact. A paragraph stating any other number is discarded, and the facts show alone.
   - It is on by default for members who have connected an AI backend and are in acceptance of the privacy policy. Each member can turn it off.
+- **Unusual spending: months that are unknown (2026-12-25, #1078).** A category is compared with the median of its last 6 months, less the months that are unknown: those that end before the first import (as the Missing import flag reads it, #713) of the accounts that carry the category's spending in those months or the reviewed one. A month with imports and no such spending counts as 0.00. With no known month there is no flag. The review states how many months the median covers, and the alert names the month it is about. Stored reviews and alerts keep what they say until the review is regenerated.
 - **Snapshot until Regenerate (2026-10-15, #509).** A stored review is not rebuilt when transactions change, so no model call runs on its own. The page shows "Generated <date>", and when a visible active row dated in the reviewed month was added after that, a "New transactions since this review" hint with a Regenerate button.
 
 ## Deleting a member's data (2026-10-03, #104)
@@ -730,6 +732,8 @@ Owner decisions:
   - backup health and an off-site copy (#155), passkeys (#156), a sign-in log and sessions (#157), and Dependabot (#158);
   - local-model chat (#159), AI for other members (#162 and #147), chat proposals (#160), and unusual spending insights (#161).
 - **Year-end report:** a print-friendly page plus CSV downloads. No generated PDF.
+  - **Months that have not come (2026-12-25, #1077).** The report of the current year ends with the current month, in every section and CSV, so later months are not listed as missing imports. Its second net worth figure is today's, labelled "Today (<date>)" and `today` in the CSV; "End of year" is for a year that is over. A year that has not come shows no months and no net worth.
+  - **Archived tags (2026-12-25, #1077).** Tag totals list every tag with income or spending in the year, archived or not. Archiving only stops a tag from being applied to more transactions.
 - **Debt payoff current month (#511):** the planner starts from each debt's latest balance snapshot on or before today and simulates this month's payment and interest only when the snapshot predates this month's payment. With a payment day (loans), a snapshot on or after this month's payment date already includes it. Without one, a snapshot taken this month is assumed to include it. When every included debt has paid this month, the plan starts next month.
 - **Off-site backups:** each verified dump is encrypted with `age` and copied with rclone to a remote the operator configures. The age private key stays off the tower. Each dump and receipts archive has a SHA-256 manifest signed on the tower with a key that is never uploaded. Restore refuses a file that does not match a verified manifest unless the operator explicitly overrides, and always extracts receipts only as plain files and directories inside the receipts directory (#304).
 - **Second factor:** passkeys (WebAuthn), optional per member, after password sign-in. Recovery codes stay the fallback. Google sign-in is not challenged.
