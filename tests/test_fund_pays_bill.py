@@ -148,7 +148,7 @@ def test_a_fund_that_holds_less_than_its_bill_is_counted_as_before(home, held):
     assert (row.goal, row.remaining_minor) == (fund, BILL - held)
 
 
-@pytest.mark.parametrize("change", ["archived", "completed", "another bill", "unlinked", "account no longer shared"])
+@pytest.mark.parametrize("change", ["archived", "completed", "another bill", "unlinked"])
 def test_a_fund_that_does_not_pay_this_bill_leaves_it_in_the_surplus(home, change):
     home.pay()
     item = home.item()
@@ -159,18 +159,23 @@ def test_a_fund_that_does_not_pay_this_bill_leaves_it_in_the_surplus(home, chang
         set_savings_goal_completed(home.owner, fund, True)
     elif change == "another bill":
         link_item(fund, home.item(name="Synthetic Tuition", due=date(2028, 5, 1)))
-    elif change == "unlinked":
-        link_item(fund, None, linked_on=None)
-    elif home.household is None:
-        pytest.skip("a private account has nobody to stop sharing with")
     else:
-        # Now the owner's own account: the other member cannot see it, and the fund no longer matches it.
-        Account.objects.filter(pk=home.savings.pk).update(
-            scope=Account.Scope.PRIVATE, household=None, share_mode="", owner=home.owner
-        )
+        link_item(fund, None, linked_on=None)
 
     for person in home.people:
         assert _surplus(person) == _money(PAY - BILL, PAY, PAY)
+
+
+def test_a_fund_whose_account_the_other_member_cannot_see_pays_nothing_for_anyone(db, set_today):
+    home = Home(shared=True)
+    home.pay()
+    home.fund(home.item(), BILL)
+    # Now the owner's own account, so the household's fund no longer matches it.
+    Account.objects.filter(pk=home.savings.pk).update(scope=Account.Scope.PRIVATE, household=None, share_mode="")
+
+    for person in home.people:
+        for scope in ("", "household"):
+            assert _surplus(person, scope=scope) == _money(PAY - BILL, PAY, PAY)
 
 
 def test_a_fund_pays_only_the_bills_that_it_holds_enough_for(home):
