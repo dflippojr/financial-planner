@@ -528,3 +528,24 @@ def test_a_few_replacements_do_not_rename_a_bill():
     home.refresh()
 
     assert not RecurringSeries.objects.filter(is_active=True, cancelled_at__isnull=False).exists()
+
+
+@ANSWERS
+@pytest.mark.parametrize("feed", [(renamed, pool), (pool, renamed)], ids=["new name first", "pool first"])
+def test_two_charges_that_one_row_replaces_leave_one_place(answer, feed):
+    """The file has two gym charges a day, both in one copy, and SimpleFIN sends only one, under a new name."""
+    home = Home([row(month) for month in MONTHS for row in (gym, gym, pool)])
+    first, second = RecurringSeries.objects.filter(person=home.partner, display_name="SYN GYM").order_by("pk")
+    second.members.update(series=first)
+    second.delete()
+    if answer is _undo:
+        cancel_recurring_series(home.partner, first.pk)
+    home.sync([row(month) for month in MONTHS for row in feed], refresh=False)
+
+    holds = answer(home.partner, first.pk)
+
+    assert set(first.members.values_list("transaction__description", flat=True)) == {"FITNESS CLUB CO"}
+    assert first.members.count() == 4
+    home.refresh()
+    first.refresh_from_db()
+    assert first.is_active and holds(first)

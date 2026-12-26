@@ -1239,6 +1239,8 @@ def _follow_replaced_charges(rows, replacements=None):
         else:
             member.transaction_id = replacement_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
             moving.append(member)
+            # One row can stand for two of a series' charges; the second place is spare.
+            taken.add((member.series_id, replacement_id))  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     RecurringSeriesMember.objects.filter(pk__in=spare).delete()
     RecurringSeriesMember.objects.bulk_update(moving, ("transaction",))
     touched = {member.series_id for member in replaced}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
