@@ -185,12 +185,12 @@ def savings_goals(person, _args):
     if not consent:
         goals = goals.filter(scope=SavingsGoal.Scope.PRIVATE, owner=person)
     # The Savings goals page's order.
-    goals = list(goals.select_related("depends_on").order_by(
+    goals = list(goals.select_related("depends_on", "funds_planned_item").order_by(
         F("priority").asc(nulls_last=True), F("target_date").asc(nulls_last=True), "name", "pk"
     ))
     plan_rows, plan_url, plan_note, plan_accounts = _funding_plan(person, today, goals, consent=consent,
                                                                   allowed=allowed)
-    planned_item_ids = ()
+    planned_item_ids = set()
     list_url = reverse("savings-goals")
     rows = []
     figures = []
@@ -207,6 +207,10 @@ def savings_goals(person, _args):
         linked = progress.linked_account if not withheld else None
         if linked is not None:
             account_ids.add(linked.pk)
+        # A fund for a planned item is due at the item's next unpaid date, as on the page (#1072).
+        target_date = goal.target_date if withheld else progress.due_date
+        if progress.funded_item is not None and not withheld:
+            planned_item_ids.add(progress.funded_item.pk)
         row = {
             "id": goal.pk,
             "name": goal.name,
@@ -214,7 +218,7 @@ def savings_goals(person, _args):
             "status": "completed" if progress.completed else ("archived" if progress.archived else "active"),
             "target_amount_minor": goal.target_amount_minor,
             "target_amount_display": progress.target_amount_display,
-            "target_date": goal.target_date.isoformat() if goal.target_date else None,
+            "target_date": target_date.isoformat() if target_date else None,
             "priority": goal.priority,
             "depends_on": goal.depends_on.name if goal.depends_on_id in shown_ids else None,
             "linked_account": {"id": linked.pk, "name": linked.name} if linked is not None else None,
@@ -222,8 +226,8 @@ def savings_goals(person, _args):
         }
         # Dates, rank and percent ride in the labels so every number the row states is cited.
         target_label = f"{goal.name} target"
-        if goal.target_date:
-            target_label += f" by {goal.target_date.isoformat()}"
+        if target_date:
+            target_label += f" by {target_date.isoformat()}"
         if goal.priority is not None:
             target_label += f", rank {goal.priority}"
         figures.append(_figure(target_label, goal.target_amount_minor, list_url, goal.currency))
@@ -260,12 +264,12 @@ def savings_goals(person, _args):
     if plan_rows:
         # Funding months come from the whole projection: the accounts it read and every planned item in its scope.
         account_ids |= plan_accounts & allowed
-        planned_item_ids = _plan_planned_item_ids(person, consent)
+        planned_item_ids.update(_plan_planned_item_ids(person, consent))
     payload = {"page_url": list_url, "plan_url": plan_url, "rows": rows, "truncated": len(goals) > MAX_TOOL_ROWS}
     if plan_note:
         payload["plan_note"] = plan_note
     return ToolResult(text=json.dumps(payload), figures=tuple(figures), account_ids=tuple(sorted(account_ids)),
-                      planned_item_ids=planned_item_ids,
+                      planned_item_ids=tuple(sorted(planned_item_ids)),
                       # Every goal listed, and every goal the funding plan filled before them.
                       goal_ids=tuple(sorted(shown_ids | set(plan_rows))))
 

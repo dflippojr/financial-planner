@@ -70,7 +70,7 @@
             {% else %}Not within horizon{% endif %}
           </td>
           <td>
-            {% if row.goal.target_date %}{{ row.goal.target_date|date:"Y-m-d" }}
+            {% if row.due_date %}{{ row.due_date|date:"Y-m-d" }}
               {% if row.check == "on_time" %}<span class="badge badge-success badge-sm">On time</span>
               {% elif row.check == "late" %}<span class="badge badge-error badge-sm">{% if row.flagged %}Misses target{% else %}Later than target{% endif %}</span>
               {% else %}<span class="badge badge-ghost badge-sm">After horizon</span>{% endif %}

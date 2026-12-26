@@ -639,3 +639,35 @@ def test_charge_on_the_last_tolerated_day_is_still_forecast():
     calendar = build_month(owner, year=2026, month=10, today=today, account_ids=[checking.pk])
 
     assert _week_low(calendar, today) == 10_000
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("year, month", [(1, 1), (1, 12), (9999, 1), (9999, 12)])
+@patch("django.utils.timezone.localdate", return_value=TODAY)
+def test_a_month_at_the_end_of_the_calendar_shows_the_current_month(_localdate, year, month):
+    """January of year 1 has no month before it to link to, nor December 9999 one after it (#1081)."""
+    owner = make_person("owner")
+    make_household(owner)
+    client = signed_in(owner)
+
+    page = client.get(reverse("bills-calendar"), {"year": year, "month": month})
+    assert page.status_code == 200
+    assert (page.context["calendar"].year, page.context["calendar"].month) == (TODAY.year, TODAY.month)
+    # An invalid form renders the month again; a valid one goes back to it.
+    form = {"year": year, "month": month, "threshold_amount": "not money"}
+    assert client.post(reverse("bills-calendar"), form).status_code == 200
+    saved = client.post(reverse("bills-calendar"), {**form, "threshold_amount": "5.00"})
+    assert saved.url == f"{reverse('bills-calendar')}?year={TODAY.year}&month={TODAY.month}"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("year, month", [(2, 1), (9998, 12)])
+def test_the_first_and_last_month_shown_link_to_an_address_that_answers(year, month):
+    owner = make_person("owner")
+    make_household(owner)
+    client = signed_in(owner)
+
+    calendar = client.get(reverse("bills-calendar"), {"year": year, "month": month}).context["calendar"]
+    assert (calendar.year, calendar.month) == (year, month)
+    for link in ((calendar.prev_year, calendar.prev_month), (calendar.next_year, calendar.next_month)):
+        assert client.get(reverse("bills-calendar"), {"year": link[0], "month": link[1]}).status_code == 200
