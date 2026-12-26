@@ -1,5 +1,6 @@
 """Deterministic unusual-spending flags from visible cash-flow facts."""
 
+from calendar import month_name
 from hashlib import sha256
 from heapq import heappop, heappush
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -9,8 +10,10 @@ from django.urls import reverse
 from .input_limits import MAX_UNUSUAL_FLAGS, MAX_UNUSUAL_ALERTS, MAX_DESCRIPTION_CHARS
 from .alert_services import raise_alert, settings_for
 from .cash_flow import (
+    first_import_dates,
     format_minor,
     selected_accounts,
+    spending_accounts_by_category_key,
     spending_by_category_key_by_window,
     spending_by_category_report,
     spending_category_detail_url,
@@ -96,6 +99,28 @@ def exceeds_merchant_median(amount_minor, median_minor, *, prior_count):
     return Decimal(amount_minor) > MERCHANT_MULTIPLIER * Decimal(median_minor)
 
 
+def _known_from(principal, windows, end, *, accounts, tag):
+    """`{row key: date}`: the first import of the accounts that carry each category, where a window predates it.
+
+    A month that ends before that date is unknown: nothing was imported that
+    could show the spending, so it is no 0.00 (#1078). A category missing here
+    is known in every window. The first import is the one the Missing import
+    flag uses (#713).
+    """
+    first_imports = first_import_dates(principal, accounts)
+    oldest_start, oldest_end = windows[-1]
+    if all(first <= oldest_end for first in first_imports.values()):
+        return {}
+    carriers = spending_accounts_by_category_key(
+        principal, date_from=oldest_start, date_to=end, accounts=accounts, tag=tag
+    )
+    return {
+        key: min(first_imports[pk] for pk in account_ids)
+        for key, account_ids in carriers.items()
+        if account_ids <= first_imports.keys()
+    }
+
+
 def _category_flags(principal, start, end, prefs, *, account=None, scope="", tag=None, accounts=None):
     percent, floor_minor = _category_thresholds(prefs)
     current_report = spending_by_category_report(
@@ -112,9 +137,18 @@ def _category_flags(principal, start, end, prefs, *, account=None, scope="", tag
         prior_start = add_months(start, -offset)
         windows.append((prior_start, month_end(prior_start)))
     history = spending_by_category_key_by_window(principal, windows, accounts=current_report.accounts, tag=tag)
+    known_from = _known_from(principal, windows, end, accounts=current_report.accounts, tag=tag)
     flags = []
     for row in current_report.rows:
-        baseline = _median_minor(month.get(row.key, 0) for month in history)
+        first = known_from.get(row.key)
+        known = [
+            month.get(row.key, 0)
+            for (_start, window_end), month in zip(windows, history, strict=True)
+            if first is None or window_end >= first
+        ]
+        if not known:
+            continue
+        baseline = _median_minor(known)
         if not exceeds_category_baseline(row.spending_minor, baseline, percent, floor_minor):
             continue
         flags.append(
@@ -125,6 +159,7 @@ def _category_flags(principal, start, end, prefs, *, account=None, scope="", tag
                 "month_minor": row.spending_minor,
                 "baseline_minor": _whole_minor(baseline),
                 "baseline_display": format_minor(baseline),
+                "baseline_months": len(known),
                 "month_display": row.spending_display,
                 "url": spending_category_detail_url(
                     row.key, start, end, account=account, scope=scope, tag=tag
@@ -322,7 +357,7 @@ def raise_unusual_alerts(person, month, flags):
             continue
         kind = flag["kind"]
         if kind == KIND_CATEGORY:
-            title = f"Unusual spending in {flag['name']} this month"
+            title = f"Unusual spending in {flag['name']} in {month_name[month.month]} {month.year}"
         elif kind == KIND_NEW_MERCHANT:
             title = f"New merchant {flag['name']} above your large-transaction threshold"
         else:

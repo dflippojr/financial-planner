@@ -20,6 +20,7 @@ from .cash_flow import (
 from .ledger_counting import income_and_spending_by_account, income_and_spending_by_tag
 from .export import money_decimal
 from .models import RecurringSeries, Tag
+from .months import month_end
 from .net_worth import net_worth_report
 from .planning_services import confine_recurring_series_to_accounts
 from .recurring_services import confirmed_totals, counted_once_per_bill, household_review
@@ -49,6 +50,17 @@ def last_full_year(today=None):
 
 def year_bounds(year):
     return date(year, 1, 1), date(year, 12, 31)
+
+
+def report_bounds(year, today):
+    """The year's first day and the last day the report covers.
+
+    Months that have not come are left out of every section, so the current
+    year ends with the current month, as the Cash flow page's months do. In a
+    year that has not come the end falls before the start: no month at all.
+    """
+    date_from, date_to = year_bounds(year)
+    return date_from, min(date_to, month_end(today))
 
 
 def parse_report_year(raw, *, today=None):
@@ -106,7 +118,8 @@ def _account_rows(principal, date_from, date_to, scope):
 
 def _tag_rows(principal, date_from, date_to, accounts):
     rows = []
-    tags = list(Tag.objects.visible_to(principal).active().order_by("name", "pk"))
+    # Archiving a tag keeps it on its transactions, so the years it was used in still list it.
+    tags = list(Tag.objects.visible_to(principal).order_by("name", "pk"))
     by_tag = income_and_spending_by_tag(
         principal, tags, date_from=date_from, date_to=date_to, accounts=accounts
     )
@@ -177,23 +190,32 @@ def _recurring_rows(principal, accounts):
     )
 
 
-def _net_worth_points(principal, year, scope):
+def _net_worth_points(principal, year, scope, today):
+    """Net worth as the year began and as it ended, or as it stands today while the year is running.
+
+    A day that has not come has no net worth.
+    """
     date_from, date_to = year_bounds(year)
     start_as_of = date_from - date.resolution if year > 1 else None
-    start = _as_of_net_worth(principal, start_as_of, scope) if start_as_of else None
-    end = _as_of_net_worth(principal, date_to, scope)
+    running = date_from <= today < date_to
+    end_as_of = today if running else date_to
+
+    def as_of(day):
+        return None if day is None or day > today else _as_of_net_worth(principal, day, scope)
+
     return SimpleNamespace(
-        start=start,
-        end=end,
+        start=as_of(start_as_of),
+        end=as_of(end_as_of),
         start_as_of=start_as_of,
-        end_as_of=date_to,
+        end_as_of=end_as_of,
+        end_is_today=running,
     )
 
 
 def year_end_report(principal, *, year, scope="", today=None, generated_at=None):
     today = today or timezone.localdate()
     generated_at = generated_at or timezone.now()
-    date_from, date_to = year_bounds(year)
+    date_from, date_to = report_bounds(year, today)
     cash_flow = cash_flow_report(
         principal,
         date_from=date_from,
@@ -229,7 +251,7 @@ def year_end_report(principal, *, year, scope="", today=None, generated_at=None)
         accounts=_account_rows(principal, date_from, date_to, scope),
         tags=_tag_rows(principal, date_from, date_to, cash_flow.accounts),
         recurring=_recurring_rows(principal, cash_flow.accounts),
-        net_worth=_net_worth_points(principal, year, scope),
+        net_worth=_net_worth_points(principal, year, scope, today),
         missing_months=missing_months,
     )
 
@@ -295,9 +317,10 @@ def csv_rows_for_section(report, section):
             }
         return
     if section == "net-worth":
+        end_point = "today" if report.net_worth.end_is_today else "end"
         points = (
             ("start", report.net_worth.start, report.net_worth.start_as_of),
-            ("end", report.net_worth.end, report.net_worth.end_as_of),
+            (end_point, report.net_worth.end, report.net_worth.end_as_of),
         )
         for label, period, as_of in points:
             if period is None:
