@@ -292,14 +292,9 @@ def test_a_charge_corrected_while_a_refresh_waits_for_the_household_is_dropped(m
     person, card, rows, series = _bill()
     extra = _shop_charge(person, card)
     add_recurring_members(person, series.pk, [extra.pk])
-    real_lock = recurring_services.lock_ledger_writer
-
-    def correct_then_lock(actor):
-        # Another request holds the lock first and corrects every gym charge.
-        Transaction.objects.filter(pk__in=[row.pk for row in rows]).update(amount_minor=0)
-        return real_lock(actor)
-
-    monkeypatch.setattr(recurring_services, "lock_ledger_writer", correct_then_lock)
+    # Another request holds the lock first and corrects every gym charge.
+    gym_ids = [row.pk for row in rows]
+    _while_a_refresh_waits(monkeypatch, lambda: Transaction.objects.filter(pk__in=gym_ids).update(amount_minor=0))
     refresh_recurring_series(person)
 
     _assert_on(series, [extra], SHOP_MINOR)
@@ -396,16 +391,88 @@ def test_a_charge_corrected_while_a_bill_is_recomputed_never_gives_it_an_amount_
 
 
 def _while_a_refresh_waits(monkeypatch, change):
-    """Run change once, just before the next household lock is taken."""
-    real_lock = recurring_services.lock_ledger_writer
+    """Run change once, after detection and just before the refresh opens the transaction it writes in.
+
+    Another request's change is committed, so it must not sit inside that
+    transaction: a refused write rolls back to its start (#958).
+    """
+    real_write = recurring_services._write_detected
     pending = [change]
 
-    def change_then_lock(actor):
+    def change_then_write(*args, **kwargs):
         if pending:
             pending.pop()()
-        return real_lock(actor)
+        return real_write(*args, **kwargs)
 
-    monkeypatch.setattr(recurring_services, "lock_ledger_writer", change_then_lock)
+    monkeypatch.setattr(recurring_services, "_write_detected", change_then_write)
+
+
+def _after_the_check(monkeypatch, change):
+    """Run change once, after a refresh has checked that its charges are current and before it writes.
+
+    Not every change waits for the locks a refresh holds, so what it writes is judged again then.
+    """
+    real_read = recurring_services._replaced_by_planned_items
+    pending = [change]
+
+    def change_then_read(*args):
+        if pending:
+            pending.pop()()
+        return real_read(*args)
+
+    monkeypatch.setattr(recurring_services, "_replaced_by_planned_items", change_then_read)
+    return pending
+
+
+def test_a_charge_corrected_after_the_check_is_not_in_a_new_suggestion(monkeypatch):
+    person = make_person("builder")
+    make_household(person)
+    card = make_account(person, name="Synthetic Builder Card")
+    rows = add_monthly_charges(person, card, description=GYM, amount_minor=GYM_MINOR, count=4)
+    pending = _after_the_check(
+        monkeypatch, lambda: Transaction.objects.filter(pk=rows[0].pk).update(amount_minor=0)
+    )
+
+    refresh_recurring_series(person)
+
+    assert not pending
+    assert not RecurringSeries.objects.exists()
+    # The next one sees the change and suggests the charges that count.
+    refresh_recurring_series(person, only_if_changed=True)
+    _assert_on(RecurringSeries.objects.get(person=person), rows[1:], GYM_MINOR)
+
+
+def test_an_account_unshared_after_the_check_gives_no_new_suggestion(monkeypatch):
+    owner, builder = make_person("owner"), make_person("builder")
+    household = make_household(owner, builder)
+    lent = make_account(
+        owner, name="Synthetic Lent", scope=Account.Scope.HOUSEHOLD, household=household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    add_monthly_charges(owner, lent, description=GYM, amount_minor=GYM_MINOR, count=4)
+    pending = _after_the_check(monkeypatch, lambda: unshare_account(owner, lent.pk))
+
+    refresh_recurring_series(builder)
+
+    assert not pending
+    assert not RecurringSeries.objects.filter(person=builder).exists()
+
+
+def test_a_charge_corrected_after_the_check_does_not_join_a_bill_or_get_its_note(monkeypatch):
+    person, card, rows, series = _bill()
+    set_recurring_series_note(person, series.pk, "Synthetic note")
+    joining = make_transaction(
+        person, card, transaction_date=date(2026, 5, 15), amount_minor=GYM_MINOR, description=GYM
+    )
+    pending = _after_the_check(
+        monkeypatch, lambda: Transaction.objects.filter(pk=joining.pk).update(amount_minor=0)
+    )
+
+    refresh_recurring_series(person)
+
+    assert not pending
+    _assert_on(series, rows, GYM_MINOR)
+    assert Transaction.objects.get(pk=joining.pk).note == ""
 
 
 def test_a_charge_corrected_while_a_refresh_waits_is_not_in_a_new_suggestion(monkeypatch):
@@ -417,9 +484,7 @@ def test_a_charge_corrected_while_a_refresh_waits_is_not_in_a_new_suggestion(mon
 
     refresh_recurring_series(person)
 
-    assert not RecurringSeries.objects.exists()
-    # The next one sees the change and suggests the charges that count.
-    refresh_recurring_series(person, only_if_changed=True)
+    # The refresh sees the change, detects again and suggests only the charges that count.
     _assert_on(RecurringSeries.objects.get(person=person), rows[1:], GYM_MINOR)
 
 

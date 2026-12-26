@@ -668,13 +668,14 @@ def refresh_all_recurring_series(*, today=None):
     """Bring every active member's series in line and raise their review alerts.
 
     Each member runs in its own transaction, so one failure (a lock timeout,
-    say) rolls back only that member and the pass moves on.
+    say, or charges that kept changing) rolls back only that member and the
+    pass moves on.
     """
     from .recurring_services import refresh_recurring_series
 
     for_each_member(
         Person.objects.filter(user__is_active=True).order_by("pk"),
-        lambda person: refresh_recurring_series(person, only_if_changed=True, today=today),
+        lambda person: refresh_recurring_series(person, only_if_changed=True, today=today, must_finish=True),
         label="Daily recurring refresh",
         logger=logger,
     )
