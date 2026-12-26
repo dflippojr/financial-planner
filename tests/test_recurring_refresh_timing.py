@@ -560,7 +560,7 @@ def test_the_daily_run_detects_once_per_member_and_a_later_sync_detects_again(de
 
     detections.clear()
     cards[0].sync(12)
-    assert len(detections) == 1
+    assert len(detections) == 2  # The syncing member's and the partner's (#1084).
     assert cards[0].ids()[-1] in set(
         RecurringSeriesMember.objects.filter(series__person=people[0]).values_list("transaction_id", flat=True)
     )
@@ -583,14 +583,22 @@ def test_the_daily_run_alerts_once_about_a_shared_bill_whose_charges_were_all_re
     assert sorted(raised) == sorted(person.pk for person in people)
 
 
-def test_the_daily_run_updates_the_bills_of_a_deactivated_owner():
-    card = Card()
-    card.owner.user.is_active = False
-    card.owner.user.save(update_fields=("is_active",))
+@pytest.mark.parametrize("deactivated", ["owner", "partner"])
+def test_the_daily_run_updates_the_bills_of_a_deactivated_member(deactivated, detections):
+    """The pass after the sync skips them, so the sync refreshes them; the other member is refreshed once, by the pass."""
+    people = {"owner": ledger.make_member(), "partner": ledger.make_member("partner")}
+    card = Card(people["owner"], ledger.make_household(*people.values()))
+    refresh_recurring_series(people["partner"])
+    user = people[deactivated].user
+    user.is_active = False
+    user.save(update_fields=("is_active",))
+    detections.clear()
 
     daily_run(11)
 
-    assert charges(only_series(card.owner)) == card.ids()
+    assert len(detections) == 2
+    for person in people.values():
+        assert charges(only_series(person)) == card.ids()
 
 
 # Between a sync's commit and the refresh -------------------------------------
