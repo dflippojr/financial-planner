@@ -16,6 +16,7 @@ from django.db.models import Exists, OuterRef, Q
 
 from .imported_values import imported_values
 from .ledger_counting import exclusion_exists_for
+from .merchant_keys import merchant_key
 from .models import Account, ImportBatch, RecurringSeriesMember, Transaction, TransactionCorrectionHistory
 
 
@@ -75,8 +76,6 @@ def certain_replacements(charge_ids):
     them too. Under another name nothing tells a purchase from a different
     one, so it is never certain. A charge without an entry is not certain.
     """
-    from .recurring_services import merchant_key
-
     replaced = Transaction.objects.filter(pk__in=charge_ids, retired_by__isnull=False)
     held = {pk: (account_id, day) for pk, account_id, day in replaced.values_list("pk", "account_id", "provisional_day")}
     if not held:

@@ -19,9 +19,10 @@ from .access import visible_rows
 from .ledger_counting import exclusion_exists_for
 from .models import Account, BalanceSnapshot, FundEntry, Membership, PlannedItem, SavingsGoal, Transaction
 from .balance_history import source_rank_expression
+from .merchant_keys import letters_key, merchant_key
 from .net_worth import signed_balance_minor
 from .projection import occurrence_dates
-from .recurring_services import cadence_tolerance_days, in_confirmed_amount_band, letters_key, merchant_key
+from .recurring_services import cadence_tolerance_days, in_confirmed_amount_band
 
 # Cash accounts that can be split into funds.
 SHARE_ACCOUNT_TYPES = (Account.Type.CHECKING, Account.Type.SAVINGS)
