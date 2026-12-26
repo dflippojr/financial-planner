@@ -4,6 +4,7 @@ The daily pass puts the money back and draws it down again when the mark goes.
 All data is synthetic.
 """
 
+import re
 from datetime import date
 from unittest.mock import patch
 
@@ -514,15 +515,21 @@ def test_another_members_mark_between_household_accounts_puts_the_money_back(sha
 
 def test_a_pair_with_a_members_private_account_changes_nothing_and_tells_nobody(shared):
     # The household's totals still count this payment (#297), so its fund does too.
-    pages = [signed_in(person).get(reverse("savings-goal-fund", args=[shared.fund.pk])).content.decode()
-             for person in (shared.owner, shared.member)]
+    def histories():
+        pages = [signed_in(person).get(reverse("savings-goal-fund", args=[shared.fund.pk])).content.decode()
+                 for person in (shared.owner, shared.member)]
+        assert not any("Synthetic Hidden Savings" in page for page in pages)
+        # Without the Undo form's token, which is new each time.
+        return [re.sub(r'name="csrfmiddlewaretoken" value="[^"]*"', "",
+                       page.split('id="fund-history-heading"')[1].split("</section>")[0]) for page in pages]
+
+    before = histories()
     shared.member_marks(shared.private)
     evaluate_fund_alerts(today=TODAY)
     assert (shared.held, _entry(shared), _events(shared)) == (0, (-BILL, False, None), ["drawn"])
     assert not Alert.objects.filter(dedupe_key__startswith="fund-put-back:").exists()
-    for person, before in zip((shared.owner, shared.member), pages, strict=True):
-        page = signed_in(person).get(reverse("savings-goal-fund", args=[shared.fund.pk])).content.decode()
-        assert ("transfer" in page.lower(), "Synthetic Hidden Savings" in page) == ("transfer" in before.lower(), False)
+    assert histories() == before
+    assert not any("transfer" in history.lower() for history in before)
 
 
 def test_a_private_fund_does_not_follow_a_pair_its_owner_cannot_see(shared):
