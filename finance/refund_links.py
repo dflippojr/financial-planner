@@ -23,7 +23,6 @@ from .ledger_edits import (
     account_viewer_ids,
     CategoryBoundary,
     every_viewer_always_sees_legs,
-    history_label,
     legs_seeing_viewers,
     lock_accounts_and_transactions,
     record_member_history,
