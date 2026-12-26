@@ -4,9 +4,10 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
     """The refund's own category that its purchase's replaced, and where it came from (#1091).
 
-    An empty source means unknown. Links from before this migration stay that
-    way: nothing is filled in or guessed. The previous release can still write
-    the table. Reversing drops the two columns only.
+    A source of null means unknown; an empty one means the refund had no category.
+    Links from before this migration stay null: nothing is filled in or guessed.
+    The previous release can still write the table. Reversing drops the two
+    columns only.
     """
 
     dependencies = [
