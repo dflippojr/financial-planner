@@ -332,5 +332,7 @@ def test_a_dismissed_price_change_names_the_bills_own_charge():
     dismiss_price_change(home.partner, home.bill(home.partner).pk)
 
     dismissed = RecurringPriceAcknowledgement.objects.filter(person=home.partner)
-    assert set(dismissed.values_list("transaction__description", flat=True)) == {"SYN GYM"}
+    # The row that counts now, not the retired one: a dismissal also holds by its charge's id.
+    charges = set(dismissed.values_list("transaction__description", "transaction__status"))
+    assert charges == {("SYN GYM", Transaction.Status.ACTIVE)}
     assert set(dismissed.values_list("series__display_name", flat=True)) == {"SYN GYM"}

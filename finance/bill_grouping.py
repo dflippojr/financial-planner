@@ -85,9 +85,11 @@ def certain_replacements(charge_ids):
         transaction__account__in=accounts, field_name=TransactionCorrectionHistory.Field.TRANSACTION_DATE
     ).values("transaction_id")
     rows = Transaction.objects.filter(
-        Q(provisional_day__in=days) & (Q(status=Transaction.Status.ACTIVE) | Q(retired_by__isnull=False))
-        | Q(status=Transaction.Status.ACTIVE, import_batch__source=ImportBatch.Source.SIMPLEFIN)
-        & (Q(transaction_date__in=days) | Q(pk__in=redated)),
+        (Q(provisional_day__in=days) & (Q(status=Transaction.Status.ACTIVE) | Q(retired_by__isnull=False)))
+        | (
+            Q(status=Transaction.Status.ACTIVE, import_batch__source=ImportBatch.Source.SIMPLEFIN)
+            & (Q(transaction_date__in=days) | Q(pk__in=redated))
+        ),
         account__in=accounts,
     )
     imported = imported_values(rows)
