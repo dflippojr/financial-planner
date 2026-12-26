@@ -18,7 +18,7 @@ from finance.fund_draw_downs import apply_fund_draw_downs
 from finance.fund_projection import SOURCE_SET_ASIDE
 from finance.fund_services import assign_to_fund, monthly_set_asides, undo_draw_down
 from finance.funds import assigned_minor
-from finance.models import Account, FundEntry, PlannedItem, SavingsGoal, Transaction
+from finance.models import Account, Category, FundEntry, PlannedItem, SavingsGoal, Transaction
 from finance.months import month_end
 from finance.planning_services import cash_flow_with_projection, visible_savings_goal_dates
 from finance.policy_services import current_policy
@@ -746,3 +746,168 @@ def test_a_bill_due_today_that_is_paid_from_the_chosen_account_counts_once(home)
     assert _expected(home.owner, home.checking)[1] == 200_000 - 2 * BILL
     apply_fund_draw_downs(today=TODAY)
     assert _expected(home.owner, home.checking)[:2] == ([], 200_000 - BILL)
+
+
+# -- one payment settles one date of one bill, whichever fund or page asks --
+
+
+CAR_DUE, HOUSE_DUE = date(2026, 11, 3), date(2026, 11, 6)
+
+
+def _two_bills(home, linked_on, *, house_first=False):
+    """Two 1,200.00 bills of one category, due three days apart, each with an empty fund: {name: fund}."""
+    category = Category.objects.create(
+        household=home.owner.memberships.get().household, name="Synthetic Insurance Costs")
+    bills = [("Synthetic Car Insurance", CAR_DUE), ("Synthetic Home Insurance", HOUSE_DUE)]
+    funds = {}
+    for name, due in reversed(bills) if house_first else bills:
+        item = home.item(name=name, due=due, cadence=Cadence.ANNUAL)
+        item.category = category
+        item.save()
+        funds[name] = home.fund(item, 0, name=f"{name} Fund", linked_on=linked_on)
+    return funds, category
+
+
+def _views(home, person, *, today=TODAY):
+    """What each page says of the two bills: the calendar, Savings goals, the alert, the plan, Cash flow."""
+    days, balance, alert = _expected(person, home.checking, today=today)
+    goals = {
+        goal.name: goal_progress(person, goal, today=today).due_date
+        for goal in SavingsGoal.objects.visible_to(person).filter(share_of_account=True)
+    }
+    return days, balance, alert, goals, _surplus(person, today=today), [
+        month.net_minor for month in _cash_flow(person, today=today)]
+
+
+@pytest.mark.parametrize("house_first", [False, True])
+@pytest.mark.parametrize("linked_on", [date(2026, 9, 1), LINKED])
+def test_one_payment_settles_one_bill_whichever_fund_is_asked_first(home, linked_on, house_first):
+    payment = home.payment(CAR_DUE, account=home.account("Synthetic Other"), description="SYNTHETIC PREMIUM")
+    funds, category = _two_bills(home, linked_on, house_first=house_first)
+    Transaction.objects.filter(pk=payment.pk).update(category=category)
+
+    for _refresh in range(2):
+        apply_fund_draw_downs(today=TODAY)
+        for person in home.people:
+            days, _balance, alert, goals, *_plan = _views(home, person)
+            assert (days, alert) == ([HOUSE_DUE], HOUSE_DUE)
+            assert goals == {funds["Synthetic Car Insurance"].name: date(2027, 11, 3),
+                             funds["Synthetic Home Insurance"].name: HOUSE_DUE}
+
+
+@pytest.mark.parametrize("house_first", [False, True])
+def test_two_payments_from_before_the_link_settle_both_bills(home, house_first):
+    """Both are nearer to the first due date. The one that fits it best takes it, and the other pays the second bill."""
+    ids = [home.payment(day, description="SYNTHETIC PREMIUM").pk for day in (CAR_DUE, date(2026, 11, 4))]
+    _funds, category = _two_bills(home, LINKED, house_first=house_first)
+    Transaction.objects.filter(pk__in=ids).update(category=category)
+
+    for person in home.people:
+        assert _views(home, person)[0] == []
+
+
+def test_a_payment_goes_to_the_second_bill_when_the_first_ones_link_comes_later(home):
+    """The first link alone takes the payment. Linking the bill it fits better gives it back."""
+    payment = home.payment(CAR_DUE, description="SYNTHETIC PREMIUM")
+    funds, category = _two_bills(home, LINKED)
+    Transaction.objects.filter(pk=payment.pk).update(category=category)
+    car = funds["Synthetic Car Insurance"]
+    item = car.funds_planned_item
+    link_item(car, None, linked_on=None)
+    assert goal_progress(home.owner, funds["Synthetic Home Insurance"], today=TODAY).due_date == date(2027, 11, 6)
+    link_item(car, item, linked_on=LINKED)
+    assert goal_progress(home.owner, funds["Synthetic Home Insurance"], today=TODAY).due_date == HOUSE_DUE
+    assert _expected(home.owner, home.checking)[0] == [HOUSE_DUE]
+
+
+@pytest.mark.parametrize("today, due, paid_on", [
+    (date(2026, 11, 30), date(2026, 12, 2), date(2026, 11, 28)), (TODAY, DUE, date(2026, 11, 1)),
+])
+@pytest.mark.parametrize("linked_early", [True, False])
+@pytest.mark.parametrize("close", [None, set_savings_goal_archived, set_savings_goal_completed])
+def test_a_closed_fund_agrees_everywhere(home, set_today, close, linked_early, today, due, paid_on):
+    set_today(today)
+    home.pay()
+    home.payment(paid_on, 119_000, account=home.account("Synthetic Other"))
+    fund = home.fund(home.item(due=due), 0, linked_on=date(2026, 9, 1) if linked_early else today)
+    apply_fund_draw_downs(today=today)
+    if close:
+        close(home.owner, fund, True)
+
+    paid = linked_early or close is None
+    for person in home.people:
+        calendar = build_month(person, year=2026, month=12, today=today, account_ids=[home.checking.pk])
+        listed = [item.name for row in calendar.days for item in row.items if item.expected]
+        net = PAY if paid or due < DECEMBER else PAY - BILL
+        assert ("Synthetic Car Insurance" in listed) == (net != PAY)
+        assert _cash_flow(person, today=today)[0].net_minor == net
+        assert _surplus(person, today=today)[0] == format_minor(net)
+        if due < today:
+            assert _late(person, home.checking)[0] == ([] if paid else ["Synthetic Car Insurance"])
+
+
+@pytest.mark.parametrize("private_first", [False, True])
+@pytest.mark.parametrize("private_linked_on", [date(2026, 9, 1), LINKED])
+def test_a_private_fund_never_changes_what_the_household_sees(db, set_today, private_linked_on, private_first):
+    """A member's own bill fits a payment on a household account better. Nobody can tell from the household's bill."""
+    home = Home(shared=True)
+    alone = Home.__new__(Home)
+    alone.__dict__.update(home.__dict__, household=None, people=[home.owner])
+    alone.savings = alone.account("Synthetic Own Checking")
+    home.payment(CAR_DUE, description="SYNTHETIC INSURANCE")
+
+    def household():
+        return home.fund(home.item(name="Synthetic Insurance", due=HOUSE_DUE), 0, linked_on=LINKED)
+
+    def private():
+        item = alone.item(name="Synthetic Insurance", due=CAR_DUE)
+        return alone.fund(item, 0, name="Synthetic Own Fund", linked_on=private_linked_on)
+
+    if private_first:
+        own = private()
+        apply_fund_draw_downs(today=TODAY)
+        shared = household()
+    else:
+        shared = household()
+        before = _views(home, home.member)
+        own = private()
+        assert _views(home, home.member) == before
+    seen = _views(home, home.member)
+    apply_fund_draw_downs(today=TODAY)
+    assert _views(home, home.member) == seen
+    # The household's bill is paid for both members, with or without the private fund.
+    for person in home.people:
+        assert goal_progress(person, shared, today=TODAY).due_date is None
+        assert HOUSE_DUE not in _expected(person, home.checking)[0]
+    SavingsGoal.objects.filter(pk=own.pk).update(status=SavingsGoal.Status.ARCHIVED, archived_at=timezone.now())
+    assert _views(home, home.member) == seen
+
+
+def test_a_private_fund_leaves_a_payment_that_settles_a_household_bill(db, set_today):
+    home = Home(shared=True)
+    alone = Home.__new__(Home)
+    alone.__dict__.update(home.__dict__, household=None, people=[home.owner])
+    alone.savings = alone.account("Synthetic Own Checking")
+    home.payment(CAR_DUE, description="SYNTHETIC INSURANCE")
+    home.fund(home.item(name="Synthetic Insurance", due=HOUSE_DUE), 0, linked_on=LINKED)
+    own = alone.fund(alone.item(name="Synthetic Insurance", due=CAR_DUE), 0, name="Synthetic Own Fund")
+
+    assert apply_fund_draw_downs(today=TODAY) == []
+    assert goal_progress(home.owner, own, today=TODAY).due_date == CAR_DUE
+
+
+def test_two_members_private_funds_do_not_change_each_other(db, set_today):
+    home = Home(shared=True)
+    home.payment(CAR_DUE, description="SYNTHETIC INSURANCE")
+    funds = []
+    for person in home.people:
+        account = make_account(person, name="Synthetic Own Checking", account_type=Account.Type.CHECKING)
+        item = make_item(person, name="Synthetic Insurance", amount=BILL, start=CAR_DUE, cadence=Cadence.ONE_TIME)
+        fund = make_fund(person, account, name="Synthetic Own Fund", target=BILL)
+        link_item(fund, item, linked_on=LINKED)
+        funds.append(fund)
+        assert goal_progress(person, fund, today=TODAY).due_date is None
+    # One fund linked before the payment records it. The other member's bill does not come back.
+    SavingsGoal.objects.filter(pk=funds[0].pk).update(planned_item_linked_on=date(2026, 9, 1))
+    assert len(apply_fund_draw_downs(today=TODAY)) == 1
+    assert [goal_progress(goal.owner, goal, today=TODAY).due_date for goal in funds] == [None, None]
