@@ -228,3 +228,33 @@ def test_the_mark_of_a_row_simplefin_replaced_does_not_come_back():
 
     world.row.refresh_from_db()
     assert world.row.untracked_transfer is False
+
+
+def test_the_mark_does_not_come_back_after_an_earlier_bulk_edit_was_undone():
+    """Undoing the first bulk edit put the rule's mark back; that is not a member's own mark."""
+    world = World()
+    application = world.apply()
+    undo_bulk_edit(world.owner, world.bulk(ACTION_UNMARK_UNTRACKED).pk)
+    undo = world.bulk(ACTION_UNMARK_UNTRACKED)
+    reverse_application(world.owner, application.pk)
+
+    undo_bulk_edit(world.owner, undo.pk)
+
+    world.row.refresh_from_db()
+    assert world.row.untracked_transfer is False
+    assert _spending(world.owner) == {4000}
+
+
+def test_a_members_own_mark_comes_back_after_an_earlier_bulk_edit_was_undone():
+    world = World()
+    application = world.apply()
+    undo_bulk_edit(world.owner, world.bulk(ACTION_UNMARK_UNTRACKED).pk)
+    unmark_untracked_transfer(world.owner, world.row.pk)
+    mark_untracked_transfer(world.owner, world.row.pk)
+    undo = world.bulk(ACTION_UNMARK_UNTRACKED)
+    reverse_application(world.owner, application.pk)
+
+    undo_bulk_edit(world.owner, undo.pk)
+
+    world.row.refresh_from_db()
+    assert world.row.untracked_transfer is True
