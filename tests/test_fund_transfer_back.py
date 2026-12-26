@@ -321,6 +321,26 @@ def test_undoing_by_hand_is_refused_for_the_same_reason(no_room):
     assert refused.value.messages == [row.refusal]
 
 
+def test_more_waiting_payments_add_no_query_to_the_history(no_room):
+    def queries():
+        with CaptureQueriesContext(connection) as captured:
+            rows = fund_history(no_room.owner, no_room.fund)
+        assert all(row.refusal for row in rows if row.waiting)
+        return sum(row.waiting for row in rows), len(captured)
+
+    one = queries()
+    for year in (2024, 2025):
+        out, back = (make_transaction(no_room.owner, account, on=date(year, 12, 10), amount_minor=amount)
+                     for account, amount in ((no_room.checking, -BILL), (no_room.brokerage, BILL)))
+        TransferPair.objects.create(leg_a=out, leg_b=back, kind="transfer", confidence="high", reasons=[],
+                                    status="confirmed")
+        FundEntry.objects.create(goal=no_room.fund, kind="assign", reason="manual", amount_minor=BILL,
+                                 entry_date=out.transaction_date, actor=no_room.owner)
+        FundEntry.objects.create(goal=no_room.fund, kind="draw_down", reason="planned", amount_minor=-BILL,
+                                 entry_date=out.transaction_date, transaction=out, occurrence_date=out.transaction_date)
+    assert (one[0], queries()) == (1, (3, one[1]))
+
+
 def test_one_failing_alert_does_not_stop_the_others(no_room, caplog):
     release_from_fund(no_room.owner, no_room.other, 50_000, today=TODAY)
     second = make_fund(no_room.owner, no_room.savings, name="Synthetic Second Fund")
@@ -335,14 +355,14 @@ def test_one_failing_alert_does_not_stop_the_others(no_room, caplog):
                             description="SYNTHETIC TRANSFER IN")
     refresh_transfer_pairs(no_room.owner, transaction_ids=[half.pk])
     no_room.daily_pass()
-    real = fund_services.put_back_refusal
+    real = fund_services.put_back_refusals
 
-    def fails_for_the_first(goal, entry):
+    def fails_for_the_first(goal, entries):
         if goal.pk == no_room.fund.pk:
             raise KeyError("synthetic failure")
-        return real(goal, entry)
+        return real(goal, entries)
 
-    with patch.object(fund_services, "put_back_refusal", fails_for_the_first):
+    with patch.object(fund_services, "put_back_refusals", fails_for_the_first):
         evaluate_fund_alerts(today=TODAY)
     alert = Alert.objects.get(dedupe_key__startswith="fund-put-back:")
     assert alert.title.startswith("Synthetic Second Fund:")

@@ -386,12 +386,11 @@ def confirm_set_asides(principal, picks, *, today=None):
     return entries
 
 
-def _check_undo_room(account, amount_minor):
-    position = account_position(account, today=timezone.localdate())
+def _check_undo_room(position, amount_minor):
     if amount_minor > position.unassigned_minor:
         raise ValidationError(
             UNDO_ROOM_ERROR.format(
-                amount=format_minor(amount_minor), account=account.name,
+                amount=format_minor(amount_minor), account=position.account.name,
                 unassigned=format_minor(max(position.unassigned_minor, 0)),
             )
         )
@@ -408,24 +407,32 @@ def put_back(person, goal, entry, *, by, drawn_again=0):
     restored = -entry.amount_minor - drawn_again
     counted = FundEntry.objects.filter(pk=entry.pk).filter(FundEntry.counted_filter()).exists()
     if restored > 0 and counted and goal.linked_account_id is not None:
-        _check_undo_room(_lock_account(person, goal), restored)
+        position = account_position(_lock_account(person, goal), today=timezone.localdate())
+        _check_undo_room(position, restored)
     entry.undone_at = timezone.now()
     entry.undone_by = by
     entry.by_app = by is None
     entry.save(update_fields=("undone_at", "undone_by", "by_app"))
 
 
-def put_back_refusal(goal, entry):
-    """Why `put_back` would refuse this draw-down now, or an empty text. Reads without locks, for showing it."""
+def put_back_refusals(goal, entries):
+    """{entry id: why `put_back` would refuse this draw-down now}, for those it would refuse.
+
+    Each is judged alone. Reads without locks, for showing it, and the account once for all of them.
+    """
     account = goal.linked_account
-    if account is None or not entry.amount_minor:
-        return ""
-    try:
-        _check_takes_money(goal, account)
-        _check_undo_room(account, -entry.amount_minor)
-    except ValidationError as exc:
-        return exc.messages[0]
-    return ""
+    entries = [entry for entry in entries if entry.amount_minor]
+    if account is None or not entries:
+        return {}
+    position = account_position(account, today=timezone.localdate())
+    refusals = {}
+    for entry in entries:
+        try:
+            _check_takes_money(goal, account)
+            _check_undo_room(position, -entry.amount_minor)
+        except ValidationError as exc:
+            refusals[entry.pk] = exc.messages[0]
+    return refusals
 
 
 def undo_draw_down(principal, entry):
@@ -473,6 +480,7 @@ def fund_history(principal, goal):
     )
     counted = set(FundEntry.objects.filter(goal=goal).filter(FundEntry.counted_filter()).values_list("pk", flat=True))
     waiting = set(transfer_draw_downs(goal).values_list("pk", flat=True))
+    refusals = put_back_refusals(goal, [entry for entry in entries if entry.pk in waiting])
     rows = []
     for entry in entries:
         transaction_id = entry.transaction.pk if entry.transaction is not None else None
@@ -486,7 +494,7 @@ def fund_history(principal, goal):
                 put_back=entry.by_app and entry.kind == FundEntry.Kind.DRAW_DOWN,
                 released_by_app=entry.by_app and entry.kind == FundEntry.Kind.RELEASE,
                 waiting=entry.pk in waiting,
-                refusal=put_back_refusal(goal, entry) if entry.pk in waiting else "",
+                refusal=refusals.get(entry.pk, ""),
             )
         )
     return rows
@@ -573,8 +581,10 @@ def evaluate_fund_alerts(*, today=None):
 
 def _money_without_room(goal):
     """(draw-down, its payment's account) for each transfer whose money can't go back into the fund now."""
+    entries = list(transfer_draw_downs(goal).select_related("transaction__account"))
+    refusals = put_back_refusals(goal, entries)
     return [
         (entry, entry.transaction.account)
-        for entry in transfer_draw_downs(goal).select_related("transaction__account")
-        if entry.transaction is not None and put_back_refusal(goal, entry)
+        for entry in entries
+        if entry.transaction is not None and entry.pk in refusals
     ]
