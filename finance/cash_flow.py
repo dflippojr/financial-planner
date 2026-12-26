@@ -11,6 +11,7 @@ from .access import visible_rows
 from .ledger_counting import (
     income_and_spending_by_window,
     income_and_spending_totals,
+    spending_accounts_by_category,
     spending_by_category_by_window,
 )
 from .models import Account, Category, ImportBatch, Transaction
@@ -351,11 +352,18 @@ def _uncategorized_bucket():
     }
 
 
+def _category_key(category):
+    """The row a category counts in: its own, or Uncategorized for that category and one the viewer cannot see."""
+    if category is None or category.code == Category.Code.UNCATEGORIZED:
+        return "uncategorized"
+    return str(category.pk)
+
+
 def _combine_category_spending(by_category_id, named):
     combined = {}
     for category_id, amount in by_category_id.items():
         category = named.get(category_id)
-        if category is None or category.code == Category.Code.UNCATEGORIZED:
+        if _category_key(category) == "uncategorized":
             bucket = combined.setdefault("uncategorized", _uncategorized_bucket())
         else:
             bucket = combined.setdefault(
@@ -502,6 +510,17 @@ def spending_by_category_key_by_window(principal, windows, *, accounts, tag=None
             principal, windows, accounts=accounts, tag=tag
         )
     ]
+
+
+def spending_accounts_by_category_key(principal, *, date_from, date_to, accounts, tag=None):
+    """`{row key: {account_id, ...}}`: the accounts whose rows each row of `spending_by_category_report` counts."""
+    named = {item.pk: item for item in visible_rows(Category, principal)}
+    by_key = {}
+    for category_id, account_ids in spending_accounts_by_category(
+        principal, date_from=date_from, date_to=date_to, accounts=accounts, tag=tag
+    ).items():
+        by_key.setdefault(_category_key(named.get(category_id)), set()).update(account_ids)
+    return by_key
 
 
 def income_by_category_report(
