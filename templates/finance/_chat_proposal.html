@@ -5,7 +5,7 @@
   {% elif card.kind == "add_tags" %}
   <p>Add {% for name in card.tag_names %}<strong>{{ name }}</strong>{% if not forloop.last %}, {% endif %}{% endfor %} to {{ card.count }} transaction{{ card.count|pluralize }}:</p>
   {% elif card.kind == "create_rule" %}
-  <p>{{ card.owner_label }}: when the description contains <strong>{{ card.description_contains }}</strong>{% if card.amount_range %} and the amount is {{ card.amount_range }}{% endif %}, set the category to <strong>{{ card.category_name }}</strong>.</p>
+  <p>{{ card.owner_label }}: when the description contains <strong>{{ card.description_contains }}</strong>{% if card.account_name %} and the account is <strong>{{ card.account_name }}</strong>{% endif %}{% if card.amount_range %} and the amount is {{ card.amount_range }}{% endif %}, set the category to <strong>{{ card.category_name }}</strong>.</p>
   {% if card.proposal.status == "pending" %}<p class="text-sm">Preview: {{ card.count }} transaction{{ card.count|pluralize }} would change now.</p>{% endif %}
   {% elif card.kind == "set_budget" %}
   <p>{{ card.scope_label }} budget for <strong>{{ card.category_name }}</strong>, {{ card.month_label }}:
