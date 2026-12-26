@@ -22,6 +22,7 @@ from ..ai.tools import (
     HOUSEHOLD_SCOPE_WITHHELD,
     ToolInputError,
     MAX_TOOL_ROWS,
+    RANGE_REVERSED,
     WITHHELD_CATEGORY_NAME,
     _account_ids,
     _ai_scope,
@@ -37,7 +38,7 @@ from ..ai.tools import (
     withheld_category_ids,
 )
 from ..ai.types import ToolResult, ToolSpec
-from ..budget_services import month_budget_cards, validate_budget_month
+from ..budget_services import month_budget_cards, one_budget_per_category, validate_budget_month
 from ..cash_flow import (
     GROUPING_MONTH,
     GROUPING_WEEK,
@@ -101,7 +102,8 @@ DESCRIPTION = (
     "over_time with income, spending, net, net_worth, category (needs category or category_id) or "
     "merchant (needs description_contains), grouped by month or week (net_worth is monthly), "
     "style bar or line; category_breakdown with spending, style donut or bar; budget_vs_actual with "
-    "budgets for the month holding date_from; compare_periods with spending, date_from..date_to "
+    "budgets for the month holding date_from (Carried in is rollover from earlier months: remaining = "
+    "Budget + Carried in - Spent); compare_periods with spending, date_from..date_to "
     f"against compare_from..compare_to. Dates are YYYY-MM-DD. At most {MAX_PERIODS} periods and "
     f"{MAX_CHARTS_PER_REPLY} charts per reply. Describe a chart only with the figures it returns."
 )
@@ -182,6 +184,8 @@ def make_chart(person, args):
             for series in chart["series"]
         ],
     }
+    if built.get("note"):
+        payload["note"] = built["note"]
     return ToolResult(
         text=json.dumps(payload),
         figures=figures,
@@ -235,7 +239,7 @@ def _validated(person, args):
         date_from = _date(args, "date_from", default_from)
         date_to = _date(args, "date_to", default_to)
     if date_from > date_to:
-        raise ChartError("date_from must be on or before date_to.")
+        raise ChartError(RANGE_REVERSED)
     spec = {"kind": kind, "report": report, "style": style, "date_from": date_from, "date_to": date_to}
     spec["grouping"] = _grouping(args, report)
     account, error = _visible_account(person, args.get("account_id"), None)
@@ -556,6 +560,25 @@ def _compare_periods(person, spec):
     }
 
 
+def _budget_bars(cards):
+    """(cards drawn as their own bars, cards summed into "Other", household budgets left out).
+
+    Up to MAX_CATEGORIES budgets are all drawn. Past that, "Other" must not count the same spending
+    twice (#1073): an overall budget holds every category's spending, so it always keeps its own bar, and
+    a category budgeted in both scopes counts once, through the private budget, as on Home (#866).
+    """
+    if len(cards) <= MAX_CATEGORIES:
+        return cards, [], 0
+    overall = [card for card in cards if card.budget.category_id is None]
+    by_category = one_budget_per_category(cards)
+    room = MAX_CATEGORIES - len(overall)
+    if len(by_category) > room:
+        room -= 1  # the "Other" bar
+    own = {card.budget.pk for card in [*overall, *by_category[:room]]}
+    left_out = len(cards) - len(overall) - len(by_category)
+    return [card for card in cards if card.budget.pk in own], by_category[room:], left_out
+
+
 def _budget_vs_actual(person, spec):
     """The Budgets page's cards for the month holding date_from, as list_budgets reads them."""
     accounts, include_household = _ai_scope(person)
@@ -564,20 +587,34 @@ def _budget_vs_actual(person, spec):
     if spec["scope"]:
         cards = [card for card in cards if card.budget.scope == spec["scope"]]
     withheld = withheld_category_ids(person)
-    rows = [
-        (card.budget.pk,
-         WITHHELD_CATEGORY_NAME if card.budget.category_id in withheld else card.name,
-         (card.amount_minor, card.spent_minor), None)
-        for card in cards
+    drawn, rest, left_out = _budget_bars(cards)
+    bars = [(WITHHELD_CATEGORY_NAME if card.budget.category_id in withheld else card.name, [card]) for card in drawn]
+    if rest:
+        bars.append((OTHER_NAME, rest))
+
+    def values(field):
+        return [sum(getattr(card, field) for card in group) for _name, group in bars]
+
+    series = [
+        _series("Budget", values("amount_minor"), "primary"),
+        _series("Spent", values("spent_minor"), "spending"),
     ]
-    rows = _top_with_other(rows, 2)
+    if any(card.carry_minor for card in [*drawn, *rest]):
+        # Rollover from earlier months, as the Budgets page states it beside the amount (#1073).
+        series.append(_series("Carried in", values("carry_minor"), "secondary"))
+    title = f"Budget against spending, {month.strftime('%B %Y')}"
+    note = ""
+    if left_out:
+        title += ", one budget per category"
+        note = (
+            f"{left_out} household budgets are not drawn: the member also has a private budget for the same "
+            "category, and it already counts household accounts. Use scope household to chart them."
+        )
     return {
-        "title": f"Budget against spending, {month.strftime('%B %Y')}",
-        "labels": [row[1] for row in rows],
-        "series": [
-            _series("Budget", [row[2][0] for row in rows], "primary"),
-            _series("Spent", [row[2][1] for row in rows], "spending"),
-        ],
+        "title": title,
+        "note": note,
+        "labels": [name for name, _group in bars],
+        "series": series,
         "page_url": f"{reverse('budgets')}?{urlencode({'month': month.isoformat()[:7]})}",
         "account_ids": _account_ids(None, accounts),
         "budget_ids": tuple(card.budget.pk for card in cards),
