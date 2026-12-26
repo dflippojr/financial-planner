@@ -20,7 +20,8 @@ from django.utils import timezone
 from finance import recurring_services, refund_links
 from finance.ai.tools import default_tools
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
-from finance.category_services import assign_category
+from finance.cash_flow import income_by_category_report
+from finance.category_services import assign_category, rename_category
 from finance.export import collect_export_tables
 from finance.lifecycle_services import share_account
 from finance.models import (
@@ -39,7 +40,7 @@ from finance.monthly_review import has_changed_refund_links, review_for_viewer
 from finance.recurring_services import confirm_recurring_series, refresh_recurring_series
 from finance.refund_links import REFUND_NOT_LINKED, link_refund, unlink_refund
 from finance.rule_services import apply_rule, save_category_rule
-from finance.splits import SPLIT_REFUND_ERROR, split_transaction
+from finance.splits import SPLIT_REFUND_ERROR, assign_split_part_category, split_transaction, unsplit_transaction
 from finance.transaction_services import REFUND_AMOUNT_ERROR
 from finance.transfer_pairing import confirm_transfer_pair, refresh_transfer_pairs, undo_transfer_pair
 from finance.untracked_transfers import LINKED_REFUND_REFUSED, mark_untracked_transfer
@@ -308,17 +309,129 @@ def test_a_category_set_by_hand_after_the_link_stays():
     assert (deposit.category_id, deposit.category_source) == (income.pk, "manual")
 
 
-@pytest.mark.django_db
-def test_undoing_a_transfer_pair_does_not_bring_back_the_copied_category():
-    owner, _purchase, deposit = _linked()
-    savings = make_account(owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS)
-    make_transaction(owner, savings, amount_minor=-50_000, description="Synthetic counterpart")
+# A marked pair keeps each leg's category from when it was marked, and undoing the pair puts it back.
+
+def _mark_as_transfer(owner, deposit, savings=None):
+    savings = savings or make_account(owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS)
+    make_transaction(owner, savings, amount_minor=-deposit.amount_minor, description="Synthetic counterpart")
     refresh_transfer_pairs(owner)
     pair = TransferPair.objects.get()
     confirm_transfer_pair(owner, pair.pk)
+    return pair
+
+
+def _named(owner, name):
+    return owner.memberships.get().household.categories.get(name=name)
+
+
+def _unlink_then_undo_the_pair(owner, deposit, pair):
+    """The deposit's category and source, and income by category, after the unlink and the pair's undo."""
     unlink_refund(owner, deposit.pk)
     undo_transfer_pair(owner, pair.pk)
-    assert Transaction.objects.get(pk=deposit.pk).category_id is None
+    deposit = Transaction.objects.select_related("category").get(pk=deposit.pk)
+    report = income_by_category_report(owner, date_from=date(2020, 1, 1), date_to=date(2030, 1, 1))
+    assert [row.name for row in report.rows if row.income_minor == deposit.amount_minor] == [
+        deposit.category.name if deposit.category else "Uncategorized"
+    ]
+    return deposit.category and deposit.category.name, deposit.category_source
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("changed", "expected"), [
+    ("nothing", (None, "")),
+    ("purchase", (None, "")),
+    ("purchase, and the copied category is renamed", (None, "")),
+    ("purchase split", (None, "")),
+    ("refund by hand", ("Income", "manual")),
+    ("purchase and then refund by hand", ("Income", "manual")),
+])
+def test_undoing_a_transfer_pair_does_not_bring_back_the_copied_category(changed, expected):
+    owner, purchase, deposit = _linked()  # The deposit copies Groceries.
+    pair = _mark_as_transfer(owner, deposit)
+    if changed == "purchase split":
+        split_transaction(owner, purchase.pk, [
+            (_named(owner, "Dining").pk, -50_000), (_named(owner, "Shopping").pk, -2_000),
+        ], refund_assignments={deposit.pk: 0})
+    elif "purchase" in changed:
+        assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    if "renamed" in changed:
+        rename_category(owner, _named(owner, "Groceries").pk, "Synthetic food")
+    if "by hand" in changed:
+        assign_category(owner, deposit.pk, _named(owner, "Income").pk)
+
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == expected
+
+
+@pytest.mark.django_db
+def test_undoing_a_transfer_pair_does_not_bring_back_a_category_a_rule_gave_the_purchase():
+    owner, purchase, deposit = _linked(category=None)
+    rule = save_category_rule(
+        owner, owner_kind="personal", description_contains="synthetic store", account_id=None,
+        min_amount_minor=None, max_amount_minor=None, category_id=_named(owner, "Groceries").pk, priority=0,
+    )
+    apply_rule(owner, rule.pk)
+    deposit.refresh_from_db()
+    assert deposit.category.name == "Groceries"
+    pair = _mark_as_transfer(owner, deposit)
+    assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == (None, "")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", ["another part", "the refund's part", "unsplit"])
+def test_undoing_a_transfer_pair_does_not_bring_back_the_category_of_a_split_part(change):
+    owner, purchase, deposit = _linked(category=None)
+    unlink_refund(owner, deposit.pk)
+    split_transaction(owner, purchase.pk, [
+        (_named(owner, "Groceries").pk, -50_000), (_named(owner, "Shopping").pk, -2_000),
+    ])
+    linked_part, other_part = purchase.splits.order_by("position")
+    link_refund(owner, deposit.pk, purchase.pk, linked_part.pk)
+    pair = _mark_as_transfer(owner, deposit)
+    dining = _named(owner, "Dining").pk
+    if change == "unsplit":
+        unsplit_transaction(owner, purchase.pk, dining)
+    else:
+        assign_split_part_category(owner, (other_part if change == "another part" else linked_part).pk, dining)
+
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == (None, "")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("purchase_moves_to", [None, "Dining", "Income"])
+def test_undoing_a_transfer_pair_brings_back_a_category_chosen_before_the_mark(purchase_moves_to):
+    owner, purchase, deposit = _linked()
+    assign_category(owner, deposit.pk, _named(owner, "Income").pk)
+    pair = _mark_as_transfer(owner, deposit)
+    if purchase_moves_to:
+        assign_category(owner, purchase.pk, _named(owner, purchase_moves_to).pk)
+        deposit.refresh_from_db()
+        assert (deposit.category.name, deposit.category_source) == (purchase_moves_to, "inherited")
+
+    category, _source = _unlink_then_undo_the_pair(owner, deposit, pair)
+
+    assert category == "Income"
+
+
+@pytest.mark.django_db
+def test_undoing_a_transfer_pair_brings_back_a_category_from_before_a_later_link(world):
+    # The member cannot see the other leg, so for them the marked row is an ordinary one to link.
+    owner, member = world["owner"], world["member"]
+    purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
+    deposit = world["txn"](world["shared"], 50_000, "Synthetic pay")
+    for row in (purchase, deposit):
+        assign_category(owner, row.pk, world["income"].pk)
+    pair = _mark_as_transfer(owner, deposit, world["private"])
+    link_refund(member, deposit.pk, purchase.pk)
+    unlink_refund(member, deposit.pk)
+    deposit.refresh_from_db()
+    assert deposit.category_id is None
+
+    undo_transfer_pair(owner, pair.pk)
+
+    deposit.refresh_from_db()
+    assert deposit.category_id == world["income"].pk
 
 
 @pytest.mark.django_db(transaction=True)
