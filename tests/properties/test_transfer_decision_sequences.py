@@ -11,9 +11,11 @@ are the same in everything the rule and the code can tell apart are continued on
 sequence of any length. All rows are synthetic.
 """
 
-from collections import deque
+import os
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import date
+from itertools import permutations
 
 import pytest
 from django.http import Http404
@@ -29,7 +31,7 @@ from finance.transfer_pairing import (
 )
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.property, pytest.mark.django_db]
 
 AUTO, CONFIRMED = TransferPair.Status.AUTO_MARKED, TransferPair.Status.CONFIRMED
 SUGGESTED, DISMISSED, UNDONE = TransferPair.Status.SUGGESTED, TransferPair.Status.DISMISSED, TransferPair.Status.UNDONE
@@ -38,6 +40,8 @@ AMOUNT = 50000
 TYPO = {"a": 10, "b": 11, "x": 12, "y": 13}
 OWNER, MEMBER = "owner", "member"
 PAGE = ("confirm", "dismiss", "undo", "restore")
+WINDOW = ("narrow", "widen")
+EITHER_MEMBER = "a shared row edited by either member"  # left out: only the owner edits it
 
 
 @dataclass
@@ -144,8 +148,16 @@ class Ledger:
                 waiting.append((stored.updated_at, pair))
         return tuple(kept), tuple(pair for _time, pair in sorted(waiting))
 
-    def steps(self, rule):
+    def steps(self, rule, leave_out=()):
         """Every step some member can take now: (what, on which row or pair, who)."""
+        for step in self._steps(rule):
+            what, on, person = step
+            if what in leave_out or (EITHER_MEMBER in leave_out and what in ("mistype", "correct")
+                                     and person == MEMBER and on in self.sees[OWNER]):
+                continue
+            yield step
+
+    def _steps(self, rule):
         stored = self.stored()
         for person in (OWNER, MEMBER):
             for name in sorted(self.sees[person]):
@@ -231,16 +243,36 @@ def _check(ledger, rule, step, marked_before):
         assert set(marked) <= set(marked_before) | {step[1]}, "a click made another pair appear"
 
 
-def _walk(ledger):
-    """(results by step from each state, what each state marks, failures). Shortest sequences come first."""
-    rule = Rule(ledger.pairs)
-    first = (ledger.key(), rule.key())
-    paths, marked, results, failures = {first: ()}, {first: ledger.marked()}, {}, []
-    queue = deque([(first, ledger.save(), rule)])
+def _walk(ledger, starts=((),), *, leave_out=(), longest=None):
+    """Every sequence of steps, shortest first: (first sequence to each state, what the state marks, results by step).
+
+    `starts` are sequences to take first. With `longest`, sequences of more steps after the start are left out.
+    """
+    fresh, rule = ledger.save(), Rule(ledger.pairs)
+    paths, length, marked, results, failures = {}, {}, {}, {}, []
+    queue = deque()
+
+    def reach(after, path, steps):
+        state = (ledger.key(), after.key())
+        if state not in paths:
+            paths[state], length[state], marked[state] = path, steps, ledger.marked()
+            queue.append((state, ledger.save(), after))
+        return state
+
+    for start in starts:
+        ledger.load(fresh)
+        after = rule.copy()
+        for step in start:
+            before = ledger.marked()
+            ledger.take(step, after)
+            _check(ledger, after, step, before)
+        reach(after, tuple(start), 0)
     while queue and len(failures) < 10:
         state, saved, rule = queue.popleft()
+        if length[state] == longest:
+            continue
         ledger.load(saved)
-        for index, step in enumerate(list(ledger.steps(rule))):
+        for index, step in enumerate(list(ledger.steps(rule, leave_out))):
             if index:
                 ledger.load(saved)
             after = rule.copy()
@@ -248,36 +280,54 @@ def _walk(ledger):
                 ledger.take(step, after)
                 _check(ledger, after, step, marked[state])
             except AssertionError as exc:
-                failures.append((str(exc).splitlines()[0], (*paths[state], step)))
+                failures.append(f"{str(exc).splitlines()[0]}: {(*paths[state], step)}")
                 continue
-            reached = (ledger.key(), after.key())
-            results[state, step] = reached
-            if reached not in paths:
-                paths[reached] = (*paths[state], step)
-                marked[reached] = ledger.marked()
-                queue.append((reached, ledger.save(), after))
-    return paths, marked, results, failures
+            results[state, step] = reach(after, (*paths[state], step), length[state] + 1)
+    assert not failures, "\n".join(failures)
+    return paths, marked, results, [state for state in paths if not length[state]]
+
+
+def _sequences(starts, results, steps):
+    """How many sequences of up to that many steps the walk covers."""
+    after = {}
+    for (state, _step), reached in results.items():
+        after.setdefault(state, []).append(reached)
+    ends = Counter(starts)
+    total = 0
+    for _step in range(steps):
+        reached = Counter()
+        for state, count in ends.items():
+            for result in after.get(state, ()):
+                reached[result] += count
+        ends = reached
+        total += ends.total()
+    return total
 
 
 def _check_pairs_of_steps(paths, marked, results):
-    """What the rule says about two steps in a row, read from the results of the walk."""
+    """What the rule says about steps in a row, read from the results of the walk."""
     wrong = []
+
+    def after(state, *steps):
+        for step in steps:
+            state = results.get((state, step))
+        return state
+
     by_owner, by_member = ("refresh", None, OWNER), ("refresh", None, MEMBER)
     for state, path in paths.items():
-        owner_first = results[results[state, by_owner], by_member]
-        if results[owner_first, by_owner] != owner_first or results[owner_first, by_member] != owner_first:
-            wrong.append(("refreshing again changes something", path))
-        if marked[owner_first] != marked[results[results[state, by_member], by_owner]]:
-            wrong.append(("the order of the members' refreshes matters", path))
+        settled, other_order = after(state, by_owner, by_member), after(state, by_member, by_owner)
+        if settled is None or other_order is None:
+            continue  # at the end of the longest sequences
+        if any(again not in (None, settled) for again in (after(settled, by_owner), after(settled, by_member))):
+            wrong.append(f"refreshing again changes something: {path}")
+        if marked[settled] != marked[other_order]:
+            wrong.append(f"the order of the members' refreshes matters: {path}")
         for name in TYPO:
             for person in (OWNER, MEMBER):
-                typo = results.get((owner_first, ("mistype", name, person)))
-                if typo is None:
-                    continue
-                corrected = marked[results[typo, ("correct", name, person)]]
-                if not marked[owner_first].items() <= corrected.items():
-                    wrong.append((f"a typo in {name} and its correction lose a pair", path))
-    return wrong
+                corrected = after(settled, ("mistype", name, person), ("correct", name, person))
+                if corrected is not None and not marked[settled].items() <= marked[corrected].items():
+                    wrong.append(f"a typo in {name} and its correction lose a pair: {path}")
+    assert not wrong, "\n".join(wrong[:10])
 
 
 # a is the row the money left, b the row where it arrived. x and y are rows of the same amount.
@@ -294,12 +344,59 @@ WORLDS = {
 }
 
 
-@pytest.mark.parametrize("wording", [False, True], ids=["only suggestions", "the app marks pairs itself"])
-@pytest.mark.parametrize("world", list(WORLDS)[:2])
-def test_every_sequence_ends_where_the_rule_says(world, wording):
+DEEP = os.environ.get("HYPOTHESIS_PROFILE") == "deep"
+only_or_marks = pytest.mark.parametrize("wording", [False, True], ids=["only suggestions", "the app marks pairs itself"])
+
+
+def _go(world, wording, starts=((),), **limits):
     rows, pairs = WORLDS[world]
     ledger = Ledger(rows, pairs, wording=wording)
-    paths, marked, results, failures = _walk(ledger)
-    print(f"{world}, {wording=}: {len(paths)} states, {len(results)} steps, longest {max(map(len, paths.values()))}")
-    assert not failures, "\n".join(f"{what}: {path}" for what, path in failures)
-    assert not (wrong := _check_pairs_of_steps(paths, marked, results)), wrong[:10]
+    paths, marked, results, first = _walk(ledger, starts, **limits)
+    _check_pairs_of_steps(paths, marked, results)
+    steps = limits.get("longest") or 10
+    print(f"{world}, {wording=}, {limits}: {len(paths)} states, {len(results)} steps; "
+          f"{_sequences(first, results, steps):,} sequences of up to {steps} steps")
+
+
+@only_or_marks
+@pytest.mark.parametrize("world", list(WORLDS)[:2])
+def test_every_sequence_of_any_length_ends_where_the_rule_says(world, wording):
+    """All steps but the match window; under the deep profile that too."""
+    _go(world, wording, leave_out=() if DEEP else WINDOW)
+
+
+@only_or_marks
+@pytest.mark.parametrize("world", list(WORLDS)[:2])
+def test_every_short_sequence_with_the_match_window_ends_where_the_rule_says(world, wording):
+    _go(world, wording, longest=4)
+
+
+def _decide(order):
+    """Steps that confirm the three pairs one after the other, each while the others cannot hold, and correct all rows."""
+    steps, wrong = [], set()
+    for pair in order:
+        for name in "abxy":
+            if (name in pair) == (name in wrong):
+                steps.append(("correct" if name in wrong else "mistype", name, MEMBER if name == "y" else OWNER))
+                wrong ^= {name}
+        person = MEMBER if "y" in pair else OWNER
+        steps += [("refresh", None, person), ("confirm", pair, person)]
+    return (*steps, *(("correct", name, MEMBER if name == "y" else OWNER) for name in sorted(wrong)))
+
+
+@pytest.mark.parametrize("steps", ["typos", "typos, Undo and Restore"])
+def test_every_sequence_after_three_decisions_ends_where_the_rule_says(steps):
+    """Three pairs want two rows. From each order in which they were confirmed, in one walk.
+
+    Typos and corrections in all rows: every sequence of any length. With Undo and Restore, and what the app then
+    suggests: up to three steps. Left out here and taken under the deep profile: more of those steps, the match window,
+    and a shared row edited by the other member.
+    """
+    starts = [_decide(order) for order in permutations(THREE_PAIRS)]
+    if DEEP:
+        _go("three pairs", False, starts, longest=None if steps == "typos" else 5,
+            leave_out=PAGE if steps == "typos" else ())
+    elif steps == "typos":
+        _go("three pairs", False, starts, leave_out=(*PAGE, *WINDOW, EITHER_MEMBER))
+    else:
+        _go("three pairs", False, starts, leave_out=(*WINDOW, EITHER_MEMBER), longest=3)

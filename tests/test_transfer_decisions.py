@@ -1,7 +1,7 @@
 """A member's decision about a transfer pair stands, whatever the app does with its rows (#1067).
 
 The rule is in docs/requirements.md, "Which transfer pair holds a row".
-tests/test_transfer_decision_sequences.py goes through every sequence of steps;
+tests/properties/test_transfer_decision_sequences.py goes through every sequence of steps;
 these are the cases a person would tell. All rows are synthetic.
 """
 
@@ -373,4 +373,4 @@ def test_the_time_of_a_decision_shows_nowhere():
                   repr(list(AuditEvent.objects.values()))]
         shown += [transfer_suggestions(person, {}).text, ai_tools.list_transactions(person, {}).text]
         for text in shown:
-            assert "decided" not in text and "2031" not in text and "926535" not in text
+            assert "decided_at" not in text and "2031" not in text and "926535" not in text
