@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 from functools import lru_cache
-from itertools import pairwise
+from itertools import pairwise, permutations
 from operator import attrgetter
 from typing import NamedTuple
 from decimal import Decimal
@@ -76,7 +76,7 @@ MAX_AMOUNT_VARIANCE = Decimal("0.25")
 # the page) rather than holding a request for minutes.
 MAX_CHARGES_PER_MERCHANT = 600
 # Bump when detection rules change so every household detects again.
-DETECTION_VERSION = "6"
+DETECTION_VERSION = "7"
 CADENCE_DAYS = {
     RecurringSeries.Cadence.WEEKLY: (7, 3),
     RecurringSeries.Cadence.BIWEEKLY: (14, 3),
@@ -722,6 +722,64 @@ def _detect_for_merchant(key, group, detected):
             used.update(item.pk for item in chain)
 
 
+def _goes_on(earlier, later, beside, cadence):
+    """Whether `earlier` and `later` are one bill that ran beside the charges of `beside`, another bill.
+
+    They must join at the very same amount and without a break in the
+    cadence: an amount only near it can be the other bill's new price. The
+    two charges of the part that ran beside `beside`, next to the join, must
+    lie within its time. One charge is not enough: a bill can be charged
+    twice in the month its price changes.
+    """
+    tolerance = timedelta(days=cadence_tolerance_days(cadence))
+    start, end = beside[0].transaction_date - tolerance, beside[-1].transaction_date + tolerance
+    shared = earlier[-2:] if beside[-1].transaction_date < later[0].transaction_date else later[:2]
+    if len(shared) < 2 or not all(start <= item.transaction_date <= end for item in shared):
+        return False
+    if earlier[-1].amount_minor != later[0].amount_minor:
+        return False
+    if not _in_confirmed_amount_band(shared[0].amount_minor, shared[1].amount_minor):
+        return False
+    joined = earlier + later
+    slops = _step_slops([item.transaction_date for item in joined], cadence)
+    return all(slop <= tolerance.days for slop, _skipped in slops) and _chain_passes_rolling_band(joined)
+
+
+def _untangle(chains):
+    """Give a chain's charges after a price step to the bill that they continue (#1104).
+
+    A chain may go on at another price, because a bill's price rises and
+    falls (#124). With several bills of one merchant the longest chain can
+    run from one that ended into one that goes on, and the charges that the
+    second already had beside the first are left as a chain of their own. That
+    chain shows the mistake: the charges after the step continue it at its own
+    price. The same holds backwards, for a bill that starts beside another.
+    A bill alone never leaves such a chain, so its price may still change.
+    """
+    chains = list(chains)
+    moved = True
+    while moved:
+        moved = False
+        for (index, (cadence, chain)), (other, (other_cadence, bill)) in permutations(enumerate(chains), 2):
+            if cadence != other_cadence:
+                continue
+            for cut in range(2, len(chain) - 1):
+                before, after = chain[:cut], chain[cut:]
+                if _in_confirmed_amount_band(before[-1].amount_minor, after[0].amount_minor):
+                    continue
+                if bill[-1].transaction_date < after[0].transaction_date and _goes_on(bill, after, before, cadence):
+                    chains[index], chains[other] = (cadence, before), (cadence, bill + after)
+                elif before[-1].transaction_date < bill[0].transaction_date and _goes_on(before, bill, after, cadence):
+                    chains[index], chains[other] = (cadence, after), (cadence, before + bill)
+                else:
+                    continue
+                moved = True
+                break
+            if moved:
+                break
+    return chains
+
+
 def _chain_order(chain):
     """Detection's order: longest first."""
     return -len(chain.transaction_ids), chain.merchant_key, chain.cadence
@@ -745,7 +803,16 @@ def detect_recurring_series_with_skips(transactions):
         if len(group) > MAX_CHARGES_PER_MERCHANT:
             skipped.append(key)
             continue
-        _detect_for_merchant(key, group, detected)
+        found = []
+        _detect_for_merchant(key, group, found)
+        if len(found) > 1:
+            by_pk = {item.pk: item for item in group}
+            chains = [(series.cadence, [by_pk[pk] for pk in series.transaction_ids]) for series in found]
+            found = [
+                series if chain is was else _detected_series(key, *chain)
+                for series, was, chain in zip(found, chains, _untangle(chains), strict=True)
+            ]
+        detected.extend(found)
     return _drop_overlaps(detected), sorted(skipped)
 
 
