@@ -150,7 +150,7 @@
 <section class="mb-8 max-w-lg" id="linked-refund" aria-labelledby="linked-refund-heading">
   <h2 id="linked-refund-heading" class="mb-3 text-xl font-semibold">Linked refund</h2>
   <div role="status" class="alert alert-info mb-3">This refund is linked to a purchase on {{ refund_link.original.transaction_date }} and inherits that category.</div>
-  <p class="mb-3 text-sm opacity-80">If the link is wrong, unlink it. The transaction then counts as if it had never been linked, for everyone who can see it, and loses the category it took from the purchase. Other refunds of that purchase stay linked.</p>
+  <p class="mb-3 text-sm opacity-80">If the link is wrong, unlink it. The transaction then counts as if it had never been linked, for everyone who can see it. If it still has the purchase's category, it gets back the one it had before the link, if any. Other refunds of that purchase stay linked.</p>
   <form method="post" action="{% url 'transaction-unlink-refund' transaction.pk %}">
     {% csrf_token %}
     <button type="submit" class="btn btn-outline">Unlink refund</button>

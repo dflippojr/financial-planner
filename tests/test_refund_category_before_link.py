@@ -14,6 +14,7 @@ from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, u
 from finance.cash_flow import income_by_category_report
 from finance.category_services import add_category, assign_category, rename_category
 from finance.category_suggestion_services import accept_suggestion, snapshot_hash
+from finance.export import collect_export_tables
 from finance.lifecycle_services import leave_household
 from finance.models import (
     Account,
@@ -26,8 +27,13 @@ from finance.models import (
 )
 from finance.refund_links import link_refund, unlink_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule
-from finance.splits import split_transaction
-from finance.transfer_pairing import confirm_transfer_pair, refresh_transfer_pairs, undo_transfer_pair
+from finance.splits import split_transaction, unsplit_transaction
+from finance.transfer_pairing import (
+    confirm_transfer_pair,
+    refresh_transfer_pairs,
+    restore_transfer_pair,
+    undo_transfer_pair,
+)
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
 from tests import test_untracked_transfers as untracked
 from tests.test_refund_unlink import _mark_as_transfer, _named
@@ -218,6 +224,42 @@ def test_a_reversed_rules_category_does_not_come_back_with_the_unlink():
     assert _held(deposit) == (None, "")
 
 
+def test_a_reversed_rules_category_does_not_come_back_with_a_pair_marked_before_the_link(world):
+    owner, member = world["owner"], world["member"]
+    purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
+    deposit = world["txn"](world["shared"], 50_000, "Synthetic pay")
+    application = _give_by_rule(owner, world["income"])
+    pair = _mark_as_transfer(owner, deposit, world["private"])
+    link_refund(member, deposit.pk, purchase.pk)
+    reverse_application(owner, application.pk)
+    unlink_refund(member, deposit.pk)
+    undo_transfer_pair(owner, pair.pk)
+    assert _held(deposit) == (None, "")
+
+
+def test_a_reversed_rule_leaves_the_same_category_chosen_by_hand_in_a_pair():
+    owner, purchase, deposit = _owner_with_rows()
+    application = _give_by_rule(owner, _named(owner, "Income"))
+    link_refund(owner, deposit.pk, purchase.pk)
+    assign_category(owner, deposit.pk, _named(owner, "Income").pk)
+    pair = _mark_as_transfer(owner, deposit)
+    reverse_application(owner, application.pk)
+    undo_transfer_pair(owner, pair.pk)
+    unlink_refund(owner, deposit.pk)
+    assert _held(deposit) == ("Income", "manual")
+
+
+def test_a_reversed_rule_takes_its_source_out_of_a_marked_pair_too():
+    owner, _purchase, deposit = _owner_with_rows()
+    application = _give_by_rule(owner, _named(owner, "Income"))
+    pair = _mark_as_transfer(owner, deposit)
+    reverse_application(owner, application.pk)
+    pair.refresh_from_db()
+    leg = "leg_a" if pair.leg_a_id == deposit.pk else "leg_b"
+    assert getattr(pair, f"{leg}_category_id_at_mark") is None
+    assert getattr(pair, f"{leg}_category_source_at_mark") == ""
+
+
 def test_a_split_refund_is_split_again_after_the_unlink():
     owner, purchase, deposit = _owner_with_rows()
     split_transaction(owner, deposit.pk, [
@@ -227,6 +269,20 @@ def test_a_split_refund_is_split_again_after_the_unlink():
     unlink_refund(owner, deposit.pk)
     assert _held(deposit) == (None, "split")
     assert deposit.splits.count() == 2
+
+
+def test_undoing_a_pair_never_splits_a_row_that_was_unsplit():
+    owner, purchase, deposit = _owner_with_rows()
+    split_transaction(owner, deposit.pk, [
+        (_named(owner, "Income").pk, 30_000), (_named(owner, "Dining").pk, 20_000),
+    ])
+    link_refund(owner, deposit.pk, purchase.pk)
+    pair = _mark_as_transfer(owner, deposit)
+    unlink_refund(owner, deposit.pk)
+    unsplit_transaction(owner, deposit.pk, _named(owner, "Income").pk)
+    if TransferPair.objects.get(pk=pair.pk).status == TransferPair.Status.CONFIRMED:
+        undo_transfer_pair(owner, pair.pk)
+    assert _held(deposit)[1] != "split"
 
 
 # Other orders of linking, marking and undoing.
@@ -339,6 +395,92 @@ def test_a_copy_left_by_a_link_that_ended_another_way_is_not_the_refunds_own_cat
     link_refund(owner, deposit.pk, purchase.pk)
     unlink_refund(owner, deposit.pk)
     assert _held(deposit) == (None, "")
+
+
+# Links and pairs from before the sources were stored: unknown, so nothing is worked out for them.
+
+def _forget_the_link(deposit):
+    RefundLink.objects.filter(refund=deposit).update(category_id_before_link=None, category_source_before_link=None)
+
+
+def _forget_the_pair(pair):
+    TransferPair.objects.filter(pk=pair.pk).update(
+        leg_a_category_source_at_mark=None, leg_b_category_source_at_mark=None
+    )
+
+
+def test_an_old_links_refund_becomes_uncategorized_as_before():
+    owner, purchase, deposit = _owner_with_rows()
+    _give(owner, deposit, _named(owner, "Income"), "by hand")
+    link_refund(owner, deposit.pk, purchase.pk)
+    _forget_the_link(deposit)
+    unlink_refund(owner, deposit.pk)
+    assert _held(deposit) == (None, "")
+
+
+@pytest.mark.parametrize("purchase_moves", [False, True])
+def test_the_unlink_leaves_an_old_pairs_stored_category_alone(purchase_moves):
+    owner, purchase, deposit = _owner_with_rows()
+    own = _give(owner, deposit, _named(owner, "Income"), "by hand")
+    link_refund(owner, deposit.pk, purchase.pk)
+    pair = _mark_as_transfer(owner, deposit)
+    _forget_the_pair(pair)
+    if purchase_moves:
+        assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    unlink_refund(owner, deposit.pk)
+    assert _held(deposit) == own
+
+    undo_transfer_pair(owner, pair.pk)
+
+    # As for any pair from before: the stored category comes back, and the row keeps the source it has.
+    assert _held(deposit) == ("Groceries", "manual")
+
+
+def test_an_old_pairs_new_mark_stores_the_source():
+    owner, purchase, deposit = _owner_with_rows()
+    link_refund(owner, deposit.pk, purchase.pk)
+    pair = _mark_as_transfer(owner, deposit)
+    _forget_the_pair(pair)
+    undo_transfer_pair(owner, pair.pk)
+    restore_transfer_pair(owner, pair.pk)
+    unlink_refund(owner, deposit.pk)
+    undo_transfer_pair(owner, pair.pk)
+    assert _held(deposit) == (None, "")
+
+
+def test_a_bulk_mark_saved_before_the_earlier_category_was_stored_can_still_be_undone():
+    owner, purchase, deposit = _owner_with_rows()
+    _give(owner, deposit, _named(owner, "Income"), "by hand")
+    link_refund(owner, deposit.pk, purchase.pk)
+    _preview, undo = apply_bulk_edit(
+        owner, matching=Transaction.objects.none(), transaction_ids=[purchase.pk], action=ACTION_MARK_UNTRACKED,
+    )
+    for link in undo.snapshot["rows"][0]["dropped_refund_links"]:
+        del link["category_id_before_link"], link["category_source_before_link"]
+    undo.save()
+    undo_bulk_edit(owner, undo.pk)
+    unlink_refund(owner, deposit.pk)
+    assert _held(deposit) == (None, "")
+
+
+def test_the_export_tells_the_earlier_category_and_no_name_the_member_may_not_see():
+    owner, member = make_person("owner"), make_person("member")
+    make_household(owner, member)
+    purchase, deposit = _rows(owner)
+    own = add_category(owner, "Synthetic pay category")
+    _give(owner, deposit, own, "by hand")
+
+    def exported(person=owner):
+        rows = {row["id"]: row for row in collect_export_tables(person)["transactions"]}
+        return tuple(rows[deposit.pk][f"category_{part}_before_refund_link"] for part in ("id", "name", "source"))
+
+    assert exported() == (None, "", None)
+    link_refund(owner, deposit.pk, purchase.pk)
+    assert exported() == (own.pk, "Synthetic pay category", "manual")
+    leave_household(owner)
+    assert exported() == (own.pk, "", "manual")
+    _forget_the_link(deposit)
+    assert exported() == (None, "", None)
 
 
 # Members who can't see everything.

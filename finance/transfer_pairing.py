@@ -346,6 +346,8 @@ def _snapshot_and_mark(pair, left, right, status, actor):
     with track_deleted_refund_counting((left.pk, right.pk), actor):
         pair.leg_a_category_id_at_mark = left.category_id
         pair.leg_b_category_id_at_mark = right.category_id
+        pair.leg_a_category_source_at_mark = left.category_source
+        pair.leg_b_category_source_at_mark = right.category_source
         pair.status = status
         pair.save(
             update_fields=(
@@ -355,6 +357,8 @@ def _snapshot_and_mark(pair, left, right, status, actor):
                 "reasons",
                 "leg_a_category_id_at_mark",
                 "leg_b_category_id_at_mark",
+                "leg_a_category_source_at_mark",
+                "leg_b_category_source_at_mark",
                 "updated_at",
             )
         )
@@ -422,12 +426,16 @@ def _update_existing_pair(pair, scored, person, freed=()):
         pair.save(update_fields=("confidence", "kind", "reasons", "updated_at"))
 
 
-def _restore_snapshot_category(leg, category_id, actor, record_history):
+def _restore_snapshot_category(leg, category_id, source, actor, record_history):
+    """Put back a leg's category and source from the mark; a source of None is unknown, and the leg keeps its own."""
+    # A category that is the same already changes only to say that a member chose it.
+    chosen = source == Transaction.CategorySource.MANUAL != leg.category_source
     # A split leg's category stays empty; its parts hold the categories.
-    if _is_split(leg) or leg.category_id == category_id:
+    if _is_split(leg) or (leg.category_id == category_id and not chosen):
         return
     previous = leg.category
-    restored = None if category_id is None else Category.objects.get(pk=category_id)
+    # A category deleted since the mark leaves the leg uncategorized.
+    restored = Category.objects.filter(pk=category_id).first()
     previous_label = history_label(previous)
     # An actor who sees this leg never puts back, or reads the name of, a category
     # they cannot see (one from a household they left): the leg keeps its category.
@@ -437,7 +445,10 @@ def _restore_snapshot_category(leg, category_id, actor, record_history):
             return
         previous_label = visible_history_label(actor, previous)
     leg.category = restored
-    leg.save(update_fields=("category", "updated_at"))
+    if source is not None:
+        deleted = restored is None and category_id is not None
+        leg.category_source = Transaction.CategorySource.UNSET if deleted else source
+    leg.save(update_fields=("category", "category_source", "updated_at"))
     record_history(
         leg,
         actor,
@@ -450,8 +461,12 @@ def _restore_snapshot_category(leg, category_id, actor, record_history):
 def _unmark_exclusion(pair, left, right, actor):
     with track_deleted_refund_counting((left.pk, right.pk), actor):
         record_history = _pair_category_history_recorder(left, right)
-        _restore_snapshot_category(left, pair.leg_a_category_id_at_mark, actor, record_history)
-        _restore_snapshot_category(right, pair.leg_b_category_id_at_mark, actor, record_history)
+        _restore_snapshot_category(
+            left, pair.leg_a_category_id_at_mark, pair.leg_a_category_source_at_mark, actor, record_history
+        )
+        _restore_snapshot_category(
+            right, pair.leg_b_category_id_at_mark, pair.leg_b_category_source_at_mark, actor, record_history
+        )
         restore_refund_categories(left, actor, record_history)
         restore_refund_categories(right, actor, record_history)
         pair.status = TransferPair.Status.UNDONE

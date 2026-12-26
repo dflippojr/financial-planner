@@ -101,6 +101,9 @@ CSV_FIELDS = {
         "untracked_transfer",
         "refund_original_id",
         "refund_original_part_id",
+        "category_id_before_refund_link",
+        "category_name_before_refund_link",
+        "category_source_before_refund_link",
         "status",
         "archived_at",
         "fingerprint",
@@ -318,6 +321,7 @@ transactions.csv / transactions.json
   amount_decimal, currency, description, note, kind, source_row_number,
   source_transaction_id, category_id, category_name,
   excluded_from_income_and_spending, untracked_transfer, refund_original_id, refund_original_part_id,
+  category_id_before_refund_link, category_name_before_refund_link, category_source_before_refund_link,
   status, archived_at, fingerprint, import_source
   excluded_from_income_and_spending is true when the row is marked as a
   transfer to or from an untracked account, or when both legs of an
@@ -325,7 +329,11 @@ transactions.csv / transactions.json
   or a rule marked the row as a transfer to or from an account the planner
   doesn't track. refund_original_id is set only when the
   original transaction is also visible. refund_original_part_id is set when that
-  original is split and the chosen part is on a visible transaction. note is the
+  original is split and the chosen part is on a visible transaction.
+  category_id_before_refund_link, its name and its source (manual, rule, split,
+  or blank for a refund that had no category) are what a linked refund had
+  before the link, and gets back if it is unlinked. In JSON the source is null
+  when the row has no link here, or a link from before this was stored. note is the
   member-entered free-text note. import_source is the source of the row's
   import batch; "manual" marks a transaction a member entered by hand.
   category_name here, and in transaction_splits, transaction_tags (tag_name)
@@ -562,7 +570,7 @@ def _visible_refund_originals(person, visible_txn_ids):
         refund_id__in=visible_txn_ids,
         original_id__in=visible_txn_ids,
     )
-    return {link.refund_id: (link.original_id, link.original_part_id) for link in links}
+    return {link.refund_id: link for link in links}
 
 
 def _transaction_rows(person, visible_txn_ids):
@@ -578,7 +586,8 @@ def _transaction_rows(person, visible_txn_ids):
         .order_by("pk")
     )
     for txn in transactions:
-        original_id, original_part_id = refunds.get(txn.pk, (None, None))
+        link = refunds.get(txn.pk)
+        category_id_before_link = link and link.category_id_before_link
         rows.append(
             {
                 "id": txn.pk,
@@ -597,8 +606,11 @@ def _transaction_rows(person, visible_txn_ids):
                 "category_name": category_names.get(txn.category_id, ""),
                 "excluded_from_income_and_spending": txn.pk in excluded,
                 "untracked_transfer": txn.untracked_transfer,
-                "refund_original_id": original_id,
-                "refund_original_part_id": original_part_id,
+                "refund_original_id": link and link.original_id,
+                "refund_original_part_id": link and link.original_part_id,
+                "category_id_before_refund_link": category_id_before_link,
+                "category_name_before_refund_link": category_names.get(category_id_before_link, ""),
+                "category_source_before_refund_link": link and link.category_source_before_link,
                 "status": txn.status,
                 "archived_at": txn.archived_at,
                 "fingerprint": txn.fingerprint,

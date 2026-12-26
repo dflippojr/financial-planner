@@ -1013,6 +1013,7 @@ def reverse_application(principal, application_id):
     category_transaction_ids = [entry.transaction_id for entry in category_entries]
     before = _categories_before(category_entries, application)
     transfer_legs = _transfer_legs(category_transaction_ids)
+    linked_since = _linked_since_the_rule([by_id[pk] for pk in category_transaction_ids])
     following = refunds_following_each(
         RefundLink.objects.filter(original_id__in=category_transaction_ids).values_list("original_id", flat=True)
         if category_transaction_ids else [],
@@ -1046,6 +1047,8 @@ def reverse_application(principal, application_id):
                 Transaction.CategorySource.INHERITED,
                 Transaction.CategorySource.SPLIT,
             ):
+                if txn.pk in linked_since and pending.visible(before[txn.pk][0]):
+                    _carry_into_link(txn.pk, *before[txn.pk])
                 skipped_manual += 1
                 continue
             previous = txn.category
@@ -1059,7 +1062,7 @@ def reverse_application(principal, application_id):
             txn.category_source = restored_source
             pending.restore(txn.pk, previous, restored_category, restored_source)
             if txn.pk in transfer_legs:
-                pending.carry(txn.pk, previous, restored_category)
+                pending.carry(txn.pk, previous, restored_category, restored_source)
             # Linked refunds follow their original, as restore_refund_categories does.
             for refund, part in following.get(txn.pk, ()):
                 pending.restore_refund(refund, restored_category if part is None else part.category)
@@ -1123,28 +1126,67 @@ def _carry_into_transfer_snapshots(carries):
     Marking a transfer records each leg's category so undoing the transfer can
     put it back. If a rule's category is reversed while the leg is marked,
     that snapshot must not bring the reversed category back later. `carries`
-    holds (leg id, removed category id, restored category id); each leg is
-    written once. One UPDATE per leg field covers every category change: a
-    snapshot that still holds the removed category takes the restored one,
-    and any other keeps its value.
+    holds (leg id, removed category id, restored category id, restored source);
+    each leg is written once. One UPDATE per leg field covers every category
+    change: a snapshot that still holds the removed category takes the restored
+    one with its source, and any other keeps its value. An unknown source stays
+    unknown.
     """
     by_change = {}
-    for leg_id, removed_id, restored_id in carries:
-        by_change.setdefault((removed_id, restored_id), []).append(leg_id)
-    leg_ids = [leg_id for leg_id, _removed, _restored in carries]
+    for leg_id, removed_id, restored_id, source in carries:
+        by_change.setdefault((removed_id, restored_id, source), []).append(leg_id)
+    leg_ids = [carry[0] for carry in carries]
     for leg_field in ("leg_a", "leg_b"):
-        snapshot_field = f"{leg_field}_category_id_at_mark"
+        snapshot_field, source_field = f"{leg_field}_category_id_at_mark", f"{leg_field}_category_source_at_mark"
         output_field = TransferPair._meta.get_field(snapshot_field)
         TransferPair.objects.excluding_income_and_spending().filter(  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
             **{f"{leg_field}_id__in": leg_ids}
         ).update(**{snapshot_field: Cast(Case(
             *[
                 When(Q(**{f"{leg_field}_id__in": ids, snapshot_field: removed_id}), then=Value(restored_id))
-                for (removed_id, restored_id), ids in by_change.items()
+                for (removed_id, restored_id, _source), ids in by_change.items()
             ],
             default=F(snapshot_field),
             output_field=output_field,
-        ), output_field=output_field)})
+        ), output_field=output_field), source_field: Case(
+            *[
+                When(
+                    Q(**{f"{leg_field}_id__in": ids, snapshot_field: removed_id, f"{source_field}__isnull": False}),
+                    then=Value(source),
+                )
+                for (removed_id, _restored_id, source), ids in by_change.items()
+            ],
+            default=F(source_field),
+            output_field=TransferPair._meta.get_field(source_field),
+        )})
+
+
+def _linked_since_the_rule(transactions):
+    """The linked refunds among these whose category from before the link was a rule's."""
+    refund_ids = [txn.pk for txn in transactions if txn.category_source in (
+        Transaction.CategorySource.MANUAL, Transaction.CategorySource.INHERITED,
+    )]
+    if not refund_ids:
+        return set()
+    return set(RefundLink.objects.filter(
+        refund_id__in=refund_ids, category_source_before_link=Transaction.CategorySource.RULE,
+    ).values_list("refund_id", flat=True))
+
+
+def _carry_into_link(refund_id, category, source):
+    """Keep a linked refund's earlier category in step with a reversal, for its unlink to put back (#1091).
+
+    The refund itself holds its purchase's category, so the reversal leaves the
+    row alone. A pair marked before the link stores the same earlier category.
+    """
+    category_id = _category_pk(category)
+    RefundLink.objects.filter(refund_id=refund_id).update(
+        category_id_before_link=category_id, category_source_before_link=source,
+    )
+    for leg in ("leg_a", "leg_b"):
+        TransferPair.objects.excluding_income_and_spending().filter(**{  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
+            f"{leg}_id": refund_id, f"{leg}_category_source_at_mark": Transaction.CategorySource.RULE,
+        }).update(**{f"{leg}_category_id_at_mark": category_id, f"{leg}_category_source_at_mark": source})
 
 
 def _category_pk(category):
@@ -1206,8 +1248,8 @@ class _PendingReversal:
         if _category_pk(previous) != _category_pk(category):
             self.restore(refund.pk, previous, category, Transaction.CategorySource.INHERITED)
 
-    def carry(self, leg_id, removed, restored):
-        self.carries.append((leg_id, _category_pk(removed), _category_pk(restored)))
+    def carry(self, leg_id, removed, restored, source):
+        self.carries.append((leg_id, _category_pk(removed), _category_pk(restored), source))
 
     def unmark(self, txn):
         """Remove a rule's mark, as set_mark does."""

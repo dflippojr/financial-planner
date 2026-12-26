@@ -454,7 +454,10 @@ def dropped_refund_links(original_ids):
     links = list(
         RefundLink.objects.filter(original_id__in=original_ids)
         .order_by("pk")
-        .values("pk", "refund_id", "original_part_id", "original_id")
+        .values(
+            "pk", "refund_id", "original_part_id", "original_id",
+            "category_id_before_link", "category_source_before_link",
+        )
     )
     drops = {}
     for link_id, person_id, pair_id in (
@@ -585,7 +588,12 @@ def restore_dropped_refund_links(original, saved_links, refunds_by_id, locked_dr
             - set(item.get("marked_pair_ids", []))
         ):
             continue
-        link = RefundLink.objects.create(refund=refund, original=original, original_part_id=part_id)
+        # A link saved before #1091 has no earlier category: unknown, as on the link itself.
+        link = RefundLink.objects.create(
+            refund=refund, original=original, original_part_id=part_id,
+            category_id_before_link=item.get("category_id_before_link"),
+            category_source_before_link=item.get("category_source_before_link"),
+        )
         DeletedRefundLink.objects.filter(refund=refund).delete()
         record_text_history(refund, actor, TransactionCorrectionHistory.Field.REFUND_LINK, "unlinked", "linked")
         _restore_drops(link, item.get("drops", []), locked_drop_rows, actor)
@@ -670,6 +678,17 @@ def account_ids_in_refunds_touching_transactions(transaction_ids):
     return refund_counterpart_account_ids(transaction_ids)
 
 
+def _own_category(refund):
+    """The category a refund has before a link, as the link stores it for the unlink.
+
+    A copy that an ended link left behind (an archived purchase, a transfer
+    mark) is not the refund's own, so it is stored as none.
+    """
+    if refund.category_source == Transaction.CategorySource.INHERITED:
+        return {"category_id_before_link": None, "category_source_before_link": Transaction.CategorySource.UNSET}
+    return {"category_id_before_link": refund.category_id, "category_source_before_link": refund.category_source}
+
+
 @refund_dependency_transaction
 def link_refund(principal, refund_id, original_id, original_part_id=None):
     person = require_person(principal)
@@ -724,7 +743,9 @@ def link_refund(principal, refund_id, original_id, original_part_id=None):
         inherited = original_part.category
     elif original_part_id is not None:
         raise ValidationError(SPLIT_PART_MISMATCH)
-    link = RefundLink.objects.create(refund=refund, original=original, original_part=original_part)
+    link = RefundLink.objects.create(
+        refund=refund, original=original, original_part=original_part, **_own_category(refund)
+    )
     DeletedRefundLink.objects.filter(refund=refund).delete()
     record_text_history(
         refund,
@@ -779,68 +800,47 @@ def unlink_refund(principal, refund_id):
     refund = next(item for item in locked if item.pk == refund_id)
     RefundLink.objects.filter(pk=link.pk).delete()
     record_text_history(refund, person, TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked")
-    _remove_inherited_category(person, refund)
-    _replace_copies_in_transfer_snapshots(current, refund)
+    _restore_category_from_before_link(person, refund, current)
+    _replace_copies_in_transfer_snapshots(refund)
     schedule_after_category_change([refund.pk])
     return refund
 
 
-def _remove_inherited_category(person, refund):
-    """Take back the category an unlinked refund copied from its purchase; one set since then stays.
+def _restore_category_from_before_link(person, refund, link):
+    """Give an unlinked refund back its own category from before the link (#1091); one set since then stays.
 
-    The category it had before the link is not stored, so the row becomes
-    uncategorized, which rules and suggestions can reach again.
+    It becomes uncategorized, which rules and suggestions can reach again, when
+    it had none, when nothing is stored (a link from before #1091), and when the
+    category is deleted or of a household this member has left.
     """
     if refund.category_source != Transaction.CategorySource.INHERITED:
         # Still a change to the row: undoing an older bulk edit must not relink it.
         refund.save(update_fields=("updated_at",))
         return
-    CategoryBoundary(person).write(refund, None, Transaction.CategorySource.UNSET)
+    category_id, source = link.category_id_before_link, link.category_source_before_link
+    category = Category.objects.filter(pk=category_id).first()
+    unset = Transaction.CategorySource.UNSET
+    if source is None or (category is None and category_id is not None):
+        category, source = None, unset
+    boundary = CategoryBoundary(person)
+    if not boundary.write(refund, category, source):
+        boundary.write(refund, None, unset)
 
 
-def _replace_copies_in_transfer_snapshots(link, refund):
+def _replace_copies_in_transfer_snapshots(refund):
     """Undoing a marked pair must not bring back the category the unlinked refund copied from its purchase.
 
-    Marking a pair stores each leg's category, and undoing it puts that one
-    back. A stored copy takes what the refund holds after the unlink instead;
-    a category the refund had for another reason stays.
+    Marking a pair stores each leg's category and where it came from. A stored
+    copy takes what the refund holds after the unlink; any other category stays,
+    and so does one of unknown source (a pair marked before the source was stored).
     """
+    # Undo passes over a split leg, whose parts hold the categories. If it is
+    # unsplit by then, the row must not become a split one without parts.
+    split = refund.category_source == Transaction.CategorySource.SPLIT
+    source = Transaction.CategorySource.UNSET if split else refund.category_source
     for pair in _marked_pairs_touching([refund.pk]):
-        field = "leg_a_category_id_at_mark" if pair.leg_a_id == refund.pk else "leg_b_category_id_at_mark"
-        if _was_copied_when_marked(link, refund, getattr(pair, field)):
-            TransferPair.objects.filter(pk=pair.pk).update(**{field: refund.category_id})
-
-
-def _was_copied_when_marked(link, refund, category_id):
-    """Whether the category a marked refund had at its mark was the one of its linked purchase.
-
-    The pair stores no source, so this compares two values: the refund was
-    linked when it was marked, and its purchase had the same category then. A
-    different one was chosen for the refund itself. The same one counts as the
-    copy, also when a member had chosen it by hand: history cannot tell those
-    apart. For a split purchase, that is the category of any of its parts.
-    """
-    history = TransactionCorrectionHistory.objects.order_by("pk")
-    field = TransactionCorrectionHistory.Field
-    mark = history.filter(transaction=refund, field_name=field.EXCLUSION, previous_description="included").last()
-    if mark is None:
-        return False
-    # A link dropped for one member alone still stands for the others.
-    linked = history.filter(
-        transaction=refund, field_name=field.REFUND_LINK, only_for__isnull=True, pk__lt=mark.pk
-    ).last()
-    if linked is None or not linked.new_description.startswith("linked"):
-        return False
-    since = history.filter(field_name=field.CATEGORY, pk__gt=mark.pk)
-    changed = since.filter(transaction=link.original).first()
-    if changed is None:
-        source = link.original_part or link.original
-        return source.category_id == category_id
-    # History holds names. The refund's own next change has the name of that time, if it was renamed since.
-    category = None if category_id is None else Category.objects.filter(pk=category_id).first()
-    names = {history_label(category)}
-    names.update(since.filter(transaction=refund).values_list("previous_description", flat=True)[:1])
-    held = changed.previous_description
-    return held in names or (
-        held.startswith("Split: ") and any(f", {name} $" in held.replace("Split: ", ", ", 1) for name in names)
-    )
+        leg = "leg_a" if pair.leg_a_id == refund.pk else "leg_b"
+        if getattr(pair, f"{leg}_category_source_at_mark") == Transaction.CategorySource.INHERITED:
+            TransferPair.objects.filter(pk=pair.pk).update(**{
+                f"{leg}_category_id_at_mark": refund.category_id, f"{leg}_category_source_at_mark": source,
+            })
