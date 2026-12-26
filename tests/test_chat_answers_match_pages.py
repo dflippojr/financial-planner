@@ -2,6 +2,7 @@
 
 import json
 from datetime import date
+from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -9,6 +10,7 @@ from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 
+from finance import simplefin_services
 from finance.ai.tools import (
     cash_flow_totals,
     list_budgets,
@@ -17,12 +19,16 @@ from finance.ai.tools import (
     search_transactions,
     spending_by_category,
 )
+from finance.alert_services import refresh_all_recurring_series
 from finance.budget_services import month_budget_cards, save_budget
 from finance.cash_flow import default_date_range, spending_by_category_report
 from finance.category_services import add_category, ensure_household_categories
 from finance.chat.charts import MAX_CATEGORIES, OTHER_NAME, make_chart
 from finance.models import Budget, Category, Membership, Person, RecurringSeries, RecurringSeriesMember
 from finance.policy_services import accept_policy, current_policy
+from finance.recurring_services import confirm_recurring_series, refresh_recurring_series
+from tests.properties import harness as ledger
+from tests.properties.strategies import APPLE_CARD, Row, simplefin_payload
 from tests.test_chat import PASSWORD, add_txn, checking, make_member
 
 pytestmark = pytest.mark.django_db
@@ -258,6 +264,32 @@ def test_no_shared_bill_reaches_chat_before_every_member_accepted_the_policy():
 
     accept_policy(partner, current_policy())
     assert _listed(person)[1] == [bill.pk]
+
+
+@pytest.mark.parametrize("scheduled", [False, True], ids=["manual sync", "scheduled sync and daily pass"])
+def test_a_bill_with_a_new_price_is_current_in_chat_before_anyone_opens_the_page(scheduled):
+    """Chat reads the stored series and never refreshes them, so a sync has to leave them current (#958)."""
+    person, _partner, household = _partners()
+    card = ledger.make_account(person, "credit_card", household=household)
+    connection = ledger.link_simplefin(person, card, date(2026, 7, 1))
+
+    def charge(month, amount_minor):
+        return Row(date(2026, month, 5), amount_minor, "SYN GYM", "", "")
+
+    ledger.import_rows(person, card, APPLE_CARD, [charge(month, -4000) for month in (7, 8, 9, 10)])
+    refresh_recurring_series(person)
+    confirm_recurring_series(person, RecurringSeries.objects.get(person=person).pk)
+    payload = simplefin_payload([(f"m{month}", charge(month, -9000)) for month in (11, 12)])
+
+    with patch.object(simplefin_services, "fetch_accounts", return_value=payload):
+        simplefin_services.sync_connection(person, connection.pk, ignore_rate_limit=True, scheduled=scheduled)
+    if scheduled:
+        refresh_all_recurring_series()
+    (row,) = json.loads(recurring_series(person, {}).text)["rows"]
+
+    assert row["typical_amount_minor"] == -9000
+    (shown,) = _page(person, "recurring-review").context["confirmed"]
+    assert (row["id"], row["typical_amount_minor"]) == (shown.pk, shown.typical_amount_minor)
 
 
 # Find 24: a budget chart never adds up budgets that count the same spending.
