@@ -88,7 +88,9 @@ def _restore_category_from_before_link(person, refund, link):
     if refund.category_source != Transaction.CategorySource.INHERITED:
         # Still a change to the row: undoing an older bulk edit must not relink it.
         refund.save(update_fields=("updated_at",))
-        parts.delete()
+        # The refund may have stayed split: a member who can't see the purchase's category linked it.
+        if refund.category_source != Transaction.CategorySource.SPLIT:
+            parts.delete()
         return False
     category_id, source = link.category_id_before_link, link.category_source_before_link
     category = Category.objects.filter(pk=category_id).first()

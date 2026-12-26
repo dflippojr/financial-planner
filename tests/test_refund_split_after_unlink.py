@@ -184,6 +184,23 @@ def test_parts_in_categories_of_a_household_the_member_left_do_not_come_back(wor
     _assert_reports_add_up(member)
 
 
+def test_a_refund_that_stayed_split_while_linked_keeps_its_parts(world):
+    # The member can't see the purchase's category any more, so the link copied none and the row stayed split.
+    member = world["member"]
+    account = make_account(member, name="Member Private")
+    purchase = make_transaction(member, account, amount_minor=-52_000, description="Synthetic store")
+    deposit = make_transaction(member, account, amount_minor=50_000, description="Synthetic pay")
+    assign_category(member, purchase.pk, _named(member, "Groceries").pk)
+    _split(member, deposit)
+    leave_household(member)
+    link_refund(member, deposit.pk, purchase.pk)
+    assert _held(deposit) == (None, "split")
+    assert LOST not in _unlink_on_the_page(member, deposit)
+    assert _held(deposit) == (None, "split")
+    assert _parts(deposit) == [("Income", 30_000), ("Dining", 20_000)]
+    _assert_reports_add_up(member)
+
+
 @pytest.mark.parametrize("before", ["none", "by hand", "by a rule", "by a suggestion"])
 @pytest.mark.parametrize("change", ["amount", "transfer"])
 def test_a_whole_category_comes_back_also_after_a_correction_or_a_pair(before, change):
