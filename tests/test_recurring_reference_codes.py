@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from finance.fund_draw_downs import _identity_matches, apply_fund_draw_downs
+from finance.fund_draw_downs import apply_fund_draw_downs
+from finance.funds import identity_matches
 from finance.fund_services import assign_to_fund
 from finance.models import Account, AlertSettings, Person, PlannedItem, RecurringSeries
 from finance.recurring_services import (
@@ -201,8 +202,8 @@ def test_a_funds_payment_with_a_new_code_matches_the_series_its_item_replaces():
     item = SimpleNamespace(category_id=None)
     paid = SimpleNamespace(category_id=None, description="SYNTHINSURE K7Q2M4X8")
     other = SimpleNamespace(category_id=None, description="ZQXINSURE K7Q2M4X8")
-    assert _identity_matches(item, paid, name_letters="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
-    assert not _identity_matches(item, other, name_letters="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
+    assert identity_matches(item, paid, name_letters="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
+    assert not identity_matches(item, other, name_letters="", series_key=merchant_key("SYNTHINSURE P3A1F2C9"))
 
 
 @pytest.mark.django_db
