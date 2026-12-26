@@ -24,20 +24,16 @@ from .households import current_household
 from .input_limits import MAX_TRANSFER_CANDIDATES
 from .ledger_edits import (
     account_viewer_ids,
-    category_visible_to,
     every_viewer_always_sees_legs,
-    history_label,
     legs_seeing_viewers,
     lock_accounts_and_transactions,
     record_member_history,
     record_text_history,
-    visible_history_label,
 )
 from .lifecycle_services import lock_actor_household
 from .models import (
     Account,
     AuditEvent,
-    Category,
     Membership,
     Person,
     Transaction,
@@ -46,9 +42,9 @@ from .models import (
 )
 from .pairing_evidence import has_payment_wording
 from .refund_links import (
+    restore_refund_categories,
     drop_refund_links_for_pair,
     locked_refund_links,
-    restore_refund_categories,
     restore_refund_links_for_pair,
     track_deleted_refund_counting,
 )
@@ -344,10 +340,6 @@ def _occupied_transaction_ids(pairs):
 
 def _snapshot_and_mark(pair, left, right, status, actor):
     with track_deleted_refund_counting((left.pk, right.pk), actor):
-        pair.leg_a_category_id_at_mark = left.category_id
-        pair.leg_b_category_id_at_mark = right.category_id
-        pair.leg_a_category_source_at_mark = left.category_source
-        pair.leg_b_category_source_at_mark = right.category_source
         pair.status = status
         pair.save(
             update_fields=(
@@ -355,10 +347,6 @@ def _snapshot_and_mark(pair, left, right, status, actor):
                 "confidence",
                 "kind",
                 "reasons",
-                "leg_a_category_id_at_mark",
-                "leg_b_category_id_at_mark",
-                "leg_a_category_source_at_mark",
-                "leg_b_category_source_at_mark",
                 "updated_at",
             )
         )
@@ -426,49 +414,16 @@ def _update_existing_pair(pair, scored, person, freed=()):
         pair.save(update_fields=("confidence", "kind", "reasons", "updated_at"))
 
 
-def _restore_snapshot_category(leg, category_id, source, actor, record_history):
-    """Put back a leg's category and source from the mark; a source of None is unknown, and the leg keeps its own."""
-    # A category that is the same already changes only to say that a member chose it.
-    chosen = source == Transaction.CategorySource.MANUAL != leg.category_source
-    # A split leg's category stays empty; its parts hold the categories.
-    if _is_split(leg) or (leg.category_id == category_id and not chosen):
-        return
-    previous = leg.category
-    # A category deleted since the mark leaves the leg uncategorized.
-    restored = Category.objects.filter(pk=category_id).first()
-    previous_label = history_label(previous)
-    # An actor who sees this leg never puts back, or reads the name of, a category
-    # they cannot see (one from a household they left): the leg keeps its category.
-    # Cleanup that reaches a leg the actor cannot see restores it for its own viewers.
-    if actor is not None and actor.pk in account_viewer_ids(leg.account):
-        if not category_visible_to(actor, restored):
-            return
-        previous_label = visible_history_label(actor, previous)
-    leg.category = restored
-    if source is not None:
-        deleted = restored is None and category_id is not None
-        leg.category_source = Transaction.CategorySource.UNSET if deleted else source
-    leg.save(update_fields=("category", "category_source", "updated_at"))
-    record_history(
-        leg,
-        actor,
-        TransactionCorrectionHistory.Field.CATEGORY,
-        previous_label,
-        history_label(restored),
-    )
-
-
 def _unmark_exclusion(pair, left, right, actor):
+    """Count both legs again. Their categories stay: marking changed none, and a newer one wins (#1096).
+
+    A leg's linked refund that still holds a copy follows its purchase, which
+    may have moved on through a member who can't see the refund.
+    """
     with track_deleted_refund_counting((left.pk, right.pk), actor):
         record_history = _pair_category_history_recorder(left, right)
-        _restore_snapshot_category(
-            left, pair.leg_a_category_id_at_mark, pair.leg_a_category_source_at_mark, actor, record_history
-        )
-        _restore_snapshot_category(
-            right, pair.leg_b_category_id_at_mark, pair.leg_b_category_source_at_mark, actor, record_history
-        )
-        restore_refund_categories(left, actor, record_history)
-        restore_refund_categories(right, actor, record_history)
+        restore_refund_categories(left, actor, record_history, copies_only=True)
+        restore_refund_categories(right, actor, record_history, copies_only=True)
         pair.status = TransferPair.Status.UNDONE
         pair.save(update_fields=("status", "updated_at"))
         restore_refund_links_for_pair(pair, actor)
@@ -613,7 +568,7 @@ _MARKED_PAIR_STATUSES = (TransferPair.Status.AUTO_MARKED, TransferPair.Status.CO
 
 
 def unmark_locked_pairs(pairs, locked_by_id, person):
-    """Restore snapshot categories on marked pairs. Caller holds the row locks."""
+    """Undo the exclusion of marked pairs. Caller holds the row locks."""
     for pair in pairs:
         if pair.status not in _MARKED_PAIR_STATUSES:
             continue

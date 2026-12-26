@@ -1,8 +1,9 @@
 """An unlinked refund gets back its category from before the link (#1091), and undoing a transfer pair
 never brings back the category it copied from its purchase (#1071).
 
-The link and the pair store where a category came from. Nothing is worked out
-from equal values or from the history. Synthetic data only.
+The link stores where the category came from, and undoing a pair changes no
+category (#1096). Nothing is worked out from equal values or from the history.
+Synthetic data only.
 """
 
 from datetime import date
@@ -31,7 +32,6 @@ from finance.splits import split_transaction, unsplit_transaction
 from finance.transfer_pairing import (
     confirm_transfer_pair,
     refresh_transfer_pairs,
-    restore_transfer_pair,
     undo_transfer_pair,
 )
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
@@ -249,17 +249,6 @@ def test_a_reversed_rule_leaves_the_same_category_chosen_by_hand_in_a_pair():
     assert _held(deposit) == ("Income", "manual")
 
 
-def test_a_reversed_rule_takes_its_source_out_of_a_marked_pair_too():
-    owner, _purchase, deposit = _owner_with_rows()
-    application = _give_by_rule(owner, _named(owner, "Income"))
-    pair = _mark_as_transfer(owner, deposit)
-    reverse_application(owner, application.pk)
-    pair.refresh_from_db()
-    leg = "leg_a" if pair.leg_a_id == deposit.pk else "leg_b"
-    assert getattr(pair, f"{leg}_category_id_at_mark") is None
-    assert getattr(pair, f"{leg}_category_source_at_mark") == ""
-
-
 def test_a_split_refund_is_split_again_after_the_unlink():
     owner, purchase, deposit = _owner_with_rows()
     split_transaction(owner, deposit.pk, [
@@ -303,7 +292,7 @@ def test_a_pair_marked_before_the_refund_was_linked(world, before):
     assert _held(deposit) == own
 
 
-def test_a_pair_marked_before_the_link_whose_stored_category_was_deleted_can_be_undone(world):
+def test_a_pair_whose_leg_had_a_category_that_was_deleted_can_be_undone(world):
     owner, member = world["owner"], world["member"]
     purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
     deposit = world["txn"](world["shared"], 50_000, "Synthetic pay")
@@ -323,7 +312,6 @@ def test_a_pair_undone_and_marked_again():
     first = _mark_as_transfer(owner, deposit)
     undo_transfer_pair(owner, first.pk)
     link_refund(owner, deposit.pk, purchase.pk)
-    # The second mark stores the copy, over what the first one stored.
     TransferPair.objects.filter(pk=first.pk).delete()
     refresh_transfer_pairs(owner)
     pair = TransferPair.objects.get()
@@ -353,7 +341,7 @@ def test_a_leg_linked_to_another_purchase_before_the_undo(world):
     assert _held(deposit) == own
 
 
-def test_a_category_chosen_by_hand_before_the_mark_comes_back_as_chosen_by_hand():
+def test_a_category_that_the_purchase_replaced_while_paired_does_not_come_back():
     owner, purchase, deposit = _owner_with_rows()
     _give(owner, deposit, _named(owner, "Income"), "by a rule")
     link_refund(owner, deposit.pk, purchase.pk)
@@ -365,8 +353,7 @@ def test_a_category_chosen_by_hand_before_the_mark_comes_back_as_chosen_by_hand(
 
     undo_transfer_pair(owner, pair.pk)
 
-    # With the rule's source, another rule could replace what the member chose.
-    assert _held(deposit) == ("Shopping", "manual")
+    assert _held(deposit) == ("Income", "rule")
 
 
 # Links that end or start in another way.
@@ -397,16 +384,10 @@ def test_a_copy_left_by_a_link_that_ended_another_way_is_not_the_refunds_own_cat
     assert _held(deposit) == (None, "")
 
 
-# Links and pairs from before the sources were stored: unknown, so nothing is worked out for them.
+# Links from before the earlier category was stored: unknown, so nothing is worked out for them.
 
 def _forget_the_link(deposit):
     RefundLink.objects.filter(refund=deposit).update(category_id_before_link=None, category_source_before_link=None)
-
-
-def _forget_the_pair(pair):
-    TransferPair.objects.filter(pk=pair.pk).update(
-        leg_a_category_source_at_mark=None, leg_b_category_source_at_mark=None
-    )
 
 
 def test_an_old_links_refund_becomes_uncategorized_as_before():
@@ -415,36 +396,6 @@ def test_an_old_links_refund_becomes_uncategorized_as_before():
     link_refund(owner, deposit.pk, purchase.pk)
     _forget_the_link(deposit)
     unlink_refund(owner, deposit.pk)
-    assert _held(deposit) == (None, "")
-
-
-@pytest.mark.parametrize("purchase_moves", [False, True])
-def test_the_unlink_leaves_an_old_pairs_stored_category_alone(purchase_moves):
-    owner, purchase, deposit = _owner_with_rows()
-    own = _give(owner, deposit, _named(owner, "Income"), "by hand")
-    link_refund(owner, deposit.pk, purchase.pk)
-    pair = _mark_as_transfer(owner, deposit)
-    _forget_the_pair(pair)
-    if purchase_moves:
-        assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
-    unlink_refund(owner, deposit.pk)
-    assert _held(deposit) == own
-
-    undo_transfer_pair(owner, pair.pk)
-
-    # As for any pair from before: the stored category comes back, and the row keeps the source it has.
-    assert _held(deposit) == ("Groceries", "manual")
-
-
-def test_an_old_pairs_new_mark_stores_the_source():
-    owner, purchase, deposit = _owner_with_rows()
-    link_refund(owner, deposit.pk, purchase.pk)
-    pair = _mark_as_transfer(owner, deposit)
-    _forget_the_pair(pair)
-    undo_transfer_pair(owner, pair.pk)
-    restore_transfer_pair(owner, pair.pk)
-    unlink_refund(owner, deposit.pk)
-    undo_transfer_pair(owner, pair.pk)
     assert _held(deposit) == (None, "")
 
 

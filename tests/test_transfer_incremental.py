@@ -29,8 +29,7 @@ def snapshot():
     return (
         list(TransferPair.objects.order_by('leg_a_id', 'leg_b_id').values_list(
             'leg_a_id', 'leg_b_id', 'status', 'confidence', 'kind', 'reasons',
-            'leg_a_category_id_at_mark', 'leg_b_category_id_at_mark',
-            'leg_a_category_source_at_mark', 'leg_b_category_source_at_mark')),
+            'leg_a_category_id_at_mark', 'leg_b_category_id_at_mark')),
         list(Transaction.objects.order_by('pk').values_list('pk', 'category_id', 'category_source')),
         list(TransactionCorrectionHistory.objects.order_by('transaction_id', 'field_name', 'previous_description', 'new_description').values_list(
             'transaction_id', 'field_name', 'previous_description', 'new_description')),

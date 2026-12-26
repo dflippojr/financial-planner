@@ -309,7 +309,7 @@ def test_a_category_set_by_hand_after_the_link_stays():
     assert (deposit.category_id, deposit.category_source) == (income.pk, "manual")
 
 
-# A marked pair keeps each leg's category from when it was marked, and undoing the pair puts it back.
+# Undoing a marked pair changes no category (#1096), so the refund keeps what it has after the unlink.
 
 def _mark_as_transfer(owner, deposit, savings=None):
     savings = savings or make_account(owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS)
@@ -403,7 +403,7 @@ def test_undoing_a_transfer_pair_does_not_bring_back_the_category_of_a_split_par
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("purchase_moves_to", [None, "Dining", "Income"])
-def test_undoing_a_transfer_pair_brings_back_a_category_chosen_before_the_mark(purchase_moves_to):
+def test_a_category_chosen_before_the_mark_stays_unless_the_purchase_replaced_it(purchase_moves_to):
     owner, purchase, deposit = _linked()
     assign_category(owner, deposit.pk, _named(owner, "Income").pk)
     pair = _mark_as_transfer(owner, deposit)
@@ -412,23 +412,27 @@ def test_undoing_a_transfer_pair_brings_back_a_category_chosen_before_the_mark(p
         deposit.refresh_from_db()
         assert (deposit.category.name, deposit.category_source) == (purchase_moves_to, "inherited")
 
-    assert _unlink_then_undo_the_pair(owner, deposit, pair) == ("Income", "manual")
+    # The newer category is a copy, and the refund had none before the link.
+    expected = (None, "") if purchase_moves_to else ("Income", "manual")
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == expected
 
 
 @pytest.mark.django_db
-def test_the_purchases_own_category_chosen_by_hand_before_the_mark_comes_back():
-    # The same category as the copy, but the pair stores that a member chose it.
+@pytest.mark.parametrize("purchase_moves", [False, True])
+def test_the_purchases_own_category_chosen_by_hand_is_told_from_a_copy(purchase_moves):
     owner, purchase, deposit = _linked()
     for name in ("Income", "Groceries"):
         assign_category(owner, deposit.pk, _named(owner, name).pk)
     pair = _mark_as_transfer(owner, deposit)
-    assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    if purchase_moves:
+        assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
 
-    assert _unlink_then_undo_the_pair(owner, deposit, pair) == ("Groceries", "manual")
+    expected = (None, "") if purchase_moves else ("Groceries", "manual")
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == expected
 
 
 @pytest.mark.django_db
-def test_undoing_a_transfer_pair_brings_back_a_category_from_before_a_later_link(world):
+def test_undoing_a_transfer_pair_keeps_a_category_from_before_a_later_link(world):
     # The member cannot see the other leg, so for them the marked row is an ordinary one to link.
     owner, member = world["owner"], world["member"]
     purchase = world["txn"](world["shared"], -52_000, "Synthetic store")

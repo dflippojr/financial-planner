@@ -602,11 +602,12 @@ def restore_dropped_refund_links(original, saved_links, refunds_by_id, locked_dr
     return restored
 
 
-def restore_refund_categories(original, actor, record_history=record_text_history):
+def restore_refund_categories(original, actor, record_history=record_text_history, *, copies_only=False):
     """Keep linked refunds in their original's category, as assign_category does.
 
     A refund linked to a part of a split original follows that part, since a
-    split original's own category is empty. A refund already there is untouched.
+    split original's own category is empty. A refund already there is untouched,
+    and with `copies_only` so is one that was given its own category since.
     """
     refunds = (
         refunds_following_originals(
@@ -622,6 +623,8 @@ def restore_refund_categories(original, actor, record_history=record_text_histor
     whole_category = None if original.category_id is None else Category.objects.get(pk=original.category_id)
     boundary = CategoryBoundary(actor)
     for refund in refunds:
+        if copies_only and refund.category_source != Transaction.CategorySource.INHERITED:
+            continue
         part = parts.get(refund.pk)
         new_category = whole_category if part is None else part.category
         if refund.category != new_category:
@@ -800,7 +803,6 @@ def unlink_refund(principal, refund_id):
     RefundLink.objects.filter(pk=link.pk).delete()
     record_text_history(refund, person, TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked")
     _restore_category_from_before_link(person, refund, current)
-    _replace_copies_in_transfer_snapshots(refund)
     schedule_after_category_change([refund.pk])
     return refund
 
@@ -824,22 +826,3 @@ def _restore_category_from_before_link(person, refund, link):
     boundary = CategoryBoundary(person)
     if not boundary.write(refund, category, source):
         boundary.write(refund, None, unset)
-
-
-def _replace_copies_in_transfer_snapshots(refund):
-    """Undoing a marked pair must not bring back the category the unlinked refund copied from its purchase.
-
-    Marking a pair stores each leg's category and where it came from. A stored
-    copy takes what the refund holds after the unlink; any other category stays,
-    and so does one of unknown source (a pair marked before the source was stored).
-    """
-    # Undo passes over a split leg, whose parts hold the categories. If it is
-    # unsplit by then, the row must not become a split one without parts.
-    split = refund.category_source == Transaction.CategorySource.SPLIT
-    source = Transaction.CategorySource.UNSET if split else refund.category_source
-    for pair in _marked_pairs_touching([refund.pk]):
-        leg = "leg_a" if pair.leg_a_id == refund.pk else "leg_b"
-        if getattr(pair, f"{leg}_category_source_at_mark") == Transaction.CategorySource.INHERITED:
-            TransferPair.objects.filter(pk=pair.pk).update(**{
-                f"{leg}_category_id_at_mark": refund.category_id, f"{leg}_category_source_at_mark": source,
-            })

@@ -1,7 +1,7 @@
 """A pair unmarked behind a member's back must not move or explain their refund (#580).
 
 Alice's private savings and a household purchase form a marked transfer pair
-that Bob cannot see. When unmarking it restores the linked refund's category,
+that Bob cannot see. When unmarking it brings a linked refund's copy back in step,
 the refund takes the linked part's category, not the split original's empty one.
 Nothing written for it may be listed to Bob.
 """
@@ -79,6 +79,13 @@ class Scenario:
         )
 
 
+def _copy_is_behind(refund, category):
+    """The refund missed a change of its purchase, as when a member who can't see it made the change."""
+    Transaction.objects.filter(pk=refund.pk).update(
+        category=category, category_source=Transaction.CategorySource.INHERITED
+    )
+
+
 def _category_rows(viewer, txn):
     return list(
         TransactionCorrectionHistory.objects.visible_to(viewer)
@@ -154,7 +161,7 @@ def test_undoing_a_hidden_pair_lists_the_refund_change_only_to_who_sees_the_pair
     scene = Scenario()
     scene.mark_pair(category=scene.groceries)
     scene.link()
-    assign_category(scene.bob, scene.refund.pk, scene.dining.pk)
+    _copy_is_behind(scene.refund, scene.dining)
     bob_rows = _category_rows(scene.bob, scene.refund)
     alice_rows = _category_rows(scene.alice, scene.refund)
     events = _refund_audit_events(scene.refund)
@@ -168,7 +175,7 @@ def test_undoing_a_hidden_pair_lists_the_refund_change_only_to_who_sees_the_pair
     assert _refund_audit_events(scene.refund) == events
 
 
-def test_undoing_a_hidden_pair_lists_the_leg_restore_only_to_who_sees_the_pair():
+def test_undoing_a_hidden_pair_keeps_the_legs_newer_category_and_lists_nothing():
     scene = Scenario()
     scene.mark_pair(category=scene.groceries)
     assign_category(scene.bob, scene.purchase.pk, scene.dining.pk)
@@ -178,9 +185,9 @@ def test_undoing_a_hidden_pair_lists_the_leg_restore_only_to_who_sees_the_pair()
     undo_transfer_pair(scene.alice, scene.pair.pk)
 
     scene.purchase.refresh_from_db()
-    assert scene.purchase.category_id == scene.groceries.pk
+    assert scene.purchase.category_id == scene.dining.pk
     assert _category_rows(scene.bob, scene.purchase) == bob_rows
-    assert _category_rows(scene.alice, scene.purchase) == [*bob_rows, ("Dining", "Groceries")]
+    assert _category_rows(scene.alice, scene.purchase) == bob_rows
     assert _refund_audit_events(scene.purchase) == events
 
 
@@ -189,7 +196,7 @@ def test_undoing_a_pair_everyone_sees_still_records_for_everyone():
     # Linked first: marking through the service deletes a link whose viewers all see the legs (#570).
     scene.link()
     scene.mark_pair(category=scene.groceries)
-    assign_category(scene.bob, scene.refund.pk, scene.dining.pk)
+    _copy_is_behind(scene.refund, scene.dining)
     events = _refund_audit_events(scene.refund)
 
     undo_transfer_pair(scene.alice, scene.pair.pk)
@@ -219,6 +226,7 @@ def test_a_member_who_joins_after_the_undo_cannot_read_what_it_wrote():
     scene.mark_pair(category=scene.groceries)
     scene.link()
     assign_category(scene.bob, scene.purchase.pk, scene.dining.pk)
+    _copy_is_behind(scene.refund, scene.groceries)
     membership = Membership.objects.get(person=scene.bob)
     household = membership.household
     purchase_rows = _category_rows(scene.bob, scene.purchase)
@@ -228,8 +236,8 @@ def test_a_member_who_joins_after_the_undo_cannot_read_what_it_wrote():
 
     undo_transfer_pair(scene.alice, scene.pair.pk)
 
-    assert _category_rows(scene.alice, scene.purchase)[-1] == ("Dining", "Groceries")
-    assert _category_rows(scene.alice, scene.refund)[-1] == ("Dining", "Groceries")
+    assert _category_rows(scene.alice, scene.purchase) == purchase_rows
+    assert _category_rows(scene.alice, scene.refund) == [*refund_rows, ("Groceries", "Dining")]
     Membership.objects.create(person=scene.bob, household=household)
     assert _category_rows(scene.bob, scene.purchase) == purchase_rows
     assert _category_rows(scene.bob, scene.refund) == refund_rows

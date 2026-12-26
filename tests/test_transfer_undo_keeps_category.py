@@ -10,8 +10,8 @@ import pytest
 
 from finance.bulk_edit_services import ACTION_CATEGORY, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category
-from finance.models import AuditEvent, Transaction, TransactionCorrectionHistory, TransferPair
-from finance.refund_links import link_refund
+from finance.models import AuditEvent, RefundLink, Transaction, TransactionCorrectionHistory, TransferPair
+from finance.refund_links import link_refund, unlink_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule
 from finance.transfer_pairing import (
     refresh_transfer_pairs,
@@ -22,7 +22,7 @@ from finance.transfer_pairing import (
 from tests import test_untracked_transfers as untracked
 from tests.test_budgets import add_budget
 from tests.test_refund_unlink import _named, _reports
-from tests.test_transaction_splits import make_transaction
+from tests.test_transaction_splits import make_account, make_transaction
 from tests.test_untracked_transfers import MONTH
 
 pytestmark = pytest.mark.django_db
@@ -202,6 +202,68 @@ def test_a_category_chosen_for_a_refund_stays_when_its_purchases_pair_is_undone(
     assign_category(member, refund.pk, _named(owner, "Dining").pk)
     undo_transfer_pair(owner, pair.pk)
     assert _held(refund) == ("Dining", "manual")
+
+
+def test_a_legs_refund_follows_its_purchase_after_the_undo(world):
+    owner = world["owner"]
+    purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
+    refund = world["txn"](world["shared"], 5_000, "Synthetic return")
+    assign_category(owner, purchase.pk, world["shopping"].pk)
+    link_refund(owner, refund.pk, purchase.pk)
+    pair = _pair(world, purchase)
+    assert RefundLink.objects.exists()  # Dropped for the owner alone: the member can't see the other leg.
+    assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    undo_transfer_pair(owner, pair.pk)
+    assert _held(purchase) == ("Dining", "manual")
+    assert _held(refund) == ("Dining", "inherited")
+
+
+@pytest.mark.parametrize("chosen", [False, True])
+def test_a_private_refund_catches_up_with_its_purchase_unless_it_has_its_own_category(world, chosen):
+    """The purchase was changed by a member who can't see the refund, so the refund missed it until the undo."""
+    owner, member = world["owner"], world["member"]
+    purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
+    refund = world["txn"](world["private"], 5_000, "Synthetic return")
+    assign_category(owner, purchase.pk, world["shopping"].pk)
+    link_refund(owner, refund.pk, purchase.pk)
+    if chosen:
+        assign_category(owner, refund.pk, world["income"].pk)
+    make_transaction(
+        member, make_account(member, name="Synthetic Member Private"), amount_minor=52_000,
+        transaction_date=purchase.transaction_date + timedelta(days=1), description="Synthetic transfer counterpart",
+    )
+    refresh_transfer_pairs(member)
+    pair = TransferPair.objects.get()
+    assert pair.status == TransferPair.Status.AUTO_MARKED
+    assign_category(member, purchase.pk, _named(owner, "Dining").pk)
+    held = ("Income", "manual") if chosen else ("Shopping", "inherited")
+    assert _held(refund) == held
+
+    set_transfer_window_days(owner, 0)
+
+    pair.refresh_from_db()
+    assert pair.status == TransferPair.Status.UNDONE
+    assert _held(refund) == (held if chosen else ("Dining", "inherited"))
+
+
+@pytest.mark.parametrize("unpaired", UNPAIRINGS)
+def test_a_category_stored_by_an_old_mark_is_never_put_back(world, unpaired):
+    """Pairs marked before #1096 keep the ids they stored; here they differ from what the rows have."""
+    owner = world["owner"]
+    purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
+    refund = world["txn"](world["shared"], 50_000, "Synthetic pay")
+    assign_category(owner, purchase.pk, world["shopping"].pk)
+    link_refund(owner, refund.pk, purchase.pk)
+    pair = _pair(world, refund, days=1)
+    old = {"leg_a_category_id_at_mark": world["income"].pk, "leg_b_category_id_at_mark": world["income"].pk}
+    TransferPair.objects.filter(pk=pair.pk).update(**old)
+    unlink_refund(owner, refund.pk)
+    assert _held(refund) == (None, "")
+
+    UNPAIRINGS[unpaired](world, pair)
+
+    assert not Transaction.objects.filter(pk__in=(pair.leg_a_id, pair.leg_b_id), category__isnull=False).exists()
+    assert TransferPair.objects.filter(pk=pair.pk, **old).exists()
 
 
 def test_the_undo_adds_no_category_to_any_history_and_tells_the_member_nothing(world):

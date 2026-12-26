@@ -199,7 +199,7 @@ def test_delete_repairs_transfer_partner_refunds_and_recurring_series():
 
     assert_no_rows_reference(shared_id)
     private_leg.refresh_from_db()
-    assert private_leg.category_id == groceries.pk
+    assert private_leg.category_id == dining.pk  # Chosen after the pairing, so it stays (#1096).
     assert TransactionCorrectionHistory.objects.filter(
         transaction=private_leg,
         field_name=TransactionCorrectionHistory.Field.EXCLUSION,

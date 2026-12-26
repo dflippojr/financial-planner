@@ -469,12 +469,10 @@ class TransferPair(models.Model):
     kind = models.CharField(max_length=12, choices=Kind)
     confidence = models.CharField(max_length=4, choices=Confidence)
     reasons = models.JSONField(validators=(validate_reason_list,))
+    # Neither written nor read since #1096: undoing a pair changes no category.
+    # Pairs marked before that keep what is stored; dropping the columns is a later step.
     leg_a_category_id_at_mark = models.PositiveIntegerField(null=True, blank=True)
     leg_b_category_id_at_mark = models.PositiveIntegerField(null=True, blank=True)
-    # Where each of those categories came from (Transaction.CategorySource). None
-    # means unknown: the pair was marked before this was stored (#1071).
-    leg_a_category_source_at_mark = models.CharField(max_length=9, null=True, blank=True)
-    leg_b_category_source_at_mark = models.CharField(max_length=9, null=True, blank=True)
     # Set only when a member undoes the pair (#635), so only those pairs can be
     # restored; a suggestion that revalidation retires as UNDONE leaves them null.
     undone_at = models.DateTimeField(null=True, blank=True)
@@ -610,7 +608,7 @@ class RefundLink(models.Model):
     )
     # The refund's own category from before the link, for the unlink to put back
     # (#1091). A source of None means unknown: the link is from before this was
-    # stored. A plain id, as on TransferPair, so it never holds up a deletion.
+    # stored. A plain id, so it never holds up a deletion.
     category_id_before_link = models.PositiveIntegerField(null=True, blank=True)
     category_source_before_link = models.CharField(max_length=9, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
