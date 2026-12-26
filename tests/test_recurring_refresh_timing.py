@@ -18,7 +18,7 @@ import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management import call_command
 from django.db import connection as database
-from django.db import connections, transaction
+from django.db import IntegrityError, connections, transaction
 from django.test import Client
 from django.urls import reverse
 
@@ -439,11 +439,8 @@ def test_a_refresh_no_lock_protects_does_not_undo_a_newer_one(confirmed, in_call
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("stored", ["empty", "current"])
-def test_two_refreshes_from_the_same_signature_store_one_suggestion(stored, caplog):
-    """One stores the suggestion as the other is about to; with a current signature neither write changes it.
-
-    The one that detects again logs whose refresh it was and the error's type, not its text.
-    """
+def test_two_refreshes_from_the_same_signature_store_one_suggestion(stored):
+    """One stores the suggestion as the other is about to; with a current signature neither write changes it."""
     member = Importer(7, 8, 9, 10)
     if stored == "current":
         signature = recurring_services._inputs_signature(member.owner)
@@ -458,12 +455,29 @@ def test_two_refreshes_from_the_same_signature_store_one_suggestion(stored, capl
 
     assert outcomes == {"action": "ok", "sync": "ok"}
     assert charges(only_series(member.owner)) == member.ids()
-    retries = [record for record in caplog.records if record.name == "finance.recurring_services"]
-    assert [record.getMessage() for record in retries] == [
-        f"Recurring refresh for member {member.owner.pk} detects again (IntegrityError)."
-    ]
-    assert retries[0].levelno == logging.ERROR
-    assert retries[0].exc_info is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_refresh_that_detects_again_after_a_duplicate_logs_member_and_error_type(monkeypatch, caplog):
+    """The error is raised by hand: SQLite lets one refresh write at a time, so no race gives it there."""
+    member = Importer(7, 8, 9, 10)
+    real = recurring_services._create_series
+    failures = [IntegrityError("SYN GYM is a stored value")]
+
+    def fails_once(*args):
+        if failures:
+            raise failures.pop()
+        return real(*args)
+
+    monkeypatch.setattr(recurring_services, "_create_series", fails_once)
+    refresh_recurring_series(member.owner)
+
+    assert charges(only_series(member.owner)) == member.ids()
+    [record] = [record for record in caplog.records if record.name == "finance.recurring_services"]
+    assert record.getMessage() == f"Recurring refresh for member {member.owner.pk} detects again (IntegrityError)."
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is None
+    assert "SYN GYM" not in caplog.text
 
 
 @pytest.mark.django_db(transaction=True)
