@@ -274,6 +274,10 @@ def _in_confirmed_amount_band(confirmed_typical, detected_typical):
     return abs(Decimal(abs(detected_typical) - center)) <= limit
 
 
+# The public name, for a fund's payment (`funds.match_payments`).
+in_confirmed_amount_band = _in_confirmed_amount_band
+
+
 def typical_amount_minor_from(transactions):
     ordered = sorted(transactions, key=_charge_order)
     window = ordered[-3:] if len(ordered) > 3 else ordered

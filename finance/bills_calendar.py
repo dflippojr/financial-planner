@@ -155,8 +155,9 @@ def _late_planned_expenses(principal, sources, today, selected_ids):
     can see (`visible_payments`, #1090). Without one, as for early income, the
     amount decides: an outflow of exactly the item's amount on a selected
     account, on or after the occurrence, pays it. Each outflow pays one
-    occurrence, so one that a fund recorded for a bill ends no other. A wrong match drops a bill that is still to come and leaves the
-    forecast high (owner's choice of matching). With no account selected,
+    occurrence, so one that a fund recorded for a bill ends no other. A wrong
+    match drops a bill that is still to come and leaves the forecast high
+    (owner's choice of matching). With no account selected,
     whether it was paid is unknown and there is no expected balance, so nothing
     is late.
     """

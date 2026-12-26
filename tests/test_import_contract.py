@@ -63,7 +63,7 @@ PACKAGE = "finance"
 ROOT_MODULE = "__init__"
 
 # Measured on main at a4fc0ac. Lower these as they fall; raising one is a gate change.
-MAX_FUNCTION_IMPORTS = 202
+MAX_FUNCTION_IMPORTS = 201
 MAX_CYCLE_SIZE = 65
 
 # Today's private cross-module imports (main at a4fc0ac; the ai_* and chat_* keys renamed to
@@ -110,7 +110,6 @@ PRIVATE_IMPORT_BASELINE = frozenset({
     "chat.services -> ai.jobs._connection_marker",
     "csv_import.services -> lifecycle_services._lock_visible_account_with_pair_and_refund_counterparts",
     "csv_import.services -> lifecycle_services._visible_account_for_update",
-    "fund_draw_downs -> recurring_services._in_confirmed_amount_band",
     "manual_entry_services -> lifecycle_services._visible_account_for_update",
     "net_worth_views -> account_views._active_visible_account",
     "spending_trends -> cash_flow._change_from_previous",

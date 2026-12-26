@@ -12,13 +12,15 @@ account and takes no new money until it is moved or its scope changes.
 
 from datetime import date, timedelta
 
-from django.db.models import Sum
+from django.db.models import Exists, OuterRef, Sum
 
 from .access import visible_rows
-from .models import Account, BalanceSnapshot, FundEntry, PlannedItem, SavingsGoal, Transaction
+from .ledger_counting import exclusion_exists_for
+from .models import Account, BalanceSnapshot, FundEntry, Membership, PlannedItem, SavingsGoal, Transaction
 from .balance_history import source_rank_expression
 from .net_worth import signed_balance_minor
 from .projection import occurrence_dates
+from .recurring_services import cadence_tolerance_days, in_confirmed_amount_band, letters_key, merchant_key
 
 # Cash accounts that can be split into funds.
 SHARE_ACCOUNT_TYPES = (Account.Type.CHECKING, Account.Type.SAVINGS)
@@ -122,11 +124,128 @@ def occurrence_tolerance_days(cadence):
 
     A one-time item takes the annual tolerance.
     """
-    from .recurring_services import cadence_tolerance_days
-
     if cadence == PlannedItem.Cadence.ONE_TIME:
         cadence = PlannedItem.Cadence.ANNUAL
     return cadence_tolerance_days(cadence)
+
+
+def fund_reader(goal):
+    """The member whose view judges transfer pairs, and whether only household legs count."""
+    if goal.scope == SavingsGoal.Scope.HOUSEHOLD:
+        membership = (
+            Membership.objects.filter(household_id=goal.household_id, ended_at__isnull=True, person__isnull=False)
+            .select_related("person")
+            .order_by("joined_at", "pk")
+            .first()
+        )
+        return (membership.person if membership else None), True
+    return goal.owner, False
+
+
+def candidate_transactions(goal, reader, household_only, *, recorded_for=None):
+    """Outflows the fund may read that no fund has recorded yet.
+
+    `recorded_for` also keeps those that a fund's counted draw-down recorded for
+    that item, for a fund linked to it later. An undone one stays out: it is
+    not this bill's payment.
+    """
+    entries = FundEntry.objects.filter(transaction_id=OuterRef("pk"))
+    if recorded_for is not None:
+        entries = entries.exclude(planned_item_id=recorded_for.pk, undone_at__isnull=True)
+    if household_only:
+        accounts = Account.objects.filter(scope=Account.Scope.HOUSEHOLD, household_id=goal.household_id)
+    else:
+        accounts = visible_rows(Account, reader)
+    return (
+        Transaction.objects.filter(
+            account__in=accounts,
+            status=Transaction.Status.ACTIVE,
+            kind=Transaction.Kind.CASH_FLOW,
+            account__status=Account.Status.ACTIVE,
+            account__archived_at__isnull=True,
+            amount_minor__lt=0,
+        )
+        .annotate(_excluded=exclusion_exists_for(reader, household_only=household_only))
+        .filter(_excluded=False)
+        .exclude(Exists(entries))
+    )
+
+
+def identity_matches(item, txn, *, name_letters, series_key):
+    if item.category_id is not None and txn.category_id == item.category_id:
+        return True
+    if series_key and merchant_key(txn.description) == series_key:
+        return True
+    return bool(name_letters) and f" {name_letters} " in f" {letters_key(txn.description)} "
+
+
+def match_payments(item, candidates, occurrences, taken):
+    """Pairs (occurrence, transaction) for each occurrence outside `taken` that one of `candidates` pays."""
+    rows = [
+        txn for txn in candidates.order_by("transaction_date", "pk")
+        if in_confirmed_amount_band(item.amount_minor, txn.amount_minor)
+    ]
+    if not rows:
+        return []
+    name_letters = letters_key(item.name)
+    series_key = item.replaces_series.merchant_key if item.replaces_series_id and item.replaces_series else ""
+    rows = [txn for txn in rows if identity_matches(item, txn, name_letters=name_letters, series_key=series_key)]
+    tolerance = occurrence_tolerance_days(item.cadence)
+    used = set()
+    pairs = []
+    for occurrence in occurrences:
+        if occurrence in taken:
+            continue
+        window = [
+            txn for txn in rows
+            if txn.pk not in used and abs((txn.transaction_date - occurrence).days) <= tolerance
+        ]
+        if not window:
+            continue
+        txn = min(
+            window,
+            key=lambda row: (
+                abs((row.transaction_date - occurrence).days),
+                abs(abs(row.amount_minor) - item.amount_minor),
+                row.pk,
+            ),
+        )
+        used.add(txn.pk)
+        pairs.append((occurrence, txn))
+    return pairs
+
+
+def payments_before_link(goal, item, *, since=None, taken=()):
+    """{occurrence date: transaction id} of the due dates that a payment from before the link settles (#1090).
+
+    The payment is matched as a draw-down is, except that it is dated before
+    the day of the link. The window a linked fund looks back over stays the
+    same: no occurrence from more than the posting tolerance before the link.
+    Nothing is stored, and the fund's money does not change: the payment was
+    not made from it. `since` and `taken` leave out occurrences that the caller
+    does not need.
+    """
+    linked_on = goal.planned_item_linked_on
+    if linked_on is None:
+        return {}
+    tolerance = timedelta(days=occurrence_tolerance_days(item.cadence))
+    first = linked_on - tolerance
+    occurrences = [
+        hit
+        for hit in occurrence_dates(
+            item.start_date, item.end_date, item.cadence, max(first, since or first), linked_on + tolerance
+        )
+        if hit not in taken
+    ]
+    if not occurrences:
+        return {}
+    reader, household_only = fund_reader(goal)
+    if reader is None:
+        return {}
+    candidates = candidate_transactions(goal, reader, household_only, recorded_for=item).filter(
+        transaction_date__gte=occurrences[0] - tolerance, transaction_date__lt=linked_on
+    )
+    return {occurrence: txn.pk for occurrence, txn in match_payments(item, candidates, occurrences, ())}
 
 
 def paid_occurrences(goal, item, *, since=None):
@@ -137,8 +256,6 @@ def paid_occurrences(goal, item, *, since=None):
     settles (#1090), which draws nothing. `since` leaves out older occurrences
     of the second kind.
     """
-    from .fund_draw_downs import payments_before_link
-
     drawn = dict(
         FundEntry.objects.filter(goal_id=goal.pk, planned_item_id=item.pk, kind=FundEntry.Kind.DRAW_DOWN)
         .filter(FundEntry.counted_filter())
