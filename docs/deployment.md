@@ -295,6 +295,14 @@ heartbeat recovery.
 
 Calculated past balances (#636) add migration 0078, which adds `calculated` to `BalanceSnapshot.source` and to its check constraint. It changes no existing row and needs no env change. Rolling it back (`python manage.py migrate finance 0077`) deletes every calculated balance first, because the old constraint allows only `simplefin` and `manual`; members can calculate them again after a later upgrade. SimpleFIN and manual balances are untouched either way. Take the usual verified manual backup before deploying it.
 
+Refund links and transfer pairs (#1071, #1091, #1096) add migration 0110, two nullable columns; it changes no row and needs no env change. Stop the old background process before `up -d` in the steps below:
+
+```bash
+docker compose --env-file "$Config" stop background
+```
+
+Otherwise it can still run for some seconds beside the new app. If it un-pairs two rows that the new app has just marked as a transfer, both lose their category: the new release no longer fills the columns that the old one restores from. `up -d` starts the new `background`.
+
 Review release notes and take a verified manual backup first. **If the release adds a migration (any new file under `finance/migrations/` since the running revision), deploy only after the [deploy rehearsal](#deploy-rehearsal) prints PASS for it.** Then, in the checkout on `main`, note the running revision, pull the approved one, and run:
 
 Use a Bash subshell so the event recorder is stopped on success, failure or interruption:
@@ -362,7 +370,7 @@ If any other check fails, roll back. In the operator shell, set `Config` to the 
   WHERE a.id = pair.leg_a_id AND b.id = pair.leg_b_id AND pair.status IN ('auto_marked', 'confirmed');
   ```
 
-- *Before going forward again after a release without 0109.* A pair that a member confirmed there has no `decided_at`, so an older pair that has a time would take its row back at the first refresh. Clear the times; the pair that holds a row then keeps it:
+- *Before going forward again, only if the release you went back to had no 0109.* If it had 0109, skip this: its times are right, and clearing them can drop a member's latest decision. Without 0109, a pair that a member confirmed there has no `decided_at`, so an older pair that has a time would take its row back at the first refresh. Clear the times; the pair that holds a row then keeps it:
 
   ```sql
   UPDATE finance_transferpair SET decided_at = NULL;

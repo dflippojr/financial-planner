@@ -212,6 +212,18 @@ refund uncategorized. If the refund still held
 the copy of an ended link, that is stored as no category. Reversing a rule
 whose category is stored there replaces it.
 
+A stored source of `split` needs more than the two columns. The refund's
+`TransactionSplit` rows stay while it is linked, but its source is `inherited`
+then, so its amount can be corrected and it can be marked as a transfer leg. The
+unlink therefore applies the rules of `split_transaction` to the row as it is
+then (`earlier_split_label`). If they hold, the row is split again and the
+transfer pairs are refreshed, as after a new split. If not, it becomes
+uncategorized and `unlink_refund` returns True, so that the page can say so.
+Whenever the refund is not split after the unlink, its parts are deleted: the
+category filter of the transaction list and the export read them without looking
+at the source. The other sources need no such check, because an ordinary row
+keeps a whole category through a correction or a transfer mark too.
+
 Undoing a transfer pair changes no category of its legs (#1096), so a refund that
 is also a leg keeps what it has after the unlink.
 

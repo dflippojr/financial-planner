@@ -260,7 +260,7 @@ def test_a_split_refund_is_split_again_after_the_unlink():
     assert deposit.splits.count() == 2
 
 
-def test_undoing_a_pair_never_splits_a_row_that_was_unsplit():
+def test_undoing_a_pair_never_splits_a_row_whose_parts_the_unlink_dropped():
     owner, purchase, deposit = _owner_with_rows()
     split_transaction(owner, deposit.pk, [
         (_named(owner, "Income").pk, 30_000), (_named(owner, "Dining").pk, 20_000),
@@ -268,10 +268,12 @@ def test_undoing_a_pair_never_splits_a_row_that_was_unsplit():
     link_refund(owner, deposit.pk, purchase.pk)
     pair = _mark_as_transfer(owner, deposit)
     unlink_refund(owner, deposit.pk)
-    unsplit_transaction(owner, deposit.pk, _named(owner, "Income").pk)
-    if TransferPair.objects.get(pk=pair.pk).status == TransferPair.Status.CONFIRMED:
-        undo_transfer_pair(owner, pair.pk)
-    assert _held(deposit)[1] != "split"
+    # A leg of a marked pair is not split again, so there is nothing to unsplit.
+    with pytest.raises(PermissionDenied):
+        unsplit_transaction(owner, deposit.pk, _named(owner, "Income").pk)
+    undo_transfer_pair(owner, pair.pk)
+    assert _held(deposit) == (None, "")
+    assert deposit.splits.count() == 0
 
 
 # Other orders of linking, marking and undoing.

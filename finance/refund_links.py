@@ -29,6 +29,7 @@ from .ledger_edits import (
     record_text_history,
     refund_counterpart_account_ids,
 )
+from .lifecycle_services import lock_actor_household
 from .models import (
     Account,
     Category,
@@ -789,13 +790,22 @@ def unlink_refund(principal, refund_id):
 
     A link that is gone, whose purchase this member cannot see, or that was
     dropped for them alone gets the same refusal, so none reveals the others.
+
+    Returns whether the refund lost the split it had before the link, because
+    its parts no longer fit the row.
     """
+    from .transfer_pairing import household_pairing_account_ids, refresh_household_transfer_pairs
+
     person = require_person(principal)
     if not visible_rows(Transaction, person).filter(pk=refund_id, status=Transaction.Status.ACTIVE).exists():
         raise PermissionDenied(DENIED)
     link = _visible_refund_link(person, refund_id)
     if link is None:
         raise ValidationError(REFUND_NOT_LINKED)
+    if link.category_source_before_link == Transaction.CategorySource.SPLIT:
+        # The pair refresh below reads these accounts, as in split_transaction.
+        lock_actor_household(person)
+        lock_refund_dependency_accounts(household_pairing_account_ids(person))
     # The locks and order of link_refund (household, accounts, both rows), then also the original's links.
     locked = lock_accounts_and_transactions(person, [link.refund, link.original])
     still_linked = {item.pk for item in locked_refund_links([link.original_id])}
@@ -807,9 +817,12 @@ def unlink_refund(principal, refund_id):
     refund = next(item for item in locked if item.pk == refund_id)
     RefundLink.objects.filter(pk=link.pk).delete()
     record_text_history(refund, person, TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked")
-    _restore_category_from_before_link(person, refund, current)
+    split_lost = _restore_category_from_before_link(person, refund, current)
+    if refund.category_source == Transaction.CategorySource.SPLIT:
+        # A split row is no transfer leg: a suggestion, or a pair this member can't see, gives way.
+        refresh_household_transfer_pairs(person, [refund.pk])
     schedule_after_category_change([refund.pk])
-    return refund
+    return split_lost
 
 
 def _restore_category_from_before_link(person, refund, link):
@@ -818,16 +831,36 @@ def _restore_category_from_before_link(person, refund, link):
     It becomes uncategorized, which rules and suggestions can reach again, when
     it had none, when nothing is stored (a link from before #1091), and when the
     category is deleted or of a household this member has left.
+
+    A split comes back only if the member could make it now: the amount may have
+    been corrected and the row marked as a transfer while it was linked, which a
+    split row refuses. Parts that no longer count are deleted. Returns whether
+    a split was lost that way.
     """
+    from .splits import earlier_split_label
+
+    parts = TransactionSplit.objects.filter(transaction=refund)
     if refund.category_source != Transaction.CategorySource.INHERITED:
         # Still a change to the row: undoing an older bulk edit must not relink it.
         refund.save(update_fields=("updated_at",))
-        return
+        parts.delete()
+        return False
     category_id, source = link.category_id_before_link, link.category_source_before_link
     category = Category.objects.filter(pk=category_id).first()
     unset = Transaction.CategorySource.UNSET
     if source is None or (category is None and category_id is not None):
         category, source = None, unset
     boundary = CategoryBoundary(person)
-    if not boundary.write(refund, category, source):
+    if source == Transaction.CategorySource.SPLIT:
+        split_label = earlier_split_label(person, refund, boundary)
+        if split_label is not None:
+            def record_split(txn, actor, field_name, previous, _new):
+                record_text_history(txn, actor, field_name, previous, split_label)
+
+            boundary.write(refund, None, source, record_split)
+            return False
+    split_lost = source == Transaction.CategorySource.SPLIT
+    if split_lost or not boundary.write(refund, category, source):
         boundary.write(refund, None, unset)
+    parts.delete()
+    return split_lost

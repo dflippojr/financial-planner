@@ -13,6 +13,7 @@ CALLERS = {
     "finance/lifecycle_services.py:_lock_visible_account_with_counterparts": "Share/unshare, archive/delete and import undo",
     "finance/lifecycle_services.py:end_current_membership": "Household exit and consequent pair revalidation",
     "finance/refund_links.py:repair_shared_account_refund_links": "Operator maintenance over all accounts",
+    "finance/refund_links.py:unlink_refund": "Household-wide pairing inputs when the unlink splits the refund again",
     "finance/rule_services.py:_lock_transactions": "Manual/automatic rule application and reversal",
     "finance/simplefin_services.py:_apply_sync": "Sync inputs locked before inserts or capped cut-over changes; new pairing seeds restart the action",
     "finance/splits.py:split_transaction": "Potential household-wide pairing inputs before editing a split",

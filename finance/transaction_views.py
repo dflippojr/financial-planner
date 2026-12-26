@@ -83,13 +83,17 @@ from .account_locks import lock_account
 
 # Refusals that ask the member to unlink a refund first; the edit page shows them with a link to its Unlink button.
 UNLINK_FIRST = (SPLIT_REFUND_ERROR, REFUND_AMOUNT_ERROR, LINKED_REFUND_REFUSED)
+REFUND_UNLINKED = "Refund unlinked. This transaction counts as if it had never been linked. Check its category."
+REFUND_UNLINKED_SPLIT_LOST = (
+    "Refund unlinked. The parts it was split into before no longer fit this transaction, so it is uncategorized now. "
+    "Choose a category or split it again."
+)
 
 
 def _query_without_page(request):
     params = request.GET.copy()
     params.pop("page", None)
     return params.urlencode()
-
 
 
 @require_GET
@@ -532,13 +536,11 @@ def transaction_unlink_refund(request, transaction_id):
     """Undo a refund link from the refund's own page (#1071)."""
     visible_active_transaction(request.user, transaction_id)
     try:
-        service_or_404(lambda: unlink_refund(request.user, transaction_id))
+        split_lost = service_or_404(lambda: unlink_refund(request.user, transaction_id))
     except ValidationError as exc:
         messages.error(request, first_message(exc, "The refund could not be unlinked."))
     else:
-        messages.success(
-            request, "Refund unlinked. This transaction counts as if it had never been linked. Check its category."
-        )
+        messages.success(request, REFUND_UNLINKED_SPLIT_LOST if split_lost else REFUND_UNLINKED)
     return redirect("transaction-edit", transaction_id=transaction_id)
 
 
