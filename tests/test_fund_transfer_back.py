@@ -284,6 +284,24 @@ def test_without_room_the_real_payment_takes_the_money_right_away(no_room):
     assert account_position(no_room.savings, today=TODAY).shortfall_minor == 0
 
 
+def test_a_smaller_real_payment_is_recorded_even_when_nothing_is_unassigned(no_room):
+    """1,200.00 waits and 1,150.00 is paid: the 50.00 between them has no room, so it leaves the fund, and says so."""
+    assign_to_fund(no_room.owner, no_room.other, 20_000, today=TODAY)
+    real = make_transaction(no_room.owner, no_room.checking, on=date(2026, 12, 12), amount_minor=-115_000,
+                            description="SYNTHETIC CAR INSURANCE CO")
+    (drawn,) = no_room.daily_pass()
+    assert (drawn.transaction, drawn.amount_minor) == (real, -115_000)
+    assert (no_room.held, no_room.due, _entry(no_room)) == (0, NEXT_DUE, (-BILL, True, None))
+    assert account_position(no_room.savings, today=TODAY).unassigned_minor == 0
+    released = FundEntry.objects.get(goal=no_room.fund, kind="release")
+    assert (released.amount_minor, released.actor, released.entry_date) == (-5_000, None, real.transaction_date)
+    assert _events(no_room) == ["drawn", "fund_put_back", "drawn", "fund_rest_released"]
+    page = signed_in(no_room.owner).get(reverse("savings-goal-fund", args=[no_room.fund.pk])).content.decode()
+    assert "Taken out by the app: the account had no room for this rest of a transfer's money" in page
+    no_room.daily_pass()
+    assert (no_room.held, FundEntry.objects.filter(goal=no_room.fund).count()) == (0, 4)
+
+
 def test_a_mark_removed_while_the_money_waits_leaves_the_draw_down_alone(no_room):
     undo_transfer_pair(no_room.owner, no_room.pair.pk)
     release_from_fund(no_room.owner, no_room.other, 100_000, today=TODAY)

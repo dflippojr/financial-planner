@@ -147,10 +147,15 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
         held = max(assigned_minor(goal), 0)
         # A transfer that waits for room gives its date to the real payment, which takes the money right away.
         waiting = transfer_draw_downs(goal).filter(planned_item=item, occurrence_date=occurrence).first()
+        rest = 0
         if waiting is not None:
-            held -= waiting.amount_minor
-            if not _put_back_transfer(goal, reader, waiting, drawn_again=min(abs(txn.amount_minor), held)):
-                continue
+            returned = -waiting.amount_minor
+            held += returned
+            drawn = min(abs(txn.amount_minor), held)
+            if not _put_back_transfer(goal, reader, waiting, drawn_again=drawn):
+                # What the payment leaves has no room either. It is taken out below, so the fund holds what it held.
+                rest = returned - drawn
+                _put_back_transfer(goal, reader, waiting, drawn_again=returned)
         _retire_stale(goal, item, occurrence)
         entry = FundEntry.objects.create(
             goal=goal,
@@ -163,6 +168,12 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
             occurrence_date=occurrence,
         )
         _record_draw_down(goal, reader, txn.pk)
+        if rest:
+            FundEntry.objects.create(
+                goal=goal, kind=FundEntry.Kind.RELEASE, reason=FundEntry.Reason.BALANCE_DROP, amount_minor=-rest,
+                entry_date=txn.transaction_date,
+            )
+            _record_draw_down(goal, reader, txn.pk, operation="fund_rest_released")
         created.append(entry)
     return created
 

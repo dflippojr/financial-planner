@@ -194,24 +194,38 @@ def funds_with_transfers(*, transaction_ids=None, put_back=False):
     ).order_by("pk")
 
 
+def _without_deleted_members(goal, entries, moment):
+    """Leave out the entries whose `moment` a member who has since deleted their data may be behind.
+
+    Such an entry names nobody, like the app's own. The member's place in the
+    household keeps its dates, so whatever happened within them may be theirs.
+    """
+    if goal.scope != SavingsGoal.Scope.HOUSEHOLD:
+        return entries
+    return entries.exclude(Exists(Membership.objects.filter(
+        household_id=goal.household_id, person__isnull=True,
+        joined_at__lte=OuterRef(moment), ended_at__gte=OuterRef(moment),
+    )))
+
+
+def app_releases(goal):
+    """What the app took out because a transfer's money had no room beside the real payment (#1111)."""
+    return _without_deleted_members(goal, FundEntry.objects.filter(
+        goal_id=goal.pk, kind=FundEntry.Kind.RELEASE, reason=FundEntry.Reason.BALANCE_DROP, actor__isnull=True,
+    ), "created_at")
+
+
 def put_back_draw_downs(goal):
     """The fund's draw-downs that the app undid because their payment was half of a transfer (#1111).
 
     They carry no member. Neither do those of an archived payment, which are
-    left out, nor those that a member undid who has since deleted their data.
-    Such a member's place in the household keeps its dates, so whatever was
-    undone within them counts as undone by hand.
+    left out, nor those that a member undid who has since deleted their data,
+    which count as undone by hand.
     """
-    entries = FundEntry.objects.filter(
+    return _without_deleted_members(goal, FundEntry.objects.filter(
         goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN, undone_at__isnull=False, undone_by__isnull=True,
         transaction__status=Transaction.Status.ACTIVE,
-    )
-    if goal.scope == SavingsGoal.Scope.HOUSEHOLD:
-        entries = entries.exclude(Exists(Membership.objects.filter(
-            household_id=goal.household_id, person__isnull=True,
-            joined_at__lte=OuterRef("undone_at"), ended_at__gte=OuterRef("undone_at"),
-        )))
-    return entries
+    ), "undone_at")
 
 
 def countable_outflows(goal, reader, household_only):

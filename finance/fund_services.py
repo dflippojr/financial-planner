@@ -27,6 +27,7 @@ from .audit_services import owned_audience, record
 from .cash_flow import format_minor
 from .edit_permission_services import check_can_edit
 from .funds import (
+    app_releases,
     assigned_by_goal,
     assigned_minor,
     fund_due_date,
@@ -453,7 +454,8 @@ def fund_history(principal, goal):
     A draw-down names its transaction only while the viewer can still see it.
     `put_back` marks one that the app undid because its payment was half of a
     transfer, `waiting` one whose money still has to go back, with why it can't
-    yet in `refusal` (#1111).
+    yet in `refusal`, and `released_by_app` what had no room beside the real
+    payment (#1111).
     """
     from .models import Transaction
 
@@ -472,6 +474,9 @@ def fund_history(principal, goal):
     counted = set(FundEntry.objects.filter(goal=goal).filter(FundEntry.counted_filter()).values_list("pk", flat=True))
     waiting = set(transfer_draw_downs(goal).values_list("pk", flat=True))
     by_app = set(put_back_draw_downs(goal).values_list("pk", flat=True))
+    released_by_app = {entry.pk for entry in entries if entry.kind == FundEntry.Kind.RELEASE and entry.actor is None}
+    if released_by_app:
+        released_by_app = set(app_releases(goal).values_list("pk", flat=True))
     rows = []
     for entry in entries:
         transaction_id = entry.transaction.pk if entry.transaction is not None else None
@@ -483,6 +488,7 @@ def fund_history(principal, goal):
                 counted=is_counted,
                 can_undo=entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is None and is_counted,
                 put_back=entry.pk in by_app,
+                released_by_app=entry.pk in released_by_app,
                 waiting=entry.pk in waiting,
                 refusal=put_back_refusal(goal, entry) if entry.pk in waiting else "",
             )
