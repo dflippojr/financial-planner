@@ -2,16 +2,21 @@
 
 Members may each confirm their own series for the same household bill. Series
 belong to one bill when shared charges link them, directly or through a third
-series (a charge a sync replaced counts as its replacement), so a charge is one bill whatever name or cadence each member gave it.
-The copy with the latest eligible charge holds the current price and schedule,
-then the lowest id. Everything here is pure grouping and eligibility; the page
-keeps its own presentation, and detection stays in `recurring_services`.
+series, so a charge is one bill whatever name or cadence each member gave it.
+A copy whose charges a sync replaced links through their replacements, when it
+is certain which those are (`group_bills`). The copy with the latest eligible
+charge holds the current price and schedule, then the lowest id. Everything
+here is grouping and eligibility; the page keeps its own presentation, and
+detection stays in `recurring_services`.
 """
 
-from django.db.models import Exists, OuterRef
+from collections import Counter, defaultdict
 
+from django.db.models import Exists, OuterRef, Q
+
+from .imported_values import imported_values
 from .ledger_counting import exclusion_exists_for
-from .models import Account, RecurringSeriesMember, Transaction
+from .models import Account, ImportBatch, RecurringSeriesMember, Transaction, TransactionCorrectionHistory
 
 
 def eligible_bill_charges(principal, *, household_only=True):
@@ -60,27 +65,61 @@ def stored_charge_ids(series_ids):
     return charges
 
 
-def linking_charge_ids(series_ids):
-    """The charges that link copies into one bill, as {series id: set of transaction ids}.
+def certain_replacements(charge_ids):
+    """The SimpleFIN row that is the same purchase as each replaced charge, as {file row id: SimpleFIN row id}.
 
-    A sync replaces a file's charge with SimpleFIN's row and brings only the
-    syncing member's copy up to date, so a charge counts here as the row that
-    replaced it. Without that, a sync that replaced every charge would leave
-    the copies with none in common (#1084). Only for linking: a charge that
-    was replaced no longer counts as one of its series' charges.
+    A sync pairs file rows with SimpleFIN rows by account, day and amount, so
+    `retired_by` can name another merchant's purchase of that day and price.
+    The same purchase is the one SimpleFIN row with the file row's account,
+    imported day, imported amount and merchant, when only one file row has
+    them too. Under another name nothing tells a purchase from a different
+    one, so it is never certain. A charge without an entry is not certain.
     """
-    charges = {pk: set() for pk in series_ids}
-    rows = RecurringSeriesMember.objects.filter(series_id__in=list(series_ids)).values_list(
-        "series_id", "transaction_id", "transaction__retired_by_id"
+    from .recurring_services import merchant_key
+
+    replaced = Transaction.objects.filter(pk__in=charge_ids, retired_by__isnull=False)
+    held = {pk: (account_id, day) for pk, account_id, day in replaced.values_list("pk", "account_id", "provisional_day")}
+    if not held:
+        return {}
+    accounts, days = {account for account, _day in held.values()}, {day for _account, day in held.values()}
+    redated = TransactionCorrectionHistory.objects.filter(
+        transaction__account__in=accounts, field_name=TransactionCorrectionHistory.Field.TRANSACTION_DATE
+    ).values("transaction_id")
+    rows = Transaction.objects.filter(
+        Q(provisional_day__in=days) & (Q(status=Transaction.Status.ACTIVE) | Q(retired_by__isnull=False))
+        | Q(status=Transaction.Status.ACTIVE, import_batch__source=ImportBatch.Source.SIMPLEFIN)
+        & (Q(transaction_date__in=days) | Q(pk__in=redated)),
+        account__in=accounts,
     )
-    for series_id, transaction_id, replaced_by_id in rows:
-        charges[series_id].add(replaced_by_id or transaction_id)
-    return charges
+    imported = imported_values(rows)
+    file_rows, synced = defaultdict(list), defaultdict(list)
+    for pk, account_id, file_day, day, amount, description in rows.values_list(
+        "pk", "account_id", "provisional_day", "transaction_date", "amount_minor", "description"
+    ):
+        merchant = merchant_key(description)
+        if merchant:
+            side = synced if file_day is None else file_rows
+            purchase = (account_id, file_day or imported.day(pk, day), imported.amount(pk, amount), merchant)
+            side[purchase].append(pk)
+    return {
+        file_ids[0]: synced[purchase][0]
+        for purchase, file_ids in file_rows.items()
+        if file_ids[0] in held and len(file_ids) == len(synced[purchase]) == 1
+    }
 
 
 def group_bills(series_ids):
-    """Split series ids into bills: lists of ids linked by a shared charge, in input order."""
-    charges_by_series = linking_charge_ids(series_ids)
+    """Split series ids into bills: lists of ids linked by shared charges, in input order.
+
+    One charge that both hold links two series. A sync replaces a file's
+    charges with SimpleFIN's rows and brings only the syncing member's copy up
+    to date. A copy that still holds replaced charges counts them as their
+    certain replacements, and links to a series when the charges they then
+    share are more than half of each one's (#1084). One is not enough: two
+    bills of one merchant can share a day and a price once, and detection can
+    put two bills into one series.
+    """
+    charges_by_series = stored_charge_ids(series_ids)
     parent = {pk: pk for pk in charges_by_series}
 
     def find(pk):
@@ -89,13 +128,23 @@ def group_bills(series_ids):
             pk = parent[pk]
         return pk
 
-    first_owner = {}
+    holders = defaultdict(list)
     for pk, charge_ids in charges_by_series.items():
         for charge_id in charge_ids:
-            if charge_id in first_owner:
-                parent[find(pk)] = find(first_owner[charge_id])
-            else:
-                first_owner[charge_id] = pk
+            holders[charge_id].append(pk)
+    for first, *others in holders.values():
+        for pk in others:
+            parent[find(pk)] = find(first)
+    replacements = certain_replacements(holders)
+    for pk, charge_ids in charges_by_series.items():
+        agreeing = Counter(
+            other
+            for charge_id in charge_ids & replacements.keys()
+            for other in holders.get(replacements[charge_id], ())
+        )
+        for other, count in agreeing.items():
+            if 2 * count > max(len(charge_ids), len(charges_by_series[other])):
+                parent[find(other)] = find(pk)
     bills = {}
     for pk in charges_by_series:
         bills.setdefault(find(pk), []).append(pk)

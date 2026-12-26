@@ -31,6 +31,7 @@ from .auto_notes import (
     validate_note_line,
 )
 from .bill_grouping import (
+    certain_replacements,
     charges_in,
     choose_copy,
     eligible_bill_charges,
@@ -2616,6 +2617,8 @@ def _lock_confirmed_series(principal, series_id, *, own_only=False):
     # Cancel, resume and price acknowledgement are household actions, so a
     # series another member confirmed from household charges qualifies too.
     # `own_only` keeps actions that write per-person state with the owner.
+    # Replaced charges stay in place: these answers go to the copies, and a row
+    # paired crosswise, once stored, would link another bill (`group_bills`).
     person = require_person(principal)
     lock_ledger_writer(person)
     candidates = RecurringSeries.objects.visible_to(person) if own_only else RecurringSeries.objects.actionable_by(person)
@@ -2624,7 +2627,6 @@ def _lock_confirmed_series(principal, series_id, *, own_only=False):
     series = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk=series_id).first()
     if series is None or series.status != RecurringSeries.Status.CONFIRMED or not series.is_active:
         raise PermissionDenied(DENIED)
-    _follow_replaced_charges([series])
     return person, series
 
 
@@ -2652,6 +2654,7 @@ def confirm_resume_recurring_series(principal, series_id):
 @transaction.atomic
 def keep_cancelled_recurring_series(principal, series_id):
     person, series = _lock_confirmed_series(principal, series_id, own_only=True)
+    _follow_replaced_charges([series])
     if series.cancelled_at is None:
         raise PermissionDenied(DENIED)
     cutoff = timezone.localdate(series.cancelled_at)
@@ -2690,6 +2693,9 @@ def dismiss_price_change(principal, series_id):
         if latest is None:
             raise PermissionDenied(DENIED)
         flagged = latest.transaction
+        replacement_id = certain_replacements([flagged.pk]).get(flagged.pk)
+        if replacement_id is not None:
+            flagged = Transaction.objects.get(pk=replacement_id)
     # The dismissal is this member's alone, and covers every copy of the bill
     # they may act on, so the flag stays down whichever copy shows the bill (#523).
     for copy in _bill_copies(person, series):
