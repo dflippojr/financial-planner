@@ -4,7 +4,6 @@ Synthetic fixtures only. Provider-specific behavior stays in each provider's own
 """
 
 import logging
-import re
 from dataclasses import dataclass
 from datetime import date
 from collections.abc import Callable
@@ -31,6 +30,7 @@ from finance.csv_import.profiles import (
 )
 from finance.models import Account, ImportBatch, Person, Transaction, TransferPair
 from tests import apple_card_fixtures, capital_one_fixtures, huntington_fixtures
+from tests.helpers import without_form_tokens
 
 PASSWORD = "Synthetic-passphrase-42!"
 SECRET_HEADER = "PRIVATE-RENAMED-HEADER"
@@ -89,7 +89,6 @@ def _huntington_check_upload(response):
 
 
 CARD_LAST_FOUR = "1234"  # the Card No. in tests/capital_one_fixtures.py
-CSRF_INPUT = re.compile(rb'name="csrfmiddlewaretoken" value="[^"]*"')
 
 
 def _capital_one_check_upload(response):
@@ -97,7 +96,7 @@ def _capital_one_check_upload(response):
         assert CARD_LAST_FOUR not in f"{row.description} {row.source_transaction_id}"
     # Blank the values that change every run before searching the page: the staging token, the
     # CSRF token and the account id in the page's URLs can hold the digits by chance (#878).
-    page = CSRF_INPUT.sub(b"", response.content)
+    page = without_form_tokens(response.content)
     page = page.replace(response.context["mapping_form"].data["token"].encode(), b"")
     page = page.replace(f"/accounts/{response.context['account'].pk}/".encode(), b"")
     assert CARD_LAST_FOUR.encode() not in page

@@ -23,6 +23,7 @@ from .models import (
     BillsCalendarSettings,
     Transaction,
 )
+from .funds import occurrence_tolerance_days
 from .months import add_months, month_end
 from .balance_history import source_rank_expression
 from .pass_isolation import for_each_member
@@ -30,6 +31,7 @@ from .planning_services import projection_inputs_and_ended
 from .recurring_review import is_overdue
 from .projection import (
     CADENCE_ONE_TIME,
+    KIND_EXPENSE,
     KIND_INCOME,
     SOURCE_PLANNED,
     SOURCE_SERIES,
@@ -121,28 +123,79 @@ def _last_charges(series_ids):
     return {series_id: (account_id, txn_id) for series_id, (_key, account_id, txn_id) in best.items()}
 
 
-def calendar_inputs(principal, *, scope="", today=None):
+def _late_planned_expenses(sources, today, selected_ids):
+    """Ids of the planned expenses that are a few days late and have not posted (#1069).
+
+    An occurrence stays due for as many days as a series charge of its cadence
+    (`is_overdue`); a one-time item takes the annual five, as its fund does. A
+    planned item has no link to its payment, so, as for early income, the
+    amount decides: an outflow of exactly the item's amount on a selected
+    account, on or after the occurrence, pays it. Each outflow pays one
+    occurrence. A wrong match drops a bill that is still to come and leaves the
+    forecast high (owner's choice of matching). With no account selected,
+    whether it was paid is unknown and there is no expected balance, so nothing
+    is late.
+    """
+    if not selected_ids:
+        return set()
+    late = []
+    for item in sources:
+        if item.source != SOURCE_PLANNED or item.kind != KIND_EXPENSE:
+            continue
+        # Shorter than any cadence, so it holds at most one occurrence.
+        tolerance = timedelta(days=occurrence_tolerance_days(item.cadence))
+        due = occurrence_dates(item.start, item.end, item.cadence, today - tolerance, today - timedelta(days=1))
+        if due:
+            late.append((due[0], item.name.lower(), item.source_id, item.amount_minor))
+    if not late:
+        return set()
+    late.sort()
+    outflows = list(
+        Transaction.objects.filter(
+            account_id__in=selected_ids,
+            status=Transaction.Status.ACTIVE,
+            amount_minor__in={-amount for *_rest, amount in late},
+            transaction_date__gte=late[0][0],
+            transaction_date__lte=today,
+        )
+        .order_by("transaction_date", "pk")
+        .values_list("transaction_date", "amount_minor")
+    )
+    unpaid = set()
+    for due_on, _name, source_id, amount in late:
+        payment = next((row for row in outflows if row[0] >= due_on and row[1] == -amount), None)
+        if payment is None:
+            unpaid.add(source_id)
+        else:
+            outflows.remove(payment)
+    return unpaid
+
+
+def calendar_inputs(principal, *, scope="", today=None, selected_ids=()):
     """Projection sources for the calendar.
 
-    A series charge a few days late (see `is_overdue`) carries `due_on=today`, so
-    the forecast counts it today instead of dropping it until it posts or is missed.
+    A charge a few days late carries `due_on=today`, so the forecast counts it
+    today instead of dropping it until it posts or is missed: a series charge
+    (see `is_overdue`), and a planned expense that has not posted on the
+    `selected_ids` accounts (see `_late_planned_expenses`).
     """
-    rows, _ended = calendar_inputs_and_ended(principal, scope=scope, today=today)
+    rows, _ended = calendar_inputs_and_ended(principal, scope=scope, today=today, selected_ids=selected_ids)
     return rows
 
 
-def calendar_inputs_and_ended(principal, *, scope="", today=None):
+def calendar_inputs_and_ended(principal, *, scope="", today=None, selected_ids=()):
     """`calendar_inputs` with how many series the projection left out as possibly ended (#975)."""
     from .models import RecurringSeries
 
     today = today or timezone.localdate()
     rows = []
-    sources, ended = projection_inputs_and_ended(principal, scope=scope, today=today)
+    sources, ended = projection_inputs_and_ended(principal, scope=scope, today=today, first_day=today)
     series_ids = [item.source_id for item in sources if item.source == SOURCE_SERIES]
     last_charges = _last_charges(series_ids)
     # A household bill another member confirmed is not on the viewer's own
     # Recurring page, so it links to its latest charge instead.
     own_series = set(RecurringSeries.objects.visible_to(principal).filter(pk__in=series_ids).values_list("pk", flat=True))
+    late_expenses = _late_planned_expenses(sources, today, selected_ids)
     for item in sources:
         account_id = charge_id = None
         if item.source == SOURCE_SERIES:
@@ -152,6 +205,9 @@ def calendar_inputs_and_ended(principal, *, scope="", today=None):
                 account_id, charge_id = item.last_account_id, item.last_transaction_id
             if item.source_id in own_series:
                 charge_id = None
+            late = is_overdue(item.start, item.cadence, today)
+        else:
+            late = item.source_id in late_expenses
         rows.append(
             SimpleNamespace(
                 name=item.name,
@@ -166,9 +222,7 @@ def calendar_inputs_and_ended(principal, *, scope="", today=None):
                 source_id=item.source_id,
                 account_id=account_id,
                 charge_transaction_id=charge_id,
-                due_on=today
-                if item.source == SOURCE_SERIES and is_overdue(item.start, item.cadence, today)
-                else None,
+                due_on=today if late else None,
             )
         )
     return rows, ended
@@ -375,13 +429,15 @@ def _early_income(sources, on_date, selected_ids):
 def _posted_on(sources, on_date, selected_ids):
     """Expected items already counted in the starting balance, as (source, id, date) keys.
 
-    The forecast only ever errs low, so a shortfall is never hidden:
+    The forecast errs low, so a shortfall is not hidden (one exception: a wrong
+    match in `_late_planned_expenses`):
     - recurring series link to their transactions, so a charge posted today is skipped exactly;
     - planned income is skipped on its expected day when a deposit of the same amount already
       posted, today or up to its cadence tolerance early (see `_early_income`; a wrong match
       leaves the forecast low);
-    - planned expenses are always applied (a bill already paid today runs the forecast
-      low until tomorrow).
+    - planned expenses due today are always applied (a bill already paid today runs the
+      forecast low until tomorrow). One that is late and has posted is no longer among
+      the sources' charges for today (see `_late_planned_expenses`).
     """
     from .models import RecurringSeriesMember
 
@@ -460,11 +516,11 @@ def build_month(
     today = today or timezone.localdate()
     month_start = date(year, month, 1)
     last = month_end(month_start)
-    sources, ended = calendar_inputs_and_ended(principal, scope=scope, today=today)
     selected = list(deposit_accounts(principal, scope=scope))
     wanted = set(account_ids or [])
     selected = [account for account in selected if account.pk in wanted]
     selected_ids = {account.pk for account in selected}
+    sources, ended = calendar_inputs_and_ended(principal, scope=scope, today=today, selected_ids=selected_ids)
     missing_balance = accounts_without_snapshot(selected, as_of=today) if selected else []
     start_balance = starting_balance_minor(selected, as_of=today) if selected and not missing_balance else None
     through = last if last >= today else today
@@ -575,13 +631,14 @@ def _low_day_in_next_days(principal, *, today, days):
         return None
     if accounts_without_snapshot(selected, as_of=today):
         return _UNKNOWN
-    sources = calendar_inputs(principal, today=today)
+    chosen = {account.pk for account in selected}
+    sources = calendar_inputs(principal, today=today, selected_ids=chosen)
     start_balance = starting_balance_minor(selected, as_of=today)
     through = today + timedelta(days=days - 1)
     balances = expected_balances_by_day(
         sources,
         start_balance=start_balance,
-        selected_ids={account.pk for account in selected},
+        selected_ids=chosen,
         from_date=today,
         through_date=through,
     )

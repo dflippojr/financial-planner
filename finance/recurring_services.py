@@ -4,13 +4,15 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from functools import lru_cache
 from itertools import pairwise
+from operator import attrgetter
 from typing import NamedTuple
 from decimal import Decimal
 from hashlib import sha256
+import logging
 import re
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
@@ -57,6 +59,8 @@ from .models import (
 from .months import add_months, month_end
 from .recurring_kinds import bill_kind, default_kind
 from .shared_words import SHARED_WORDS
+
+logger = logging.getLogger(__name__)
 
 MANUAL_REASON = "grouping edited manually"
 MANUAL_CREATED_REASON = "created manually by the member, not detected"
@@ -761,15 +765,23 @@ def candidate_transactions(principal):
     return list(_candidate_queryset(person).select_related("account").order_by("transaction_date", "pk"))
 
 
+_DETECTION_FIELDS = ("pk", "transaction_date", "amount_minor", "currency", "description", "account_id")
+
+
 def _inputs_signature(person):
     """Fingerprint of everything detection reads from a person's charges."""
+    return _digest(_candidate_queryset(person).order_by("pk").values_list(*_DETECTION_FIELDS).iterator(chunk_size=5000))
+
+
+def _signature_of(candidates):
+    """_inputs_signature of the charges in candidates, without reading them again."""
+    values = attrgetter(*_DETECTION_FIELDS)
+    return _digest(values(row) for row in sorted(candidates, key=attrgetter("pk")))
+
+
+def _digest(rows):
     digest = sha256(DETECTION_VERSION.encode("utf-8"))
-    rows = (
-        _candidate_queryset(person)
-        .order_by("pk")
-        .values_list("pk", "transaction_date", "amount_minor", "currency", "description", "account_id")
-    )
-    for row in rows.iterator(chunk_size=5000):
+    for row in rows:
         digest.update(repr(row).encode("utf-8"))
     return digest.hexdigest()
 
@@ -1229,12 +1241,45 @@ def move_dismissed_charges(pairs):
     for member in moving:
         member.transaction_id = replacements[member.transaction_id]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     RecurringSeriesMember.objects.bulk_update(moving, ("transaction",))
-    # The sync's own refresh settles the other series; a dismissed one is never refreshed.
+    # The refresh after the sync settles the other series; a dismissed one is never refreshed.
     moved = {member.series_id for member in dismissed}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     for series in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=moved).order_by("pk"):
         members = RecurringSeriesMember.objects.filter(series=series)
         _assign_fingerprint(series, members.values_list("transaction_id", flat=True))
         series.save(update_fields=("fingerprint", "updated_at"))
+
+
+def _follow_replaced_charges(rows):
+    """Move these locked series' places for charges a sync has replaced to the SimpleFIN rows (#958).
+
+    The sync moves only the places a member chose; the refresh after it groups
+    the detected ones again. Between the two, and for another member's bills
+    until their own next refresh, a series still holds the replaced row. An
+    action that judged that row would dismiss or remove a charge that is gone,
+    or settle the bill without it, so each action that judges a series' charges
+    calls this first, under its locks.
+    """
+    held = RecurringSeriesMember.objects.filter(series__in=rows)
+    replaced = list(held.filter(transaction__retired_by__isnull=False).select_related("transaction"))
+    if not replaced:
+        return
+    taken = set(held.values_list("series_id", "transaction_id"))
+    moving, spare = [], []
+    for member in replaced:
+        replacement_id = member.transaction.retired_by_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        if (member.series_id, replacement_id) in taken:  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+            spare.append(member.pk)
+        else:
+            member.transaction_id = replacement_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+            moving.append(member)
+    RecurringSeriesMember.objects.filter(pk__in=spare).delete()
+    RecurringSeriesMember.objects.bulk_update(moving, ("transaction",))
+    touched = {member.series_id for member in replaced}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    for series in rows:
+        if series.pk in touched:
+            series._member_transaction_ids = None
+            _assign_fingerprint(series, held.filter(series=series).values_list("transaction_id", flat=True))
+            series.save(update_fields=("fingerprint", "updated_at"))
 
 
 def _dismissed_holders(person):
@@ -1497,6 +1542,7 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
     if not ids:
         return
     locked = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("pk"))
+    _follow_replaced_charges(locked)
     by_owner = defaultdict(list)
     for series in locked:
         by_owner[series.person].append(series)
@@ -1512,30 +1558,75 @@ def revalidate_series_after_member_removal(principal, series_ids, *, others_ids=
         _note_lost_replacements(owner, items)
 
 
-def refresh_recurring_series(principal, *, only_if_changed=False, today=None):
+# How often one refresh detects before it leaves the bills to the next one.
+_DETECTION_ATTEMPTS = 3
+
+
+class _ChargesChanged(Exception):
+    """The charges, or the stored result, are no longer the ones this detection started from."""
+
+
+class RefreshUnfinished(Exception):
+    """The charges kept changing, so a refresh stored nothing."""
+
+
+def refresh_recurring_series(principal, *, only_if_changed=False, today=None, must_finish=False):
     """Detect recurring series and bring the stored ones in line.
 
     Detection runs before the household lock is taken, except that a chain with
     dismissed charges next to a skipped period is cut and its parts re-detected
     under the lock, since which charges are dismissed is read there.
     With only_if_changed, a call is cheap when none of the charges detection
-    reads changed since the last run (the page view and daily pass use this).
+    reads changed since the last run (the page view, the daily pass, a sync and
+    an answer that changes no charge use this).
     today sets the date review alerts are judged on (default: local today).
+
+    If the charges change while detection runs, or another refresh stores its
+    result first, this result is dropped and detection runs again, so a slow
+    refresh never undoes a newer one (#958). After
+    _DETECTION_ATTEMPTS the stored series and their signature stay as they
+    are, with no alert from them: the signature does not match the charges, so
+    the next page view or daily pass refreshes. That is logged, or with
+    must_finish raised as RefreshUnfinished: the daily pass counts it as this
+    member's failure.
     """
     person = require_person(principal)
-    signature = _inputs_signature(person)
-    if only_if_changed and signature == Person.objects.values_list("recurring_inputs_signature", flat=True).get(
-        pk=person.pk
-    ):
-        return _raise_review_alerts(person, today=today)
-    candidates = candidate_transactions(person)
-    detected, skipped = detect_recurring_series_with_skips(candidates)
-    return _write_detected(person, candidates, detected, skipped, signature, today=today)
+    for attempt in range(_DETECTION_ATTEMPTS):
+        stored = _stored_signature(person)
+        if only_if_changed and _inputs_signature(person) == stored:
+            return _raise_review_alerts(person, today=today)
+        candidates = candidate_transactions(person)
+        # Of the charges read, not of a second query, which could see others.
+        signature = _signature_of(candidates)
+        detected, skipped = detect_recurring_series_with_skips(candidates)
+        try:
+            return _write_detected(person, candidates, detected, skipped, signature, stored, today=today)
+        except _ChargesChanged:
+            continue
+        except IntegrityError as exc:
+            # Another refresh stored the same new series first, which only the locks of
+            # lock_ledger_writer prevent. The next attempt finds it; any other cause comes back.
+            if attempt == _DETECTION_ATTEMPTS - 1:
+                raise
+            # The error's text can hold stored values. Production logs only errors.
+            logger.error("Recurring refresh for member %s detects again (%s).", person.pk, type(exc).__name__)
+    if must_finish:
+        raise RefreshUnfinished
+    logger.error("Recurring refresh for member %s stopped: the charges kept changing.", person.pk)
+    return visible_rows(RecurringSeries, person)
+
+
+def _stored_signature(person):
+    return Person.objects.values_list("recurring_inputs_signature", flat=True).get(pk=person.pk)
 
 
 @transaction.atomic
-def _write_detected(person, candidates, detected, skipped, signature, *, today=None):
+def _write_detected(person, candidates, detected, skipped, signature, stored, *, today=None):
     lock_ledger_writer(person)
+    if _inputs_signature(person) != signature:
+        # Raised, not returned: rolling back to the savepoint frees the locks above, also inside a
+        # caller's transaction (the daily pass), so detection does not run again under them.
+        raise _ChargesChanged
     existing = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(person=person).order_by("pk"))
     # Read before anything is removed: removing a bill clears the planned items' link.
     replaced = _replaced_by_planned_items(person, existing)
@@ -1573,9 +1664,12 @@ def _write_detected(person, candidates, detected, skipped, signature, *, today=N
     _drop_stale_open_rows(open_rows, kept_ids)
     _reconcile_unmatched_confirmed(confirmed, kept_ids)
     _note_lost_replacements(person, replaced)
-    Person.objects.filter(pk=person.pk).update(
+    # A member with no household and no SimpleFIN connection has nothing lock_ledger_writer could
+    # lock, so a newer refresh can finish after the check above. It changed the stored signature.
+    if not Person.objects.filter(pk=person.pk, recurring_inputs_signature=stored).update(
         recurring_inputs_signature=signature, recurring_skipped_merchants=skipped
-    )
+    ):
+        raise _ChargesChanged
     return _raise_review_alerts(person, today=today)
 
 
@@ -1611,6 +1705,7 @@ def _set_open_series_status(principal, series_id, status):
     series = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk=series_id).first()
     if series is None or series.status not in _OPEN_STATUSES:
         raise PermissionDenied(DENIED)
+    _follow_replaced_charges([series])
     series.status = status
     fields = ["status", "updated_at"]
     if status == RecurringSeries.Status.CONFIRMED:
@@ -1686,6 +1781,7 @@ def _lock_visible_series_rows(person, series_ids):
     for series in rows:
         if series.person_id != person.pk:
             raise PermissionDenied(DENIED)
+    _follow_replaced_charges(rows)
     return rows
 
 
@@ -2021,8 +2117,13 @@ def recurring_note_page(principal, series_id):
 
     save_again: every charge is joint now, but the note was not saved for the
     household, so joint charges get it only once it is saved again.
+
+    Refreshes the member's series first: until then a bill can hold a charge a
+    sync has replaced, and the preview would leave out its replacement (#958).
     """
     person = require_person(principal)
+    _own_confirmed_series(person, series_id)  # No refresh for a series that is not theirs.
+    refresh_recurring_series(person, only_if_changed=True)
     series = _own_confirmed_series(person, series_id)
     if not series.note:
         return series, [], 0, False
@@ -2514,6 +2615,7 @@ def _lock_confirmed_series(principal, series_id, *, own_only=False):
     series = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk=series_id).first()
     if series is None or series.status != RecurringSeries.Status.CONFIRMED or not series.is_active:
         raise PermissionDenied(DENIED)
+    _follow_replaced_charges([series])
     return person, series
 
 

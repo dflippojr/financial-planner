@@ -794,6 +794,16 @@ STEP_DAYS = {PlannedItem.Cadence.WEEKLY: 7, PlannedItem.Cadence.BIWEEKLY: 14}
 # docs/requirements.md "Early income" (#508): a weekly, biweekly or monthly paycheck may
 # post up to 3 days early and still be the expected one; a one-time item only on its day.
 EARLY_DAYS = 3
+# docs/requirements.md "Late planned expenses" (#1069): an unpaid one stays due as many days
+# as a series of its cadence, and a one-time item five.
+ONE_TIME_LATE_DAYS = 5
+
+
+def _late(plan):
+    """The plan's occurrence that is late on TODAY, or None: only an expense can be."""
+    days = ONE_TIME_LATE_DAYS if plan.cadence == PlannedItem.Cadence.ONE_TIME else EARLY_DAYS
+    due = plan.occurrences(TODAY - timedelta(days=days), TODAY - timedelta(days=1))
+    return due[0] if due and plan.kind == PlannedItem.Kind.EXPENSE else None
 
 
 @dataclass(frozen=True)
@@ -830,6 +840,7 @@ class ProjectionCase:
     actuals: tuple  # Rows on the checking account, none after today
     plans: tuple
     early: tuple  # (plan index, expected date) whose deposit already posted
+    paid_late: tuple  # Indexes of late expense plans whose payment already posted
 
 
 @st.composite
@@ -847,9 +858,12 @@ def projection_cases(draw):
     snapshot_day = draw(st.dates(TODAY - timedelta(days=30), TODAY))
     actuals = [_row(i, draw(st.dates(snapshot_day - timedelta(days=10), TODAY)), _signed(draw, size), "ACTUAL")
                for i, size in enumerate(sizes[plan_count:])]
-    early = []
+    early, paid_late = [], []
     for index, plan in enumerate(plans):
         if plan.kind != PlannedItem.Kind.INCOME:
+            if (due := _late(plan)) and draw(st.booleans()):
+                actuals.append(_row(len(actuals), draw(st.dates(due, TODAY)), plan.signed, "PAYMENT"))
+                paid_late.append(index)
             continue
         tolerance = 0 if plan.cadence == PlannedItem.Cadence.ONE_TIME else EARLY_DAYS
         due = plan.occurrences(TODAY, TODAY + timedelta(days=tolerance))
@@ -857,7 +871,8 @@ def projection_cases(draw):
             posted = draw(st.dates(due[0] - timedelta(days=tolerance), min(due[0], TODAY)))
             actuals.append(_row(len(actuals), posted, plan.amount_minor, "PAYCHECK"))
             early.append((index, due[0]))
-    return ProjectionCase(snapshot_day, draw(amounts), tuple(actuals), tuple(plans), tuple(early))
+    return ProjectionCase(snapshot_day, draw(amounts), tuple(actuals), tuple(plans), tuple(early),
+                          tuple(paid_late))
 
 
 def _save_plan(person, index, plan, *, scope=PRIVATE, replaces=None, name=None):
@@ -880,16 +895,20 @@ def test_each_planned_occurrence_counts_once_and_day_zero_is_the_actual_balance(
 
         # The snapshot already holds what posted on or before its day.
         actual = case.balance_minor + sum(row.amount_minor for row in case.actuals if row.day > case.snapshot_day)
+        # An expense a few days late that has not posted counts today, beside the regular occurrences.
+        late = {i for i, plan in enumerate(case.plans) if _late(plan) and i not in case.paid_late}
+        overdue = sum(case.plans[i].signed for i in late)
         horizon = [add_months(TODAY.replace(day=1), offset) for offset in range(3)]
         for first in horizon[:2]:
             calendar = build_month(viewer, year=first.year, month=first.month, today=TODAY, account_ids=[checking.pk])
             assert calendar.start_balance_minor == actual
             for day in (row for row in calendar.days if row.date >= TODAY):
-                expected = {saved[i].pk for i, plan in enumerate(case.plans) if plan.occurrences(day.date, day.date)}
+                expected = {saved[i].pk for i, plan in enumerate(case.plans) if plan.occurrences(day.date, day.date)
+                            or (day.date == TODAY and i in late)}
                 listed = Counter(item.source_id for item in day.items if item.source == "planned")
                 assert listed == Counter(expected), day.date
                 skipped = sum(case.plans[i].signed for i, due in case.early if due <= day.date)
-                assert day.balance_minor == actual - skipped + sum(
+                assert day.balance_minor == actual + overdue - skipped + sum(
                     len(plan.occurrences(TODAY, day.date)) * plan.signed for plan in case.plans
                 ), day.date
 
@@ -921,13 +940,15 @@ def bill_cases(draw):
     for size in sizes[:count]:
         confirmed = tuple(sorted(draw(st.sets(st.sampled_from(("owner", "member")), min_size=1))))
         bills.append(Bill(size, confirmed, draw(st.none() | st.sampled_from(confirmed)), draw(st.booleans())))
-    plan_days = tuple(draw(st.integers(1, 28)) for _ in bills)
-    return tuple(bills), tuple(sizes[count:]), plan_days
+    # A plan takes over in any of the three projected months, before or after the bill's own day.
+    plan_starts = tuple(date(2026, 11, 1) + timedelta(days=draw(st.integers(0, 91))) for _ in bills)
+    plan_starts = tuple(start.replace(day=min(start.day, 28)) for start in plan_starts)
+    return tuple(bills), tuple(sizes[count:]), plan_starts
 
 
 @given(bill_cases())
 def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(case):
-    bills, plan_sizes, plan_days = case
+    bills, plan_sizes, plan_starts = case
     with ledger.isolated():
         people = {"owner": ledger.make_member("owner"), "member": ledger.make_member("member")}
         household = ledger.make_household(*people.values())
@@ -944,20 +965,24 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
             copies.append(mine)
             if bill.replaced_by is not None:
                 plan = Plan(PlannedItem.Kind.EXPENSE, plan_sizes[index], PlannedItem.Cadence.MONTHLY,
-                            date(2026, 11, plan_days[index]))
+                            plan_starts[index])
                 plans[index] = _save_plan(people[bill.replaced_by], index, plan, scope=HOUSEHOLD,
                                           replaces=mine[bill.replaced_by], name=f"Synthetic Plan N{index}")
 
-        def expected(viewer, scope):
-            # A replaced bill is its plan; any other bill counts once, and a
+        def expected(viewer, scope, first_month, last_month=None):
+            # A replaced bill is itself until the month its plan starts and the
+            # plan from then on (#1068); any other bill counts once, and a
             # combined view holds only the viewer's own copies. A bill that may
             # have ended is left out and counted as such, once (#975).
             names = Counter()
             ended = 0
             for index, bill in enumerate(bills):
-                if index in plans:
+                plan_month = plan_starts[index].replace(day=1) if index in plans else None
+                if plan_month and (last_month is None or plan_month <= last_month):
                     names[(f"Synthetic Plan N{index}", plan_sizes[index])] += 1
-                elif scope == HOUSEHOLD or viewer in bill.confirmed_by:
+                if plan_month and plan_month <= first_month:
+                    continue
+                if scope == HOUSEHOLD or viewer in bill.confirmed_by:
                     if bill.ended:
                         ended += 1
                     else:
@@ -966,17 +991,22 @@ def test_a_household_bill_counts_once_in_every_members_projection_and_calendar(c
 
         for viewer, person in people.items():
             for scope in ("", HOUSEHOLD):
-                want, ended = expected(viewer, scope)
+                # The projection counts from next month, the calendar from today, before any plan starts.
+                want, ended = expected(viewer, scope, date(2026, 11, 1))
                 inputs, left_out = projection_inputs_and_ended(person, today=TODAY, scope=scope)
                 assert Counter((item.name, item.amount_minor) for item in inputs) == want
                 assert left_out == ended
+                want, ended = expected(viewer, scope, date(2026, 10, 1))
                 calendar, calendar_left_out = calendar_inputs_and_ended(person, scope=scope, today=TODAY)
                 assert Counter((item.name, item.amount_minor) for item in calendar) == want
                 assert calendar_left_out == ended
                 for month in projected_months_for(person, today=TODAY, horizon=3, scope=scope):
+                    want, _ended = expected(viewer, scope, month.start, month.start)
                     seen = Counter((c.name, c.amount_minor // c.occurrence_count) for c in month.contributions)
                     assert seen == want, month.start
                     assert all(c.occurrence_count == 1 for c in month.contributions)
+                    listed = build_month(person, year=month.start.year, month=month.start.month, today=TODAY, scope=scope)
+                    assert Counter((item.name, -item.amount_minor) for day in listed.days for item in day.items) == want
 
 
 # 6. Scope: a private account never changes a household-scope total another member sees.
