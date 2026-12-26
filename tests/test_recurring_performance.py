@@ -109,9 +109,10 @@ def _golden_digest():
 def test_detected_series_match_the_ones_found_before_the_search_was_rewritten():
     # Recorded from the previous O(n^3) search over these same synthetic merchants,
     # then re-recorded when month-end bills began keeping their anchor day (#505),
-    # when a chain began stepping over one skipped period (#924), and when a tie
-    # between two charges stopped depending on their ids (#1050).
-    assert _golden_digest() == "8c5b4da26eaac1062022483d6af70df11c6f5f168b4110492edcf29f681deadb"
+    # when a chain began stepping over one skipped period (#924), when a tie
+    # between two charges stopped depending on their ids (#1050), and when charges
+    # after a price step began to go to the bill they continue (#1104).
+    assert _golden_digest() == "1da397d467b80fb2d54f0bcfa30abb581b306d5a9dd8edaec2230a4e91253b45"
 
 
 @pytest.fixture
