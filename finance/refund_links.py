@@ -17,6 +17,7 @@ from .access import DENIED
 from .access import require_person
 from .access import visible_rows
 from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
+from .alert_services import schedule_after_category_change
 from .ledger_counting import editing_exclusion_exists_for, refund_exclusion_exists_for
 from .ledger_edits import (
     account_viewer_ids,
@@ -777,8 +778,6 @@ def unlink_refund(principal, refund_id):
     RefundLink.objects.filter(pk=link.pk).delete()
     record_text_history(refund, person, TransactionCorrectionHistory.Field.REFUND_LINK, "linked", "unlinked")
     _remove_inherited_category(person, refund)
-    from .alert_services import schedule_after_category_change
-
     schedule_after_category_change([refund.pk])
     return refund
 
