@@ -313,7 +313,10 @@ def test_a_category_set_by_hand_after_the_link_stays():
 
 def _mark_as_transfer(owner, deposit, savings=None):
     savings = savings or make_account(owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS)
-    make_transaction(owner, savings, amount_minor=-deposit.amount_minor, description="Synthetic counterpart")
+    make_transaction(
+        owner, savings, transaction_date=deposit.transaction_date, amount_minor=-deposit.amount_minor,
+        description="Synthetic counterpart",
+    )
     refresh_transfer_pairs(owner)
     pair = TransferPair.objects.get()
     confirm_transfer_pair(owner, pair.pk)
@@ -412,6 +415,18 @@ def test_undoing_a_transfer_pair_brings_back_a_category_chosen_before_the_mark(p
     category, _source = _unlink_then_undo_the_pair(owner, deposit, pair)
 
     assert category == "Income"
+
+
+@pytest.mark.django_db
+def test_the_purchases_own_category_chosen_by_hand_before_the_mark_counts_as_the_copy():
+    # The stored history is the same as when the purchase's category was saved again.
+    owner, purchase, deposit = _linked()
+    for name in ("Income", "Groceries"):
+        assign_category(owner, deposit.pk, _named(owner, name).pk)
+    pair = _mark_as_transfer(owner, deposit)
+    assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == (None, "")
 
 
 @pytest.mark.django_db

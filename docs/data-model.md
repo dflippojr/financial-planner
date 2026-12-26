@@ -193,8 +193,17 @@ one `RefundLink` with its `RefundLinkDrop` rows, under the locks of
 `link_refund` in the same order (household, account graph, both rows) and then
 the original's links, and reads the link again under them. `RefundLink.objects.visible_to`
 decides who may do it. A category with source `inherited` is cleared with its
-source, and so is the same category in the snapshot of a marked pair the refund
-is a leg of; any other category stays.
+source; any other category stays.
+
+A marked `TransferPair` stores each leg's category without its source, and
+undoing the pair puts it back. So when the unlinked refund is a leg of a marked
+pair, the stored category is replaced by the one the refund has after the
+unlink if it was the copy. It counts as the copy when the refund was linked at
+the mark (its refund-link history) and the purchase had the same category then:
+the name before the purchase's first category change since the mark, or its
+category now if there was none. For a split purchase, that is the category of
+any part. A category chosen by hand that was the same as the purchase's cannot
+be told from the copy and is treated as one. Any other stored category stays.
 
 The operator repair classifies older unlinked refunds from their latest global
 refund-link history only. An explicit original ID, or an exact history label
