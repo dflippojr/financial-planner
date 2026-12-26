@@ -285,8 +285,7 @@ def test_the_category_copied_from_the_purchase_goes_and_a_rule_can_set_one_again
 
 
 @pytest.mark.django_db
-def test_a_category_from_before_the_link_does_not_come_back_but_the_totals_do():
-    # The link replaced it, and only its name is in the history.
+def test_a_category_from_before_the_link_comes_back_with_the_totals():
     owner = make_person("owner")
     household = make_household(owner)
     account = make_account(owner)
@@ -296,7 +295,8 @@ def test_a_category_from_before_the_link_does_not_come_back_but_the_totals_do():
     link_refund(owner, deposit.pk, purchase.pk)
     unlink_refund(owner, deposit.pk)
     assert _totals(owner) == (50_000, 52_000)
-    assert Transaction.objects.get(pk=deposit.pk).category_id is None
+    deposit.refresh_from_db()
+    assert (deposit.category.name, deposit.category_source) == ("Income", "manual")
 
 
 @pytest.mark.django_db
@@ -412,21 +412,19 @@ def test_undoing_a_transfer_pair_brings_back_a_category_chosen_before_the_mark(p
         deposit.refresh_from_db()
         assert (deposit.category.name, deposit.category_source) == (purchase_moves_to, "inherited")
 
-    category, _source = _unlink_then_undo_the_pair(owner, deposit, pair)
-
-    assert category == "Income"
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == ("Income", "manual")
 
 
 @pytest.mark.django_db
-def test_the_purchases_own_category_chosen_by_hand_before_the_mark_counts_as_the_copy():
-    # The stored history is the same as when the purchase's category was saved again.
+def test_the_purchases_own_category_chosen_by_hand_before_the_mark_comes_back():
+    # The same category as the copy, but the pair stores that a member chose it.
     owner, purchase, deposit = _linked()
     for name in ("Income", "Groceries"):
         assign_category(owner, deposit.pk, _named(owner, name).pk)
     pair = _mark_as_transfer(owner, deposit)
     assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
 
-    assert _unlink_then_undo_the_pair(owner, deposit, pair) == (None, "")
+    assert _unlink_then_undo_the_pair(owner, deposit, pair) == ("Groceries", "manual")
 
 
 @pytest.mark.django_db
@@ -441,7 +439,7 @@ def test_undoing_a_transfer_pair_brings_back_a_category_from_before_a_later_link
     link_refund(member, deposit.pk, purchase.pk)
     unlink_refund(member, deposit.pk)
     deposit.refresh_from_db()
-    assert deposit.category_id is None
+    assert deposit.category_id == world["income"].pk
 
     undo_transfer_pair(owner, pair.pk)
 
