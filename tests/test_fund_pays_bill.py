@@ -1,0 +1,461 @@
+"""A savings fund and the bill it pays are counted once: funding plan, Savings goals, calendar (#1090).
+
+Synthetic data only.
+"""
+
+import json
+from datetime import date, timedelta
+
+import pytest
+from django.urls import reverse
+from django.utils import timezone
+
+from finance.ai.lookup_tools import savings_goals
+from finance.bills_calendar import build_month, first_below_in_next_days, save_calendar_settings
+from finance.cash_flow import format_minor
+from finance.fund_draw_downs import apply_fund_draw_downs
+from finance.fund_projection import SOURCE_SET_ASIDE
+from finance.fund_services import assign_to_fund, monthly_set_asides, undo_draw_down
+from finance.funds import assigned_minor
+from finance.models import Account, FundEntry, PlannedItem, SavingsGoal, Transaction
+from finance.months import month_end
+from finance.planning_services import cash_flow_with_projection, visible_savings_goal_dates
+from finance.policy_services import current_policy
+from finance.savings_goal_plan import build_funding_plan, plan_account_ids, set_savings_buffer
+from finance.savings_goal_services import goal_progress, set_savings_goal_archived, set_savings_goal_completed
+from tests.test_chat import make_member
+from tests.test_sinking_funds import (
+    add_balance,
+    link_item,
+    make_account,
+    make_fund,
+    make_item,
+    make_transaction,
+    signed_in,
+)
+
+TODAY = date(2026, 11, 5)
+DECEMBER, JANUARY, FEBRUARY = date(2026, 12, 1), date(2027, 1, 1), date(2027, 2, 1)
+BILL, PAY = 120_000, 130_000
+Cadence = PlannedItem.Cadence
+
+
+@pytest.fixture
+def set_today(monkeypatch):
+    def pin(day):
+        monkeypatch.setattr("django.utils.timezone.localdate", lambda *args, **kwargs: day)
+
+    pin(TODAY)
+    return pin
+
+
+class Home:
+    """Two members; the fund, its bill and the accounts are the household's, or the owner's own."""
+
+    def __init__(self, shared):
+        _user, self.owner, household = make_member("owner")
+        _user, self.member, _household = make_member("member", household=household, policy=current_policy())
+        set_savings_buffer(self.owner, 0)
+        self.household = household if shared else None
+        self.people = [self.owner, self.member] if shared else [self.owner]
+        self.savings = make_account(self.owner, household=self.household)
+        self.checking = self.account("Synthetic Checking")
+        add_balance(self.savings, 1_000_000, on=date(2026, 10, 1))
+        add_balance(self.checking, 200_000, on=date(2026, 10, 1))
+
+    def account(self, name):
+        return make_account(self.owner, name=name, household=self.household, account_type=Account.Type.CHECKING)
+
+    def item(self, *, name="Synthetic Car Insurance", amount=BILL, due=date(2026, 12, 10), cadence=Cadence.ONE_TIME):
+        return make_item(self.owner, name=name, amount=amount, start=due, cadence=cadence, household=self.household)
+
+    def fund(self, item, held, *, name="Synthetic Insurance", linked_on=date(2026, 9, 1), target=None):
+        fund = make_fund(self.owner, self.savings, name=name, target=target or item.amount_minor,
+                         household=self.household, priority=1)
+        link_item(fund, item, linked_on=linked_on)
+        if held:
+            assign_to_fund(self.owner, fund, held, today=date(2026, 10, 5))
+        return fund
+
+    def pay(self):
+        make_item(self.owner, name="Synthetic Pay", amount=PAY, start=DECEMBER, cadence=Cadence.MONTHLY,
+                  household=self.household, kind=PlannedItem.Kind.INCOME)
+
+    def trip(self):
+        return SavingsGoal.objects.create(
+            owner=self.owner, name="Synthetic Trip", target_amount_minor=PAY, priority=2, household=self.household,
+            scope=SavingsGoal.Scope.HOUSEHOLD if self.household else SavingsGoal.Scope.PRIVATE,
+        )
+
+    def payment(self, on, amount=BILL, *, account=None, description="SYNTHETIC CAR INSURANCE"):
+        return make_transaction(self.owner, account or self.checking, on=on, amount_minor=-amount,
+                                description=description)
+
+
+@pytest.fixture(params=["private", "household"])
+def home(request, db, set_today):
+    return Home(request.param == "household")
+
+
+def _surplus(person, *, today=TODAY, scope="", horizon=3):
+    plan = build_funding_plan(person, today=today, scope=scope, horizon=horizon)
+    assert not plan.everyday_minor
+    return [month.surplus_display for month in plan.months]
+
+
+def _money(*amounts):
+    return [format_minor(amount) for amount in amounts]
+
+
+def _cash_flow(person, *, today=TODAY, scope="", horizon=3):
+    return cash_flow_with_projection(
+        person, date_from=date(2026, 6, 1), date_to=month_end(today), grouping="month", scope=scope, today=today,
+        horizon=horizon,
+    ).projected_periods
+
+
+def _chat_month(person, goal):
+    rows = json.loads(savings_goals(person, {}).text)["rows"]
+    return next(row for row in rows if row["id"] == goal.pk)["projected_completion"]["funded_month"]
+
+
+# -- 1: a full fund pays its bill in the funding plan --
+
+
+def test_a_full_fund_pays_its_bill_and_the_next_goal_is_funded_on_time(home):
+    home.pay()
+    fund, trip = home.fund(home.item(), BILL), home.trip()
+
+    for person in home.people:
+        for scope in ("", fund.scope):
+            assert _surplus(person, scope=scope) == _money(PAY, PAY, PAY)
+            # The Cash flow page has the same net for every month.
+            assert [month.net_minor for month in _cash_flow(person, scope=scope)] == [PAY, PAY, PAY]
+            rows = {row.goal.pk: row for row in build_funding_plan(person, today=TODAY, scope=scope).rows}
+            assert rows[fund.pk].already_funded and rows[trip.pk].funded_month == DECEMBER
+        assert _chat_month(person, trip) == "2026-12"
+        page = signed_in(person).get(reverse("savings-goal-plan")).content.decode()
+        assert "1,300.00" in page and "from that fund" in page
+
+
+@pytest.mark.parametrize("held", [0, 60_000, BILL - 1])
+def test_a_fund_that_holds_less_than_its_bill_is_counted_as_before(home, held):
+    home.pay()
+    fund = home.fund(home.item(), held)
+
+    assert _surplus(home.owner) == _money(PAY - BILL, PAY, PAY)
+    (row,) = build_funding_plan(home.owner, today=TODAY).rows
+    assert (row.goal, row.remaining_minor) == (fund, BILL - held)
+
+
+@pytest.mark.parametrize("change", ["archived", "completed", "another bill", "unlinked", "account no longer shared"])
+def test_a_fund_that_does_not_pay_this_bill_leaves_it_in_the_surplus(home, change):
+    home.pay()
+    item = home.item()
+    fund = home.fund(item, BILL)
+    if change == "archived":
+        set_savings_goal_archived(home.owner, fund, True)
+    elif change == "completed":
+        set_savings_goal_completed(home.owner, fund, True)
+    elif change == "another bill":
+        link_item(fund, home.item(name="Synthetic Tuition", due=date(2028, 5, 1)))
+    elif change == "unlinked":
+        link_item(fund, None, linked_on=None)
+    elif home.household is None:
+        pytest.skip("a private account has nobody to stop sharing with")
+    else:
+        # Now the owner's own account: the other member cannot see it, and the fund no longer matches it.
+        Account.objects.filter(pk=home.savings.pk).update(
+            scope=Account.Scope.PRIVATE, household=None, share_mode="", owner=home.owner
+        )
+
+    for person in home.people:
+        assert _surplus(person) == _money(PAY - BILL, PAY, PAY)
+
+
+def test_a_fund_pays_only_the_bills_that_it_holds_enough_for(home):
+    home.pay()
+    home.fund(home.item(amount=10_000, due=date(2026, 11, 10), cadence=Cadence.MONTHLY), 25_000, target=25_000)
+
+    # 100.00 goes to November's bill, which is still to come, and 100.00 to December's. 50.00 cannot pay January's.
+    assert _surplus(home.owner) == _money(PAY, PAY - 10_000, PAY - 10_000)
+
+
+def test_a_weekly_bill_leaves_the_surplus_for_each_week_the_fund_cannot_pay(home):
+    home.pay()
+    home.fund(home.item(amount=10_000, due=DECEMBER, cadence=Cadence.WEEKLY), 35_000, target=40_000)
+
+    # Five Tuesdays in December, and the fund pays three of them.
+    assert _surplus(home.owner) == _money(PAY - 2 * 10_000, PAY - 4 * 10_000, PAY - 4 * 10_000)
+
+
+def test_each_of_two_funds_pays_its_own_bill_on_the_same_day(home):
+    home.pay()
+    home.fund(home.item(amount=20_000), 20_000)
+    home.fund(home.item(name="Synthetic Tuition", amount=30_000), 29_000, name="Synthetic School")
+
+    assert _surplus(home.owner) == _money(PAY - 30_000, PAY, PAY)
+
+
+@pytest.mark.parametrize("closing", ["open", "archived"])
+def test_a_bill_that_a_fund_paid_early_is_not_taken_from_the_surplus(home, set_today, closing):
+    today = date(2026, 11, 30)
+    set_today(today)
+    home.pay()
+    item = home.item(due=date(2026, 12, 2))
+    fund = home.fund(item, BILL)
+    payment = home.payment(date(2026, 11, 29))
+    assert len(apply_fund_draw_downs(today=today)) == 1
+    if closing == "archived":
+        set_savings_goal_archived(home.owner, fund, True)
+
+    for person in home.people:
+        assert _surplus(person, today=today)[0] == format_minor(PAY)
+        assert _cash_flow(person, today=today)[0].net_minor == PAY
+    # The plan's amounts depend on the fund's account and on the payment's.
+    plan = build_funding_plan(home.owner, today=today)
+    assert {fund.linked_account_id, payment.account_id} <= plan_account_ids(home.owner, plan)
+
+
+def test_a_late_payment_that_is_still_to_come_uses_the_fund_first(home, set_today):
+    today = date(2026, 11, 12)
+    set_today(today)
+    home.pay()
+    home.fund(home.item(amount=20_000, due=date(2026, 11, 10), cadence=Cadence.MONTHLY), 20_000)
+
+    assert _surplus(home.owner, today=today) == _money(PAY - 20_000, PAY - 20_000, PAY - 20_000)
+    home.payment(today, 20_000)
+    apply_fund_draw_downs(today=today)
+    assert _surplus(home.owner, today=today) == _money(PAY - 20_000, PAY - 20_000, PAY - 20_000)
+
+
+def test_a_yearly_bill_leaves_the_surplus_once_in_two_years(home):
+    home.pay()
+    home.fund(home.item(cadence=Cadence.ANNUAL), BILL)
+
+    surplus = _surplus(home.owner, horizon=24)
+    # December 2026 is paid from the fund, December 2027 is not.
+    assert surplus == _money(*[PAY] * 12, PAY - BILL, *[PAY] * 11)
+    paid = [getattr(row, "paid_from_fund_minor", 0) for row in _cash_flow(home.owner)[0].contributions
+            if row.source != SOURCE_SET_ASIDE]
+    assert sum(paid) == BILL
+
+
+# -- 2: a payment from before the link settles that due date --
+
+
+LINKED = date(2026, 11, 5)
+
+
+@pytest.mark.parametrize("cadence, due", [
+    (Cadence.ANNUAL, date(2027, 11, 3)), (Cadence.QUARTERLY, date(2027, 2, 3)), (Cadence.MONTHLY, date(2026, 12, 3)),
+    (Cadence.WEEKLY, date(2026, 11, 10)), (Cadence.ONE_TIME, None),
+])
+def test_a_payment_from_before_the_link_settles_its_due_date(home, cadence, due):
+    home.payment(date(2026, 11, 3))
+    fund = home.fund(home.item(due=date(2026, 11, 3), cadence=cadence), 0, linked_on=LINKED)
+
+    for person in home.people:
+        progress = goal_progress(person, fund, today=TODAY)
+        assert (progress.due_date, progress.finished) == (due, due is None)
+        assert [row.target_date for row in visible_savings_goal_dates(person, today=TODAY)] == ([due] if due else [])
+        (row,) = json.loads(savings_goals(person, {}).text)["rows"]
+        assert row["target_date"] == (due.isoformat() if due else None)
+        assert [row.due_date for row in build_funding_plan(person, today=TODAY).rows] == ([due] if due else [])
+    if cadence == Cadence.ANNUAL:
+        (row,) = monthly_set_asides(home.owner, today=TODAY).rows
+        assert row.suggested_minor == 10_000
+    # Nothing is stored and no money moves: the payment was not made from the fund.
+    assert apply_fund_draw_downs(today=TODAY) == [] and not FundEntry.objects.exists()
+
+
+def test_the_fund_keeps_its_money_when_an_earlier_payment_settles_the_date(home):
+    home.payment(date(2026, 11, 3))
+    fund = home.fund(home.item(due=date(2026, 11, 3), cadence=Cadence.ANNUAL), 50_000, linked_on=LINKED)
+    # A second charge after the link is not this due date's payment again.
+    home.payment(date(2026, 11, 6), 100_000)
+
+    assert apply_fund_draw_downs(today=date(2026, 11, 7)) == []
+    assert assigned_minor(fund) == 50_000
+
+
+@pytest.mark.parametrize("paid_on, account", [(date(2026, 10, 30), "checking"), (date(2026, 11, 4), "other")])
+def test_an_early_or_late_payment_from_any_account_the_fund_reads_settles_it(home, paid_on, account):
+    home.payment(paid_on, 100_000, account=home.account("Synthetic Other") if account == "other" else None)
+    fund = home.fund(home.item(due=date(2026, 11, 3), cadence=Cadence.ANNUAL), 0, linked_on=LINKED)
+
+    assert goal_progress(home.owner, fund, today=TODAY).due_date == date(2027, 11, 3)
+
+
+@pytest.mark.parametrize("change", ["amount", "date", "name", "income", "archived", "last year"])
+def test_a_payment_that_a_linked_fund_would_not_take_settles_nothing(home, change):
+    on = {"date": date(2026, 10, 28), "last year": date(2025, 11, 3)}.get(change, date(2026, 11, 3))
+    row = home.payment(on, {"amount": 80_000, "income": -BILL}.get(change, BILL),
+                       description="SYNTHETIC GROCER" if change == "name" else "SYNTHETIC CAR INSURANCE")
+    if change == "archived":
+        Transaction.objects.filter(pk=row.pk).update(status=Transaction.Status.ARCHIVED, archived_at=timezone.now())
+    fund = home.fund(home.item(due=date(2025, 11, 3), cadence=Cadence.ANNUAL), 0, linked_on=LINKED)
+
+    assert goal_progress(home.owner, fund, today=TODAY).due_date == date(2026, 11, 3)
+
+
+def test_last_months_payment_does_not_settle_this_months_date(home):
+    home.payment(date(2026, 10, 3))
+    fund = home.fund(home.item(due=date(2026, 9, 3), cadence=Cadence.MONTHLY), 0, linked_on=LINKED)
+
+    assert goal_progress(home.owner, fund, today=TODAY).due_date == date(2026, 11, 3)
+
+
+def test_a_household_fund_does_not_read_a_private_payment(db, set_today):
+    home = Home(shared=True)
+    own = make_account(home.owner, name="Synthetic Own Checking", account_type=Account.Type.CHECKING)
+    home.payment(date(2026, 11, 3), account=own)
+    fund = home.fund(home.item(due=date(2026, 11, 3), cadence=Cadence.ANNUAL), 0, linked_on=LINKED)
+
+    for person in home.people:
+        assert goal_progress(person, fund, today=TODAY).due_date == date(2026, 11, 3)
+
+
+def test_the_payment_an_earlier_fund_recorded_settles_the_date_for_the_next_fund(home):
+    item = home.item(due=date(2026, 11, 3), cadence=Cadence.ANNUAL)
+    first = home.fund(item, BILL)
+    home.payment(date(2026, 11, 3))
+    (entry,) = apply_fund_draw_downs(today=date(2026, 11, 4))
+    link_item(first, None, linked_on=None)
+    second = home.fund(item, 0, name="Synthetic Second", linked_on=LINKED)
+    assert goal_progress(home.owner, second, today=TODAY).due_date == date(2027, 11, 3)
+
+    # Undone means "not this payment".
+    undo_draw_down(home.owner, entry)
+    assert goal_progress(home.owner, second, today=TODAY).due_date == date(2026, 11, 3)
+
+
+def test_a_bill_paid_early_before_the_link_is_not_projected_again(home, set_today):
+    today = date(2026, 11, 30)
+    set_today(today)
+    home.pay()
+    home.payment(date(2026, 11, 28))
+    home.fund(home.item(due=date(2026, 12, 2)), 0, linked_on=today)
+
+    for person in home.people:
+        assert _surplus(person, today=today)[0] == format_minor(PAY)
+        assert _cash_flow(person, today=today)[0].net_minor == PAY
+
+
+# -- 3: a payment that a fund has recorded ends the calendar's late expense --
+
+
+DUE = date(2026, 11, 3)
+
+
+def _late(person, account, *, today=TODAY, scope=""):
+    """The names the calendar expects today, today's balance, and whether the low-balance warning is open."""
+    save_calendar_settings(person, account_ids=[account.pk], threshold_minor=100_000)
+    calendar = build_month(person, year=2026, month=11, today=today, scope=scope, account_ids=[account.pk])
+    day = next(row for row in calendar.days if row.date == today)
+    names = [item.name for item in day.items]
+    assert [entry.item.name for entry in calendar.upcoming if entry.date == today] == names
+    return names, day.balance_minor, first_below_in_next_days(person, today=today) == today
+
+
+STILL_LATE = (["Synthetic Car Insurance"], 200_000 - BILL, True)
+SETTLED = ([], 200_000, False)
+
+
+@pytest.mark.parametrize("paid_on, amount", [(DUE, BILL), (date(2026, 10, 30), BILL), (date(2026, 11, 4), 100_000)])
+def test_a_payment_the_fund_recorded_ends_the_late_expense(home, paid_on, amount):
+    fund = home.fund(home.item(due=DUE, cadence=Cadence.ANNUAL), BILL)
+    payment = home.payment(paid_on, amount, account=home.account("Synthetic Other"))
+    for person in home.people:
+        assert _late(person, home.checking) == STILL_LATE
+
+    (entry,) = apply_fund_draw_downs(today=TODAY)
+    for person in home.people:
+        assert goal_progress(person, fund, today=TODAY).due_date == date(2027, 11, 3)
+        for scope in ("", fund.scope):
+            assert _late(person, home.checking, scope=scope) == SETTLED
+
+    # It comes back while its late days last, and not after them.
+    if amount == BILL:
+        undo_draw_down(home.owner, entry)
+    else:
+        Transaction.objects.filter(pk=payment.pk).update(status=Transaction.Status.ARCHIVED, archived_at=timezone.now())
+    for person in home.people:
+        assert _late(person, home.checking) == STILL_LATE
+        assert _late(person, home.checking, today=DUE + timedelta(days=5)) == STILL_LATE
+        assert _late(person, home.checking, today=DUE + timedelta(days=6)) == SETTLED
+
+
+def test_an_undone_payment_does_not_end_the_expense_by_its_amount(home):
+    home.fund(home.item(due=DUE), BILL)
+    home.payment(DUE)
+    (entry,) = apply_fund_draw_downs(today=TODAY)
+    assert _late(home.owner, home.checking)[0] == []
+
+    undo_draw_down(home.owner, entry)
+    assert _late(home.owner, home.checking)[0] == ["Synthetic Car Insurance"]
+
+
+@pytest.mark.parametrize("change", ["unlinked", "account deleted"])
+def test_an_unlinked_payment_brings_the_expense_back(home, change):
+    fund = home.fund(home.item(due=DUE), BILL)
+    other = home.account("Synthetic Other")
+    payment = home.payment(DUE, account=other)
+    (entry,) = apply_fund_draw_downs(today=TODAY)
+    assert _late(home.owner, home.checking) == SETTLED
+
+    if change == "unlinked":
+        link_item(fund, None, linked_on=None)
+    else:
+        payment.delete()
+        entry.refresh_from_db()
+        assert entry.transaction_id is None
+    assert _late(home.owner, home.checking) == STILL_LATE
+
+
+def test_a_late_expense_stays_for_a_member_who_cannot_see_the_payments_account(db, set_today):
+    home = Home(shared=True)
+    home.fund(home.item(due=DUE), BILL)
+    other = home.account("Synthetic Other")
+    home.payment(DUE, account=other)
+    apply_fund_draw_downs(today=TODAY)
+    Account.objects.filter(pk=other.pk).update(scope=Account.Scope.PRIVATE, household=None, share_mode="")
+
+    assert _late(home.owner, home.checking) == SETTLED
+    assert _late(home.member, home.checking) == STILL_LATE
+
+
+def test_one_payment_ends_only_the_bill_whose_fund_recorded_it(home):
+    """Two funds, two bills of the same amount on the same day: the payment is Tuition's, not Car Insurance's."""
+    home.fund(home.item(amount=20_000, due=DUE), 20_000)
+    home.fund(home.item(name="Synthetic Tuition", amount=20_000, due=DUE), 20_000, name="Synthetic School")
+    home.payment(DUE, 20_000, description="SYNTHETIC TUITION")
+    apply_fund_draw_downs(today=TODAY)
+
+    names, balance, _warned = _late(home.owner, home.checking)
+    assert (names, balance) == (["Synthetic Car Insurance"], 200_000 - 2 * 20_000)
+    home.payment(date(2026, 11, 4), 20_000)
+    apply_fund_draw_downs(today=TODAY)
+    assert _late(home.owner, home.checking)[:2] == ([], 200_000 - 2 * 20_000)
+
+
+def test_a_payment_a_private_fund_recorded_does_not_change_the_other_members_calendar(db, set_today):
+    home = Home(shared=True)
+    home.item(amount=20_000, due=DUE)
+    own = make_account(home.owner, name="Synthetic Own Savings")
+    add_balance(own, 50_000)
+    fund = make_fund(home.owner, own, name="Synthetic Own Fund", target=20_000)
+    link_item(fund, make_item(home.owner, amount=20_000, start=DUE), linked_on=date(2026, 9, 1))
+    home.payment(DUE, 20_000)
+    assert len(apply_fund_draw_downs(today=TODAY)) == 1
+
+    # For the member, the amount decides as it did before: nothing tells them of the private fund.
+    assert _late(home.member, home.checking)[0] == []
+
+
+def test_a_payment_from_before_the_link_ends_the_late_expense_too(home):
+    home.payment(DUE, 100_000, account=home.account("Synthetic Other"))
+    home.fund(home.item(due=DUE, cadence=Cadence.ANNUAL), 0, linked_on=LINKED)
+
+    for person in home.people:
+        assert _late(person, home.checking) == SETTLED
