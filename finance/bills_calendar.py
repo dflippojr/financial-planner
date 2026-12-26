@@ -130,19 +130,20 @@ def _recorded_by_funds(principal, transaction_ids):
     """What the funds the viewer can see say of these outflows: (bills' payments, not this item's payment).
 
     The first are the transactions of counted draw-downs of a fund for the item
-    it is linked to. The second are (transaction id, item id) pairs of undone
-    draw-downs: a member said that it is not that item's payment.
+    it is linked to, as {transaction id: (item id, occurrence date)}. The second
+    are (transaction id, item id) pairs of undone draw-downs: a member said that
+    it is not that item's payment.
     """
     entries = FundEntry.objects.filter(
         goal__in=visible_rows(SavingsGoal, principal), transaction__in=transaction_ids, planned_item__isnull=False
-    ).values_list("transaction_id", "planned_item_id", "goal__funds_planned_item_id", "undone_at")
-    recorded = set()
+    ).values_list("transaction_id", "planned_item_id", "goal__funds_planned_item_id", "undone_at", "occurrence_date")
+    recorded = {}
     refused = set()
-    for transaction_id, item_id, linked_id, undone_at in entries:
+    for transaction_id, item_id, linked_id, undone_at, occurrence in entries:
         if undone_at is not None:
             refused.add((transaction_id, item_id))
         elif item_id == linked_id:
-            recorded.add(transaction_id)
+            recorded[transaction_id] = (item_id, occurrence)
     return recorded, refused
 
 
@@ -156,6 +157,19 @@ def _paid_expenses(principal, sources, today):
     )
 
 
+def _recorded_for_old_date(item, recording):
+    """Whether a fund recorded a payment for this item on a date that the item no longer has.
+
+    Someone corrected the due date after it was paid. The payment can still end
+    the item's late occurrence, but no other bill. One recorded for a date the
+    item still has paid that date.
+    """
+    item_id, occurrence = recording
+    return item_id == item.source_id and not occurrence_dates(
+        item.start, item.end, item.cadence, occurrence, occurrence
+    )
+
+
 def _late_planned_expenses(principal, sources, today, selected_ids, paid):
     """Ids of the planned expenses that are a few days late and have not posted (#1069).
 
@@ -165,7 +179,8 @@ def _late_planned_expenses(principal, sources, today, selected_ids, paid):
     can see (`paid`, from `visible_payments`, #1090). Without one, as for early income, the
     amount decides: an outflow of exactly the item's amount on a selected
     account, on or after the occurrence, pays it. Each outflow pays one
-    occurrence, so one that a fund recorded for a bill ends no other. A wrong
+    occurrence, so one that a fund recorded for a bill ends no other
+    (`_recorded_for_old_date` says when it still ends its own). A wrong
     match drops a bill that is still to come and leaves the forecast high
     (owner's choice of matching). With no account selected,
     whether it was paid is unknown and there is no expected balance, so nothing
@@ -174,6 +189,7 @@ def _late_planned_expenses(principal, sources, today, selected_ids, paid):
     if not selected_ids:
         return set()
     late = []
+    items = {}
     for item in sources:
         if item.source != SOURCE_PLANNED or item.kind != KIND_EXPENSE:
             continue
@@ -182,6 +198,7 @@ def _late_planned_expenses(principal, sources, today, selected_ids, paid):
         due = occurrence_dates(item.start, item.end, item.cadence, today - tolerance, today - timedelta(days=1))
         if due:
             late.append((due[0], item.name.lower(), item.source_id, item.amount_minor))
+            items[item.source_id] = item
     if not late:
         return set()
     late = sorted(row for row in late if row[0] not in paid.get(row[2], {}))
@@ -199,17 +216,18 @@ def _late_planned_expenses(principal, sources, today, selected_ids, paid):
         .values_list("transaction_date", "amount_minor", "pk")
     )
     recorded, refused = _recorded_by_funds(principal, [row[2] for row in outflows])
-    recorded.update(txn_id for dates in paid.values() for txn_id in dates.values())
-    outflows = [row for row in outflows if row[2] not in recorded]
+    # The other payments that a fund knows of are from before its link.
+    settled = {txn_id for dates in paid.values() for txn_id in dates.values()} - recorded.keys()
+    outflows = [row for row in outflows if row[2] not in settled]
     unpaid = set()
     for due_on, _name, source_id, amount in late:
-        payment = next(
-            (
-                row for row in outflows
-                if row[0] >= due_on and row[1] == -amount and (row[2], source_id) not in refused
-            ),
-            None,
-        )
+        fitting = [
+            row for row in outflows
+            if row[0] >= due_on and row[1] == -amount and (row[2], source_id) not in refused
+            and (row[2] not in recorded or _recorded_for_old_date(items[source_id], recorded[row[2]]))
+        ]
+        # Its own recorded payment first: no other bill can use that one.
+        payment = min(fitting, key=lambda row: row[2] not in recorded, default=None)
         if payment is None:
             unpaid.add(source_id)
         else:

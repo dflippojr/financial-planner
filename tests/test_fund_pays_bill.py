@@ -380,6 +380,31 @@ def test_the_fund_keeps_its_money_when_an_earlier_payment_settles_the_date(home)
     assert assigned_minor(fund) == 50_000
 
 
+def test_a_payment_another_fund_recorded_for_the_bill_keeps_its_due_date_paid(home):
+    """The first fund paid the bill early. The second one doesn't pay it again from another bill's charge."""
+    item = home.item(name="Synthetic Insurance", amount=11_000, due=date(2026, 11, 6), cadence=Cadence.MONTHLY)
+    first = home.fund(item, 11_000)
+    home.payment(date(2026, 11, 4), 11_000, description="SYNTHETIC INSURANCE HOME")
+    assert len(apply_fund_draw_downs(today=date(2026, 11, 4))) == 1
+    link_item(first, None, linked_on=None)
+    second = home.fund(item, 11_000, name="Synthetic Second Fund", linked_on=LINKED)
+
+    home.payment(date(2026, 11, 6), 10_000, description="SYNTHETIC INSURANCE AUTO")
+    assert apply_fund_draw_downs(today=date(2026, 11, 7)) == []
+    assert assigned_minor(second) == 11_000
+
+
+def test_a_more_exact_name_keeps_another_bills_charge_away(home):
+    item = home.item(name="Synthetic Insurance", amount=11_000, due=date(2026, 11, 6), cadence=Cadence.MONTHLY)
+    home.payment(date(2026, 11, 4), 10_000, description="SYNTHETIC INSURANCE AUTO")
+    fund = home.fund(item, 11_000, linked_on=LINKED)
+    assert goal_progress(home.owner, fund, today=TODAY).due_date == date(2026, 12, 6)
+
+    PlannedItem.objects.filter(pk=item.pk).update(name="Synthetic Insurance Home")
+    fund.refresh_from_db()
+    assert goal_progress(home.owner, fund, today=TODAY).due_date == date(2026, 11, 6)
+
+
 # The bill is 110.00, due on November 6, and the fund is linked on November 5.
 @pytest.mark.parametrize("before, after, draws", [
     ((date(2026, 11, 4), 10_000), (date(2026, 11, 6), 11_000), True),
@@ -613,6 +638,18 @@ def test_a_payment_recorded_for_a_corrected_date_still_ends_no_other_bill(home):
 
     # A second payment is the other bill's, whichever of the two is matched first.
     home.payment(date(2026, 11, 4), 20_000, description="SYNTHETIC A PAYMENT")
+    assert _late(home.owner, home.checking)[0] == []
+
+
+def test_a_corrected_bill_uses_its_own_payment_before_another_bills(home):
+    item = home.item(amount=20_000, due=DUE)
+    home.fund(item, 20_000)
+    home.payment(date(2026, 11, 4), 20_000)
+    apply_fund_draw_downs(today=TODAY)
+    PlannedItem.objects.filter(pk=item.pk).update(start_date=DUE - timedelta(days=1))
+    home.item(name="Synthetic Tuition", amount=20_000, due=DUE)
+    home.payment(DUE, 20_000, description="SYNTHETIC TUITION")
+
     assert _late(home.owner, home.checking)[0] == []
 
 

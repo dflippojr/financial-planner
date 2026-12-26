@@ -179,6 +179,11 @@ def identity_matches(item, txn, *, name_letters, series_key):
     return bool(name_letters) and f" {name_letters} " in f" {letters_key(txn.description)} "
 
 
+def payment_fit(item, occurrence, txn):
+    """How well a payment fits an occurrence, the smaller the better: the nearest day, then the nearest amount."""
+    return abs((txn.transaction_date - occurrence).days), abs(abs(txn.amount_minor) - item.amount_minor)
+
+
 def match_payments(item, candidates, occurrences, taken):
     """Pairs (occurrence, transaction) for each occurrence outside `taken` that one of `candidates` pays."""
     rows = [
@@ -204,11 +209,7 @@ def match_payments(item, candidates, occurrences, taken):
             continue
         txn = min(
             window,
-            key=lambda row: (
-                abs((row.transaction_date - occurrence).days),
-                abs(abs(row.amount_minor) - item.amount_minor),
-                row.pk,
-            ),
+            key=lambda row: (payment_fit(item, occurrence, row), row.pk),
         )
         used.add(txn.pk)
         pairs.append((occurrence, txn))
@@ -216,7 +217,7 @@ def match_payments(item, candidates, occurrences, taken):
 
 
 def payments_before_link(goal, item, *, since=None, taken=()):
-    """{occurrence date: transaction id} of the due dates that a payment from before the link settles (#1090).
+    """{occurrence date: transaction} of the due dates that a payment from before the link settles (#1090).
 
     The payment is matched as a draw-down is, except that it is dated before
     the day of the link. The window a linked fund looks back over stays the
@@ -245,7 +246,7 @@ def payments_before_link(goal, item, *, since=None, taken=()):
     candidates = candidate_transactions(goal, reader, household_only, recorded_for=item).filter(
         transaction_date__gte=occurrences[0] - tolerance, transaction_date__lt=linked_on
     )
-    return {occurrence: txn.pk for occurrence, txn in match_payments(item, candidates, occurrences, ())}
+    return dict(match_payments(item, candidates, occurrences, ()))
 
 
 def paid_occurrences(goal, item, *, since=None):
@@ -253,15 +254,17 @@ def paid_occurrences(goal, item, *, since=None):
 
     Those that hold a counted draw-down (its transaction id is None once that
     transaction is deleted), and those that a payment from before the link
-    settles (#1090), which draws nothing. `since` leaves out older occurrences
-    of the second kind.
+    settles (#1090), which draws nothing, until a payment that fits better
+    draws the fund down for it. `since` leaves out older occurrences of the
+    second kind.
     """
     drawn = dict(
         FundEntry.objects.filter(goal_id=goal.pk, planned_item_id=item.pk, kind=FundEntry.Kind.DRAW_DOWN)
         .filter(FundEntry.counted_filter())
         .values_list("occurrence_date", "transaction_id")
     )
-    return payments_before_link(goal, item, since=since, taken=drawn) | drawn
+    before = payments_before_link(goal, item, since=since, taken=drawn)
+    return {occurrence: txn.pk for occurrence, txn in before.items()} | drawn
 
 
 def visible_payments(principal, item_ids, *, since):
