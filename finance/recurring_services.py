@@ -71,18 +71,12 @@ MIN_DETECTED_CHARGES = 3
 MIN_MANUAL_SERIES_CHARGES = 2
 MANUAL_PICKER_PAGE_SIZE = 50
 MAX_AMOUNT_VARIANCE = Decimal("0.25")
-# What it takes to say that a bill changed pace instead of getting a second one beside it (#1070):
-# this many charges at the new pace, whose lateness differs by no more than these days, ...
-NEW_PACE_CHARGES = 4
-NEW_PACE_JITTER_DAYS = 3
-# ... until this many dates of the old pace have passed. A bill may skip one (#924).
-OLD_PACE_DATES = 2
 # Outlier removal makes the search superlinear in a merchant's charges, so a
 # merchant with more charges than this is left out of detection (and listed on
 # the page) rather than holding a request for minutes.
 MAX_CHARGES_PER_MERCHANT = 600
 # Bump when detection rules change so every household detects again.
-DETECTION_VERSION = "7"
+DETECTION_VERSION = "6"
 CADENCE_DAYS = {
     RecurringSeries.Cadence.WEEKLY: (7, 3),
     RecurringSeries.Cadence.BIWEEKLY: (14, 3),
@@ -517,324 +511,6 @@ def _confidence_and_reasons(chain, cadence):
     return confidence, tuple(reasons), RecurringSeries.Status.SUGGESTED
 
 
-class _Run(NamedTuple):
-    """Charges at one cadence, oldest first. The first is also the last charge of the run before it."""
-
-    cadence: str
-    rows: tuple
-    score: int = 0
-
-
-def _step_back(rows, index, cadence, *, skip):
-    """The index of the charge one period before rows[index], or two with skip, or None."""
-    tolerance = cadence_tolerance_days(cadence)
-    on = rows[index].transaction_date
-    # The longest month, quarter and year are a few days over the nominal interval.
-    reach = cadence_interval_days(cadence) * (2 if skip else 1) + tolerance + 4
-    best = None
-    for earlier in range(index - 1, -1, -1):
-        value = rows[earlier].transaction_date
-        if (on - value).days > reach:
-            break
-        anchor = _anchor_day([row.transaction_date for row in rows[max(earlier - ANCHOR_CHARGES + 1, 0) : earlier + 1]], cadence)
-        expected = add_cadence(value, cadence, anchor)
-        if skip and expected is not None:
-            expected = add_cadence(expected, cadence, anchor)
-        if expected is None:
-            continue
-        slop = abs((on - expected).days)
-        if slop > tolerance or (skip and not _in_confirmed_amount_band(rows[earlier].amount_minor, rows[index].amount_minor)):
-            continue
-        if best is None or slop < best[0]:
-            best = (slop, earlier)
-    return None if best is None else best[1]
-
-
-def _run_ending_at(rows, end, cadence):
-    """The run of `cadence` that ends with rows[end], as far back as it is the bill's pace.
-
-    It may step over one skipped period, under detection's own rule (#924).
-    Charges between its own cost two charges each of the score, so it stops
-    where the pace was another one: at a longer pace every other charge before
-    that is left out.
-    """
-    path, skipped = [end], False
-    best = (1, 1)
-    while True:
-        earlier = _step_back(rows, path[-1], cadence, skip=False)
-        after_a_skip, skipped = skipped, earlier is None
-        if earlier is None and not after_a_skip:
-            earlier = _step_back(rows, path[-1], cadence, skip=True)
-        if earlier is None:
-            break
-        path.append(earlier)
-        score = len(path) - 2 * (end - earlier + 1 - len(path))
-        # A run never begins with a skipped period.
-        if score > best[0] and not skipped:
-            best = (score, len(path))
-        elif score < best[0] - 2:
-            break
-    return _Run(cadence, tuple(rows[index] for index in reversed(path[: best[1]])), best[0])
-
-
-def _run_starting_at(rows, start, cadence):
-    """The run of `cadence` from rows[start] on, with single skipped periods."""
-    path = [rows[start]]
-    tolerance = cadence_tolerance_days(cadence)
-    index, skipped = start + 1, False
-    while True:
-        expected = next_charge_date([row.transaction_date for row in path], cadence)
-        if skipped and expected is not None:
-            expected = add_cadence(expected, cadence, _anchor_day([row.transaction_date for row in path[-ANCHOR_CHARGES:]], cadence))
-        if expected is None:
-            break
-        near = [
-            (abs((rows[at].transaction_date - expected).days), at)
-            for at in range(index, len(rows))
-            if abs((rows[at].transaction_date - expected).days) <= tolerance
-        ]
-        if near:
-            _slop, at = min(near)
-            path.append(rows[at])
-            index, skipped = at + 1, False
-        elif skipped:
-            break
-        else:
-            skipped = True
-    return _Run(cadence, tuple(path))
-
-
-def _periods_apart(earlier, later, cadence, anchor):
-    """1 or 2 when `later` is that many periods after `earlier`, within tolerance; else None."""
-    expected = earlier
-    for periods in (1, 2):
-        expected = add_cadence(expected, cadence, anchor)
-        if expected is None:
-            return None
-        if abs((later - expected).days) <= cadence_tolerance_days(cadence):
-            return periods
-    return None
-
-
-def _steps_fit(dates, cadence, *, skips=0):
-    """Whether every step between `dates` can be one period, or two for `skips` of them: a quick look
-    before the calendar is asked."""
-    # A month, quarter or year is up to two days off its nominal length.
-    slack = 2 if cadence in MONTH_STEPS else 0
-    days = cadence_interval_days(cadence)
-    for earlier, later in zip(dates, dates[1:], strict=False):
-        step = (later - earlier).days
-        if abs(step - days) <= NEW_PACE_JITTER_DAYS + slack:
-            continue
-        if abs(step - 2 * days) > NEW_PACE_JITTER_DAYS + 2 * slack or not skips:
-            return False
-        skips -= 1
-    return True
-
-
-def _on_fixed_dates(dates, cadence):
-    """How many of `dates` follow each other on fixed dates, one per period and about equally late, at most one
-    period skipped; and the index of the first date after that skipped period, or None."""
-    late, expected, skipped = [0], dates[0], None
-    for count, value in enumerate(dates[1:], 1):
-        anchor = _anchor_day(dates[max(count - ANCHOR_CHARGES, 0) : count], cadence)
-        for _period in range(1 if skipped else 2):
-            expected = expected and add_cadence(expected, cadence, anchor)
-            if expected is None:
-                return count, skipped
-            off = (value - expected).days
-            if max(*late, off) - min(*late, off) <= NEW_PACE_JITTER_DAYS:
-                break
-            if skipped:
-                return count, skipped
-            skipped = count
-        else:
-            return count, skipped
-        late.append(off)
-    return len(dates), skipped
-
-
-def _old_pace_dates(dates, cadence, periods):
-    """How a bill would go on after `dates`: per coming period, the dates that its last few charges lead to.
-
-    `periods` is how many to look ahead, those since the first of these charges included.
-    """
-    anchor = _anchor_day(dates[-ANCHOR_CHARGES:], cadence)
-    lines = []
-    for value in dates[-MIN_DETECTED_CHARGES:]:
-        line = [value]
-        while (following := add_cadence(line[-1], cadence, anchor)) is not None and len(line) < periods:
-            line.append(following)
-        # Its periods up to the last of `dates` are behind; one can be skipped.
-        behind = round((dates[-1] - value).days / cadence_interval_days(cadence))
-        lines.append(line[behind + 1 :])
-    return list(zip(*lines, strict=False))
-
-
-def _is_one_bill(dates):
-    """Whether `dates` could be a bill of their own: one cadence, with at most one skipped period."""
-    for cadence in CADENCE_ORDER:
-        anchor = _anchor_day(dates, cadence)
-        steps = [_periods_apart(earlier, later, cadence, anchor) for earlier, later in zip(dates, dates[1:], strict=False)]
-        if None not in steps and steps.count(2) <= 1:
-            return True
-    return False
-
-
-def _old_bill_goes_on(dates, passed, ahead, tolerance):
-    """Whether `dates`, the charges after a change, can be the old bill going on beside a second one.
-
-    `passed` holds the old bill's expected dates in that time, and `ahead` the
-    next one, which a charge can already be for. It may skip one of those
-    passed; the charges it leaves over must then be a bill of their own.
-    """
-    left = list(dates)
-    missing = 0
-    for expected in [*passed, ahead] if ahead else passed:
-        off, nearest = min(((min(abs((value - day).days) for day in expected), value) for value in left), default=(None, None))
-        if off is None or off > tolerance:
-            missing += expected is not ahead
-        else:
-            left.remove(nearest)
-    return missing <= 1 and _is_one_bill(left)
-
-
-def _alone_before(dates, last, old, new):
-    """The dates up to dates[last] over one period of `new`, when the bill at `old` has no other charge among them.
-
-    Otherwise None: a second bill was there already, and the first has only
-    stopped. Here too one period may be skipped among twice the charges.
-    """
-    since = dates[last] - timedelta(days=cadence_interval_days(new) + cadence_tolerance_days(new))
-    # Two charges of a bill with one of another between them look like three at a shorter pace.
-    least = MIN_DETECTED_CHARGES + (cadence_interval_days(new) > cadence_interval_days(old))
-    first = min(bisect_left(dates, since), last + 1 - least)
-    longer = min(first, last + 1 - 2 * NEW_PACE_CHARGES)
-    for start, skips in ((first, 0), (longer, 1)):
-        before = dates[max(start, 0) : last + 1]
-        if start >= 0 and _steps_fit(before, old, skips=skips) and _on_fixed_dates(before, old)[0] == len(before):
-            return before
-    return None
-
-
-def _change_proven_at(dates, last, old, new):
-    """The index of the charge that proves that dates[last] was the last one at `old` and the rest are at `new`, or None.
-
-    Every charge from dates[last] on has to be on the new pace's dates, one per
-    period, with none left over: a second bill beside the first leaves charges
-    over or skips all the time. One period may be skipped, and then the proof
-    takes twice the charges. It is proven once the old bill's next
-    OLD_PACE_DATES dates have passed and the charges cannot be the old bill
-    going on beside a second one. Until then, and when a charge does not fit,
-    the bill stays as it is. Charges after the proof do not change it,
-    so one refresh and many come to the same result.
-    """
-    if not _steps_fit(dates[last : last + NEW_PACE_CHARGES + 1], new, skips=1):
-        return None
-    before = _alone_before(dates, last, old, new)
-    if before is None:
-        return None
-    tolerance = cadence_tolerance_days(old)
-    after = dates[last:]
-    span = (after[-1] - before[-1]).days // (cadence_interval_days(old) - 3) + MIN_DETECTED_CHARGES + 2
-    coming = iter(_old_pace_dates(before, old, span))
-    ahead, passed = next(coming, None), []
-    fitting, skipped = _on_fixed_dates(after, new)
-    for count in range(1, fitting):
-        while ahead is not None and max(ahead) + timedelta(days=tolerance) <= after[count]:
-            passed.append(ahead)
-            ahead = next(coming, None)
-        needed = NEW_PACE_CHARGES * (2 if skipped and skipped <= count else 1)
-        enough = count >= needed and len(passed) >= OLD_PACE_DATES
-        if enough and not _old_bill_goes_on(after[1 : count + 1], passed, ahead, tolerance):
-            return last + count
-    return None
-
-
-def _is_the_pace_so_far(rows, last, old):
-    """Whether rows[: last + 1] is a bill at `old` and nothing else.
-
-    A few charges of two bills can look like a third pace by chance. So no
-    other pace may show before the run at `old`, or as well as it later on.
-    """
-    run = _run_ending_at(rows, last, old)
-    start = rows.index(run.rows[0])
-    return all(
-        _run_ending_at(rows, end, cadence).score < (run.score if end > start else MIN_DETECTED_CHARGES)
-        for end in range(last + 1)
-        for cadence in CADENCE_ORDER
-        if cadence != old
-    )
-
-
-def _next_change(rows, first, current):
-    """(index that proves it, index of the last charge at the old pace, old, new) of the first change of pace, or None.
-
-    Biweekly to weekly is never one: a second biweekly bill a week apart leaves the same charges.
-    """
-    dates = [row.transaction_date for row in rows]
-    changes = [
-        (proven, last, old, new)
-        for last in range(first + MIN_DETECTED_CHARGES - 1, len(rows) - NEW_PACE_CHARGES)
-        for new in CADENCE_ORDER
-        for old in (CADENCE_ORDER if current is None else (current,))
-        if new != old
-        and cadence_interval_days(old) != 2 * cadence_interval_days(new)
-        and (proven := _change_proven_at(dates, last, old, new)) is not None
-        and (current or _is_the_pace_so_far(rows, last, old))
-    ]
-    # Of two that the same charge proves, the later change skips no period.
-    return min(changes, key=lambda change: (change[0], -change[1]), default=None)
-
-
-def _runs_of_one_bill(rows):
-    """The runs of a bill whose pace changed, oldest first; empty when these charges show no change (#1070).
-
-    `rows` are the charges of one merchant in the bill's amount band, in
-    detection's order. Changes are found in the order of time, each from the
-    charges up to its proof.
-    """
-    runs = []
-    first, current = 0, None
-    while (change := _next_change(rows, first, current)) is not None:
-        _proven, first, old, current = change
-        at = rows[first]
-        if runs and at not in runs[-1].rows:
-            break
-        if runs:
-            runs[-1] = _Run(old, runs[-1].rows[: runs[-1].rows.index(at) + 1])
-        else:
-            runs.append(_run_ending_at(rows, first, old))
-        runs.append(_run_starting_at(rows, first, current))
-    return runs
-
-
-def _joined_rows(runs):
-    return [*runs[0].rows, *(row for run in runs[1:] for row in run.rows[1:])]
-
-
-def _steps_at_each_pace(rows, item):
-    """_step_slops of a detected chain, each run at its own cadence: a monthly step before a bill
-    became biweekly is not a skipped period."""
-    if len(item.cadences) > 1:
-        runs = _runs_of_one_bill(rows)
-        if runs and len(_joined_rows(runs)) == len(rows):
-            return [
-                step for run in runs for step in _step_slops([row.transaction_date for row in run.rows], run.cadence)
-            ]
-    return _step_slops([row.transaction_date for row in rows], item.cadence)
-
-
-def _describe_charges(ordered, cadence):
-    """_confidence_and_reasons, judged from the charges at the current pace when the pace changed (#1070)."""
-    runs = _runs_of_one_bill(ordered)
-    if not runs or runs[-1].cadence != cadence:
-        return _confidence_and_reasons(ordered, cadence)
-    confidence, reasons, status = _confidence_and_reasons(runs[-1].rows, cadence)
-    changed = f"charged {runs[-2].cadence} until {runs[-1].rows[0].transaction_date.isoformat()}"
-    return confidence, (*reasons, changed), status
-
-
 def _display_name(chain, current=None):
     """The most common description, the oldest on a tie; `current`, a stored name, wins a tie it is in.
 
@@ -865,8 +541,6 @@ class DetectedSeries:
     status: str
     transaction_ids: tuple
     fingerprint: str
-    # Its cadence, then the ones it had before, latest first (#1070).
-    cadences: tuple
 
 
 def _cluster_by_amount(transactions):
@@ -890,9 +564,9 @@ def _cluster_by_amount(transactions):
     return sizes
 
 
-def _detected_series(key, cadence, chain, earlier_cadences=()):
+def _detected_series(key, cadence, chain):
     ordered = sorted(chain, key=_charge_order)
-    confidence, reasons, status = _describe_charges(ordered, cadence)
+    confidence, reasons, status = _confidence_and_reasons(ordered, cadence)
     typical = typical_amount_minor_from(ordered)
     ids = tuple(item.pk for item in ordered)
     return DetectedSeries(
@@ -906,12 +580,11 @@ def _detected_series(key, cadence, chain, earlier_cadences=()):
         status=status,
         transaction_ids=ids,
         fingerprint=_fingerprint(ids),
-        cadences=(cadence, *earlier_cadences),
     )
 
 
-def _accept_chain(key, cadence, chain, detected, used, earlier_cadences=()):
-    detected.append(_detected_series(key, cadence, chain, earlier_cadences))
+def _accept_chain(key, cadence, chain, detected, used):
+    detected.append(_detected_series(key, cadence, chain))
     used.update(item.pk for item in chain)
 
 
@@ -1030,47 +703,6 @@ def _split_chain_by_amount(key, chain, detected, used):
     return split_any
 
 
-def _charges_of_the_bill(group, chain):
-    """The merchant's charges in the amount band of the chain's charge before or after them, in detection's order.
-
-    Before the chain's first charge the amount is followed back step by step,
-    so a price that drifted over the years stays one bill.
-    """
-    on_chain = {row.pk for row in chain}
-    dates = [row.transaction_date for row in chain]
-    found = []
-    level = chain[0].amount_minor
-    for row in sorted(group, key=_charge_order, reverse=True):
-        if row.pk in on_chain:
-            found.append(row)
-            continue
-        at = bisect_right(dates, row.transaction_date)
-        if at:
-            near = [item.amount_minor for item in chain[at - 1 : at + 1]]
-        else:
-            near = [level]
-        if any(_in_confirmed_amount_band(amount, row.amount_minor) for amount in near):
-            found.append(row)
-            level = row.amount_minor if not at else level
-    return found[::-1]
-
-
-def _bill_across_paces(group, chain, used):
-    """(charges, cadences latest first) of the whole bill when `chain` is part of one that changed pace, else None.
-
-    Judged from all of the merchant's charges, `group`: those that another
-    chain took already are what tells a second bill from a new pace.
-    """
-    runs = _runs_of_one_bill(_charges_of_the_bill(group, chain))
-    if not runs:
-        return None
-    joined = _joined_rows(runs)
-    ids = {row.pk for row in joined}
-    if ids & used or ids.isdisjoint(row.pk for row in chain) or not _chain_passes_rolling_band(joined):
-        return None
-    return joined, [run.cadence for run in reversed(runs)]
-
-
 def _detect_for_merchant(key, group, detected):
     used = set()
     while True:
@@ -1079,12 +711,7 @@ def _detect_for_merchant(key, group, detected):
             return
         cadence, chain = _pick_tolerant_cadence_chain(candidates)
         if cadence is not None:
-            whole = _bill_across_paces(group, chain, used)
-            if whole is None:
-                _accept_chain(key, cadence, chain, detected, used)
-            else:
-                joined, (current, *earlier) = whole
-                _accept_chain(key, current, joined, detected, used, earlier)
+            _accept_chain(key, cadence, chain, detected, used)
             continue
         # Outlier exclusion could not form a tolerant chain; split remaining
         # charges by amount the way mixed-chain fallback already did.
@@ -1270,7 +897,7 @@ def _settle_series(series, *, others=False, anew=False, extra_reasons=()):
 def _recompute_series_from_members(series, transactions, *, extra_reasons=()):
     """Set a series' usual amount, reasons and fingerprint from its charges; only _settle_series calls this."""
     ordered = sorted(transactions, key=_charge_order)
-    confidence, reasons, status = _describe_charges(ordered, series.cadence)
+    confidence, reasons, status = _confidence_and_reasons(ordered, series.cadence)
     reason_list = list(reasons)
     for reason in extra_reasons:
         if reason not in reason_list:
@@ -1316,35 +943,7 @@ def _detected_items(detected):
     return tuple(detected)
 
 
-def _cadence_is_the_members(series):
-    """Whether a member chose the cadence: they made the series by hand, or grouped charges in it by hand.
-
-    A merge keeps the cadence of the series it goes into (#124). What is
-    stored does not tell a merged charge from one added by hand, so one added
-    charge keeps the cadence too.
-    """
-    return MANUAL_CREATED_REASON in (series.reasons or []) or bool(_ids_with_manual_charges([series]))
-
-
-def _take_pace(series, items):
-    """Give a series the new cadence of a detected bill that changed pace, when its own charges show it too (#1070).
-
-    The detected chains know the merchant's other charges, which tell a second
-    bill from a new pace. The series' own charges count as well, because
-    another series can hold part of the chain. Both have to show a change from
-    the cadence it has: a chain that only fits another one better changes nothing.
-    """
-    chain = _naming_chain(series, _member_transactions(series))
-    if chain is None or chain.merchant_key != series.merchant_key:
-        return
-    if all(
-        any(found.cadence == chain.cadence and series.cadence in found.cadences[1:] for found in chains)
-        for chains in ([chain], items)
-    ):
-        series.cadence = chain.cadence
-
-
-def _apply_detection(series, detected):
+def _apply_detection(series, detected, *, preserve_identity=False):
     items = _detected_items(detected)
     primary = items[0]
     chain_ids = {pk for item in items for pk in item.transaction_ids}
@@ -1366,17 +965,15 @@ def _apply_detection(series, detected):
         )
         for pk in joined
     )
-    if all(item.merchant_key == series.merchant_key for item in items):
-        if all(item.cadence == series.cadence for item in items):
-            # Every chain is of the series' own merchant and cadence, so the longest
-            # gives the spelling. It can run through charges another series holds,
-            # so only the ones this series holds name it.
-            primary_ids = set(primary.transaction_ids)
-            spelled = [row for row in _member_transactions(series) if row.pk in primary_ids]
-            if spelled and not series.name_typed:
-                series.display_name = _display_name(spelled, series.display_name)
-        elif not _cadence_is_the_members(series):
-            _take_pace(series, items)
+    if not preserve_identity:
+        # Every chain is of the series' own merchant and cadence, so the longest
+        # gives the spelling. It can run through charges another series holds,
+        # so only the ones this series holds name it.
+        primary_ids = set(primary.transaction_ids)
+        spelled = [row for row in _member_transactions(series) if row.pk in primary_ids]
+        if spelled and not series.name_typed:
+            series.display_name = _display_name(spelled, series.display_name)
+        series.cadence = primary.cadence
     series.currency = primary.currency
     extra = (MANUAL_REASON,) if _ids_with_manual_charges([series]) else ()
     settled = _settle_series(series, others=others, extra_reasons=extra)
@@ -1471,7 +1068,7 @@ def _match_confirmed(confirmed, detected, kept_ids):
     for series in confirmed:
         if series.pk in kept_ids:
             continue
-        if series.merchant_key != detected.merchant_key or series.cadence not in detected.cadences:
+        if series.merchant_key != detected.merchant_key or series.cadence != detected.cadence:
             continue
         if _in_confirmed_amount_band(series.typical_amount_minor, detected.typical_amount_minor):
             return series
@@ -1571,7 +1168,10 @@ def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_f
     for series_pk, items in pending.items():
         series = by_pk[series_pk]
         _release_from_open_rows(series, items, open_rows)
-        _apply_detection(series, items)
+        preserve_identity = any(
+            series.merchant_key != item.merchant_key or series.cadence != item.cadence for item in items
+        )
+        _apply_detection(series, items, preserve_identity=preserve_identity)
         kept_ids.add(series.pk)
     return unmatched
 
@@ -1579,27 +1179,25 @@ def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_f
 def _preferred_owner(confirmed, owners, item):
     """The series a detected chain refreshes.
 
-    A confirmed series of the chain's own merchant, cadence (or, when its pace
-    changed, the cadence it had before) and amount band
+    A confirmed series of the chain's own merchant, cadence and amount band
     keeps the chain even when a suggestion holds more of its charges, as
     when one bill was stored as two halves before #924. When two such
     confirmed series hold its charges (both halves were confirmed), the one
     holding the latest of them is the live bill and takes new charges; the
     other keeps its own. Otherwise the series sharing the most charges wins.
     """
-    for cadence in item.cadences:
-        same_bill = [
-            series
-            for series in confirmed
-            if series.merchant_key == item.merchant_key
-            and series.cadence == cadence
-            and _in_confirmed_amount_band(series.typical_amount_minor, item.typical_amount_minor)
-        ]
-        # transaction_ids is ordered by date, so the first held from the end is the latest.
-        for pk in reversed(item.transaction_ids):
-            holder = next((series for series in same_bill if pk in _member_transaction_ids(series)), None)
-            if holder is not None:
-                return holder
+    same_bill = [
+        series
+        for series in confirmed
+        if series.merchant_key == item.merchant_key
+        and series.cadence == item.cadence
+        and _in_confirmed_amount_band(series.typical_amount_minor, item.typical_amount_minor)
+    ]
+    # transaction_ids is ordered by date, so the first held from the end is the latest.
+    for pk in reversed(item.transaction_ids):
+        holder = next((series for series in same_bill if pk in _member_transaction_ids(series)), None)
+        if holder is not None:
+            return holder
     return _overlapping_owner(owners, item)
 
 
@@ -1717,7 +1315,7 @@ def _cut_at_dismissed_gaps(detected, holders, rows_by_pk):
             result.append(item)
             continue
         rows = [rows_by_pk[pk] for pk in item.transaction_ids]
-        steps = _steps_at_each_pace(rows, item)
+        steps = _step_slops([row.transaction_date for row in rows], item.cadence)
         cuts = [
             index
             for index in range(1, len(rows))
@@ -1748,7 +1346,8 @@ def _upsert_detected(
         return
     overlap = _overlapping_owner(confirmed + open_rows, item)
     if overlap is not None:
-        _apply_detection(overlap, item)
+        preserve_identity = overlap.merchant_key != item.merchant_key or overlap.cadence != item.cadence
+        _apply_detection(overlap, item, preserve_identity=preserve_identity)
         kept_ids.add(overlap.pk)
         return
     target = _confirmed_target(person, item, confirmed, kept_ids)

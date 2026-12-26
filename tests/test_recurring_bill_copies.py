@@ -109,8 +109,9 @@ def test_dismissing_a_price_change_covers_both_copies():
     assert set(dismissed.values_list("series_id", flat=True)) == {home.bill(home.owner).pk, home.bill(home.partner).pk}
 
 
+@pytest.mark.parametrize("day", [5, 26], ids=["same day", "another day"])
 @pytest.mark.parametrize("other", ["amount", "account"])
-def test_another_bill_of_the_partner_with_the_same_name_stays(other):
+def test_another_bill_of_the_partner_with_the_same_name_stays(other, day):
     home = Home()
     shared, copy = home.bill(home.owner), home.bill(home.partner)
     # A second membership that only the partner confirmed.
@@ -121,7 +122,7 @@ def test_another_bill_of_the_partner_with_the_same_name_stays(other):
     amount = -9000 if other == "amount" else -4000
     ledger.import_rows(
         home.partner, second, APPLE_CARD,
-        [Row(date(2026, month, 26), amount, "SYN GYM", "", "") for month in MONTHS],
+        [Row(date(2026, month, day), amount, "SYN GYM", "", "") for month in MONTHS],
     )
     home.confirm(home.partner)
     own = RecurringSeries.objects.exclude(pk=copy.pk).get(person=home.partner)
