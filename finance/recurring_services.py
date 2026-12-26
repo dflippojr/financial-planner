@@ -1144,14 +1144,15 @@ def _cadence_is_the_members(series):
 
 
 def _take_pace(series):
-    """Give a series the cadence of the charges it holds, as far as they are a full chain of its merchant (#1070).
+    """Give a series its new cadence when the charges it holds show a change of pace (#1070).
 
-    Judged from its own charges, not from a detected chain: another series can hold part of that.
+    Judged from its own charges, not from a detected chain: another series can
+    hold part of that. A chain that only fits another cadence better, as when
+    a monthly bill is charged on a second day too, changes nothing.
     """
     chain = _naming_chain(series, _member_transactions(series))
-    if chain is None or chain.status == RecurringSeries.Status.POSSIBLE or chain.merchant_key != series.merchant_key:
-        return
-    series.cadence = chain.cadence
+    if chain is not None and chain.merchant_key == series.merchant_key and len(chain.cadences) > 1:
+        series.cadence = chain.cadence
 
 
 def _apply_detection(series, detected):

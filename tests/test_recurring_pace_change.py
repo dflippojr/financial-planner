@@ -4,7 +4,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from finance.models import Alert, Person, RecurringSeries
+from finance.models import Account, Alert, Person, RecurringSeries
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_review import next_expected_date
 from finance.recurring_services import (
@@ -292,3 +292,85 @@ def test_two_halves_of_one_bill_confirmed_apart_do_not_count_it_more_than_twice_
     refresh_recurring_series(owner)
 
     assert [series.cadence for series in active(owner)] == ["monthly", "monthly"]
+
+
+def confirmed_then(owner, account, old, new, *, each):
+    """Confirm a bill of the charges on `old`, let those on `new` arrive, and return it."""
+    charge(owner, account, old)
+    refresh_recurring_series(owner)
+    (series,) = active(owner)
+    confirm_recurring_series(owner, series.pk)
+    if each:
+        for on in new:
+            charge(owner, account, [on])
+            refresh_recurring_series(owner)
+    else:
+        charge(owner, account, new)
+        refresh_recurring_series(owner)
+    series.refresh_from_db()
+    return series
+
+
+def on_the_1st_and_15th(history, more=8):
+    """`history` charges on the 1st, then `more` months charged on the 15th as well."""
+    first = months(date(2025, 1, 1), history + more)
+    return first[:history], sorted([*first[history:], *(on + timedelta(days=14) for on in first[history - 1 :])])
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+@pytest.mark.parametrize("history", [3, 6, 10])
+def test_a_bill_charged_twice_a_month_keeps_its_cadence(history, each):
+    # How such a bill should count is an open question (#1079, find 16); this rule does not answer it.
+    owner, account = member()
+    series = confirmed_then(owner, account, *on_the_1st_and_15th(history), each=each)
+    assert (series.cadence, series.annual_minor) == ("monthly", 144_000)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+def test_three_charges_at_another_interval_are_too_few(each):
+    owner, account = member()
+    old = months(date(2025, 1, 5), 3)
+    assert confirmed_then(owner, account, old, days(old[-1], 4, 7)[1:], each=each).cadence == "monthly"
+
+
+@pytest.mark.django_db
+def test_extra_charges_do_not_take_the_new_pace_away():
+    owner, account = member()
+    old = months(date(2023, 3, 5), 25)
+    new = days(old[-1], 10, 14)[1:]
+    extra = [new[-3] + timedelta(days=3), new[-2] + timedelta(days=3)]
+    assert confirmed_then(owner, account, old, sorted([*new, *extra]), each=True).cadence == "biweekly"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("hand_added", [False, True], ids=["plain copies", "a copy with a charge added by hand"])
+def test_a_shared_bill_counts_once_at_one_pace(hand_added):
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    account = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    old = months(date(2025, 1, 5), 4)
+    new = days(old[-1], 6, 14)[1:]
+    charge(owner, account, old)
+    for person in (owner, partner):
+        refresh_recurring_series(person)
+        confirm_recurring_series(person, RecurringSeries.objects.get(person=person).pk)
+    if hand_added:
+        # What Add stores: the partner's copy keeps the cadence.
+        RecurringSeries.objects.get(person=partner).members.filter(
+            transaction__transaction_date=old[0]
+        ).update(source="manual")
+    charge(owner, account, new)
+    for person in (owner, partner):
+        refresh_recurring_series(person)
+
+    def shown(person, scope):
+        items = visible_projection_inputs(person, today=new[-1] + timedelta(days=1), scope=scope)
+        return [(item.cadence, item.amount_minor) for item in items]
+
+    # The household counts the bill once, the same for both members.
+    assert shown(owner, "household") == shown(partner, "household") == [("biweekly", 12_000)]
+    # Each member's own view uses their own copy.
+    assert shown(owner, "") == [("biweekly", 12_000)]
+    assert shown(partner, "") == [("monthly" if hand_added else "biweekly", 12_000)]
