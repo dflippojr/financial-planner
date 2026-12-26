@@ -612,7 +612,7 @@ def _return_unpaired_pairs(existing, locked_by_id, actor):
             continue
         left, right = _pair_legs(pair, locked_by_id)
         status = _returning_status(pair, previous_status, left, right)
-        if status is None:
+        if status is None or left is None or right is None:
             continue
         if status == TransferPair.Status.SUGGESTED:
             pair.reasons = _reasons_without_unpairing(pair)
@@ -626,7 +626,7 @@ def _return_unpaired_pairs(existing, locked_by_id, actor):
             del existing[key]
         for leg in (left, right):
             # Taking a guess back may have written the leg, or its category through a refund link.
-            leg.refresh_from_db(fields=("category", "category_source"))
+            leg.refresh_from_db(fields=["category", "category_source"])
         pair.reasons = _reasons_without_unpairing(pair)
         _snapshot_and_mark(pair, left, right, status, actor)
 
