@@ -1,0 +1,84 @@
+"""The bills of one merchant do not depend on how its charges arrive (#1104). Random layouts of synthetic data."""
+
+import random
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+import pytest
+
+from finance.models import RecurringSeries
+from finance.recurring_services import cancel_recurring_series, confirm_recurring_series, refresh_recurring_series
+from tests.properties import harness as ledger
+from tests.properties.strategies import APPLE_CARD
+from tests.test_recurring_two_prices import Card, at, charge, dollars_of
+
+pytestmark = pytest.mark.django_db
+
+LAYOUTS = 60
+# Layouts that still end differently: two bills change price within a month of each other, the first one cancelled.
+DIFFERENT = {11}
+
+
+def layout(seed):
+    """(the charges of each bill, how many months are known at first, the month in which the first bill is cancelled)."""
+    draw = random.Random(seed)
+    known, new = draw.randint(4, 6), draw.randint(2, 4)
+    bills = []
+    for price in draw.sample([40, 60, 90, 150, 210], draw.choice([1, 2, 2, 3])):
+        end, later_price = known + new, price
+        change = draw.choice(["none", "none", "ends", "ends", "price"])
+        if change == "ends":
+            end = known + draw.choice([0, 0, 1])
+        elif change == "price":
+            later_price = price * 3 // 2
+        turn = known + draw.choice([0, 1])
+        bills.append([(month, price if month < turn else later_price) for month in range(draw.choice([0, 0, 1]), end)])
+    return bills, known, draw.choice([None, None, known - 1, known, known + 1])
+
+
+def bills_after(seed, *, together):
+    """[(status, cancelled, prices)] of the member's bills once every charge has arrived, in one import or in one a month."""
+    bills, known, cancelled_in = layout(seed)
+    charges = sorted(set().union(*bills))
+    first, later = [item for item in charges if item[0] < known], [item for item in charges if item[0] >= known]
+    member = ledger.make_member("together" if together else "apart")
+    card = ledger.make_account(member, "credit_card")
+    ledger.import_rows(member, card, APPLE_CARD, [charge(*item) for item in first])
+    refresh_recurring_series(member)
+    for series in RecurringSeries.objects.filter(person=member):
+        confirm_recurring_series(member, series.pk)
+    if cancelled_in is not None:
+        series = RecurringSeries.objects.get(person=member, typical_amount_minor=-100 * bills[0][0][1])
+        with patch("django.utils.timezone.now", return_value=datetime(2025, cancelled_in + 1, 20, tzinfo=UTC)):
+            cancel_recurring_series(member, series.pk)
+
+    months = sorted({month for month, _dollars in later})
+    for batch in [months] if together else [[month] for month in months]:
+        ledger.import_rows(member, card, APPLE_CARD, [charge(*item) for item in later if item[0] in batch])
+        refresh_recurring_series(member)
+    return sorted(
+        (series.status, series.cancelled_at is not None, dollars_of(series))
+        for series in RecurringSeries.objects.filter(person=member, is_active=True)
+    )
+
+
+@pytest.mark.parametrize("seed", range(LAYOUTS))
+def test_one_import_ends_like_one_import_a_month(seed):
+    at_once, one_by_one = (bills_after(seed, together=together) for together in (True, False))
+
+    assert (at_once == one_by_one) == (seed not in DIFFERENT)
+
+
+@pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
+def test_the_price_of_a_cancelled_bill_returns_while_the_other_stops(together):
+    """The other known difference: the first charge from after the cancel, alone, can only be the cancelled bill's."""
+    card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
+    card.cancel("pool", 3)
+
+    for batch in [at(40, 4, 5)] if together else [at(40, 4), at(40, 5)]:
+        card.add(*batch)
+
+    if together:
+        assert (card.bills(), card.resumed()) == ({"gym": [90] * 4 + [40] * 2, "pool": [40] * 4}, [])
+    else:
+        assert (card.bills(), card.resumed()) == ({"gym": [90] * 4, "pool": [40] * 6}, ["pool"])

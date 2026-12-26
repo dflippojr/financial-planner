@@ -229,6 +229,26 @@ def test_two_charges_at_the_price_of_a_bill_nobody_cancelled_are_that_bill(chang
     assert card.bills() == {"premium": [60] * change, "basic": [40] * 6}
 
 
+@pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
+def test_a_new_bill_at_the_old_price_of_a_rising_one_goes_on_as_that_bill(together):
+    """The same decision the other way round: 60.00 rises to 90.00 while a new 60.00 bill starts.
+
+    The charges of 60.00 stay with the 60.00 bill, and 90.00 is a new entry. Once confirmed, both go on at their price.
+    """
+    card = Card(a=at(60, *range(4)))
+    charges = [at(90, 4) + at(60, 4), at(90, 5) + at(60, 5)]
+    for batch in [sum(charges, [])] if together else charges:
+        card.add(*batch)
+
+    assert card.bills() == {"a": [60] * 6}
+    entry = card.priced(90)
+    assert (entry.status, dollars_of(entry)) == ("possible", [90, 90])
+
+    confirm_recurring_series(card.me, entry.pk)
+    card.add(*at(90, 6), *at(60, 6))
+    assert card.bills() == {"a": [60] * 7} and dollars_of(entry) == [90] * 3
+
+
 def test_a_running_bill_gets_its_charges_rather_than_a_cancelled_one():
     """90.00 was cancelled and stopped, and 40.00 goes on."""
     card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
@@ -275,15 +295,21 @@ def test_a_bill_that_another_member_cancelled_takes_no_charge_either(confirms):
         assert sorted(dollars_of(series) for series in bills) == [[40] * 4, [60] * 8 + [40, 40]]
 
 
-def test_charges_from_after_the_cancel_do_not_follow_a_late_one_to_the_cancelled_bill():
-    """Premium fell to 40.00 in month 8, Basic was cancelled in that month, and then all of the charges arrive."""
+@pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
+def test_charges_from_after_the_cancel_follow_a_late_one_to_the_cancelled_bill(together):
+    """40.00 is charged in month 8, Basic is cancelled after that, and then all of the charges arrive.
+
+    The first of them is dated before the cancel, so it is Basic's, and Basic goes on.
+    """
     card = Card(premium=at(60, *range(8)), basic=at(40, *range(4, 8)))
     card.cancel("basic", 8)
 
-    card.add(*at(40, 8, 9, 10))
+    charges = at(40, 8, 9, 10)
+    for batch in [charges] if together else [[item] for item in charges]:
+        card.add(*batch)
 
-    assert card.bills() == {"premium": [60] * 8 + [40] * 3, "basic": [40] * 4}
-    assert card.resumed() == []
+    assert card.bills() == {"premium": [60] * 8, "basic": [40] * 7}
+    assert card.resumed() == ["basic"]
 
 
 def test_a_cancelled_bill_that_already_held_the_first_charge_goes_on():
@@ -301,6 +327,34 @@ def test_a_cancelled_bill_that_already_held_the_first_charge_goes_on():
     for person in (home.owner, home.partner):
         assert home.bills(person) == {40: ({40}, True), 90: ({90}, False)}
     assert is_resumed(RecurringSeries.objects.get(pk=pool.pk))
+
+
+@pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
+@pytest.mark.parametrize("before", [1, 2, 5])
+def test_a_cancelled_bill_goes_on_with_charges_from_before_and_after_the_cancel(before, together):
+    """90.00 stopped; 40.00 went on, was cancelled on the 20th and is charged once more. The first charge decides."""
+    card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
+    card.cancel("pool", 3 + before)
+
+    charges = at(40, *range(4, 5 + before))
+    for batch in [charges] if together else [[item] for item in charges]:
+        card.add(*batch)
+
+    assert card.bills() == {"gym": [90] * 4, "pool": [40] * (5 + before)}
+    assert card.resumed() == ["pool"]
+
+
+@pytest.mark.parametrize("new_price", [117, 135])
+def test_a_rising_bill_and_one_that_stops_keep_their_charges_after_a_sync(new_price):
+    """320.00 stops, 90.00 goes on and rises, and a sync replaces every charge. Only one may stay confirmed (a limit)."""
+    home = Home(90, 320)
+    feed = [charge(*item) for item in at(90, *range(7)) + at(new_price, 7, 8) + at(320, *range(4))]
+    ledger.sync(home.owner, home.connection, [(f"s{index}", row) for index, row in enumerate(feed)])
+
+    for person in (home.owner, home.partner):
+        refresh_recurring_series(person)
+        bills = RecurringSeries.objects.filter(person=person, is_active=True)
+        assert sorted(dollars_of(series) for series in bills) == [[90] * 7 + [new_price] * 2, [320] * 4]
 
 
 @pytest.mark.parametrize("beside", [{}, {"gym": at(90, *range(7))}], ids=["alone", "beside a running one"])

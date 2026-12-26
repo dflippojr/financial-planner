@@ -1314,15 +1314,17 @@ def _goes_on(earlier, later, beside, cadence, held):
     lie within its time. One charge is not enough: a bill can be charged
     twice in the month its price changes.
 
-    `held` is from _confirmed_charges. A cancelled bill does not go on with a
-    charge from after the cancel, which is more likely the other bill's,
-    unless it already holds the first later charge. As for "resumed?" the
-    charge's date decides, not when it arrived, since a sync replaces every
-    row. Only a confirmed bill goes on over a skipped period.
+    `held` is from _confirmed_charges. The first later charge decides for a
+    cancelled bill: dated after the cancel, it is more likely the other
+    bill's, and none of them moves, unless the cancelled bill already holds
+    it. Dated before, the bill goes on, also with the charges after the cancel,
+    as when they arrive one by one. As for "resumed?" the charge's date counts,
+    not when it arrived, since a sync replaces every row. Only a confirmed bill
+    goes on over a skipped period.
     """
     known = {held[item.pk] for item in earlier if item.pk in held}
     if held.get(later[0].pk) not in known and any(
-        cancelled_on and later[-1].transaction_date > cancelled_on for _bill, cancelled_on in known
+        cancelled_on and later[0].transaction_date > cancelled_on for _bill, cancelled_on in known
     ):
         return False
     tolerance = timedelta(days=cadence_tolerance_days(cadence))
