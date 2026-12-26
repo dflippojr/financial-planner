@@ -1,8 +1,9 @@
 """Every sequence of steps on rows that two or three transfer pairs want, against a plain model of the rule (#1067).
 
 The rule is in docs/requirements.md, "Which transfer pair holds a row". `Rule` below is written from it, not from the
-code: a member's decision stands, the latest confirmation holds the row, and a click on the Transfers page brings
-nothing back.
+code: a member's decision stands, the latest confirmation holds the row, a pair the app marked holds what confirmed
+pairs leave, the one it marked first before the others, and a click on the Transfers page brings nothing back. When
+the app finds and marks a pair by itself is not in the model; it takes that over as it happens.
 
 The steps are a typo in each row and its correction, a narrower match window and back, a refresh, and Confirm,
 Not a transfer, Undo and Restore on each pair, each by every member who can take it. Clicks go through the Transfers
@@ -22,6 +23,7 @@ from django.http import Http404
 from django.test import RequestFactory
 
 from finance.category_views import transfer_review
+from finance.ledger_counting import income_and_spending_totals
 from finance.models import Account, Transaction, TransactionCorrectionHistory, TransferPair
 from finance.transfer_pairing import (
     UNPAIRED_REASONS,
@@ -46,16 +48,23 @@ EITHER_MEMBER = "a shared row edited by either member"  # left out: only the own
 
 @dataclass
 class Rule:
-    """What members decided, and which confirmed pairs hold their rows because of it."""
+    """What members decided and the app marked, and which pairs hold their rows because of it."""
 
     pairs: tuple
     decided: dict = field(default_factory=dict)  # pair -> number of its confirmation, "undo" or "dismiss"
     mistyped: set = field(default_factory=set)
     narrow: bool = False
     holding: set = field(default_factory=set)
+    by_app: list = field(default_factory=list)  # pairs the app marked, the first one leading
+    held_for_app: set = field(default_factory=set)
 
     def copy(self):
-        return Rule(self.pairs, dict(self.decided), set(self.mistyped), self.narrow, set(self.holding))
+        return Rule(self.pairs, dict(self.decided), set(self.mistyped), self.narrow, set(self.holding),
+                    list(self.by_app), set(self.held_for_app))
+
+    def freed(self):
+        """Rows of a pair a member undid: the app marks nothing there (#635)."""
+        return {name for pair, decision in self.decided.items() if decision == "undo" for name in pair}
 
     def confirmations(self):
         """Confirmed pairs, the latest first."""
@@ -68,6 +77,23 @@ class Rule:
             if not set(pair) & (self.mistyped | taken):
                 self.holding.add(pair)
                 taken |= set(pair)
+        self.held_for_app = set()
+        for pair in self.by_app:
+            if not self.narrow and not set(pair) & (self.mistyped | taken | self.freed()):
+                self.held_for_app.add(pair)
+                taken |= set(pair)
+
+    def learn(self, stored):
+        """Take over what the rule leaves to the app: which pairs it newly marked, or now only suggests."""
+        self.by_app = [p for p in self.by_app if p in stored and stored[p].status in (AUTO, UNDONE)]
+        new = [p for p, pair in stored.items() if pair.status == AUTO and p not in self.by_app]
+        self.by_app += sorted(new, key=lambda p: (stored[p].created_at, stored[p].pk))
+        self.held_for_app |= set(new)
+
+    def decide(self, pair):
+        """A member decided about this pair, so it is not the app's any more."""
+        self.by_app = [p for p in self.by_app if p != pair]
+        self.held_for_app.discard(pair)
 
     def confirm(self, pair):
         self.decided[pair] = 1 + max([d for d in self.decided.values() if isinstance(d, int)], default=0)
@@ -76,7 +102,8 @@ class Rule:
     def key(self):
         order = self.confirmations()
         return (tuple(order), tuple(sorted((p, d) for p, d in self.decided.items() if not isinstance(d, int))),
-                tuple(sorted(self.mistyped)), self.narrow, tuple(sorted(self.holding)))
+                tuple(sorted(self.mistyped)), self.narrow, tuple(sorted(self.holding)),
+                tuple(self.by_app), tuple(sorted(self.held_for_app)))
 
 
 class Ledger:
@@ -98,7 +125,7 @@ class Ledger:
                 self.sees[person].add(name)
             self.rows[name] = make_transaction(
                 self.people[holder], account, transaction_date=date(2026, 1, day), amount_minor=sign * AMOUNT,
-                description=f"Synthetic online transfer {name}" if wording else f"SYN MOVE {name}",
+                description=f"Synthetic online transfer {name}" if wording is True or name == wording else f"SYN MOVE {name}",
             )
         self.names = {row.pk: name for name, row in self.rows.items()}
         self.amounts = {name: row.amount_minor for name, row in self.rows.items()}
@@ -136,20 +163,20 @@ class Ledger:
     def key(self):
         """All that decides what the app does next, besides `Rule.key`.
 
-        Of a waiting pair the status it had, and of those the app had found the order in which they lost their rows. Of
-        the confirmed ones the order of their stored times, which must be the order of the decisions in `Rule.key`.
+        Of a waiting pair the status it had. The order of the stored times of the confirmed ones, and that of the pairs
+        the app marked and suggested, by the time it found or marked them.
         A pair that gave way is found again as if it were new, so it counts as one the app has not found.
         """
-        kept, waiting, decided = [], [], []
+        kept, found, decided = [], [], []
         for pair, stored in sorted(self.stored().items()):
             waits_as = next((status for status, reason in UNPAIRED_REASONS.items() if reason in stored.reasons), None)
             if stored.status != UNDONE or stored.undone_at or waits_as:
                 kept.append((pair, stored.status, waits_as if stored.status == UNDONE else None))
-            if stored.status == UNDONE and not stored.undone_at and waits_as in (AUTO, SUGGESTED):
-                waiting.append((stored.updated_at, pair))
+            if stored.status in (AUTO, SUGGESTED) or (stored.status == UNDONE and waits_as in (AUTO, SUGGESTED)):
+                found.append((stored.created_at, stored.pk, pair))
             if CONFIRMED in (stored.status, waits_as) and getattr(stored, "decided_at", None):
                 decided.append((stored.decided_at, pair))
-        return (tuple(kept), tuple(pair for _time, pair in sorted(waiting)),
+        return (tuple(kept), tuple(pair for *_when, pair in sorted(found)),
                 tuple(pair for _time, pair in sorted(decided)))
 
     def steps(self, rule, leave_out=()):
@@ -218,6 +245,7 @@ class Ledger:
         except Http404:
             assert not allowed, f"{what} was refused"
             return
+        rule.decide(on)
         if what in ("confirm", "restore"):
             rule.confirm(on)
         else:
@@ -227,14 +255,22 @@ class Ledger:
     def marked(self):
         return {p: pair.status for p, pair in self.stored().items() if pair.is_active_exclusion}
 
+    def totals(self):
+        """Income and spending as each member sees them."""
+        return [(shown.income_minor, shown.spending_minor)
+                for shown in map(income_and_spending_totals, self.people.values())]
+
 
 def _check(ledger, rule, step, marked_before):
     stored = ledger.stored()
     marked = {p: pair.status for p, pair in stored.items() if pair.is_active_exclusion}
     assert {p for p, status in marked.items() if status == CONFIRMED} == rule.holding, "other pairs are confirmed"
+    known = {p for p, status in marked.items() if status == AUTO and p in rule.by_app}
+    assert known == rule.held_for_app, "other pairs of the app are marked"
+    rule.learn(stored)
     rows = [name for pair in marked for name in pair]
     assert len(rows) == len(set(rows)), "a row is in two marked pairs"
-    freed = {name for p, decision in rule.decided.items() if decision == "undo" for name in p}
+    freed = rule.freed()
     for pair, decision in rule.decided.items():
         if decision == "undo":
             assert stored[pair].status == UNDONE and stored[pair].undone_at, "an Undo did not stand"
@@ -253,13 +289,15 @@ def _walk(ledger, starts=((),), *, leave_out=(), longest=None):
     `starts` are sequences to take first. With `longest`, sequences of more steps after the start are left out.
     """
     fresh, rule = ledger.save(), Rule(ledger.pairs)
-    paths, length, marked, results, failures = {}, {}, {}, {}, []
+    rule.learn(ledger.stored())
+    paths, length, marked, totals, results, failures = {}, {}, {}, {}, {}, []
     queue = deque()
 
     def reach(after, path, steps):
         state = (ledger.key(), after.key())
         if state not in paths:
             paths[state], length[state], marked[state] = path, steps, ledger.marked()
+            totals[state] = ledger.totals()
             queue.append((state, ledger.save(), after))
         return state
 
@@ -288,7 +326,7 @@ def _walk(ledger, starts=((),), *, leave_out=(), longest=None):
                 continue
             results[state, step] = reach(after, (*paths[state], step), length[state] + 1)
     assert not failures, "\n".join(failures)
-    return paths, marked, results, [state for state in paths if not length[state]]
+    return paths, marked, totals, results, [state for state in paths if not length[state]]
 
 
 def _sequences(starts, results, steps):
@@ -308,8 +346,12 @@ def _sequences(starts, results, steps):
     return total
 
 
-def _check_pairs_of_steps(paths, marked, results):
-    """What the rule says about steps in a row, read from the results of the walk."""
+def _check_pairs_of_steps(paths, marked, totals, results, *, same=False):
+    """What the rule says about steps in a row, read from the results of the walk.
+
+    A typo and its correction lose no marked pair. With `same` they also add none, and no total differs. Elsewhere one
+    more pair can be marked: two rows that were only suggested can become each other's only match meanwhile.
+    """
     wrong = []
 
     def after(state, *steps):
@@ -331,6 +373,10 @@ def _check_pairs_of_steps(paths, marked, results):
                 corrected = after(settled, ("mistype", name, person), ("correct", name, person))
                 if corrected is not None and not marked[settled].items() <= marked[corrected].items():
                     wrong.append(f"a typo in {name} and its correction lose a pair: {path}")
+                elif corrected is not None and same and (marked[settled], totals[settled]) != (
+                    marked[corrected], totals[corrected]
+                ):
+                    wrong.append(f"a typo in {name} and its correction change the pairs or totals: {path}")
     assert not wrong, "\n".join(wrong[:10])
 
 
@@ -352,11 +398,11 @@ DEEP = os.environ.get("HYPOTHESIS_PROFILE") == "deep"
 only_or_marks = pytest.mark.parametrize("wording", [False, True], ids=["only suggestions", "the app marks pairs itself"])
 
 
-def _go(world, wording, starts=((),), **limits):
+def _go(world, wording, starts=((),), *, same=False, **limits):
     rows, pairs = WORLDS[world]
     ledger = Ledger(rows, pairs, wording=wording)
-    paths, marked, results, first = _walk(ledger, starts, **limits)
-    _check_pairs_of_steps(paths, marked, results)
+    paths, marked, totals, results, first = _walk(ledger, starts, **limits)
+    _check_pairs_of_steps(paths, marked, totals, results, same=same)
     steps = limits.get("longest") or 10
     print(f"{world}, {wording=}, {limits}: {len(paths)} states, {len(results)} steps; "
           f"{_sequences(first, results, steps):,} sequences of up to {steps} steps")
@@ -404,3 +450,18 @@ def test_every_sequence_after_three_decisions_ends_where_the_rule_says(steps):
         _go("three pairs", False, starts, leave_out=(*PAGE, *WINDOW, EITHER_MEMBER))
     else:
         _go("three pairs", False, starts, leave_out=(*WINDOW, EITHER_MEMBER), longest=3)
+
+
+def test_every_sequence_with_a_pair_of_the_app_beside_two_confirmed_ones():
+    """a-b was confirmed, then b-y, and the app marked a-x while b was mistyped. All four rows are in a pair.
+
+    Typos, corrections and window changes: every sequence of any length. A typo and its correction give the same pairs
+    and the same totals. With clicks: up to three steps, five under the deep profile.
+    """
+    both = [
+        ("mistype", "x", OWNER), ("mistype", "y", MEMBER), ("refresh", None, OWNER), ("confirm", ("a", "b"), OWNER),
+        ("mistype", "a", OWNER), ("correct", "y", MEMBER), ("refresh", None, MEMBER), ("confirm", ("b", "y"), MEMBER),
+        ("mistype", "b", OWNER), ("correct", "a", OWNER), ("correct", "x", OWNER), ("correct", "b", OWNER),
+    ]
+    _go("three pairs", "x", [both], same=True, leave_out=PAGE if DEEP else (*PAGE, EITHER_MEMBER))
+    _go("three pairs", "x", [both], leave_out=() if DEEP else (*WINDOW, EITHER_MEMBER), longest=5 if DEEP else 3)

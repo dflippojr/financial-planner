@@ -221,6 +221,93 @@ def test_of_three_confirmed_pairs_a_freed_row_goes_to_the_latest_one():
     _assert_settled(world)
 
 
+# A pair the app marked comes back too --------------------------------------------
+
+
+@pytest.mark.parametrize("older_pair_confirmed", [True, False])
+def test_a_typo_in_the_cheque_keeps_the_other_transfer(older_pair_confirmed):
+    """The older confirmed pair takes a row of a pair the app marked, only for as long as the cheque is mistyped."""
+    world = World(wording=False)  # out -500.00 on 1 January, into +500.00 on the 4th
+    cheque = _row(world, "Third", date(2026, 1, 6), -50000, "SYN RENT CHEQUE")
+    if older_pair_confirmed:
+        _click(world, "confirm", world.pair)
+    _typo(world, world.out)
+    refresh_transfer_pairs(world.owner)
+    _click(world, "confirm", _between(world.into, cheque))  # the later decision holds `into`
+    _typo(world, world.into, times=7)
+    _fix(world, world.out)
+    arrived = _row(world, "Fourth", date(2025, 12, 30), 50000, "Synthetic online transfer",
+                   account_type=Account.Type.SAVINGS)
+    refresh_transfer_pairs(world.owner, transaction_ids=[arrived.pk])  # marks out + arrived
+    _fix(world, world.into, times=7)
+    before = _marked(), world.totals()
+    assert len(before[0]) == 2 and before[1] == (0, 0)
+
+    _typo(world, cheque)
+    if older_pair_confirmed:
+        assert _marked() == {_legs(world.out, world.into)}
+        _assert_settled(world)
+    _fix(world, cheque)
+
+    assert (_marked(), world.totals()) == before
+    _assert_settled(world)
+
+
+def _bare_world():
+    world = World(wording=False)
+    TransferPair.objects.all().delete()
+    Transaction.objects.all().delete()
+    return world
+
+
+def _arrives(world, name, amount_minor, *, wording=False):
+    row = _row(world, name, date(2026, 1, 5), amount_minor, "Synthetic online transfer" if wording else "SYN MOVE")
+    refresh_transfer_pairs(world.owner, transaction_ids=[row.pk])
+    return row
+
+
+def test_a_pair_pushed_out_by_an_older_one_of_the_app_comes_back():
+    """a-b is confirmed. The app marks a-d while b is mistyped, and d-e while a is."""
+    world = _bare_world()
+    a, b = _arrives(world, "a", -50000), _arrives(world, "b", 50000)
+    confirm_transfer_pair(world.owner, _between(a, b).pk)
+    _typo(world, b)
+    d = _arrives(world, "d", 50000, wording=True)
+    _typo(world, a, times=7)
+    e = _arrives(world, "e", -50000)
+    _fix(world, b)
+    _fix(world, a, times=7)
+    before = _marked(), world.totals()
+    assert before == ({_legs(a, b), _legs(d, e)}, (0, 0))
+
+    _typo(world, b)
+    assert _marked() == {_legs(a, d)}  # marked before d-e
+    _assert_settled(world)
+    _fix(world, b)
+
+    assert (_marked(), world.totals()) == before
+    _assert_settled(world)
+
+
+def test_an_old_suggestion_the_app_marks_late_does_not_go_before_a_pair_marked_earlier():
+    world = _bare_world()
+    d, a, f = _arrives(world, "d", 50000), _arrives(world, "a", -50000), _arrives(world, "f", -50000, wording=True)
+    old = _between(a, d)
+    Transaction.objects.filter(pk=a.pk).update(description="Synthetic online transfer")
+    assert old.status == SUGGESTED
+    _typo(world, a)
+    assert _marked() == {_legs(d, f)}
+    _fix(world, a)
+    before = _marked(), world.totals()
+
+    _typo(world, f)
+    assert _marked() == {_legs(a, d)} and _between(a, d).created_at > _between(d, f).created_at
+    _fix(world, f)
+
+    assert (_marked(), world.totals()) == before == ({_legs(d, f)}, (0, 50000))
+    _assert_settled(world)
+
+
 # The Transfers page (#635) ------------------------------------------------------
 
 
