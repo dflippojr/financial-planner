@@ -10,7 +10,7 @@ from .access import require_person as _person
 from .cash_flow import cash_flow_report, selected_accounts
 from .households import current_household
 from .audit_services import changed_names, owned_audience, record, snapshot
-from .bill_grouping import eligible_bill_charges, group_bills, stored_charge_ids
+from .bill_grouping import eligible_bill_charges, group_bills
 from .models import (
     MONTH_STEPS,
     Account,
@@ -219,7 +219,7 @@ def _whole_bills(principal, rows, chosen):
     candidates = confine_recurring_series_to_accounts(
         candidates, Account.objects.filter(scope=Account.Scope.HOUSEHOLD, household=household)
     )
-    bills = group_bills(stored_charge_ids(candidates.values_list("pk", flat=True)))
+    bills = group_bills(candidates.values_list("pk", flat=True))
     return [set(bill) for bill in bills if not set(chosen).isdisjoint(bill)]
 
 

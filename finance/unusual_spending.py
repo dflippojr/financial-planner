@@ -22,7 +22,7 @@ from .ledger_counting import excluded_transfer_ids as _excluded_transfer_ids
 from .models import person_for
 from .models import Account, Alert, Transaction
 from .months import add_months, month_end, month_start
-from .recurring_services import merchant_key
+from .merchant_keys import merchant_key
 from .transaction_alerts import transaction_link
 
 KIND_CATEGORY = "category"
