@@ -253,6 +253,14 @@ def income_and_spending_totals(principal, *, date_from=None, date_to=None, accou
     )
 
 
+def _by_split(base):
+    """`base` with a `_split` flag on the rows whose parts count instead of them, and those rows alone."""
+    has_parts = Exists(TransactionSplit.objects.filter(transaction_id=OuterRef("pk")))
+    split_rows = Q(category_source=Transaction.CategorySource.SPLIT, _has_parts=True, _is_refund=False)
+    whole = base.annotate(_has_parts=has_parts)
+    return whole.annotate(_split=ExpressionWrapper(split_rows, output_field=BooleanField())), whole.filter(split_rows)
+
+
 def _category_sums(base, windows=None):
     """`{(bucket, category_id): (income, spending, income_rows, spending_rows)}`.
 
@@ -260,9 +268,7 @@ def _category_sums(base, windows=None):
     with no parts falls back to its own category, as an unsplit one does. The
     bucket is the index of the window holding the date, or 0 without windows.
     """
-    has_parts = Exists(TransactionSplit.objects.filter(transaction_id=OuterRef("pk")))
-    split_rows = Q(category_source=Transaction.CategorySource.SPLIT, _has_parts=True, _is_refund=False)
-    whole = base.annotate(_has_parts=has_parts)
+    whole, split_only = _by_split(base)
     sums = defaultdict(lambda: [0, 0, 0, 0])
 
     def add(bucket, category_id, income, spending, income_rows, spending_rows):
@@ -275,10 +281,7 @@ def _category_sums(base, windows=None):
     # Split rows with parts are grouped apart rather than excluded, so this one
     # query also says whether the parts query below has anything to read. Most
     # ranges hold no split row, and then it is skipped (#893).
-    plain = whole.annotate(
-        bucket=_bucket(windows, "transaction_date"),
-        _split=ExpressionWrapper(split_rows, output_field=BooleanField()),
-    )
+    plain = whole.annotate(bucket=_bucket(windows, "transaction_date"))
     any_split = False
     for row in plain.values("bucket", "category_id", "_split").annotate(
         income=Coalesce(Sum("amount_minor", filter=Q(_is_refund=False, amount_minor__gt=0)), 0),
@@ -293,7 +296,7 @@ def _category_sums(base, windows=None):
         add(row["bucket"], row["category_id"], row["income"], row["spending"], row["income_rows"], row["spending_rows"])
     if not any_split:
         return {key: tuple(value) for key, value in sums.items() if key[0] >= 0}
-    parts = TransactionSplit.objects.filter(transaction_id__in=whole.filter(split_rows).values("pk"))
+    parts = TransactionSplit.objects.filter(transaction_id__in=split_only.values("pk"))
     for row in (
         parts.annotate(bucket=_bucket(windows, "transaction__transaction_date"))
         .values("bucket", "category_id")
@@ -341,6 +344,28 @@ def spending_by_category_by_window(principal, windows, *, accounts=None, tag=Non
         if spending_rows:
             categories[bucket][category_id] = spending
     return [(sum(item.values()), item) for item in categories]
+
+
+def spending_accounts_by_category(principal, *, date_from, date_to, accounts=None, tag=None):
+    """`{category_id: {account_id, ...}}`: the accounts whose rows give each category its spending in the range.
+
+    The same rows, and the same split parts, as `spending_by_category_by_window` counts.
+    """
+    base = _totals_base(principal, date_from=date_from, date_to=date_to, accounts=accounts, tag=tag)
+    spent = base.filter(Q(_is_refund=True) | Q(amount_minor__lt=0)).order_by()
+    whole, split_rows = _by_split(spent)
+    by_category = defaultdict(set)
+    any_split = False
+    for account_id, category_id, is_split in whole.values_list("account_id", "category_id", "_split").distinct():
+        if is_split:
+            any_split = True
+        else:
+            by_category[category_id].add(account_id)
+    if any_split:
+        parts = TransactionSplit.objects.filter(transaction_id__in=split_rows.values("pk")).order_by()
+        for account_id, category_id in parts.values_list("transaction__account_id", "category_id").distinct():
+            by_category[category_id].add(account_id)
+    return dict(by_category)
 
 
 def income_and_spending_by_account(principal, accounts, *, date_from=None, date_to=None):

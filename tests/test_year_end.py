@@ -23,7 +23,7 @@ from finance.models import (
     Transaction,
 )
 from finance.net_worth import net_worth_report
-from finance.tag_services import set_transaction_note_and_tags
+from finance.tag_services import archive_tag, set_transaction_note_and_tags
 from finance.year_end import CSV_SECTIONS, csv_fieldnames, iter_csv_bytes, last_full_year, year_end_report
 from tests.helpers import stamp_recent_auth
 from tests.money_helpers import minor_from_decimal_string
@@ -333,3 +333,117 @@ def test_household_scope_leaves_out_private_recurring_series():
 
     assert [row.name for row in household_report.recurring.rows] == ["SYN-SHARED-POWER"]
     assert sorted(row.name for row in everything.recurring.rows) == ["SYN-PRIVATE-STREAM", "SYN-SHARED-POWER"]
+
+
+@pytest.mark.django_db
+def test_an_archived_tag_stays_in_the_report_and_csv_of_the_year_it_was_used():
+    owner = make_person("owner")
+    household = make_household(owner)
+    account = make_account(owner)
+    trip = Tag.objects.create(household=household, name="Synthetic trip")
+    unused = Tag.objects.create(household=household, name="Synthetic unused")
+    spend = make_transaction(owner, account, amount_minor=-120000, description="Synthetic hotel")
+    set_transaction_note_and_tags(owner, spend.pk, note="", tag_ids=[trip.pk])
+    archive_tag(owner, trip.pk)
+    archive_tag(owner, unused.pk)
+
+    report = year_end_report(owner, year=2025, today=TODAY)
+    client = signed_client(owner)
+    rows = read_csv(client.post(reverse("year-end-csv", args=["tags"]), {"year": "2025"}))
+
+    assert [(row.name, row.spending_minor) for row in report.tags] == [("Synthetic trip", 120000)]
+    assert [(row["tag"], minor_from_decimal_string(row["spending"])) for row in rows] == [("Synthetic trip", 120000)]
+    # Only the year it was used in lists it, and no transaction form offers it.
+    assert year_end_report(owner, year=2024, today=TODAY).tags == []
+    edit_page = client.get(reverse("transaction-edit", args=[spend.pk]))
+    assert list(edit_page.context["note_form"].fields["tags"].queryset) == []
+
+
+def _current_year_books():
+    """One account imported January to September 2026, with a balance in September."""
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    make_transaction(
+        owner,
+        account,
+        transaction_date=date(2026, 3, 15),
+        amount_minor=-4321,
+        range_start=date(2026, 1, 1),
+        range_end=date(2026, 9, 30),
+    )
+    BalanceSnapshot.objects.create(
+        account=account,
+        snapshot_date=date(2026, 9, 30),
+        amount_minor=45679,
+        currency="USD",
+        source=BalanceSnapshot.Source.MANUAL,
+    )
+    return owner, account
+
+
+@pytest.mark.django_db
+def test_the_current_year_leaves_out_months_that_have_not_come():
+    owner, account = _current_year_books()
+    # A row some bank dated ahead sits in a month that has not come, so no section counts it.
+    make_transaction(
+        owner,
+        account,
+        transaction_date=date(2026, 11, 20),
+        amount_minor=-700,
+        description="Synthetic dated ahead",
+        range_start=date(2026, 1, 1),
+        range_end=date(2026, 9, 30),
+    )
+
+    report = year_end_report(owner, year=2026, today=TODAY)
+
+    labels = [period.label for period in report.cash_flow.periods]
+    assert labels[0] == "January 2026"
+    assert labels[-2:] == ["September 2026", "October 2026 (partial)"]
+    assert [period.label for period in report.missing_months] == ["October 2026 (partial)"]
+    assert report.cash_flow.summary.spending_minor == 4321
+    assert report.spending.total_spending_minor == 4321
+    assert [row.spending_minor for row in report.accounts] == [4321]
+
+
+@pytest.mark.django_db
+def test_net_worth_of_the_current_year_is_not_called_end_of_year():
+    owner, _account = _current_year_books()
+    client = signed_client(owner)
+    with (
+        patch("finance.year_end_views.timezone.localdate", return_value=TODAY),
+        patch("finance.year_end.timezone.localdate", return_value=TODAY),
+    ):
+        current = client.get(reverse("year-end"), {"year": "2026"}).content.decode()
+        past = client.get(reverse("year-end"), {"year": "2025"}).content.decode()
+        rows = read_csv(client.post(reverse("year-end-csv", args=["net-worth"]), {"year": "2026"}))
+
+    assert "End of year" not in current
+    assert "Today (2026-10-04)" in current
+    assert "End of year (2025-12-31)" in past
+    today_row = rows[-1]
+    assert (today_row["point"], today_row["as_of"]) == ("today", "2026-10-04")
+    assert minor_from_decimal_string(today_row["net"]) == 45679
+    page = net_worth_report(owner, date_from=date(2026, 1, 1), date_to=TODAY, today=TODAY)
+    assert page.periods[-1].net_minor == 45679
+
+
+@pytest.mark.django_db
+def test_the_last_day_of_the_year_is_its_end():
+    owner, _account = _current_year_books()
+    report = year_end_report(owner, year=2026, today=date(2026, 12, 31))
+    assert len(report.cash_flow.periods) == 12
+    assert report.net_worth.end_as_of == date(2026, 12, 31)
+    assert not report.net_worth.end_is_today
+
+
+@pytest.mark.django_db
+def test_a_year_that_has_not_come_has_no_months_and_no_net_worth():
+    owner, _account = _current_year_books()
+    report = year_end_report(owner, year=2027, today=TODAY)
+    assert report.cash_flow.periods == []
+    assert report.missing_months == []
+    assert report.net_worth.start is None
+    assert report.net_worth.end is None
+    assert signed_client(owner).get(reverse("year-end"), {"year": "9998"}).status_code == 200
