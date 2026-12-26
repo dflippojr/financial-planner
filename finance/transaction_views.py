@@ -7,6 +7,7 @@ from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction as database_transaction
+from django.db.models import Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -19,7 +20,7 @@ from .access import visible_rows
 from .alert_services import schedule_after_category_change
 from .auto_notes import name_recurring_sources
 from .post_only import post_only
-from .transaction_services import correct_transaction
+from .transaction_services import REFUND_AMOUNT_ERROR, correct_transaction
 from .forms import (
     ReceiptUploadForm,
     RefundLinkForm,
@@ -71,21 +72,29 @@ from .provisional_flags import overtaken_q
 from .provisional_rows import confirm_gap_row
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for, income_and_spending_totals, with_transfer_state
 from .refund_links import link_refund, REFUND_LINK_STANDS
-from .splits import assign_split_part_category, split_transaction, unsplit_transaction
+from .refund_unlink import unlink_refund
+from .splits import SPLIT_REFUND_ERROR, assign_split_part_category, split_transaction, unsplit_transaction
 from .transfer_pairing import (
     refresh_transfer_pairs,
     transfer_matching_key,
 )
 from .rule_services import manual_rule_offer
-from .untracked_transfers import mark_refusal, mark_untracked_transfer, unmark_untracked_transfer
+from .untracked_transfers import LINKED_REFUND_REFUSED, mark_refusal, mark_untracked_transfer, unmark_untracked_transfer
 from .account_locks import lock_account
+
+# Refusals that ask the member to unlink a refund first; the edit page shows them with a link to its Unlink button.
+UNLINK_FIRST = (SPLIT_REFUND_ERROR, REFUND_AMOUNT_ERROR, LINKED_REFUND_REFUSED)
+REFUND_UNLINKED = "Refund unlinked. This transaction counts as if it had never been linked. Check its category."
+REFUND_UNLINKED_SPLIT_LOST = (
+    "Refund unlinked. The parts it was split into before no longer fit this transaction, so it is uncategorized now. "
+    "Choose a category or split it again."
+)
 
 
 def _query_without_page(request):
     params = request.GET.copy()
     params.pop("page", None)
     return params.urlencode()
-
 
 
 @require_GET
@@ -279,8 +288,9 @@ def transaction_edit(request, transaction_id):
                 try:
                     correct_transaction(person, financial_transaction, form.cleaned_data)
                 except ValidationError as exc:
-                    form.add_error("amount", first_message(exc, "The amount could not be saved."))
-                    return render_transaction_edit(request, financial_transaction, form=form)
+                    refusal = first_message(exc, "The amount could not be saved.")
+                    form.add_error("amount", refusal)
+                    return render_transaction_edit(request, financial_transaction, form=form, refusal=refusal)
             service_or_404(lambda: refresh_transfer_pairs(
                 request.user, transaction_ids=[financial_transaction.pk], previous_keys=[previous_key]
             ))
@@ -295,8 +305,24 @@ def transaction_edit(request, transaction_id):
 
 
 
+def _refunds_to_unlink(principal, financial_transaction):
+    """The refunds this member can unlink that hold the row: itself, or those linked to it."""
+    links = (
+        visible_rows(RefundLink, principal)
+        .filter(
+            Q(refund=financial_transaction) | Q(original=financial_transaction),
+            refund__status=Transaction.Status.ACTIVE,
+        )
+        .select_related("refund")
+        .order_by("-refund__transaction_date", "-refund_id")
+    )
+    return [link.refund for link in links]
+
+
+
 def render_transaction_edit(
-    request, financial_transaction, *, form=None, refund_form=None, split_form=None, note_form=None, receipt_form=None
+    request, financial_transaction, *, form=None, refund_form=None, split_form=None, note_form=None, receipt_form=None,
+    refusal="",
 ):
     if getattr(financial_transaction, "_edit_excluded", None) is None:
         # A locked reload after a failed POST drops the queryset annotation.
@@ -362,6 +388,10 @@ def render_transaction_edit(
         "finance/transaction_edit.html",
         {
             "form": form,
+            "unlink_first": refusal if refusal in UNLINK_FIRST else "",
+            "refunds_to_unlink": (
+                _refunds_to_unlink(request.user, financial_transaction) if refusal in UNLINK_FIRST else []
+            ),
             "note_form": note_form,
             "category_form": TransactionCategoryForm(
                 principal=request.user,
@@ -453,7 +483,7 @@ def transaction_confirm_gap(request, transaction_id):
 @never_cache
 def transaction_untracked_transfer(request, transaction_id):
     """Mark or unmark a row as a transfer to or from an account the planner doesn't track (#642)."""
-    visible_active_transaction(request.user, transaction_id)
+    financial_transaction = visible_active_transaction(request.user, transaction_id)
     action = request.POST.get("action")
     if action not in ("mark", "unmark"):
         messages.error(request, "Choose whether to mark or unmark the transfer.")
@@ -463,7 +493,10 @@ def transaction_untracked_transfer(request, transaction_id):
     try:
         service_or_404(lambda: service(request.user, transaction_id))
     except ValidationError as exc:
-        messages.error(request, first_message(exc, "The transfer mark could not be changed."))
+        refusal = first_message(exc, "The transfer mark could not be changed.")
+        if refusal in UNLINK_FIRST:
+            return render_transaction_edit(request, financial_transaction, refusal=refusal)
+        messages.error(request, refusal)
     else:
         messages.success(
             request,
@@ -500,9 +533,25 @@ def transaction_link_refund(request, transaction_id):
 
 @post_only("transaction-edit", "transaction_id")
 @never_cache
+def transaction_unlink_refund(request, transaction_id):
+    """Undo a refund link from the refund's own page (#1071)."""
+    visible_active_transaction(request.user, transaction_id)
+    try:
+        split_lost = service_or_404(lambda: unlink_refund(request.user, transaction_id))
+    except ValidationError as exc:
+        messages.error(request, first_message(exc, "The refund could not be unlinked."))
+    else:
+        messages.success(request, REFUND_UNLINKED_SPLIT_LOST if split_lost else REFUND_UNLINKED)
+    return redirect("transaction-edit", transaction_id=transaction_id)
+
+
+
+@post_only("transaction-edit", "transaction_id")
+@never_cache
 def transaction_split(request, transaction_id):
     financial_transaction = visible_active_transaction(request.user, transaction_id)
     form = SplitTransactionForm(request.POST, principal=request.user, transaction=financial_transaction)
+    refusal = ""
     if form.is_valid():
         try:
             service_or_404(
@@ -514,10 +563,11 @@ def transaction_split(request, transaction_id):
                 )
             )
         except ValidationError as exc:
-            form.add_error(None, first_message(exc, "The transaction could not be split."))
+            refusal = first_message(exc, "The transaction could not be split.")
+            form.add_error(None, refusal)
         else:
             return redirect("transaction-edit", transaction_id=transaction_id)
-    return render_transaction_edit(request, financial_transaction, split_form=form)
+    return render_transaction_edit(request, financial_transaction, split_form=form, refusal=refusal)
 
 
 

@@ -180,7 +180,7 @@ def test_restore_from_the_page_confirms_the_pair_and_brings_totals_back():
     client = _client(owner)
     client.post(reverse("transfer-review"), {"action": "undo", "pair_id": target.pk})
     assert _totals_by_scope((owner, member)) != totals_before
-    # Categories change while undone; restore snapshots the current ones, as confirm does.
+    # A category that changed while undone stays, as with confirm.
     Transaction.objects.filter(pk=target.leg_a_id).update(category=groceries)
     history_before = TransactionCorrectionHistory.objects.count()
 
@@ -190,8 +190,7 @@ def test_restore_from_the_page_confirms_the_pair_and_brings_totals_back():
     pair = TransferPair.objects.get(pk=target.pk)
     assert pair.status == TransferPair.Status.CONFIRMED
     assert pair.undone_at is None and pair.undone_by is None
-    assert pair.leg_a_category_id_at_mark == groceries.pk
-    assert pair.leg_b_category_id_at_mark is None
+    assert Transaction.objects.get(pk=target.leg_a_id).category_id == groceries.pk
     assert _totals_by_scope((owner, member)) == totals_before
     event = AuditEvent.objects.filter(action=AuditEvent.Action.RECORD_ENABLED).latest("pk")
     assert event.target_type == AuditEvent.TargetType.TRANSACTION

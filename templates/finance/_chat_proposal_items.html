@@ -10,7 +10,7 @@
     {% else %}
     <div class="min-w-0 break-words py-2">{% include "finance/_chat_proposal_item_body.html" %}</div>
     {% endif %}
-    {% if row.error %}<p class="pb-2 text-sm font-semibold" data-proposal-item-problem>Can't apply: {{ row.error }}</p>{% endif %}
+    {% if row.error %}<p class="pb-2 text-sm font-semibold" data-proposal-item-problem>Can't apply: {{ row.error }}{% if row.unlink_url %} <a class="link inline-flex min-h-11 items-center" href="{{ row.unlink_url }}">Open the refund</a>{% endif %}</p>{% endif %}
     {% if row.outcome %}<p class="pb-2 text-sm{% if row.applied %} font-semibold{% endif %}" data-proposal-item-outcome>{{ row.outcome }}{% if row.applied and row.url %} <a class="link inline-flex min-h-11 items-center" href="{{ row.url }}">Open</a>{% endif %}</p>{% endif %}
   </li>
   {% endfor %}

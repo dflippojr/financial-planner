@@ -140,6 +140,8 @@ CALLERS = {
         'call:editing_exclusion_exists_for=1|call:exclusion_exists_for=1|kw:_edit_excluded=3|kw:_excluded=1'),
     'finance/rule_services.py:_offer_text': ('ELIGIBILITY',
         'attr:is_excluded_transfer_for_editing=1'),
+    'finance/splits.py:earlier_split_label': ('ELIGIBILITY',
+        'attr:is_excluded_transfer_for_editing=1|call:with_transfer_state=1'),
     'finance/splits.py:split_transaction': ('ELIGIBILITY',
         'attr:is_excluded_transfer_for_editing=1|call:with_transfer_state=1'),
     'finance/transaction_export.py:iter_transaction_csv': ('COUNTING',

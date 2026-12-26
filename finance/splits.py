@@ -72,6 +72,23 @@ def _normalized_parts(person, parent, parts):
     return normalized
 
 
+def earlier_split_label(person, txn, boundary):
+    """The history label of the parts `txn` kept from an earlier split, or None if `person` could not split it so now.
+
+    For an unlink, which splits a refund again (#1071). The rules are those of
+    split_transaction, on the locked row as it is now. A pair that `person`
+    can't see is no reason, so the answer does not reveal it.
+    """
+    if with_transfer_state(person, txn).is_excluded_transfer_for_editing:
+        return None
+    parts = _parts_with_categories(txn)
+    try:
+        _normalized_parts(person, txn, [(part.category.pk, part.amount_minor) for part in parts])
+    except (PermissionDenied, ValidationError):
+        return None
+    return _split_history_label(parts, boundary)
+
+
 def _linked_refunds_after_locks(parent, part=None):
     """The active refunds linked to `parent` (or to one of its parts), read under the writer's locks.
 

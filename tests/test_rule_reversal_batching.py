@@ -210,7 +210,7 @@ def writes(request, monkeypatch):
     """Batched writes, or each restored row written (and its history added) before the next."""
     if request.param == "per_row":
         pending = rule_services._PendingReversal
-        for name in ("restore", "unmark", "carry"):
+        for name in ("restore", "unmark"):
             monkeypatch.setattr(pending, name, _write_now(getattr(pending, name)))
     return request.param
 
@@ -286,9 +286,10 @@ def test_reversal_of_a_mixed_application_keeps_rows_history_and_audit(writes):
     ]
     assert result["pending"] == {world["target"].pk: [], world["marking"].pk: []}
     assert result["reversed"] == ["target", "marking"]
-    # Marked legs' snapshots follow the reversal, so undoing a transfer cannot bring Dining back.
+    # What an old mark stored stays as it is: nothing reads it, so undoing a transfer cannot bring Dining back (#1096).
     assert result["leg_snapshots"] == {
-        "leg": None, "leg_other": None, "leg_hist": groceries(world["household"]).pk, "leg_hist_other": None,
+        "leg": dining(world["household"]).pk, "leg_other": None,
+        "leg_hist": dining(world["household"]).pk, "leg_hist_other": None,
     }
 
 
@@ -298,7 +299,7 @@ def test_reversal_queries_do_not_grow_with_rows(kind):
     """Ten times the rows, the same queries, for each kind of row a reversal writes.
 
     refunds: each row is an original with a linked refund that follows it back.
-    transfer_legs: each row is a marked transfer leg whose snapshot follows the reversal.
+    transfer_legs: each row is a marked transfer leg.
     counting_signals: each marked row had its refund link dropped by the mark, so
     unmarking it signals refund counting again.
     """
@@ -313,7 +314,7 @@ def test_reversal_queries_do_not_grow_with_rows(kind):
         rows = [make_transaction(owner, account, amount_minor=-100 - index, description=f"SYNTHETIC {word} {index}")
                 for index in range(size)]
         if kind == "transfer_legs":
-            # Each leg goes back to its own prior category, so no two snapshots change alike.
+            # Each leg goes back to its own prior category, so no two rows change alike.
             for index, row in enumerate(rows):
                 prior = Category.objects.create(household=household, name=f"Synthetic prior {size} {index}")
                 Transaction.objects.filter(pk=row.pk).update(category=prior, category_source=Transaction.CategorySource.RULE)
@@ -343,10 +344,11 @@ def test_reversal_queries_do_not_grow_with_rows(kind):
     if kind == "refunds":
         assert not Transaction.objects.filter(description__startswith="RETURN", category__isnull=False).exists()
     if kind == "transfer_legs":
-        # Each snapshot now holds its own leg's prior category.
+        # Each leg is back at its own prior category, and what an old mark stored is left alone (#1096).
         assert all(
-            pair.leg_a_category_id_at_mark == Transaction.objects.get(pk=pair.leg_a_id).category_id is not None
-            for pair in TransferPair.objects.all()
+            pair.leg_a.category_id not in (None, pair.leg_a_category_id_at_mark)
+            and pair.leg_a_category_id_at_mark == dining(household).pk
+            for pair in TransferPair.objects.select_related("leg_a")
         )
     if kind == "counting_signals":
         assert TransactionCorrectionHistory.objects.filter(

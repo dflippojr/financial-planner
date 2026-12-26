@@ -80,7 +80,13 @@ from ..models import (
 from ..planning_services import confine_recurring_series_to_accounts
 from ..recurring_services import confirm_recurring_series, dismiss_recurring_series
 from ..tag_services import NOTE_TOO_LONG
-from ..untracked_transfers import NOT_MARKED, mark_refusal, mark_untracked_transfer, unmark_untracked_transfer
+from ..untracked_transfers import (
+    LINKED_REFUND_REFUSED,
+    NOT_MARKED,
+    mark_refusal,
+    mark_untracked_transfer,
+    unmark_untracked_transfer,
+)
 
 MAX_NOTE_CHARS = 2000
 MAX_SPLIT_PARTS = 20
@@ -709,10 +715,23 @@ def _transfers_describer(person, _payload, items):
     pairs = visible_rows(TransferPair, person).select_related("leg_a", "leg_b", "leg_a__account", "leg_b__account")
     of_pairs = [item for item in items if item.get("target") == "pair"]
     of_transactions = [item for item in items if item.get("target") != "pair"]
-    return partial(_describe_transfer, rows_by_pk(pairs, _ids(of_pairs)), _visible_transactions(person, of_transactions))
+    return partial(_describe_transfer, rows_by_pk(pairs, _ids(of_pairs)), _visible_transactions(person, of_transactions),
+                   _refunds_to_unlink(person, of_transactions))
 
 
-def _describe_transfer(pairs, transactions, item):
+def _refunds_to_unlink(person, items):
+    """Ids of the items refused until their refund is unlinked, while the member can still unlink it (#1071)."""
+    refused = [item.get("id") for item in items if item.get("error") in (SPLIT_REFUND_ERROR, LINKED_REFUND_REFUSED)]
+    if not refused:
+        return set()
+    return set(visible_rows(RefundLink, person).filter(refund_id__in=refused).values_list("refund_id", flat=True))
+
+
+def _unlink_url(txn, to_unlink):
+    return f"{_transaction_url(txn)}#linked-refund" if txn.pk in to_unlink else ""
+
+
+def _describe_transfer(pairs, transactions, to_unlink, item):
     verb = _VERBS.get(item.get("action"), "Review")
     if item.get("target") == "pair":
         pair = pairs.get(item.get("id"))
@@ -733,7 +752,8 @@ def _describe_transfer(pairs, transactions, item):
     summary = _transaction_line(txn)
     if item.get("action") == "unmark":
         summary += " · counts in income and spending again"
-    row = {"title": f"{verb}: {txn.description}", "summary": summary, "url": _transaction_url(txn)}
+    row = {"title": f"{verb}: {txn.description}", "summary": summary, "url": _transaction_url(txn),
+           "unlink_url": _unlink_url(txn, to_unlink)}
     if not item.get("error") and txn.untracked_transfer != (item.get("before") or {}).get("untracked"):
         row = _blocked(row, CHANGED)
     return row
@@ -797,16 +817,16 @@ def _part_text(category_name, part):
 
 def _splits_describer(person, _payload, items):
     names = category_names(person, [part.get("category_id") for item in items for part in item.get("parts") or []])
-    return partial(_describe_split, _visible_transactions(person, items), names)
+    return partial(_describe_split, _visible_transactions(person, items), names, _refunds_to_unlink(person, items))
 
 
-def _describe_split(transactions, category_name, item):
+def _describe_split(transactions, category_name, to_unlink, item):
     parts = " · ".join(_part_text(category_name, part) for part in item.get("parts") or []) or "no parts"
     txn = transactions.get(item.get("id"))
     if txn is None:
         return _gone("Split a transaction", "This transaction is not available.")
     row = {"title": f"Split: {txn.description}", "url": _transaction_url(txn),
-           "summary": f"{_transaction_line(txn)} into {parts}"}
+           "summary": f"{_transaction_line(txn)} into {parts}", "unlink_url": _unlink_url(txn, to_unlink)}
     if not item.get("error") and _split_snapshot(txn) != item.get("before"):
         row = _blocked(row, CHANGED)
     return row

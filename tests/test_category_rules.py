@@ -1035,7 +1035,7 @@ def test_former_member_can_undo_a_household_rule_on_their_lent_account():
 
 
 @pytest.mark.django_db
-def test_reversing_a_rule_on_a_marked_transfer_updates_its_snapshot():
+def test_a_rule_reversed_on_a_marked_transfer_stays_reversed_after_the_undo():
     from finance.transfer_pairing import confirm_transfer_pair, undo_transfer_pair
     from finance.models import TransferPair
 

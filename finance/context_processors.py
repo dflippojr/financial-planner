@@ -107,6 +107,7 @@ def _nav_current(request):
         "transaction-edit",
         "transaction-categorize",
         "transaction-link-refund",
+        "transaction-untracked-transfer",
         "transaction-split",
         "transaction-unsplit",
         "transaction-split-part-category",
