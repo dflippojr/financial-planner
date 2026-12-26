@@ -17,7 +17,14 @@ from django.db.models import Exists, OuterRef, Q
 from .imported_values import imported_values
 from .ledger_counting import exclusion_exists_for
 from .merchant_keys import merchant_key
-from .models import Account, ImportBatch, RecurringSeriesMember, Transaction, TransactionCorrectionHistory
+from .models import (
+    Account,
+    ImportBatch,
+    RecurringSeries,
+    RecurringSeriesMember,
+    Transaction,
+    TransactionCorrectionHistory,
+)
 
 
 def eligible_bill_charges(principal, *, household_only=True):
@@ -184,7 +191,10 @@ def group_bills(series_ids):
     certain replacements, and links to a series when the charges they then
     share are more than half of each one's (#1084). One is not enough: two
     bills of one merchant can share a day and a price once, and detection can
-    put two bills into one series.
+    put two bills into one series. A charge that the copy's member may not
+    know yet does not count against the link, because the same sync can bring
+    many new ones: it is outside the days of the copy's own charges, and no
+    other bill of that member holds it.
     """
     charges_by_series = stored_charge_ids(series_ids)
     parent = {pk: pk for pk in charges_by_series}
@@ -203,18 +213,37 @@ def group_bills(series_ids):
         for pk in others:
             parent[find(pk)] = find(first)
     replacements = certain_replacements(holders)
+    if not replacements:
+        return _bills(charges_by_series, find)
+    days = dict(Transaction.objects.filter(pk__in=holders).values_list("pk", "transaction_date"))
+    person_of = dict(RecurringSeries.objects.filter(pk__in=charges_by_series).values_list("pk", "person_id"))
+    held = defaultdict(set)
+    for pk, charge_ids in charges_by_series.items():
+        held[person_of[pk]] |= {replacements.get(charge_id, charge_id) for charge_id in charge_ids}
     for pk, charge_ids in charges_by_series.items():
         agreeing = Counter(
             other
             for charge_id in charge_ids & replacements.keys()
             for other in holders.get(replacements[charge_id], ())
         )
+        if not agreeing:
+            continue
+        own_days = sorted(days[charge_id] for charge_id in charge_ids)
         for other, count in agreeing.items():
-            if 2 * count > max(len(charge_ids), len(charges_by_series[other])):
+            known = [
+                charge_id for charge_id in charges_by_series[other]
+                if own_days[0] <= days[charge_id] <= own_days[-1] or charge_id in held[person_of[pk]]
+            ]
+            if 2 * count > max(len(charge_ids), len(known)):
                 parent[find(other)] = find(pk)
-    bills = {}
-    for pk in charges_by_series:
-        bills.setdefault(find(pk), []).append(pk)
+    return _bills(charges_by_series, find)
+
+
+def _bills(series_ids, find):
+    """`series_ids` as lists with one root, in input order."""
+    bills = defaultdict(list)
+    for pk in series_ids:
+        bills[find(pk)].append(pk)
     return list(bills.values())
 
 

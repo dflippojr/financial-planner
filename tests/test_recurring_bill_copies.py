@@ -549,3 +549,54 @@ def test_two_charges_that_one_row_replaces_leave_one_place(answer, feed):
     home.refresh()
     first.refresh_from_db()
     assert first.is_active and holds(first)
+
+
+def _later(count):
+    """The `count` months after September."""
+    return [Row(date(2026 + month // 12, month % 12 + 1, 5), -4000, "SYN GYM", "", "") for month in range(9, 9 + count)]
+
+
+@pytest.mark.parametrize("undo", [False, True], ids=["cancel", "undo cancel"])
+@pytest.mark.parametrize("by", ["owner", "partner"])
+@pytest.mark.parametrize("new", [2, 3, 8])
+def test_an_answer_reaches_both_copies_when_the_sync_also_brings_new_charges(new, by, undo):
+    """One sync replaces all three charges of the file and brings as many new ones, or more."""
+    home = Home(BILL[:3])
+    person = getattr(home, by)
+    if undo:
+        cancel_recurring_series(person, home.bill(person).pk)
+    home.sync([*BILL[:3], *_later(new)])
+
+    (undo_cancel_recurring_series if undo else cancel_recurring_series)(person, home.bill(person).pk)
+    home.refresh()
+
+    assert home.cancelled("SYN GYM") == [not undo] * 2
+
+
+def test_new_charges_of_an_earlier_month_do_not_count_against_a_copy():
+    """SimpleFIN also sends months before the file's first one."""
+    home = Home(BILL[1:])
+    home.sync([*BILL, *(gym(month) for month in (11, 12))])
+
+    cancel_recurring_series(home.owner, home.bill(home.owner).pk)
+
+    assert home.cancelled("SYN GYM") == [True, True]
+
+
+@pytest.mark.parametrize("answered", [False, True], ids=["both stale", "one answered before"])
+def test_two_bills_that_follow_each_other_are_not_joined_by_a_series_that_holds_both(answered):
+    """The partner keeps two bills of one gym, one after the other; the owner's series holds the charges of both."""
+    home = Home([*BILL[:3], *_later(3)])
+    first = home.bill(home.partner)
+    second = RecurringSeries.objects.get(pk=first.pk)
+    second.pk, second.fingerprint = None, "synthetic"
+    second.save()
+    first.members.filter(transaction__transaction_date__gte=date(2026, 10, 1)).update(series=second)
+    home.sync()
+    if answered:
+        set_recurring_series_kind(home.partner, first.pk, "subscription")
+
+    cancel_recurring_series(home.owner, home.bill(home.owner).pk)
+
+    second.refresh_from_db()
+    assert second.cancelled_at is None
