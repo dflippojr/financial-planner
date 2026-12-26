@@ -30,12 +30,12 @@ from .auto_notes import (
     validate_note_line,
 )
 from .bill_grouping import (
-    certain_replacements,
     charges_in,
     choose_copy,
     eligible_bill_charges,
     group_bills,
     household_only_ids,
+    own_replacements,
     stored_charge_ids,
 )
 from .lifecycle_services import lock_actor_household, lock_ledger_writer
@@ -1209,7 +1209,7 @@ def move_dismissed_charges(pairs):
         series.save(update_fields=("fingerprint", "updated_at"))
 
 
-def _follow_replaced_charges(rows):
+def _follow_replaced_charges(rows, replacements=None):
     """Move these locked series' places for charges a sync has replaced to the SimpleFIN rows (#958).
 
     The sync moves only the places a member chose; the refresh after it groups
@@ -1218,15 +1218,22 @@ def _follow_replaced_charges(rows):
     action that judged that row would dismiss or remove a charge that is gone,
     or settle the bill without it, so each action that judges a series' charges
     calls this first, under its locks.
+
+    `replacements` ({replaced id: SimpleFIN row id}) moves only its own
+    charges, each to the row it names; otherwise each goes to the row the sync
+    paired it with.
     """
     held = RecurringSeriesMember.objects.filter(series__in=rows)
     replaced = list(held.filter(transaction__retired_by__isnull=False).select_related("transaction"))
+    if replacements is None:
+        replacements = {member.transaction_id: member.transaction.retired_by_id for member in replaced}  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attributes
+    replaced = [member for member in replaced if member.transaction_id in replacements]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     if not replaced:
         return
     taken = set(held.values_list("series_id", "transaction_id"))
     moving, spare = [], []
     for member in replaced:
-        replacement_id = member.transaction.retired_by_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        replacement_id = replacements[member.transaction_id]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
         if (member.series_id, replacement_id) in taken:  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
             spare.append(member.pk)
         else:
@@ -1240,6 +1247,31 @@ def _follow_replaced_charges(rows):
             series._member_transaction_ids = None
             _assign_fingerprint(series, held.filter(series=series).values_list("transaction_id", flat=True))
             series.save(update_fields=("fingerprint", "updated_at"))
+
+
+def _follow_own_charges(copies):
+    """Move an answered bill's copies to the rows that replaced their charges, so the answer outlasts a refresh.
+
+    A refresh finds a copy by the charges it holds, so one whose charges were
+    all replaced under another name would be lost, and the answer with it. A
+    copy takes only rows that `own_replacements` allows, and never one that a
+    confirmed series outside `copies`, or another series of its own member,
+    holds: a shared row would link the two bills. `copies` are found before
+    this, so the move never widens the answer.
+    """
+    ids = [copy.pk for copy in copies]
+    rows = list(RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("pk"))
+    for row in rows:
+        replacements = own_replacements(row.members.values_list("transaction_id", flat=True))  # pyright: ignore[reportAttributeAccessIssue] - reverse accessor, not visible to pyright
+        if not replacements:
+            continue
+        taken = set(
+            RecurringSeriesMember.objects.filter(transaction_id__in=set(replacements.values()))
+            .exclude(series__in=ids)
+            .filter(Q(series__status=RecurringSeries.Status.CONFIRMED) | Q(series__person=row.person))
+            .values_list("transaction_id", flat=True)
+        )
+        _follow_replaced_charges([row], {old: new for old, new in replacements.items() if new not in taken})
 
 
 def _dismissed_holders(person):
@@ -2545,8 +2577,8 @@ def _current_bill_charges(person, series):
     return None
 
 
-def _set_bill_cancelled(person, series, *, cancelled_at, action):
-    """Cancel or resume every copy of the bill whose state differs, returning the row for `series`.
+def _set_bill_cancelled(person, series, copies, *, cancelled_at, action):
+    """Cancel or resume every one of the bill's `copies` whose state differs, returning the row for `series`.
 
     Members may each have confirmed their own copy of one household bill, so
     changing only one copy would leave another still projecting it, or still
@@ -2554,7 +2586,7 @@ def _set_bill_cancelled(person, series, *, cancelled_at, action):
     """
     wanted = {
         copy.pk
-        for copy in _bill_copies(person, series)
+        for copy in copies
         if copy.is_active and (copy.cancelled_at is None) == (cancelled_at is not None)
     }
     wanted.add(series.pk)
@@ -2572,8 +2604,6 @@ def _lock_confirmed_series(principal, series_id, *, own_only=False):
     # Cancel, resume and price acknowledgement are household actions, so a
     # series another member confirmed from household charges qualifies too.
     # `own_only` keeps actions that write per-person state with the owner.
-    # Replaced charges stay in place: these answers go to the copies, and a row
-    # paired crosswise, once stored, would link another bill (`group_bills`).
     person = require_person(principal)
     lock_ledger_writer(person)
     candidates = RecurringSeries.objects.visible_to(person) if own_only else RecurringSeries.objects.actionable_by(person)
@@ -2585,20 +2615,34 @@ def _lock_confirmed_series(principal, series_id, *, own_only=False):
     return person, series
 
 
+def _lock_answered_bill(principal, series_id):
+    """(person, series, the bill's copies) for an answer that goes to the whole bill.
+
+    The copies are found before any of them follows its replaced charges.
+    """
+    person, series = _lock_confirmed_series(principal, series_id)
+    copies = _bill_copies(person, series)
+    _follow_own_charges(copies)
+    series.refresh_from_db()
+    return person, series, copies
+
+
 @transaction.atomic
 def cancel_recurring_series(principal, series_id):
-    person, series = _lock_confirmed_series(principal, series_id)
+    person, series, copies = _lock_answered_bill(principal, series_id)
     if series.cancelled_at is not None:
         return series
-    return _set_bill_cancelled(person, series, cancelled_at=timezone.now(), action=AuditEvent.Action.RECURRING_CANCELED)
+    return _set_bill_cancelled(
+        person, series, copies, cancelled_at=timezone.now(), action=AuditEvent.Action.RECURRING_CANCELED
+    )
 
 
 @transaction.atomic
 def undo_cancel_recurring_series(principal, series_id):
-    person, series = _lock_confirmed_series(principal, series_id)
+    person, series, copies = _lock_answered_bill(principal, series_id)
     if series.cancelled_at is None:
         return series
-    return _set_bill_cancelled(person, series, cancelled_at=None, action=AuditEvent.Action.RECURRING_RESUMED)
+    return _set_bill_cancelled(person, series, copies, cancelled_at=None, action=AuditEvent.Action.RECURRING_RESUMED)
 
 
 @transaction.atomic
@@ -2630,7 +2674,7 @@ def keep_cancelled_recurring_series(principal, series_id):
 
 @transaction.atomic
 def dismiss_price_change(principal, series_id):
-    person, series = _lock_confirmed_series(principal, series_id)
+    person, series, copies = _lock_answered_bill(principal, series_id)
     flagged = None
     if series.person_id != person.pk:
         # A household bill another member confirmed shows its price state from
@@ -2648,12 +2692,9 @@ def dismiss_price_change(principal, series_id):
         if latest is None:
             raise PermissionDenied(DENIED)
         flagged = latest.transaction
-        replacement_id = certain_replacements([flagged.pk]).get(flagged.pk)
-        if replacement_id is not None:
-            flagged = Transaction.objects.get(pk=replacement_id)
     # The dismissal is this member's alone, and covers every copy of the bill
     # they may act on, so the flag stays down whichever copy shows the bill (#523).
-    for copy in _bill_copies(person, series):
+    for copy in copies:
         RecurringPriceAcknowledgement.objects.update_or_create(
             person=person, series=copy, defaults={"amount_minor": flagged.amount_minor, "transaction": flagged}
         )
@@ -2671,8 +2712,8 @@ def set_recurring_series_kind(principal, series_id, kind):
     """
     if kind not in RecurringSeries.Kind.values:
         raise PermissionDenied(DENIED)
-    person, series = _lock_confirmed_series(principal, series_id)
-    wanted = {copy.pk for copy in _bill_copies(person, series)} | {series.pk}
+    person, series, copies = _lock_answered_bill(principal, series_id)
+    wanted = {copy.pk for copy in copies} | {series.pk}
     chosen_at = timezone.now()
     result = series
     for copy in RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=wanted).order_by("pk"):

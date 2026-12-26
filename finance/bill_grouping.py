@@ -66,21 +66,18 @@ def stored_charge_ids(series_ids):
     return charges
 
 
-def certain_replacements(charge_ids):
-    """The SimpleFIN row that is the same purchase as each replaced charge, as {file row id: SimpleFIN row id}.
+def _same_day_rows(charge_ids):
+    """The replaced charges among `charge_ids`, and every row a sync could have paired with them.
 
-    A sync pairs file rows with SimpleFIN rows by account, day and amount, so
-    `retired_by` can name another merchant's purchase of that day and price.
-    The same purchase is the one SimpleFIN row with the file row's account,
-    imported day, imported amount and merchant, when only one file row has
-    them too. Under another name nothing tells a purchase from a different
-    one, so it is never certain. A charge without an entry is not certain.
+    Returns ({file row id: (its purchase, its merchant)}, {purchase: (file rows, SimpleFIN rows)}).
+    A purchase is an account, imported day and imported amount; its rows are
+    {row id: merchant}.
     """
     replaced = Transaction.objects.filter(pk__in=charge_ids, retired_by__isnull=False)
-    held = {pk: (account_id, day) for pk, account_id, day in replaced.values_list("pk", "account_id", "provisional_day")}
+    held = dict(replaced.values_list("pk", "account_id"))
     if not held:
-        return {}
-    accounts, days = {account for account, _day in held.values()}, {day for _account, day in held.values()}
+        return {}, {}
+    accounts, days = set(held.values()), set(replaced.values_list("provisional_day", flat=True))
     redated = TransactionCorrectionHistory.objects.filter(
         transaction__account__in=accounts, field_name=TransactionCorrectionHistory.Field.TRANSACTION_DATE
     ).values("transaction_id")
@@ -93,20 +90,89 @@ def certain_replacements(charge_ids):
         account__in=accounts,
     )
     imported = imported_values(rows)
-    file_rows, synced = defaultdict(list), defaultdict(list)
+    charges, purchases = {}, defaultdict(lambda: ({}, {}))
     for pk, account_id, file_day, day, amount, description in rows.values_list(
         "pk", "account_id", "provisional_day", "transaction_date", "amount_minor", "description"
     ):
+        purchase = (account_id, file_day or imported.day(pk, day), imported.amount(pk, amount))
         merchant = merchant_key(description)
-        if merchant:
-            side = synced if file_day is None else file_rows
-            purchase = (account_id, file_day or imported.day(pk, day), imported.amount(pk, amount), merchant)
-            side[purchase].append(pk)
-    return {
-        file_ids[0]: synced[purchase][0]
-        for purchase, file_ids in file_rows.items()
-        if file_ids[0] in held and len(file_ids) == len(synced[purchase]) == 1
-    }
+        purchases[purchase][file_day is None][pk] = merchant
+        if pk in held:
+            charges[pk] = (purchase, merchant)
+    return charges, purchases
+
+
+def _certain(charges, purchases):
+    found = {}
+    for pk, (purchase, merchant) in charges.items():
+        file_rows, synced = ([row for row, name in side.items() if name == merchant] for side in purchases[purchase])
+        if merchant and len(file_rows) == len(synced) == 1:
+            found[pk] = synced[0]
+    return found
+
+
+def certain_replacements(charge_ids):
+    """The SimpleFIN row that is the same purchase as each replaced charge, as {file row id: SimpleFIN row id}.
+
+    A sync pairs file rows with SimpleFIN rows by account, day and amount, so
+    `retired_by` can name another merchant's purchase of that day and price.
+    The same purchase is the one SimpleFIN row with the file row's account,
+    imported day, imported amount and merchant, when only one file row has
+    them too. Under another name nothing tells a purchase from a different
+    one, so it is never certain. A charge without an entry is not certain.
+    """
+    return _certain(*_same_day_rows(charge_ids))
+
+
+def own_replacements(charge_ids):
+    """The rows one stored copy may take for its replaced charges, as {file row id: SimpleFIN row id}.
+
+    `charge_ids` are the copy's charges. It takes the certain rows, and those
+    of a bill that SimpleFIN seems to have renamed: apart from certain pairs,
+    the file and SimpleFIN each name one merchant for the charge's day and
+    amount; the file never uses the new name on that account and SimpleFIN
+    never uses the old one; and one new name stands for more than half of the
+    copy's replaced charges. That is enough to keep a member's answer on their
+    own bill, never to link two.
+    """
+    charges, purchases = _same_day_rows(charge_ids)
+    found = _certain(charges, purchases)
+    paired_with = dict(Transaction.objects.filter(pk__in=charges).values_list("pk", "retired_by_id"))
+    renamed = {}
+    for pk, (purchase, merchant) in charges.items():
+        file_names, synced_names = (Counter(side.values()) for side in purchases[purchase])
+        paired = {name for name in file_names if name and file_names[name] == synced_names[name] == 1}
+        new_names = synced_names.keys() - paired
+        if file_names.keys() - paired == {merchant} and len(new_names) == 1:
+            new_name = purchases[purchase][1].get(paired_with[pk])
+            replacement_id = paired_with[pk] if new_name in new_names else _only_row(purchases[purchase][1], new_names)
+            if replacement_id is not None:
+                renamed[pk] = (purchase[0], merchant, replacement_id, *new_names)
+    if not renamed:
+        return found
+    (name, count), *_rest = Counter(new_name for *_row, new_name in renamed.values()).most_common(1)
+    if 2 * count <= len(charges):
+        return found
+    rows = Transaction.objects.filter(account__in={account_id for account_id, *_row in renamed.values()})
+    fed = Q(import_batch__source=ImportBatch.Source.SIMPLEFIN)
+    in_feed = _merchants(rows.filter(fed, status=Transaction.Status.ACTIVE))
+    in_file = _merchants(rows.exclude(fed).filter(Q(status=Transaction.Status.ACTIVE) | Q(retired_by__isnull=False)))
+    for pk, (account_id, merchant, replacement_id, new_name) in renamed.items():
+        if new_name == name and (account_id, merchant) not in in_feed and (account_id, new_name) not in in_file:
+            found[pk] = replacement_id
+    return found
+
+
+def _only_row(rows, names):
+    """The one row among `rows` ({row id: merchant}) with one of `names`, or None."""
+    ids = [pk for pk, name in rows.items() if name in names]
+    return ids[0] if len(ids) == 1 else None
+
+
+def _merchants(rows):
+    """The merchants that `rows` name, as {(account id, merchant)}."""
+    named = rows.order_by().values_list("account_id", "description").distinct()
+    return {(account_id, merchant_key(description)) for account_id, description in named}
 
 
 def group_bills(series_ids):

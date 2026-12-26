@@ -2,6 +2,7 @@
 
 from datetime import date
 from decimal import Decimal
+from unittest.mock import patch
 
 import pytest
 from django.test import Client
@@ -9,7 +10,7 @@ from django.urls import reverse
 
 from finance.lifecycle_services import leave_household
 from finance.bill_grouping import certain_replacements, group_bills
-from finance.models import RecurringPriceAcknowledgement, RecurringSeries, Transaction
+from finance.models import Account, RecurringPriceAcknowledgement, RecurringSeries, Transaction
 from finance.recurring_services import (
     cancel_recurring_series,
     confirm_recurring_series,
@@ -58,10 +59,14 @@ class Home:
             for series in RecurringSeries.objects.filter(person=person, status=RecurringSeries.Status.SUGGESTED):
                 confirm_recurring_series(person, series.pk)
 
-    def sync(self, rows=None):
-        """SimpleFIN sends every purchase; only the owner's copy is brought up to date."""
-        rows = self.rows if rows is None else rows
-        ledger.sync(self.owner, self.connection, [(f"m{index}", row) for index, row in enumerate(rows)])
+    def sync(self, rows=None, *, refresh=True):
+        """SimpleFIN sends every purchase; only the owner's copy is brought up to date, or none without `refresh`."""
+        feed = [(f"m{index}", row) for index, row in enumerate(self.rows if rows is None else rows)]
+        if refresh:
+            ledger.sync(self.owner, self.connection, feed)
+        else:  # As a scheduled sync, which leaves the refresh to the daily pass.
+            with patch("finance.simplefin_services._refresh_recurring"):
+                ledger.sync(self.owner, self.connection, feed)
 
     def refresh(self):
         for person in (self.owner, self.partner):
@@ -336,3 +341,190 @@ def test_a_dismissed_price_change_names_the_bills_own_charge():
     charges = set(dismissed.values_list("transaction__description", "transaction__status"))
     assert charges == {("SYN GYM", Transaction.Status.ACTIVE)}
     assert set(dismissed.values_list("series__display_name", flat=True)) == {"SYN GYM"}
+
+
+# Files and SimpleFIN often name a merchant differently. A refresh finds a copy by the charges
+# it holds, so an answered copy takes the renamed rows when nothing says they are another bill's.
+
+
+def renamed(month, amount=-4000, day=5):
+    return gym(month, amount, day, name="FITNESS CLUB CO")
+
+
+def _cancel(person, pk):
+    cancel_recurring_series(person, pk)
+    return lambda series: series.cancelled_at is not None
+
+
+def _undo(person, pk):
+    undo_cancel_recurring_series(person, pk)
+    return lambda series: series.cancelled_at is None
+
+
+def _kind(person, pk):
+    set_recurring_series_kind(person, pk, RecurringSeries.Kind.SUBSCRIPTION)
+    return lambda series: series.kind == RecurringSeries.Kind.SUBSCRIPTION
+
+
+def _price(person, pk):
+    dismiss_price_change(person, pk)
+    return lambda series: set(
+        RecurringPriceAcknowledgement.objects.filter(person=person, series=series)
+        .values_list("transaction__status", flat=True)
+    ) == {Transaction.Status.ACTIVE}
+
+
+ANSWERS = pytest.mark.parametrize("answer", [_cancel, _undo, _kind, _price], ids=["cancel", "undo", "kind", "price"])
+
+
+def _renamed_home(answer, *, older=()):
+    home = Home([*older, *BILL[:3], gym(10, -4600)])
+    if answer is _undo:
+        cancel_recurring_series(home.owner, home.bill(home.owner).pk)
+    return home, [*(renamed(month) for month in MONTHS[:3]), renamed(10, -4600)]
+
+
+@ANSWERS
+@pytest.mark.parametrize("by", ["owner", "partner"])
+def test_an_answer_outlasts_the_refresh_when_simplefin_renamed_the_bill(answer, by):
+    """Nobody's bills are refreshed yet: the copies are one bill by the file's charges and stay one."""
+    home, feed = _renamed_home(answer)
+    home.sync(feed, refresh=False)
+
+    holds = answer(getattr(home, by), home.bill(getattr(home, by)).pk)
+    home.refresh()
+
+    for person in (home.owner, home.partner):
+        (series,) = RecurringSeries.objects.filter(person=person)
+        assert series.status == "confirmed" and series.is_active and holds(series)
+        assert series.members.filter(transaction__status=Transaction.Status.ACTIVE).count() == 4
+
+
+@ANSWERS
+def test_the_partners_answer_outlasts_the_refresh_after_the_owners_copy_is_gone(answer):
+    home, feed = _renamed_home(answer)
+    home.sync(feed)
+    assert not RecurringSeries.objects.filter(person=home.owner, status="confirmed").exists()
+
+    holds = answer(home.partner, home.bill(home.partner).pk)
+    home.refresh()
+
+    (series,) = RecurringSeries.objects.filter(person=home.partner)
+    assert series.status == "confirmed" and series.is_active and holds(series)
+
+
+def test_a_cancelled_bill_with_older_charges_does_not_come_back_under_its_new_name():
+    """Five charges from before the cut-over are not replaced; the cancelled copy still takes the renamed rows."""
+    older = [gym(month) for month in (2, 3, 4, 5, 6)]
+    home, feed = _renamed_home(_cancel, older=older)
+    home.sync(feed)
+
+    cancel_recurring_series(home.partner, home.bill(home.partner).pk)
+    home.refresh()
+
+    (series,) = RecurringSeries.objects.filter(person=home.partner)
+    assert series.cancelled_at is not None and series.members.count() == 9
+
+
+@ANSWERS
+def test_a_renamed_copy_never_takes_rows_that_another_confirmed_bill_holds(answer):
+    """The owner confirmed the bill under its new name; the data are the same when it is another bill."""
+    home, feed = _renamed_home(answer)
+    home.sync(feed)
+    home.confirm(home.owner)
+    new = RecurringSeries.objects.get(person=home.owner)
+    before = (new.cancelled_at, new.kind)
+
+    answer(home.partner, home.bill(home.partner).pk)
+
+    new.refresh_from_db()
+    assert (new.cancelled_at, new.kind) == before
+    assert not RecurringPriceAcknowledgement.objects.filter(series=new).exists()
+    assert _linked("SYN GYM", "FITNESS CLUB CO") is False
+
+
+@ANSWERS
+@pytest.mark.parametrize("known", ["in the file", "in the feed"])
+def test_one_charge_replaced_by_the_pool_never_moves(answer, known):
+    """In October the file has only the gym and SimpleFIN only the pool; one of them knows the other's name."""
+    pools = [pool(month, 6) for month in MONTHS[:-1]] if known == "in the file" else []
+    home = Home([*BILL, *pools])
+    if answer is _undo:
+        for series in RecurringSeries.objects.filter(person=home.owner):
+            cancel_recurring_series(home.owner, series.pk)
+    home.sync([*BILL[:-1], *pools, pool(10)])
+    pool_rows = Transaction.objects.filter(description="SYN POOL", status=Transaction.Status.ACTIVE)
+
+    holds = answer(home.partner, home.bill(home.partner).pk)
+
+    assert not home.bill(home.partner).members.filter(transaction__in=pool_rows).exists()
+    home.refresh()
+    assert not home.bill(home.partner).members.filter(transaction__in=pool_rows).exists()
+    # The answer survives on the charges of the other months; a price dismissal named October's.
+    assert answer is _price or holds(home.bill(home.partner))
+    for series in RecurringSeries.objects.filter(display_name="SYN POOL", status="confirmed"):
+        assert not holds(series)
+
+
+def test_an_answer_moves_a_private_bill_too():
+    home, feed = _renamed_home(_cancel)
+    home.sync(feed, refresh=False)
+    Account.objects.filter(pk=home.card.pk).update(
+        scope=Account.Scope.PRIVATE, household=None, share_mode=""
+    )
+
+    cancel_recurring_series(home.owner, home.bill(home.owner).pk)
+    refresh_recurring_series(home.owner)
+
+    (series,) = RecurringSeries.objects.filter(person=home.owner)
+    assert series.cancelled_at is not None
+
+
+def test_a_renamed_bill_follows_beside_one_whose_replacement_is_certain():
+    """Both cost the same on the same day; the pool keeps its name, so only the gym can have the new one."""
+    home = Home([row(month) for month in MONTHS for row in (gym, pool)])
+    home.sync([row(month) for month in MONTHS for row in (pool, renamed)])
+
+    pk = home.bill(home.partner).pk
+    cancel_recurring_series(home.partner, pk)
+    home.refresh()
+
+    series = RecurringSeries.objects.get(pk=pk)
+    assert (series.display_name, series.cancelled_at is not None) == ("FITNESS CLUB CO", True)
+    assert home.cancelled("SYN POOL") == [False, False]
+
+
+def test_two_renamed_bills_of_one_day_and_price_are_left_alone():
+    """Nothing says which new name is the gym's, so the answer is not put on either."""
+    home = Home([row(month) for month in MONTHS for row in (gym, pool)])
+    home.sync([row for month in MONTHS for row in (gym(month, name="AQUA CENTRE LTD"), renamed(month))])
+
+    cancel_recurring_series(home.partner, home.bill(home.partner).pk)
+    home.refresh()
+
+    assert not RecurringSeries.objects.filter(is_active=True, cancelled_at__isnull=False).exists()
+
+
+def test_two_equal_memberships_keep_the_answer_under_the_new_name():
+    """Two charges of one merchant, day and price: whichever row replaced which, it is the same merchant's."""
+    home = Home([row for row in BILL for _twice in range(2)])
+    home.sync([renamed(month) for month in MONTHS for _twice in range(2)])
+    series = RecurringSeries.objects.filter(person=home.partner, status="confirmed").first()
+
+    cancel_recurring_series(home.partner, series.pk)
+    home.refresh()
+
+    series.refresh_from_db()
+    assert series.is_active and series.cancelled_at is not None
+
+
+def test_a_few_replacements_do_not_rename_a_bill():
+    """Two renamed bills of one day and price: July and August name only the pool, the other months both."""
+    home = Home([*BILL, *(pool(month) for month in MONTHS[2:])])
+    new_pool = [gym(month, name="AQUA CENTRE LTD") for month in MONTHS]
+    home.sync([*new_pool, *(renamed(month) for month in MONTHS[2:])])
+
+    cancel_recurring_series(home.partner, home.bill(home.partner).pk)
+    home.refresh()
+
+    assert not RecurringSeries.objects.filter(is_active=True, cancelled_at__isnull=False).exists()
