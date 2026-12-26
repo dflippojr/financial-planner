@@ -6,6 +6,20 @@ from django.utils import timezone
 from finance.reauth import RECENT_AUTH_METHOD_SESSION_KEY, RECENT_AUTH_SESSION_KEY
 
 COMPOSE_PATH = Path(__file__).resolve().parent.parent / "compose.yml"
+# Where a page writes a form token: a form's hidden field, or a data-csrf attribute for its script.
+FORM_TOKEN = re.compile(r'((?:name="csrfmiddlewaretoken" value|data-csrf)=")[A-Za-z0-9]{64}(?=")')
+
+
+def without_form_tokens(page):
+    """The page, text or bytes, with every form token blanked and all else kept.
+
+    A token is 64 random letters and digits, so a short marker can turn up in
+    one by chance (#1061). Take them out before checking that a marker of a few
+    letters or digits is nowhere on a page.
+    """
+    if isinstance(page, bytes):
+        return without_form_tokens(page.decode()).encode()
+    return FORM_TOKEN.sub(r"\1", page)
 
 
 def compose_service(name):

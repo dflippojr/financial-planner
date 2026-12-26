@@ -25,6 +25,7 @@ from finance.recurring_services import (
     refresh_recurring_series,
 )
 from finance.untracked_transfers import mark_untracked_transfer, unmark_untracked_transfer
+from tests.helpers import without_form_tokens
 from tests.test_alerts import signed_in
 from tests.test_recurring import make_account, make_household, make_person, make_transaction
 from tests.test_recurring_planned_item_notice import NOTICE, PLAN_NAME, _bill_on, _plan
@@ -60,7 +61,7 @@ def test_a_refresh_that_removes_a_replaced_bill_says_so_once(plan_scope):
     assert page.count(NOTICE) == 1
     assert PLAN_NAME.encode() in page
     # Only the planned item is named, not the bill that came from the other member's charges.
-    assert b"zqx" not in page.lower()
+    assert b"zqx" not in without_form_tokens(page).lower()
     assert NOTICE not in _visit(builder)
 
     # The charges count again: the bill is only suggested, and nothing is said twice.
@@ -265,7 +266,7 @@ def test_deleting_the_account_a_replaced_bill_was_built_on_tells_its_member_once
     page = _visit(builder)
     assert page.count(NOTICE) == 1
     assert PLAN_NAME.encode() in page
-    assert b"zqx" not in page.lower()
+    assert b"zqx" not in without_form_tokens(page).lower()
     assert NOTICE not in _visit(builder)
 
 
