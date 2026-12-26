@@ -106,15 +106,11 @@ def _golden_digest():
     return digest.hexdigest()
 
 
-def test_detected_series_match_the_ones_found_before_the_search_was_rewritten(monkeypatch):
+def test_detected_series_match_the_ones_found_before_the_search_was_rewritten():
     # Recorded from the previous O(n^3) search over these same synthetic merchants,
     # then re-recorded when month-end bills began keeping their anchor day (#505),
     # when a chain began stepping over one skipped period (#924), and when a tie
     # between two charges stopped depending on their ids (#1050).
-    # A bill that changes pace is joined since #1070. That happens once in these charges:
-    # three monthly ones, then four weekly ones. Without the join nothing differs.
-    assert _golden_digest() == "50bf9d722ce4bdd8d247f90795883f23f0bb1cbc4d871f9fd06adf441b4f8946"
-    monkeypatch.setattr(recurring_services, "_bill_across_paces", lambda candidates, chain: None)
     assert _golden_digest() == "8c5b4da26eaac1062022483d6af70df11c6f5f168b4110492edcf29f681deadb"
 
 

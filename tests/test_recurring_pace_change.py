@@ -1,5 +1,6 @@
 """A bill whose charges change pace takes the new cadence (#1070). All charges are synthetic."""
 
+import random
 from datetime import date, timedelta
 
 import pytest
@@ -9,6 +10,7 @@ from finance.planning_services import visible_projection_inputs
 from finance.recurring_review import next_expected_date
 from finance.recurring_services import (
     _fingerprint,
+    _runs_of_one_bill,
     confirm_recurring_series,
     confirmed_totals,
     create_manual_series,
@@ -17,6 +19,7 @@ from finance.recurring_services import (
     refresh_recurring_series,
 )
 from tests.test_recurring import make_account, make_household, make_person, make_transaction
+from tests.test_recurring_performance import _row
 from tests.test_recurring_skipped_period import add_months
 
 GYM = "Synthetic Gym"
@@ -37,7 +40,7 @@ CHANGES = {
     "long monthly to biweekly": (
         months(date(2023, 3, 5), 25), lambda last: days(last, 11, 14)[1:], "monthly", "biweekly",
     ),
-    "monthly to weekly": (months(date(2024, 1, 5), 13), lambda last: days(last, 9, 7)[1:], "monthly", "weekly"),
+    "monthly to weekly": (months(date(2024, 1, 5), 13), lambda last: days(last, 13, 7)[1:], "monthly", "weekly"),
     "weekly to biweekly": (days(date(2025, 1, 6), 12, 7), lambda last: days(last, 8, 14)[1:], "weekly", "biweekly"),
     "biweekly to monthly": (days(date(2025, 1, 6), 14, 14), lambda last: months(last, 7)[1:], "biweekly", "monthly"),
     "monthly to quarterly": (months(date(2023, 1, 5), 12), lambda last: months(last, 6, 3)[1:], "monthly", "quarterly"),
@@ -107,7 +110,7 @@ def test_a_bill_takes_its_new_pace(change, confirmed, each):
 
 
 @pytest.mark.django_db
-def test_four_charges_at_the_new_pace_are_enough_however_long_the_history():
+def test_a_change_is_found_as_soon_however_long_the_history():
     for index, history in enumerate((3, 25)):
         owner = make_person(f"owner-{index}")
         make_household(owner)
@@ -118,12 +121,13 @@ def test_four_charges_at_the_new_pace_are_enough_however_long_the_history():
         (series,) = active(owner)
         confirm_recurring_series(owner, series.pk)
         seen = []
-        for on in days(old[-1], 6, 14)[1:]:
+        for on in days(old[-1], 9, 14)[1:]:
             charge(owner, account, [on])
             refresh_recurring_series(owner)
             series.refresh_from_db()
             seen.append(series.cadence)
-        assert seen == ["monthly", "monthly", "monthly", "biweekly", "biweekly"]
+        # Until two dates of the old bill have passed without it, it could be going on beside a second one.
+        assert seen == ["monthly"] * 6 + ["biweekly"] * 2
         assert confirmed_totals([series]) == (26_000, 312_000)
 
 
@@ -265,7 +269,7 @@ def test_a_dismissed_bill_is_suggested_again_only_as_when_any_new_charge_arrives
     refresh_recurring_series(owner)
     assert active(owner) == []
 
-    charge(owner, account, days(old[-1], 6, 14)[1:])
+    charge(owner, account, days(old[-1], 10, 14)[1:])
     refresh_recurring_series(owner)
 
     (series,) = active(owner)
@@ -351,7 +355,7 @@ def test_a_shared_bill_counts_once_at_one_pace(hand_added):
     household = make_household(owner, partner)
     account = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
     old = months(date(2025, 1, 5), 4)
-    new = days(old[-1], 6, 14)[1:]
+    new = days(old[-1], 10, 14)[1:]
     charge(owner, account, old)
     for person in (owner, partner):
         refresh_recurring_series(person)
@@ -374,3 +378,90 @@ def test_a_shared_bill_counts_once_at_one_pace(hand_added):
     # Each member's own view uses their own copy.
     assert shown(owner, "") == [("biweekly", 12_000)]
     assert shown(partner, "") == [("monthly" if hand_added else "biweekly", 12_000)]
+
+
+def grow(later, each):
+    """A confirmed monthly bill of 2024, then the charges on `later`."""
+    owner, account = member()
+    return owner, confirmed_then(owner, account, months(date(2024, 1, 5), 12), sorted(later), each=each)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+@pytest.mark.parametrize(
+    "step, first, count",
+    [(14, date(2024, 12, 19), 6), (7, date(2024, 12, 12), 12)],
+    ids=["two-week membership", "weekly membership"],
+)
+def test_a_monthly_bill_that_never_stopped_stays_monthly(step, first, count, each):
+    _owner, bill = grow({*months(date(2025, 1, 5), 3), *days(first, count, step)}, each)
+    assert (bill.cadence, confirmed_totals([bill])) == ("monthly", (12_000, 144_000))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+def test_the_refresh_order_does_not_change_the_result(each):
+    # A list: both memberships charge on 5 June.
+    owner, _bill = grow([*months(date(2025, 1, 5), 6), *days(date(2024, 12, 19), 12, 14)], each)
+    assert [(series.cadence, series.status, series.monthly_minor) for series in active(owner)] == [
+        ("monthly", "confirmed", 12_000), ("biweekly", "suggested", 26_000),
+    ]
+
+
+def pace_steps(cadence, start, count):
+    if cadence in ("monthly", "quarterly"):
+        return months(start, count, 3 if cadence == "quarterly" else 1)
+    return days(start, count, 14 if cadence == "biweekly" else 7)
+
+
+PACES = {"weekly": 7, "biweekly": 14, "monthly": 30, "quarterly": 91}
+
+
+@pytest.mark.parametrize("second", PACES)
+@pytest.mark.parametrize("first", PACES)
+def test_a_bill_that_goes_on_never_takes_the_pace_of_a_second_one(first, second):
+    """Random start days, charges up to two days late, sometimes a skipped period, the same or a near price."""
+    for seed in range(4):
+        rng = random.Random(f"{first} {second} {seed}")
+        late = rng.choice([0, 1, 2])
+        history, more = rng.randint(4, 12), max(3, rng.randint(60, 300) // PACES[first])
+        bill = pace_steps(first, date(2023, 1, rng.randint(1, 28)), history + more)
+        beside = bill[history - 1] + timedelta(days=rng.randint(1, PACES[second] + 3))
+        beside = beside.replace(day=min(beside.day, 28))
+        count = (bill[-1] - beside).days // PACES[second] + 1
+        if seed == 3:
+            del bill[history]
+        charges = [(on, 12_000) for on in bill]
+        charges += [(on, rng.choice([12_000, 13_500])) for on in pace_steps(second, beside, max(count, 0))]
+        charges = sorted((on + timedelta(days=rng.randint(0, late)), amount) for on, amount in charges)
+        rows = [_row(pk, on, amount, GYM) for pk, (on, amount) in enumerate(charges, 1)]
+        for upto in range(5, len(rows) + 1):
+            assert _runs_of_one_bill(rows[:upto]) == [], (seed, upto)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+def test_a_bill_that_skips_a_month_while_a_weekly_one_starts_stays_monthly(each):
+    later = {*months(date(2025, 2, 5), 3), *days(date(2024, 12, 12), 20, 7)}  # Nothing on 5 January.
+    _owner, bill = grow(later, each)
+    assert (bill.cadence, confirmed_totals([bill])) == ("monthly", (12_000, 144_000))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+def test_a_bill_that_stops_does_not_take_the_pace_of_one_that_ran_beside_it(each):
+    owner, account = member()
+    bill = confirmed_then(
+        owner, account, days(date(2025, 1, 6), 8, 7),
+        sorted([*days(date(2025, 3, 3), 8, 7), *days(date(2025, 3, 6), 14, 14)]), each=each,
+    )
+    assert bill.cadence == "weekly"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+def test_a_two_week_bill_that_goes_weekly_stays_as_it_is(each):
+    """A second two-week bill a week apart leaves exactly the same charges, so this change cannot be told."""
+    owner, account = member()
+    old = days(date(2025, 1, 6), 8, 14)
+    assert confirmed_then(owner, account, old, days(old[-1], 16, 7)[1:], each=each).cadence == "biweekly"
