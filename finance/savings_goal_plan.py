@@ -1,6 +1,7 @@
 """Read-only funding plan: when each ranked savings goal becomes affordable.
 
-The plan takes the existing projection's monthly surplus, subtracts a baseline
+The plan takes the existing projection's monthly surplus, without the bills that
+a savings fund holds enough to pay (#1090), subtracts a baseline
 of everyday spending the projection does not hold (#962), holds back a one-time
 safety buffer, then fills goals in rank order. It never feeds back into the
 projection, and all arithmetic is integer minor units.
@@ -16,6 +17,7 @@ from .access import DENIED
 from .access import require_person as _person
 from .audit_services import record
 from .cash_flow import first_import_dates, format_minor, selected_accounts
+from .fund_projection import bills_paid_by_funds
 from .households import current_household
 from .ledger_counting import income_and_spending_by_window, spending_account_ids
 from .lifecycle_services import lock_actor_household
@@ -259,6 +261,7 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     goals = [] if scope == SavingsGoal.Scope.HOUSEHOLD and household is None else _plan_goals(principal, scope)
     accounts, inputs, ended = _scope_inputs(principal, scope, today)
     months = project_cash_flow(inputs, today=today, horizon=horizon)
+    funds = bills_paid_by_funds(principal, months, today=today, scope=scope)
     buffer_minor, buffer_source = _buffer(principal, household, accounts, today)
     everyday = everyday_baseline(principal, accounts, inputs, today)
     household_only = scope == SavingsGoal.Scope.HOUSEHOLD
@@ -271,7 +274,7 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     ordered = order_goals([goal for goal in goals if goal.pk in progress_by_id])
     funded, filled = fill_goals(
         [(goal.pk, progress_by_id[goal.pk].remaining_minor) for goal in ordered],
-        [month.net_minor - (everyday.minor or 0) for month in months],
+        [month.net_minor + funds.by_month[month.start] - (everyday.minor or 0) for month in months],
         buffer_minor,
     )
     rows = [
@@ -307,6 +310,7 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
         accounts=accounts,
         inputs=inputs,
         ended_series=ended,
+        paid_bill_account_ids=frozenset(funds.account_ids),
         linked_account_ids=frozenset(
             progress.linked_account.pk for progress in progress_by_id.values() if progress.linked_account is not None
         ),
@@ -326,14 +330,15 @@ def plan_account_ids(principal, plan):
     first import starts the plan's history counts too, because it decides
     which months the baseline may use. Each open goal's visible linked account counts too,
     because its balance sets what is left to fund, and goals fill from one
-    surplus in rank order.
+    surplus in rank order. So do the accounts behind a bill that is already
+    paid, which the surplus leaves out (#1090).
     """
     ids = {
         account.pk
         for account in plan.accounts
         if account.status == Account.Status.ACTIVE and account.archived_at is None
     }
-    ids |= plan.linked_account_ids
+    ids |= plan.linked_account_ids | plan.paid_bill_account_ids
     for item in plan.inputs:
         if item.source == SOURCE_SERIES and item.last_account_id is not None:
             ids.add(item.last_account_id)

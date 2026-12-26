@@ -7,9 +7,11 @@ outflows of spendable cash. When the fund's planned item occurs, the fund pays
 it (up to what it holds by then) and that part of the item no longer counts as
 spending, so committed money is not counted twice.
 
-Only the cash-flow page applies this. The funding plan, bills calendar and
-chat read the projection without set-asides: the funding plan already fills
+Only the cash-flow page applies set-asides. The funding plan, bills calendar
+and chat read the projection without them: the funding plan already fills
 goals from the surplus, so subtracting set-asides there would count a fund twice.
+The funding plan does let a fund pay a bill that it holds enough for
+(`bills_paid_by_funds`, owner decision 2026-12-26, #1090).
 """
 
 from datetime import timedelta
@@ -20,13 +22,13 @@ from .cash_flow import format_minor
 from .fund_services import suggested_set_aside
 from .funds import (
     assigned_by_goal,
-    drawn_occurrences,
     fund_due_date,
     linked_item,
     occurrence_tolerance_days,
     open_funds,
+    paid_occurrences,
 )
-from .models import FundEntry, SavingsGoal
+from .models import FundEntry, SavingsGoal, Transaction
 from .months import month_end, month_start
 from .projection import KIND_EXPENSE, SOURCE_PLANNED, occurrence_dates
 
@@ -52,13 +54,13 @@ def _unpaid_part(item, start, payment, drawn):
 
 
 def _drawn_by_item(goals, drawn_by_goal, recorded):
-    """{item id: (item, occurrence dates any fund already paid)}: the open funds' and every recorded payment."""
+    """{item id: (item, occurrence dates already paid)}: those the open funds know of and every recorded payment."""
     by_item = {}
     for goal in goals:
         item = linked_item(goal)
         if item is not None:
             _item, dates = by_item.setdefault(item.pk, (item, set()))
-            dates |= (drawn_by_goal or {}).get(goal.pk, set())
+            dates.update((drawn_by_goal or {}).get(goal.pk, ()))
     for item, dates in (recorded or {}).values():
         _item, known = by_item.setdefault(item.pk, (item, set()))
         known |= dates
@@ -211,15 +213,80 @@ def _recorded_payments(principal, *, scope=""):
     return paid
 
 
+def _funds_when_projection_starts(principal, *, today, scope):
+    """The open funds, the occurrences each one's item already has paid, and what each will hold.
+
+    The paid occurrences are {goal id: {occurrence date: transaction id}}.
+    """
+    goals = open_funds(principal, scope=scope)
+    paid = {}
+    for goal in goals:
+        item = linked_item(goal)
+        if item is not None:
+            late_from = today - timedelta(days=occurrence_tolerance_days(item.cadence))
+            paid[goal.pk] = paid_occurrences(goal, item, since=min(month_start(today), late_from))
+    held = held_when_projection_starts(goals, assigned_by_goal([goal.pk for goal in goals]), paid, today=today)
+    return goals, paid, held
+
+
+def bills_paid_by_funds(principal, months, *, today, scope=""):
+    """What the funding plan leaves out of its surplus, because a fund pays it (#1090).
+
+    `by_month` {month start: minor} holds each occurrence of a planned expense
+    that is already paid, as on the cash-flow page, and each one that its fund
+    holds enough for by then. The fund gives up that amount, so it pays no more
+    than it holds. One that it cannot pay in full stays in the surplus whole,
+    because the plan still fills that fund from the surplus. `account_ids` are
+    the accounts of the payments already made and of the funds that recorded them.
+    """
+    goals, paid, held = _funds_when_projection_starts(principal, today=today, scope=scope)
+    paid_dates = _drawn_by_item(goals, paid, _recorded_payments(principal, scope=scope))
+    by_month = {}
+    already_paid = set()
+    for month in months:
+        owed = _planned_payments(month)
+        total = 0
+        for item_id, (item, dates) in paid_dates.items():
+            if owed.get(item_id):
+                unpaid = _unpaid_part(item, month.start, owed[item_id], dates)
+                if unpaid < owed[item_id]:
+                    already_paid.add(item_id)
+                    total += owed[item_id] - unpaid
+                    owed[item_id] = unpaid
+        for goal in goals:
+            item = linked_item(goal)
+            if item is None or not owed.get(item.pk):
+                continue
+            covered = min(max(held[goal.pk], 0), owed[item.pk]) // item.amount_minor * item.amount_minor
+            held[goal.pk] -= covered
+            total += covered
+        by_month[month.start] = total
+    return SimpleNamespace(
+        by_month=by_month, account_ids=_payment_account_ids(principal, already_paid, goals, paid) if already_paid else set()
+    )
+
+
+def _payment_account_ids(principal, item_ids, goals, paid):
+    """The accounts behind the payments of these items: the payments' own and those of the funds that recorded them."""
+    rows = FundEntry.objects.filter(
+        FundEntry.counted_filter(), goal__in=visible_rows(SavingsGoal, principal), kind=FundEntry.Kind.DRAW_DOWN,
+        planned_item__in=item_ids,
+    ).values_list("goal__linked_account_id", "transaction__account_id")
+    ids = {account_id for row in rows for account_id in row}
+    before_link = [
+        txn_id for goal in goals if goal.funds_planned_item_id in item_ids for txn_id in paid.get(goal.pk, {}).values()
+    ]
+    ids |= set(Transaction.objects.filter(pk__in=before_link).values_list("account_id", flat=True))
+    return ids - {None}
+
+
 def apply_fund_set_asides(principal, months, *, today, scope=""):
     """Projected months with each visible fund's set-asides added and its planned item paid from the fund."""
     if not months:
         return months
-    goals = open_funds(principal, scope=scope)
-    paid = _recorded_payments(principal, scope=scope)
-    if not goals and not paid:
+    goals, paid, held = _funds_when_projection_starts(principal, today=today, scope=scope)
+    recorded = _recorded_payments(principal, scope=scope)
+    if not goals and not recorded:
         return months
-    drawn = {goal.pk: drawn_occurrences(goal, item) for goal in goals if (item := linked_item(goal)) is not None}
-    held = held_when_projection_starts(goals, assigned_by_goal([goal.pk for goal in goals]), drawn, today=today)
-    schedule = fund_schedule(goals, held, months, drawn, paid)
+    schedule = fund_schedule(goals, held, months, paid, recorded)
     return tuple(_with_overlay(month, schedule[month.start]) for month in months)

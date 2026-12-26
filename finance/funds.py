@@ -15,7 +15,7 @@ from datetime import date, timedelta
 from django.db.models import Sum
 
 from .access import visible_rows
-from .models import Account, BalanceSnapshot, FundEntry, PlannedItem, SavingsGoal
+from .models import Account, BalanceSnapshot, FundEntry, PlannedItem, SavingsGoal, Transaction
 from .balance_history import source_rank_expression
 from .net_worth import signed_balance_minor
 from .projection import occurrence_dates
@@ -129,13 +129,43 @@ def occurrence_tolerance_days(cadence):
     return cadence_tolerance_days(cadence)
 
 
-def drawn_occurrences(goal, item):
-    """The item's occurrence dates that already hold a counted draw-down from this fund."""
-    return set(
+def paid_occurrences(goal, item, *, since=None):
+    """{occurrence date: transaction id} of the item's occurrences that are paid, as this fund sees it.
+
+    Those that hold a counted draw-down (its transaction id is None once that
+    transaction is deleted), and those that a payment from before the link
+    settles (#1090), which draws nothing. `since` leaves out older occurrences
+    of the second kind.
+    """
+    from .fund_draw_downs import payments_before_link
+
+    drawn = dict(
         FundEntry.objects.filter(goal_id=goal.pk, planned_item_id=item.pk, kind=FundEntry.Kind.DRAW_DOWN)
         .filter(FundEntry.counted_filter())
-        .values_list("occurrence_date", flat=True)
+        .values_list("occurrence_date", "transaction_id")
     )
+    return payments_before_link(goal, item, since=since, taken=drawn) | drawn
+
+
+def visible_payments(principal, due_by_item):
+    """{planned item id: transaction id} of the due dates whose fund knows their payment (#1090).
+
+    `due_by_item` is {item id: occurrence date}. Read as Savings goals reads
+    it, from the fund linked to the item now, whatever its status. A payment on
+    an account the viewer cannot see, or whose transaction was deleted, is left
+    out, so nobody learns of it here.
+    """
+    goals = visible_rows(SavingsGoal, principal).filter(
+        share_of_account=True, funds_planned_item__in=list(due_by_item)
+    )
+    paid = {}
+    for goal in goals.select_related("owner", "funds_planned_item__replaces_series").order_by("pk"):
+        item = linked_item(goal)
+        if item is not None:
+            due = due_by_item[item.pk]
+            paid[item.pk] = paid_occurrences(goal, item, since=due).get(due)
+    visible = set(visible_rows(Transaction, principal).filter(pk__in=paid.values()).values_list("pk", flat=True))
+    return {item_id: txn_id for item_id, txn_id in paid.items() if txn_id in visible}
 
 
 def next_occurrence(item, on_or_after, *, skip=()):
@@ -159,22 +189,23 @@ def next_occurrence(item, on_or_after, *, skip=()):
 def fund_due_date(goal, today, *, drawn=None, overdue=True):
     """When a share goal's money is needed: the linked item's next unpaid occurrence, else its target date.
 
-    An occurrence the fund already paid (a counted draw-down, even one that
-    posted a few days early) no longer counts, so the date rolls forward after
-    each payment. An unpaid occurrence that is overdue stays due while its
-    payment can still post and draw the fund down (the cadence tolerance after
-    it), so the date never rolls past a payment that is merely late; once that
-    window closes the occurrence can no longer draw this fund. `overdue=False`
-    looks only from `today` on, for a projected month whose earlier occurrences
+    An occurrence that is already paid (`paid_occurrences`: a counted
+    draw-down, even one that posted a few days early, or a payment from before
+    the link) no longer counts, so the date rolls forward after each payment.
+    An unpaid occurrence that is overdue stays due while its payment can still
+    post and draw the fund down (the cadence tolerance after it), so the date
+    never rolls past a payment that is merely late; once that window closes the
+    occurrence can no longer draw this fund. `overdue=False` looks only from `today` on, for a projected month whose earlier occurrences
     the projection already paid. An item with no unpaid occurrence left gives no
     date: its stored target date is the paid occurrence's. `drawn` is those
     dates when the caller already has them.
     """
     item = linked_item(goal)
     if item is not None:
+        start = _unpaid_window_start(goal, item, today) if overdue else today
         if drawn is None:
-            drawn = drawn_occurrences(goal, item)
-        return next_occurrence(item, _unpaid_window_start(goal, item, today) if overdue else today, skip=drawn)
+            drawn = paid_occurrences(goal, item, since=start)
+        return next_occurrence(item, start, skip=drawn)
     return goal.target_date
 
 

@@ -1270,3 +1270,57 @@ def test_funds_and_unassigned_add_up_to_the_net_worth_balance(case):
         for fund in funds:
             progress = goal_progress(owner, fund, today=LATEST)
             assert progress.current_amount_minor == expected[fund.pk] >= 0
+
+
+# 10. A fund pays its bill in the funding plan (#1090): each occurrence leaves the surplus or the fund, never both.
+
+
+@st.composite
+def fund_bill_cases(draw):
+    cadence = draw(st.sampled_from(PLAN_CADENCES))
+    start = draw(st.dates(TODAY - timedelta(days=45), TODAY + timedelta(days=75)).filter(
+        lambda day: cadence != PlannedItem.Cadence.MONTHLY or day.day <= 28))
+    amount = draw(st.integers(1, 50_000))
+    held = draw(st.integers(0, 6 * amount) | st.integers(0, 6).map(lambda times: times * amount))
+    return Plan(PlannedItem.Kind.EXPENSE, amount, cadence, start), held, draw(st.booleans())
+
+
+@given(fund_bill_cases())
+def test_a_funds_bill_leaves_the_surplus_or_the_fund_once(case):
+    from finance.fund_services import assign_to_fund
+
+    plan, held, shared = case
+    with ledger.isolated():
+        owner, member = ledger.make_member("owner"), ledger.make_member("member")
+        household = ledger.make_household(owner, member)
+        scope = HOUSEHOLD if shared else PRIVATE
+        account = ledger.make_account(owner, Account.Type.SAVINGS, name="Synthetic Fund Account",
+                                      household=household if shared else None)
+        BalanceSnapshot.objects.create(account=account, snapshot_date=EARLIEST, amount_minor=held, currency="USD",
+                                       source=MANUAL)
+        item = _save_plan(owner, 0, plan, scope=scope)
+        fund = SavingsGoal.objects.create(
+            owner=owner, name="SYN fund", target_amount_minor=GOAL_TARGET, linked_account=account, scope=scope,
+            share_of_account=True, household=household if shared else None, funds_planned_item=item,
+            planned_item_linked_on=EARLIEST,
+        )
+        if held:
+            assign_to_fund(owner, fund, held, today=TODAY)
+
+        # This month's occurrences are still to be paid, from the fund first. After that it pays whole ones only.
+        this_month = plan.occurrences(TODAY.replace(day=1), month_end(TODAY))
+        left = max(held - len(this_month) * plan.amount_minor, 0)
+        expected = []
+        for offset in (1, 2, 3):
+            first = add_months(TODAY.replace(day=1), offset)
+            surplus = 0
+            for _due in plan.occurrences(first, month_end(first)):
+                if left >= plan.amount_minor:
+                    left -= plan.amount_minor
+                else:
+                    surplus -= plan.amount_minor
+            expected.append(format_minor(surplus))
+        for person in (owner, member) if shared else (owner,):
+            for view in ("", scope):
+                shown = build_funding_plan(person, today=TODAY, scope=view, horizon=3)
+                assert [month.surplus_display for month in shown.months] == expected
