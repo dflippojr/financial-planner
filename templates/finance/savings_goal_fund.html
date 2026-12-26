@@ -2,7 +2,7 @@
 {% load ui %}
 {% block title %}{{ goal.name }} fund · Financial Planner{% endblock %}
 {% block content %}
-{% include "finance/_page_header.html" with title=goal.name|add:" fund" helper="A sinking fund holds a share of one account. Money moves only when you assign or release it, or when the planned expense it funds posts." %}
+{% include "finance/_page_header.html" with title=goal.name|add:" fund" helper="A sinking fund holds a share of one account. Money moves only when you assign or release it, or when the planned expense it funds posts. If that payment turns out to be half of a transfer, the money goes back by itself." %}
 <p class="mb-4"><a class="link" href="{% url 'savings-goals' %}">Savings goals</a> · <a class="link" href="{% url 'savings-goal-edit' goal.pk %}">Edit goal</a></p>
 {% include "finance/_messages.html" %}
 <div class="page-columns">
@@ -42,7 +42,7 @@
             <td>
               {{ row.entry.get_kind_display }} · {{ row.entry.get_reason_display }}{% if row.entry.month %} ({{ row.entry.month|date:"F Y" }}){% endif %}
               {% if row.visible_transaction %}<span class="block text-xs break-words">{{ row.visible_transaction.description }}</span>{% endif %}
-              {% if row.entry.undone_at %}<span class="block text-xs">Undone{% if row.entry.undone_by %} by {{ row.entry.undone_by.display_name }}{% endif %} {{ row.entry.undone_at|date:"Y-m-d" }}</span>{% elif not row.counted %}<span class="block text-xs">Not counted: its transaction was removed</span>{% endif %}
+              {% if row.put_back %}<span class="block text-xs">Put back by the app {{ row.entry.undone_at|date:"Y-m-d" }}: this payment was marked as half of a transfer</span>{% elif row.entry.undone_at %}<span class="block text-xs">Undone{% if row.entry.undone_by %} by {{ row.entry.undone_by.display_name }}{% endif %} {{ row.entry.undone_at|date:"Y-m-d" }}</span>{% elif not row.counted %}<span class="block text-xs">Not counted: its transaction was removed</span>{% elif row.waiting %}<span class="block text-xs">Half of a transfer, so it did not pay the bill. {% if row.refusal %}The money is not back in the fund: {{ row.refusal }} The app tries again every day.{% else %}The app puts the money back at its next daily check.{% endif %}</span>{% endif %}
               {% if row.entry.actor %}<span class="block text-xs opacity-80">By {{ row.entry.actor.display_name }}</span>{% endif %}
             </td>
             <td class="whitespace-nowrap text-right tabular-nums">{{ row.entry.amount_display|amount_text }}</td>

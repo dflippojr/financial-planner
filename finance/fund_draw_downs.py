@@ -21,17 +21,35 @@ another item starts afresh) and each transaction at most once ever. The
 draw-down is the transaction's amount, capped at what the fund holds, so a fund
 never goes below zero. A draw-down whose transaction is later archived (an
 undone import) stops counting; a re-imported copy can then draw the occurrence.
+
+A recorded payment can turn out to be half of a transfer (#1111). The next pass
+then undoes the draw-down as a member would, by the same rule: the account must
+have room for the money (`fund_services.put_back`). Without room the draw-down
+waits, and the fund's page and an alert say why. Either way it no longer pays
+its date (`funds.paid_by_transfer`), so the real payment can. When the mark is
+gone the same draw-down counts again, unless another payment took its date.
 """
 
 import logging
 
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
 from .audit_services import append_event, owned_audience
 from .lifecycle_services import lock_ledger_writer
-from .funds import assigned_minor, fund_reader, linked_item, matched_payments
+from .fund_services import put_back
+from .funds import (
+    assigned_minor,
+    countable_outflows,
+    fund_reader,
+    funds_with_transfers,
+    linked_item,
+    matched_payments,
+    put_back_draw_downs,
+    transfer_draw_downs,
+)
 from .models import (
     AuditEvent,
     FundEntry,
@@ -50,7 +68,7 @@ def _retire_stale(goal, item, occurrence):
     ).filter(transaction__status=Transaction.Status.ARCHIVED).update(undone_at=timezone.now())
 
 
-def _record_draw_down(goal, reader, txn):
+def _record_draw_down(goal, reader, transaction_id, *, operation=None):
     append_event(
         action=AuditEvent.Action.RECORD_EDITED,
         actor=None,
@@ -59,11 +77,55 @@ def _record_draw_down(goal, reader, txn):
         target_type=AuditEvent.TargetType.GOAL,
         target_id=goal.pk,
         changed_fields=("assigned",),
-        metadata={"transaction_id": txn.pk},
+        metadata={"transaction_id": transaction_id} | ({"operation": operation} if operation else {}),
         source=AuditEvent.Source.JOB,
         verified=True,
         **owned_audience(goal),
     )
+
+
+def _put_back_transfer(goal, reader, entry, *, drawn_again=0):
+    """Undo one draw-down whose payment is half of a transfer; False when its account has no room, so it waits."""
+    try:
+        put_back(reader, goal, entry, by=None, drawn_again=drawn_again)
+    except (ValidationError, PermissionDenied):
+        return False
+    _record_draw_down(goal, reader, entry.transaction_id, operation="fund_put_back")
+    return True
+
+
+def _draw_again(goal, reader, entry):
+    """Count a draw-down that the app had put back, for at most what the fund holds now.
+
+    Not when another payment has taken its date: a date is paid once.
+    """
+    if entry.planned_item_id is not None:
+        _retire_stale(goal, entry.planned_item_id, entry.occurrence_date)
+        if FundEntry.objects.filter(
+            goal=goal, planned_item=entry.planned_item_id, occurrence_date=entry.occurrence_date,
+            kind=FundEntry.Kind.DRAW_DOWN, undone_at__isnull=True,
+        ).exists():
+            return
+    entry.amount_minor = max(entry.amount_minor, -max(assigned_minor(goal), 0))
+    entry.undone_at = None
+    entry.save(update_fields=("amount_minor", "undone_at"))
+    _record_draw_down(goal, reader, entry.transaction_id, operation="fund_drawn_again")
+
+
+def _follow_transfer_marks(goal, *, transaction_ids=None):
+    """Bring a locked fund's draw-downs in line with the transfer marks of their payments (#1111)."""
+    reader, household_only = fund_reader(goal)
+    if reader is None:
+        return
+    waiting = transfer_draw_downs(goal)
+    unmarked = put_back_draw_downs(goal).filter(transaction__in=countable_outflows(goal, reader, household_only))
+    if transaction_ids is not None:
+        waiting = waiting.filter(transaction__in=transaction_ids)
+        unmarked = unmarked.filter(transaction__in=transaction_ids)
+    for entry in waiting.order_by("entry_date", "pk"):
+        _put_back_transfer(goal, reader, entry)
+    for entry in unmarked.order_by("entry_date", "pk"):
+        _draw_again(goal, reader, entry)
 
 
 def draw_down_goal(goal, *, today, transaction_ids=None):
@@ -83,6 +145,12 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
         # An empty fund still records the payment (drawing nothing), so money
         # assigned later is never taken for an occurrence already paid.
         held = max(assigned_minor(goal), 0)
+        # A transfer that waits for room gives its date to the real payment, which takes the money right away.
+        waiting = transfer_draw_downs(goal).filter(planned_item=item, occurrence_date=occurrence).first()
+        if waiting is not None:
+            held -= waiting.amount_minor
+            if not _put_back_transfer(goal, reader, waiting, drawn_again=min(abs(txn.amount_minor), held)):
+                continue
         _retire_stale(goal, item, occurrence)
         entry = FundEntry.objects.create(
             goal=goal,
@@ -94,7 +162,7 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
             planned_item=item,
             occurrence_date=occurrence,
         )
-        _record_draw_down(goal, reader, txn)
+        _record_draw_down(goal, reader, txn.pk)
         created.append(entry)
     return created
 
@@ -121,17 +189,23 @@ def _lock_fund(goal_id):
 def apply_fund_draw_downs(*, today=None, transaction_ids=None):
     """Run draw-downs for every fund with a linked planned item, each fund in its own transaction.
 
-    `transaction_ids` narrows the search to given rows. One fund's
+    A fund whose recorded payment became half of a transfer, or stopped being
+    one, is brought in line first, also when it is closed or linked elsewhere
+    since. Returns the new draw-downs only. `transaction_ids` narrows the search to given rows. One fund's
     failure is logged by id and error type only and the rest still run.
     """
     today = today or timezone.localdate()
+    moved = funds_with_transfers(transaction_ids=transaction_ids, put_back=True)
     goal_ids = list(
         SavingsGoal.objects.filter(
-            share_of_account=True,
-            funds_planned_item__isnull=False,
-            status=SavingsGoal.Status.ACTIVE,
+            Q(
+                share_of_account=True,
+                funds_planned_item__isnull=False,
+                funds_planned_item__enabled=True,
+                status=SavingsGoal.Status.ACTIVE,
+            )
+            | Q(pk__in=moved.order_by().values("pk"))
         )
-        .filter(Q(funds_planned_item__enabled=True))
         .order_by("pk")
         .values_list("pk", flat=True)
     )
@@ -142,6 +216,7 @@ def apply_fund_draw_downs(*, today=None, transaction_ids=None):
                 goal = _lock_fund(goal_id)
                 if goal is None:
                     continue
+                _follow_transfer_marks(goal, transaction_ids=transaction_ids)
                 created.extend(draw_down_goal(goal, today=today, transaction_ids=transaction_ids))
         except Exception as exc:  # One fund must not stop the others.
             from .pass_isolation import database_unavailable

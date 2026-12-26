@@ -26,6 +26,7 @@ from .funds import (
     linked_item,
     occurrence_tolerance_days,
     open_funds,
+    paid_by_transfer,
     paid_occurrences,
 )
 from .models import FundEntry, SavingsGoal, Transaction
@@ -208,6 +209,7 @@ def _recorded_payments(principal, *, scope=""):
     entries = (
         FundEntry.objects.filter(goal__in=goals, kind=FundEntry.Kind.DRAW_DOWN, planned_item__isnull=False)
         .filter(FundEntry.counted_filter())
+        .exclude(paid_by_transfer(principal))
         .select_related("planned_item")
         .order_by("pk")
     )

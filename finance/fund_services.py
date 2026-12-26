@@ -1,7 +1,8 @@
 """Sinking fund changes (#670): assign, release, confirm a month's set-asides, undo a draw-down.
 
 Money never moves on its own, except a draw-down when the linked planned
-expense posts (`fund_draw_downs`). Every change is a `FundEntry` row, so a
+expense posts, and its return when that payment turns out to be half of a
+transfer (`fund_draw_downs`). Every change is a `FundEntry` row, so a
 fund's history is its rows. Every write locks the writer's household
 memberships first, then the goal rows (in id order), then the account rows (in
 id order) when money comes back into a fund, so two members confirming at once
@@ -10,6 +11,7 @@ a chat edit and a membership exit take, and goals before accounts the order a
 chat edit takes, so none of them deadlock.
 """
 
+import logging
 from datetime import date
 from types import SimpleNamespace
 
@@ -29,16 +31,21 @@ from .funds import (
     assigned_minor,
     fund_due_date,
     fund_matches_account,
+    funds_with_transfers,
     latest_signed_balance,
     linked_item,
     matching_funds,
     open_funds,
+    put_back_draw_downs,
+    transfer_draw_downs,
 )
 from .lifecycle_services import lock_actor_household, lock_ledger_writer
 from .models import Account, AuditEvent, FundEntry, SavingsGoal
 from .months import month_start
 from .savings_goal_services import months_left
 from .account_locks import lock_account
+
+logger = logging.getLogger(__name__)
 
 NOT_A_FUND_ERROR = "This goal does not hold a share of an account."
 FUND_ACCOUNT_ERROR = "This fund's account can't take new money; edit the goal to choose its account."
@@ -143,11 +150,15 @@ def _lock_account(person, goal):
     account = lock_account(goal.linked_account_id, queryset=visible_rows(Account, person))
     if account is None:
         raise PermissionDenied(DENIED)
+    _check_takes_money(goal, account)
+    return account
+
+
+def _check_takes_money(goal, account):
     if not fund_matches_account(goal, account):
         raise ValidationError(FUND_ACCOUNT_ERROR)
     if account.status != Account.Status.ACTIVE or account.archived_at is not None:
         raise ValidationError(ARCHIVED_ACCOUNT_ERROR)
-    return account
 
 
 def _lock_goals(person, goals):
@@ -375,6 +386,47 @@ def confirm_set_asides(principal, picks, *, today=None):
     return entries
 
 
+def _check_undo_room(account, amount_minor):
+    position = account_position(account, today=timezone.localdate())
+    if amount_minor > position.unassigned_minor:
+        raise ValidationError(
+            UNDO_ROOM_ERROR.format(
+                amount=format_minor(amount_minor), account=account.name,
+                unassigned=format_minor(max(position.unassigned_minor, 0)),
+            )
+        )
+
+
+def put_back(person, goal, entry, *, by, drawn_again=0):
+    """Undo a draw-down of a locked fund: for the member `by`, or for the app when that is None (#1111).
+
+    The money comes back out of the account's unassigned balance, which another
+    fund may have taken since; the same check as an assignment. `person` is
+    whose view of the account counts. `drawn_again` is what the caller takes
+    out of the fund at once for the payment that replaces this one.
+    """
+    restored = -entry.amount_minor - drawn_again
+    counted = FundEntry.objects.filter(pk=entry.pk).filter(FundEntry.counted_filter()).exists()
+    if restored > 0 and counted and goal.linked_account_id is not None:
+        _check_undo_room(_lock_account(person, goal), restored)
+    entry.undone_at = timezone.now()
+    entry.undone_by = by
+    entry.save(update_fields=("undone_at", "undone_by"))
+
+
+def put_back_refusal(goal, entry):
+    """Why `put_back` would refuse this draw-down now, or an empty text. Reads without locks, for showing it."""
+    account = goal.linked_account
+    if account is None or not entry.amount_minor:
+        return ""
+    try:
+        _check_takes_money(goal, account)
+        _check_undo_room(account, -entry.amount_minor)
+    except ValidationError as exc:
+        return exc.messages[0]
+    return ""
+
+
 def undo_draw_down(principal, entry):
     """Put a draw-down's money back in its fund; the row stays so the transaction never draws again."""
     person = _person(principal, check_authenticated=False)
@@ -390,23 +442,7 @@ def undo_draw_down(principal, entry):
             raise ValidationError(NOT_DRAW_DOWN_ERROR)
         if current.undone_at is not None:
             raise ValidationError(ALREADY_UNDONE_ERROR)
-        restored = -current.amount_minor
-        counted = FundEntry.objects.filter(pk=current.pk).filter(FundEntry.counted_filter()).exists()
-        if restored > 0 and counted and goal.linked_account_id is not None:
-            # The money comes back out of the account's unassigned balance, which
-            # another fund may have taken since; the same check as an assignment.
-            account = _lock_account(person, goal)
-            position = account_position(account, today=timezone.localdate())
-            if restored > position.unassigned_minor:
-                raise ValidationError(
-                    UNDO_ROOM_ERROR.format(
-                        amount=format_minor(restored), account=account.name,
-                        unassigned=format_minor(max(position.unassigned_minor, 0)),
-                    )
-                )
-        current.undone_at = timezone.now()
-        current.undone_by = person
-        current.save(update_fields=("undone_at", "undone_by"))
+        put_back(person, goal, current, by=person)
         _record(person, goal)
     return current
 
@@ -415,6 +451,9 @@ def fund_history(principal, goal):
     """A fund's entries, newest first, for a viewer who can see the goal.
 
     A draw-down names its transaction only while the viewer can still see it.
+    `put_back` marks one that the app undid because its payment was half of a
+    transfer, `waiting` one whose money still has to go back, with why it can't
+    yet in `refusal` (#1111).
     """
     from .models import Transaction
 
@@ -431,6 +470,8 @@ def fund_history(principal, goal):
         .values_list("pk", flat=True)
     )
     counted = set(FundEntry.objects.filter(goal=goal).filter(FundEntry.counted_filter()).values_list("pk", flat=True))
+    waiting = set(transfer_draw_downs(goal).values_list("pk", flat=True))
+    by_app = set(put_back_draw_downs(goal).values_list("pk", flat=True))
     rows = []
     for entry in entries:
         transaction_id = entry.transaction.pk if entry.transaction is not None else None
@@ -441,6 +482,9 @@ def fund_history(principal, goal):
                 visible_transaction=entry.transaction if transaction_id in visible else None,
                 counted=is_counted,
                 can_undo=entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is None and is_counted,
+                put_back=entry.pk in by_app,
+                waiting=entry.pk in waiting,
+                refusal=put_back_refusal(goal, entry) if entry.pk in waiting else "",
             )
         )
     return rows
@@ -452,7 +496,9 @@ def evaluate_fund_alerts(*, today=None):
     One set-aside alert per member and month, while they have a pending
     suggestion; its sources are the accounts those funds sit in, so a member who
     loses sight of one no longer sees it. One shortfall alert per account and
-    balance date, to the account's audience. Titles carry no amounts.
+    balance date, to the account's audience. One alert per draw-down whose
+    payment was half of a transfer and whose money has no room to go back
+    (#1111). Titles carry no amounts.
     """
     from django.urls import reverse
 
@@ -499,6 +545,41 @@ def evaluate_fund_alerts(*, today=None):
                 reverse("fund-shortfall", args=[account.pk]),
                 f"fund-shortfall:{account.pk}:{stamp}",
                 account=account,
+            )
+        )
+    for goal in funds_with_transfers().select_related("linked_account", "owner", "household"):
+        try:
+            created.extend(_alert_no_room(goal))
+        except Exception as exc:  # One fund must not stop the others.
+            from .pass_isolation import database_unavailable
+
+            if database_unavailable(exc):
+                raise
+            logger.error("Put-back alert for goal %s failed (%s).", goal.pk, type(exc).__name__)
+    return created
+
+
+def _alert_no_room(goal):
+    """Tell everyone who sees the fund that a transfer's money is not back in it. No other account is named."""
+    from django.urls import reverse
+
+    from .alert_services import current_household_members, raise_alert
+    from .models import Alert
+
+    household = goal.scope == SavingsGoal.Scope.HOUSEHOLD
+    created = []
+    for entry in transfer_draw_downs(goal).select_related("transaction__account"):
+        payment = entry.transaction
+        if payment is None or not put_back_refusal(goal, entry):
+            continue
+        created.extend(
+            raise_alert(
+                current_household_members(goal.household) if household else [goal.owner],
+                Alert.Kind.FUND,
+                f"{goal.name}: a payment was half of a transfer, and its money has no room to go back into the fund",
+                reverse("savings-goal-fund", args=[goal.pk]),
+                f"fund-put-back:{entry.pk}",
+                source_accounts=[payment.account],
             )
         )
     return created
