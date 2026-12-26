@@ -7,6 +7,8 @@ category, so a row that nobody changed still has its own. Synthetic data only.
 from datetime import timedelta
 
 import pytest
+from django.test import Client
+from django.urls import reverse
 
 from finance.bulk_edit_services import ACTION_CATEGORY, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category
@@ -218,16 +220,23 @@ def test_a_legs_refund_follows_its_purchase_after_the_undo(world):
     assert _held(refund) == ("Dining", "inherited")
 
 
-@pytest.mark.parametrize("chosen", [False, True])
+@pytest.mark.parametrize("chosen", [None, "Income", "Shopping"])
 def test_a_private_refund_catches_up_with_its_purchase_unless_it_has_its_own_category(world, chosen):
-    """The purchase was changed by a member who can't see the refund, so the refund missed it until the undo."""
+    """The purchase was changed by a member who can't see the refund, so the refund missed it until the undo.
+
+    Shopping is also what the refund copied. Chosen by hand on its page, it is the
+    refund's own: the stored source decides, not that the two are equal.
+    """
     owner, member = world["owner"], world["member"]
     purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
     refund = world["txn"](world["private"], 5_000, "Synthetic return")
     assign_category(owner, purchase.pk, world["shopping"].pk)
     link_refund(owner, refund.pk, purchase.pk)
+    assert _held(refund) == ("Shopping", "inherited")
     if chosen:
-        assign_category(owner, refund.pk, world["income"].pk)
+        client = Client()
+        client.force_login(owner.user)
+        client.post(reverse("transaction-categorize", args=[refund.pk]), {"category": _named(owner, chosen).pk})
     make_transaction(
         member, make_account(member, name="Synthetic Member Private"), amount_minor=52_000,
         transaction_date=purchase.transaction_date + timedelta(days=1), description="Synthetic transfer counterpart",
@@ -236,7 +245,7 @@ def test_a_private_refund_catches_up_with_its_purchase_unless_it_has_its_own_cat
     pair = TransferPair.objects.get()
     assert pair.status == TransferPair.Status.AUTO_MARKED
     assign_category(member, purchase.pk, _named(owner, "Dining").pk)
-    held = ("Income", "manual") if chosen else ("Shopping", "inherited")
+    held = (chosen, "manual") if chosen else ("Shopping", "inherited")
     assert _held(refund) == held
 
     set_transfer_window_days(owner, 0)
@@ -244,6 +253,35 @@ def test_a_private_refund_catches_up_with_its_purchase_unless_it_has_its_own_cat
     pair.refresh_from_db()
     assert pair.status == TransferPair.Status.UNDONE
     assert _held(refund) == (held if chosen else ("Dining", "inherited"))
+
+
+def test_a_category_chosen_before_the_pairing_stays_when_the_mark_deleted_the_link(world):
+    owner = world["owner"]
+    purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
+    refund = world["txn"](world["private"], 5_000, "Synthetic return")
+    assign_category(owner, purchase.pk, world["shopping"].pk)
+    link_refund(owner, refund.pk, purchase.pk)
+    assign_category(owner, refund.pk, world["income"].pk)
+    pair = _pair(world, purchase)
+    assert not RefundLink.objects.exists()  # The refund's only viewer sees both rows of the pair.
+    assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    undo_transfer_pair(owner, pair.pk)
+    assert _held(refund) == ("Income", "manual")
+
+
+def test_recategorizing_a_purchase_reaches_a_refund_the_member_sees_and_the_undo_adds_nothing(world):
+    """Paired or not, that change copies on to the linked refund at once, over its own category too (#567)."""
+    owner = world["owner"]
+    purchase = world["txn"](world["shared"], -52_000, "Synthetic store")
+    refund = world["txn"](world["shared"], 5_000, "Synthetic return")
+    assign_category(owner, purchase.pk, world["shopping"].pk)
+    link_refund(owner, refund.pk, purchase.pk)
+    assign_category(owner, refund.pk, world["income"].pk)
+    pair = _pair(world, purchase)
+    assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    assert _held(refund) == ("Dining", "inherited")
+    undo_transfer_pair(owner, pair.pk)
+    assert _held(refund) == ("Dining", "inherited")
 
 
 @pytest.mark.parametrize("unpaired", UNPAIRINGS)
