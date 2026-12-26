@@ -13,9 +13,8 @@ A transaction pays an occurrence of the fund's linked planned item when it:
   inside the description (compared by their letters, reference codes included).
 
 A payment from before the link settles the due date it was for by the same
-rules, but draws nothing (`funds.payments_before_link`, #1090). It can be the
-charge of another bill of the same merchant, so a later payment that fits the
-due date better, by the same ordering, still draws the fund down for it.
+rules, but draws nothing. Each payment pays at most one date of one bill, the
+one it fits best, whichever fund is asked first (`funds.matched_payments`, #1090).
 
 Each occurrence of the linked item draws at most once (a fund relinked to
 another item starts afresh) and each transaction at most once ever. The
@@ -25,7 +24,6 @@ undone import) stops counting; a re-imported copy can then draw the occurrence.
 """
 
 import logging
-from datetime import timedelta
 
 from django.db import transaction
 from django.db.models import Q
@@ -33,23 +31,13 @@ from django.utils import timezone
 
 from .audit_services import append_event, owned_audience
 from .lifecycle_services import lock_ledger_writer
-from .funds import (
-    assigned_minor,
-    candidate_transactions,
-    fund_reader,
-    linked_item,
-    match_payments,
-    occurrence_tolerance_days,
-    payment_fit,
-    payments_before_link,
-)
+from .funds import assigned_minor, fund_reader, linked_item, matched_payments
 from .models import (
     AuditEvent,
     FundEntry,
     SavingsGoal,
     Transaction,
 )
-from .projection import occurrence_dates
 
 logger = logging.getLogger(__name__)
 
@@ -78,52 +66,20 @@ def _record_draw_down(goal, reader, txn):
     )
 
 
-def _payments_that_draw(goal, item, candidates, occurrences):
-    """(occurrence, transaction) for the newly posted payments that fit better than one from before the link.
-
-    One that a fund already recorded for this item is not compared: it was paid
-    from a fund, and a member can undo it there.
-    """
-    drawn = FundEntry.objects.filter(
-        goal=goal, planned_item=item, kind=FundEntry.Kind.DRAW_DOWN
-    ).filter(FundEntry.counted_filter())
-    pairs = match_payments(item, candidates, occurrences, set(drawn.values_list("occurrence_date", flat=True)))
-    if not pairs:
-        return []
-    before = payments_before_link(goal, item)
-    recorded = set(FundEntry.objects.filter(transaction__in=before.values()).values_list("transaction_id", flat=True))
-    return [
-        (occurrence, txn) for occurrence, txn in pairs
-        if occurrence not in before or (
-            before[occurrence].pk not in recorded
-            and payment_fit(item, occurrence, txn) < payment_fit(item, occurrence, before[occurrence])
-        )
-    ]
-
-
 def draw_down_goal(goal, *, today, transaction_ids=None):
     """Draw one fund down for each newly posted occurrence of its planned item; returns new entries."""
     item = linked_item(goal)
     if item is None or goal.planned_item_linked_on is None:
         return []
-    reader, household_only = fund_reader(goal)
+    reader, _household_only = fund_reader(goal)
     if reader is None:
         return []
-    tolerance = timedelta(days=occurrence_tolerance_days(item.cadence))
-    earliest = goal.planned_item_linked_on
-    occurrences = occurrence_dates(
-        item.start_date, item.end_date, item.cadence, earliest - tolerance, today + tolerance
-    )
-    if not occurrences:
-        return []
-    candidates = candidate_transactions(goal, reader, household_only).filter(
-        transaction_date__gte=max(earliest, occurrences[0] - tolerance),
-        transaction_date__lte=min(today, occurrences[-1] + tolerance),
-    )
+    _settled, payments = matched_payments(goal, item, until=today)
     if transaction_ids is not None:
-        candidates = candidates.filter(pk__in=list(transaction_ids))
+        wanted = set(transaction_ids)
+        payments = {occurrence: txn for occurrence, txn in payments.items() if txn.pk in wanted}
     created = []
-    for occurrence, txn in _payments_that_draw(goal, item, candidates, occurrences):
+    for occurrence, txn in sorted(payments.items()):
         # An empty fund still records the payment (drawing nothing), so money
         # assigned later is never taken for an occurrence already paid.
         held = max(assigned_minor(goal), 0)
