@@ -5,7 +5,8 @@ from datetime import date, timedelta
 
 import pytest
 
-from finance.models import Account, Alert, Person, RecurringSeries
+from finance.funds import fund_due_date, matched_payments
+from finance.models import Account, Alert, Person, PlannedItem, RecurringSeries, SavingsGoal
 from finance.planning_services import visible_projection_inputs
 from finance.recurring_review import next_expected_date
 from finance.recurring_services import (
@@ -21,6 +22,7 @@ from finance.recurring_services import (
 from tests.test_recurring import make_account, make_household, make_person, make_transaction
 from tests.test_recurring_performance import _row
 from tests.test_recurring_skipped_period import add_months
+from tests.test_sinking_funds import link_item, make_fund, make_item
 
 GYM = "Synthetic Gym"
 PRICE = -12_000
@@ -465,3 +467,56 @@ def test_a_two_week_bill_that_goes_weekly_stays_as_it_is(each):
     owner, account = member()
     old = days(date(2025, 1, 6), 8, 14)
     assert confirmed_then(owner, account, old, days(old[-1], 16, 7)[1:], each=each).cadence == "biweekly"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("replaced", ["owner", "partner"])
+def test_a_new_pace_moves_no_date_of_the_fund_that_pays_the_bill(replaced):
+    """A fund reads its planned item's dates and the bill's merchant, not the cadence of either copy (#1090)."""
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    card = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    savings = make_account(
+        owner, name="Synthetic Savings", account_type=Account.Type.SAVINGS,
+        scope=Account.Scope.HOUSEHOLD, household=household,
+    )
+    old = months(date(2026, 3, 5), 5)
+    charge(owner, card, old)
+    copies = {}
+    for name, person in (("owner", owner), ("partner", partner)):
+        refresh_recurring_series(person)
+        copies[name] = RecurringSeries.objects.get(person=person)
+        confirm_recurring_series(person, copies[name].pk)
+    # What Add stores: the partner's copy keeps its cadence.
+    copies["partner"].members.filter(transaction__transaction_date=old[0]).update(source="manual")
+    item = make_item(
+        owner, name="Club", amount=12_000, start=date(2026, 7, 11), cadence="monthly", household=household,
+    )
+    PlannedItem.objects.filter(pk=item.pk).update(replaces_series=copies[replaced])
+    fund = make_fund(owner, savings, target=12_000, household=household)
+    link_item(fund, item, linked_on=date(2026, 9, 1))
+    charge(owner, card, days(old[-1], 9, 14)[1:])
+    today = date(2026, 10, 28)
+
+    def seen():
+        goal = SavingsGoal.objects.get(pk=fund.pk)
+        bill = PlannedItem.objects.get(pk=item.pk)
+        settled, draws = matched_payments(goal, bill, until=today)
+        planned = [
+            [(row.source, row.cadence, row.start) for row in visible_projection_inputs(person, today=today)]
+            for person in (owner, partner)
+        ]
+        return settled, {due: row.transaction_date for due, row in draws.items()}, fund_due_date(goal, today), planned
+
+    before = seen()
+    for person in (owner, partner):
+        refresh_recurring_series(person, today=today)
+    for series in copies.values():
+        series.refresh_from_db()
+    assert (copies["owner"].cadence, copies["partner"].cadence) == ("biweekly", "monthly")
+
+    assert seen() == before
+    assert before[:3] == (
+        {}, {date(2026, 9, 11): date(2026, 9, 13), date(2026, 10, 11): date(2026, 10, 11)}, date(2026, 11, 11),
+    )
+    assert before[3] == [[("planned", "monthly", date(2026, 7, 11))]] * 2
