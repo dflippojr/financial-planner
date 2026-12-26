@@ -380,6 +380,34 @@ def test_the_fund_keeps_its_money_when_an_earlier_payment_settles_the_date(home)
     assert assigned_minor(fund) == 50_000
 
 
+# The bill is 110.00, due on November 6, and the fund is linked on November 5.
+@pytest.mark.parametrize("before, after, draws", [
+    ((date(2026, 11, 4), 10_000), (date(2026, 11, 6), 11_000), True),
+    # As many days from the due date: the nearer amount decides, and then the earlier payment.
+    ((date(2026, 11, 4), 10_000), (date(2026, 11, 8), 11_000), True),
+    ((date(2026, 11, 4), 11_000), (date(2026, 11, 8), 10_000), False),
+    ((date(2026, 11, 4), 11_000), (date(2026, 11, 8), 11_000), False),
+    ((date(2026, 11, 4), 10_000), (date(2026, 11, 9), 11_000), False),
+])
+def test_the_payment_that_fits_the_due_date_best_counts_before_or_after_the_link(home, before, after, draws):
+    """Two bills of one merchant: a charge for the other one, from before the link, does not replace the real payment."""
+    due = date(2026, 11, 6)
+    home.payment(*before, description="SYNTHETIC INSURANCE AUTO")
+    item = home.item(name="Synthetic Insurance", amount=11_000, due=due, cadence=Cadence.MONTHLY)
+    fund = home.fund(item, 11_000, linked_on=LINKED)
+    assert apply_fund_draw_downs(today=TODAY) == []
+
+    home.payment(*after, description="SYNTHETIC INSURANCE HOME")
+    entries = [entry for day in (6, 7, 8, 9, 10) for entry in apply_fund_draw_downs(today=date(2026, 11, day))]
+    assert [(entry.occurrence_date, entry.amount_minor) for entry in entries] == ([(due, -11_000)] if draws else [])
+    assert assigned_minor(fund) == (0 if draws else 11_000)
+    # Paid once either way: every page goes on to December.
+    for person in home.people:
+        assert goal_progress(person, fund, today=date(2026, 11, 7)).due_date == date(2026, 12, 6)
+        calendar = build_month(person, year=2026, month=11, today=due, account_ids=[home.checking.pk])
+        assert not [item for row in calendar.days for item in row.items if item.expected]
+
+
 @pytest.mark.parametrize("paid_on, account", [(date(2026, 10, 30), "checking"), (date(2026, 11, 4), "other")])
 def test_an_early_or_late_payment_from_any_account_the_fund_reads_settles_it(home, paid_on, account):
     home.payment(paid_on, 100_000, account=home.account("Synthetic Other") if account == "other" else None)
@@ -560,6 +588,43 @@ def test_a_payment_from_before_the_link_ends_the_late_expense_too(home):
 
     for person in home.people:
         assert _late(person, home.checking) == SETTLED
+
+
+@pytest.mark.parametrize("cadence", [Cadence.ONE_TIME, Cadence.WEEKLY, Cadence.MONTHLY])
+def test_a_date_corrected_after_the_payment_does_not_bring_the_bill_back(home, cadence):
+    item = home.item(due=DUE, cadence=cadence)
+    home.fund(item, BILL)
+    home.payment(DUE)
+    assert len(apply_fund_draw_downs(today=TODAY)) == 1
+    PlannedItem.objects.filter(pk=item.pk).update(start_date=DUE - timedelta(days=1))
+
+    for person in home.people:
+        assert _late(person, home.checking)[:2] == ([], 200_000 - BILL)
+
+
+def test_a_payment_recorded_for_a_corrected_date_still_ends_no_other_bill(home):
+    item = home.item(amount=20_000, due=DUE)
+    home.fund(item, 20_000)
+    home.item(name="Synthetic A Bill", amount=20_000, due=DUE)
+    home.payment(DUE, 20_000)
+    apply_fund_draw_downs(today=TODAY)
+    PlannedItem.objects.filter(pk=item.pk).update(start_date=DUE - timedelta(days=1))
+    assert _late(home.owner, home.checking)[0] == ["Synthetic A Bill"]
+
+    # A second payment is the other bill's, whichever of the two is matched first.
+    home.payment(date(2026, 11, 4), 20_000, description="SYNTHETIC A PAYMENT")
+    assert _late(home.owner, home.checking)[0] == []
+
+
+def test_a_payment_recorded_for_a_date_the_bill_still_has_does_not_end_another_one(home):
+    """A yearly bill paid five days early becomes a weekly one that started a week before: that week is unpaid."""
+    item = home.item(amount=20_000, due=date(2026, 11, 10), cadence=Cadence.ANNUAL)
+    home.fund(item, 20_000)
+    home.payment(TODAY, 20_000)
+    assert len(apply_fund_draw_downs(today=TODAY)) == 1
+    PlannedItem.objects.filter(pk=item.pk).update(start_date=DUE, cadence=Cadence.WEEKLY)
+
+    assert _late(home.owner, home.checking)[0] == ["Synthetic Car Insurance"]
 
 
 # -- 5: a bill that is paid early leaves the calendar as soon as its fund knows --
