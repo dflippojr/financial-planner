@@ -269,7 +269,7 @@ def test_no_shared_bill_reaches_chat_before_every_member_accepted_the_policy():
 @pytest.mark.parametrize("scheduled", [False, True], ids=["manual sync", "scheduled sync and daily pass"])
 def test_a_bill_with_a_new_price_is_current_in_chat_before_anyone_opens_the_page(scheduled):
     """Chat reads the stored series and never refreshes them, so a sync has to leave them current (#958)."""
-    person, _partner, household = _partners()
+    person, partner, household = _partners()
     card = ledger.make_account(person, "credit_card", household=household)
     connection = ledger.link_simplefin(person, card, date(2026, 7, 1))
 
@@ -285,11 +285,14 @@ def test_a_bill_with_a_new_price_is_current_in_chat_before_anyone_opens_the_page
         simplefin_services.sync_connection(person, connection.pk, ignore_rate_limit=True, scheduled=scheduled)
     if scheduled:
         refresh_all_recurring_series()
-    (row,) = json.loads(recurring_series(person, {}).text)["rows"]
+    # The partner confirmed nothing: theirs is the shared row (#1073). Both ask before either opens a page.
+    members = (person, partner)
+    listed = [json.loads(recurring_series(member, {}).text)["rows"] for member in members]
 
-    assert row["typical_amount_minor"] == -9000
-    (shown,) = _page(person, "recurring-review").context["confirmed"]
-    assert (row["id"], row["typical_amount_minor"]) == (shown.pk, shown.typical_amount_minor)
+    for member, rows in zip(members, listed, strict=True):
+        (shown,) = _page(member, "recurring-review").context["confirmed"]
+        assert [(row["id"], row["typical_amount_minor"]) for row in rows] == [(shown.pk, -9000)]
+        assert shown.typical_amount_minor == -9000
 
 
 # Find 24: a budget chart never adds up budgets that count the same spending.
