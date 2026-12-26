@@ -57,6 +57,7 @@ from finance.months import add_months, month_end
 from finance.net_worth import net_worth_report
 from finance.rule_services import apply_rule, save_category_rule
 from finance.planning_services import (
+    cash_flow_with_projection,
     projected_months_for,
     projection_inputs_and_ended,
     save_planned_item,
@@ -1270,3 +1271,64 @@ def test_funds_and_unassigned_add_up_to_the_net_worth_balance(case):
         for fund in funds:
             progress = goal_progress(owner, fund, today=LATEST)
             assert progress.current_amount_minor == expected[fund.pk] >= 0
+
+
+# 10. A fund and its bill count once in the funding plan (#1090), as on the Cash flow page.
+
+
+@st.composite
+def fund_bill_cases(draw):
+    cadence = draw(st.sampled_from(PLAN_CADENCES))
+    start = draw(st.dates(TODAY - timedelta(days=45), TODAY + timedelta(days=75)).filter(
+        lambda day: cadence != PlannedItem.Cadence.MONTHLY or day.day <= 28))
+    amount = draw(st.integers(1, 50_000))
+    held = draw(st.integers(0, 6 * amount) | st.integers(0, 6).map(lambda times: times * amount))
+    target = draw(st.just(amount) | st.integers(1, 6 * amount))
+    income = draw(st.just(10_000_000) | st.integers(1, 2 * amount))
+    return Plan(PlannedItem.Kind.EXPENSE, amount, cadence, start), held, target, income, draw(st.booleans())
+
+
+@given(fund_bill_cases())
+def test_a_fund_and_its_bill_count_once_in_the_funding_plan(case):
+    from finance.fund_services import assign_to_fund
+
+    plan, held, target, income, shared = case
+    with ledger.isolated():
+        owner, member = ledger.make_member("owner"), ledger.make_member("member")
+        household = ledger.make_household(owner, member)
+        scope = HOUSEHOLD if shared else PRIVATE
+        account = ledger.make_account(owner, Account.Type.SAVINGS, name="Synthetic Fund Account",
+                                      household=household if shared else None)
+        BalanceSnapshot.objects.create(account=account, snapshot_date=EARLIEST, amount_minor=held, currency="USD",
+                                       source=MANUAL)
+        item = _save_plan(owner, 0, plan, scope=scope)
+        months = [add_months(TODAY.replace(day=1), offset) for offset in (1, 2, 3)]
+        _save_plan(owner, 1, Plan(PlannedItem.Kind.INCOME, income, PlannedItem.Cadence.MONTHLY, months[0]), scope=scope)
+        fund = SavingsGoal.objects.create(
+            owner=owner, name="SYN fund", target_amount_minor=target, linked_account=account, scope=scope,
+            share_of_account=True, household=household if shared else None, funds_planned_item=item,
+            planned_item_linked_on=EARLIEST,
+        )
+        if held:
+            assign_to_fund(owner, fund, held, today=TODAY)
+
+        # This month's bills are still to be paid, from the fund first.
+        this_month = len(plan.occurrences(TODAY.replace(day=1), month_end(TODAY)))
+        start = max(held - this_month * plan.amount_minor, 0)
+        for person in (owner, member) if shared else (owner,):
+            for view in ("", scope):
+                shown = build_funding_plan(person, today=TODAY, scope=view, horizon=3)
+                report = cash_flow_with_projection(
+                    person, date_from=EARLIEST, date_to=month_end(TODAY), grouping="month", scope=view, today=TODAY,
+                    horizon=3,
+                )
+                bills = taken = cash_flow_taken = 0
+                for first, month, projected in zip(months, shown.months, report.projected_periods, strict=True):
+                    due = plan.occurrences(first, month_end(first))
+                    bills += len(due) * plan.amount_minor
+                    taken += income - month.surplus_minor + month.goals_minor
+                    cash_flow_taken += income - projected.net_minor
+                    # What was taken paid the bills. The rest is in the fund, never less than nothing or over its target.
+                    assert 0 <= start + taken - bills <= max(start, target), first
+                    if due and target == plan.amount_minor:
+                        assert taken == cash_flow_taken or income <= 2 * plan.amount_minor, first

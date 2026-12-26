@@ -108,7 +108,7 @@ CALLERS = {
         'call:excluded_transfer_ids=1'),
     'finance/forms/refunds_and_splits.py:refund_candidates': ('ELIGIBILITY',
         'call:editing_exclusion_exists_for=1'),
-    'finance/fund_draw_downs.py:_candidate_transactions': ('COUNTING',
+    'finance/funds.py:candidate_transactions': ('COUNTING',
         'call:exclusion_exists_for=1|kw:_excluded=2'),
     'finance/ledger_counting.py:_totals_base': ('COUNTING',
         'call:exclusion_exists_for=2'),
