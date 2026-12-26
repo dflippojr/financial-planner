@@ -1,13 +1,13 @@
 """Read-only funding plan: when each ranked savings goal becomes affordable.
 
-The plan takes the existing projection's monthly surplus, without the bills that
-a savings fund holds enough to pay (#1090), subtracts a baseline
+The plan takes the existing projection's monthly surplus, lets each savings fund
+pay its own bill (#1090), subtracts a baseline
 of everyday spending the projection does not hold (#962), holds back a one-time
 safety buffer, then fills goals in rank order. It never feeds back into the
 projection, and all arithmetic is integer minor units.
 """
 
-from collections import deque
+from copy import copy
 from types import SimpleNamespace
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -17,7 +17,7 @@ from .access import DENIED
 from .access import require_person as _person
 from .audit_services import record
 from .cash_flow import first_import_dates, format_minor, selected_accounts
-from .fund_projection import bills_paid_by_funds
+from .fund_projection import funded_bills
 from .households import current_household
 from .ledger_counting import income_and_spending_by_window, spending_account_ids
 from .lifecycle_services import lock_actor_household
@@ -64,7 +64,24 @@ def order_goals(goals):
     return ordered
 
 
-def fill_goals(remaining_by_goal, surplus_by_month, buffer_minor):
+def _pay_bills(index, surplus, bills, remaining):
+    """Pay the month's funded bills, each from its fund first; returns the surplus after the rest."""
+    short = {}
+    for goal_id, bill in bills.items():
+        owed = bill.owed[index]
+        from_fund = min(max(bill.held, 0), owed)
+        bill.held -= from_fund
+        if owed > from_fund:
+            short[goal_id] = owed - from_fund
+            surplus -= short[goal_id]
+    if surplus >= 0:
+        # The money for the bill was found, so the fund needs that much less.
+        for goal_id in short.keys() & remaining.keys():
+            remaining[goal_id] = max(remaining[goal_id] - short[goal_id], 0)
+    return surplus
+
+
+def fill_goals(remaining_by_goal, surplus_by_month, buffer_minor, bills=None):
     """Fill goals in the given order from each month's surplus.
 
     `remaining_by_goal` is an ordered list of `(goal_id, remaining_minor)`.
@@ -72,35 +89,52 @@ def fill_goals(remaining_by_goal, surplus_by_month, buffer_minor):
     month adds nothing to goals or the buffer and never undoes progress. A
     goal that needs nothing more is `ALREADY_FUNDED`; one that does not finish
     inside the horizon is `None`; otherwise its value is the month index.
+
+    `bills` {goal id: `funded_bills` bill} are the planned expenses that funds
+    pay (#1090); `surplus_by_month` must not hold them. A month's bills come
+    first: the fund pays with what it holds, the plan's own money from earlier
+    months included, and the rest leaves the surplus and counts toward filling
+    the fund. So each bill is counted once, whether the money for it was saved
+    or not. A fund with no bill left to pay takes nothing more.
+
     Returns `(funded_by_goal, months)`, where each month holds its surplus,
-    the amount set aside for the buffer and the amount offered to goals.
+    the amount set aside for the buffer, the amount offered to goals and the
+    amount they took.
     """
+    bills = {goal_id: copy(bill) for goal_id, bill in (bills or {}).items()}
     funded = {}
     remaining = {}
-    queue = deque()
     for goal_id, remaining_minor in remaining_by_goal:
         if remaining_minor <= 0:
             funded[goal_id] = ALREADY_FUNDED
         else:
             funded[goal_id] = None
             remaining[goal_id] = remaining_minor
-            queue.append(goal_id)
     reserve = max(buffer_minor, 0)
     months = []
-    for index, surplus in enumerate(surplus_by_month):
+    for index, before_bills in enumerate(surplus_by_month):
+        for goal_id in [pk for pk in remaining if pk in bills and not bills[pk].open[index]]:
+            del remaining[goal_id]
+        surplus = _pay_bills(index, before_bills, bills, remaining)
         positive = max(surplus, 0)
         held = min(positive, reserve)
         reserve -= held
         available = positive - held
-        months.append(SimpleNamespace(surplus_minor=surplus, held_minor=held, available_minor=available))
-        while available > 0 and queue:
-            goal_id = queue[0]
-            take = min(available, remaining[goal_id])
+        left = available
+        for goal_id in list(remaining):
+            take = min(left, remaining[goal_id])
             remaining[goal_id] -= take
-            available -= take
+            left -= take
+            if goal_id in bills:
+                bills[goal_id].held += take
             if remaining[goal_id] == 0:
                 funded[goal_id] = index
-                queue.popleft()
+                del remaining[goal_id]
+        months.append(
+            SimpleNamespace(
+                surplus_minor=surplus, held_minor=held, available_minor=available, goals_minor=available - left
+            )
+        )
     return funded, months
 
 
@@ -261,7 +295,7 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     goals = [] if scope == SavingsGoal.Scope.HOUSEHOLD and household is None else _plan_goals(principal, scope)
     accounts, inputs, ended = _scope_inputs(principal, scope, today)
     months = project_cash_flow(inputs, today=today, horizon=horizon)
-    funds = bills_paid_by_funds(principal, months, today=today, scope=scope)
+    funds = funded_bills(principal, months, today=today, scope=scope)
     buffer_minor, buffer_source = _buffer(principal, household, accounts, today)
     everyday = everyday_baseline(principal, accounts, inputs, today)
     household_only = scope == SavingsGoal.Scope.HOUSEHOLD
@@ -272,10 +306,15 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     # for: like a completed goal, it takes no surplus and holds back no other.
     progress_by_id = {pk: progress for pk, progress in progress_by_id.items() if not progress.finished}
     ordered = order_goals([goal for goal in goals if goal.pk in progress_by_id])
+    bills = {pk: bill for pk, bill in funds.bills.items() if pk in progress_by_id}
     funded, filled = fill_goals(
         [(goal.pk, progress_by_id[goal.pk].remaining_minor) for goal in ordered],
-        [month.net_minor + funds.by_month[month.start] - (everyday.minor or 0) for month in months],
+        [
+            month.net_minor + paid + sum(bill.owed[index] for bill in bills.values()) - (everyday.minor or 0)
+            for index, (month, paid) in enumerate(zip(months, funds.already_paid, strict=True))
+        ],
         buffer_minor,
+        bills,
     )
     rows = [
         _goal_row(goal, progress_by_id[goal.pk], funded_index=funded[goal.pk], months=months) for goal in ordered
@@ -289,6 +328,8 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
         months=[
             SimpleNamespace(
                 start=month.start,
+                surplus_minor=fill.surplus_minor,
+                goals_minor=fill.goals_minor,
                 surplus_display=format_minor(fill.surplus_minor),
                 held_display=format_minor(fill.held_minor),
                 available_display=format_minor(fill.available_minor),

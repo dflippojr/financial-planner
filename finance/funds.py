@@ -264,25 +264,28 @@ def paid_occurrences(goal, item, *, since=None):
     return payments_before_link(goal, item, since=since, taken=drawn) | drawn
 
 
-def visible_payments(principal, due_by_item):
-    """{planned item id: transaction id} of the due dates whose fund knows their payment (#1090).
+def visible_payments(principal, item_ids, *, since):
+    """{planned item id: {occurrence date: transaction id}} that the items' funds know are paid (#1090).
 
-    `due_by_item` is {item id: occurrence date}. Read as Savings goals reads
-    it, from the fund linked to the item now, whatever its status. A payment on
-    an account the viewer cannot see, or whose transaction was deleted, is left
-    out, so nobody learns of it here.
+    Occurrences from `since` on, read as Savings goals reads them, from the
+    fund linked to the item now, whatever its status. A payment on an account
+    the viewer cannot see, or whose transaction was deleted, is left out, so
+    nobody learns of it here.
     """
-    goals = visible_rows(SavingsGoal, principal).filter(
-        share_of_account=True, funds_planned_item__in=list(due_by_item)
-    )
+    goals = visible_rows(SavingsGoal, principal).filter(share_of_account=True, funds_planned_item__in=item_ids)
     paid = {}
     for goal in goals.select_related("owner", "funds_planned_item__replaces_series").order_by("pk"):
         item = linked_item(goal)
         if item is not None:
-            due = due_by_item[item.pk]
-            paid[item.pk] = paid_occurrences(goal, item, since=due).get(due)
-    visible = set(visible_rows(Transaction, principal).filter(pk__in=paid.values()).values_list("pk", flat=True))
-    return {item_id: txn_id for item_id, txn_id in paid.items() if txn_id in visible}
+            known = paid_occurrences(goal, item, since=since)
+            paid[item.pk] = {due: txn_id for due, txn_id in known.items() if due >= since and txn_id is not None}
+    ids = {txn_id for dates in paid.values() for txn_id in dates.values()}
+    if not ids:
+        return {}
+    visible = set(visible_rows(Transaction, principal).filter(pk__in=ids).values_list("pk", flat=True))
+    return {
+        item_id: {due: txn_id for due, txn_id in dates.items() if txn_id in visible} for item_id, dates in paid.items()
+    }
 
 
 def next_occurrence(item, on_or_after, *, skip=()):

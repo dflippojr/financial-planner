@@ -10,8 +10,8 @@ spending, so committed money is not counted twice.
 Only the cash-flow page applies set-asides. The funding plan, bills calendar
 and chat read the projection without them: the funding plan already fills
 goals from the surplus, so subtracting set-asides there would count a fund twice.
-The funding plan does let a fund pay a bill that it holds enough for
-(`bills_paid_by_funds`, owner decision 2026-12-26, #1090).
+The funding plan does let a fund pay its bill, with what it holds and what the
+plan has put into it by then (`funded_bills`, owner decisions 2026-12-26, #1090).
 """
 
 from datetime import timedelta
@@ -67,6 +67,17 @@ def _drawn_by_item(goals, drawn_by_goal, recorded):
     return by_item
 
 
+def _already_paid(month, payments, paid_dates):
+    """{item id: minor} of the month's payments that were made before the projection starts: not spending again."""
+    settled = {}
+    for item_id, (item, dates) in paid_dates.items():
+        if payments.get(item_id):
+            unpaid = _unpaid_part(item, month.start, payments[item_id], dates)
+            if unpaid < payments[item_id]:
+                settled[item_id] = payments[item_id] - unpaid
+    return settled
+
+
 def fund_schedule(goals, held_now, months, drawn_by_goal=None, recorded=None):
     """Per month start: set-asides [(goal, minor)], `covered` {item id: minor the fund pays} and
     `already_paid` {item id: minor of occurrences a fund paid early, which are no longer spending}.
@@ -85,14 +96,8 @@ def fund_schedule(goals, held_now, months, drawn_by_goal=None, recorded=None):
     for month in months:
         set_asides = []
         covered = {}
-        already_paid = {}
         payments = _planned_payments(month)
-        for item_id, (item, dates) in paid_dates.items():
-            if payments.get(item_id):
-                unpaid = _unpaid_part(item, month.start, payments[item_id], dates)
-                if unpaid < payments[item_id]:
-                    # Paid early from a fund, before the projection starts: not spending again.
-                    already_paid[item_id] = payments[item_id] - unpaid
+        already_paid = _already_paid(month, payments, paid_dates)
         for goal in goals:
             drawn = (drawn_by_goal or {}).get(goal.pk, set())
             due = fund_due_date(goal, month.start, drawn=drawn, overdue=False)
@@ -229,40 +234,41 @@ def _funds_when_projection_starts(principal, *, today, scope):
     return goals, paid, held
 
 
-def bills_paid_by_funds(principal, months, *, today, scope=""):
-    """What the funding plan leaves out of its surplus, because a fund pays it (#1090).
+def funded_bills(principal, months, *, today, scope=""):
+    """What the funding plan needs to count each fund and its bill once, as the cash-flow page does (#1090).
 
-    `by_month` {month start: minor} holds each occurrence of a planned expense
-    that is already paid, as on the cash-flow page, and each one that its fund
-    holds enough for by then. The fund gives up that amount, so it pays no more
-    than it holds. One that it cannot pay in full stays in the surplus whole,
-    because the plan still fills that fund from the surplus. `account_ids` are
-    the accounts of the payments already made and of the funds that recorded them.
+    `already_paid` holds, per month, the planned expenses that a payment has
+    settled, which leave nobody's surplus again. `bills` {goal id: bill} holds
+    for each open fund of a planned expense what the fund `held` when the
+    projection starts, what its item still has `owed` in each month, and in
+    which months the item is `open`: an unpaid occurrence lies in that month or
+    later, so there is something to save for. `account_ids` are the accounts of
+    the payments already made and of the funds that recorded them.
     """
     goals, paid, held = _funds_when_projection_starts(principal, today=today, scope=scope)
     paid_dates = _drawn_by_item(goals, paid, _recorded_payments(principal, scope=scope))
-    by_month = {}
-    already_paid = set()
+    bills = {
+        goal.pk: SimpleNamespace(held=held[goal.pk], owed=[], open=[])
+        for goal in goals if linked_item(goal) is not None
+    }
+    already_paid = []
+    paid_items = set()
     for month in months:
-        owed = _planned_payments(month)
-        total = 0
-        for item_id, (item, dates) in paid_dates.items():
-            if owed.get(item_id):
-                unpaid = _unpaid_part(item, month.start, owed[item_id], dates)
-                if unpaid < owed[item_id]:
-                    already_paid.add(item_id)
-                    total += owed[item_id] - unpaid
-                    owed[item_id] = unpaid
+        payments = _planned_payments(month)
+        settled = _already_paid(month, payments, paid_dates)
+        already_paid.append(sum(settled.values()))
+        paid_items |= set(settled)
         for goal in goals:
             item = linked_item(goal)
-            if item is None or not owed.get(item.pk):
+            if item is None:
                 continue
-            covered = min(max(held[goal.pk], 0), owed[item.pk]) // item.amount_minor * item.amount_minor
-            held[goal.pk] -= covered
-            total += covered
-        by_month[month.start] = total
+            _item, dates = paid_dates[item.pk]
+            bills[goal.pk].owed.append(payments.get(item.pk, 0) - settled.get(item.pk, 0))
+            bills[goal.pk].open.append(fund_due_date(goal, month.start, drawn=dates, overdue=False) is not None)
     return SimpleNamespace(
-        by_month=by_month, account_ids=_payment_account_ids(principal, already_paid, goals, paid) if already_paid else set()
+        already_paid=already_paid,
+        bills=bills,
+        account_ids=_payment_account_ids(principal, paid_items, goals, paid) if paid_items else set(),
     )
 
 

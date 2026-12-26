@@ -146,13 +146,23 @@ def _recorded_by_funds(principal, transaction_ids):
     return recorded, refused
 
 
-def _late_planned_expenses(principal, sources, today, selected_ids):
+def _paid_expenses(principal, sources, today):
+    """{planned expense id: {date: transaction id}} from the oldest day that can be late, known to its fund as paid."""
+    expenses = [item.source_id for item in sources if item.source == SOURCE_PLANNED and item.kind == KIND_EXPENSE]
+    if not expenses:
+        return {}
+    return visible_payments(
+        principal, expenses, since=today - timedelta(days=occurrence_tolerance_days(CADENCE_ONE_TIME))
+    )
+
+
+def _late_planned_expenses(principal, sources, today, selected_ids, paid):
     """Ids of the planned expenses that are a few days late and have not posted (#1069).
 
     An occurrence stays due for as many days as a series charge of its cadence
     (`is_overdue`); a one-time item takes the annual five, as its fund does. A
     payment that the item's fund knows of ends it, on any account the viewer
-    can see (`visible_payments`, #1090). Without one, as for early income, the
+    can see (`paid`, from `visible_payments`, #1090). Without one, as for early income, the
     amount decides: an outflow of exactly the item's amount on a selected
     account, on or after the occurrence, pays it. Each outflow pays one
     occurrence, so one that a fund recorded for a bill ends no other. A wrong
@@ -174,8 +184,7 @@ def _late_planned_expenses(principal, sources, today, selected_ids):
             late.append((due[0], item.name.lower(), item.source_id, item.amount_minor))
     if not late:
         return set()
-    paid = visible_payments(principal, {source_id: due_on for due_on, _name, source_id, _amount in late})
-    late = sorted(row for row in late if row[2] not in paid)
+    late = sorted(row for row in late if row[0] not in paid.get(row[2], {}))
     if not late:
         return set()
     outflows = list(
@@ -190,7 +199,7 @@ def _late_planned_expenses(principal, sources, today, selected_ids):
         .values_list("transaction_date", "amount_minor", "pk")
     )
     recorded, refused = _recorded_by_funds(principal, [row[2] for row in outflows])
-    recorded.update(paid.values())
+    recorded.update(txn_id for dates in paid.values() for txn_id in dates.values())
     outflows = [row for row in outflows if row[2] not in recorded]
     unpaid = set()
     for due_on, _name, source_id, amount in late:
@@ -215,7 +224,8 @@ def calendar_inputs(principal, *, scope="", today=None, selected_ids=()):
     today instead of dropping it until it posts or is missed: a series charge
     (see `is_overdue`), and a planned expense that has not posted on the
     `selected_ids` accounts and whose fund knows of no payment (see
-    `_late_planned_expenses`).
+    `_late_planned_expenses`). `paid_dates` are the dates of a planned expense
+    that its fund knows are paid, which are no longer expected (#1090).
     """
     rows, _ended = calendar_inputs_and_ended(principal, scope=scope, today=today, selected_ids=selected_ids)
     return rows
@@ -233,7 +243,8 @@ def calendar_inputs_and_ended(principal, *, scope="", today=None, selected_ids=(
     # A household bill another member confirmed is not on the viewer's own
     # Recurring page, so it links to its latest charge instead.
     own_series = set(RecurringSeries.objects.visible_to(principal).filter(pk__in=series_ids).values_list("pk", flat=True))
-    late_expenses = _late_planned_expenses(principal, sources, today, selected_ids)
+    paid = _paid_expenses(principal, sources, today)
+    late_expenses = _late_planned_expenses(principal, sources, today, selected_ids, paid)
     for item in sources:
         account_id = charge_id = None
         if item.source == SOURCE_SERIES:
@@ -261,6 +272,7 @@ def calendar_inputs_and_ended(principal, *, scope="", today=None, selected_ids=(
                 account_id=account_id,
                 charge_transaction_id=charge_id,
                 due_on=today if late else None,
+                paid_dates=frozenset(paid.get(item.source_id, ()) if item.source == SOURCE_PLANNED else ()),
             )
         )
     return rows, ended
@@ -284,8 +296,9 @@ def _item_url(item):
 def _expected_on_day(sources, on_date):
     hits = []
     for item in sources:
-        if on_date == getattr(item, "due_on", None) or occurrence_dates(
-            item.start, item.end, item.cadence, on_date, on_date, getattr(item, "anchor_day", None)
+        if on_date == getattr(item, "due_on", None) or (
+            on_date not in getattr(item, "paid_dates", ())
+            and occurrence_dates(item.start, item.end, item.cadence, on_date, on_date, getattr(item, "anchor_day", None))
         ):
             delta = _signed_amount(item)
             hits.append(
@@ -473,8 +486,8 @@ def _posted_on(sources, on_date, selected_ids):
     - planned income is skipped on its expected day when a deposit of the same amount already
       posted, today or up to its cadence tolerance early (see `_early_income`; a wrong match
       leaves the forecast low);
-    - planned expenses due today are always applied (a bill already paid today runs the
-      forecast low until tomorrow). One that is late and has posted is no longer among
+    - planned expenses due today are applied (a bill already paid today runs the
+      forecast low until tomorrow), unless their fund knows of the payment (#1090). One that is late and has posted is no longer among
       the sources' charges for today (see `_late_planned_expenses`).
     """
     from .models import RecurringSeriesMember

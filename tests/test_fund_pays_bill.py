@@ -212,7 +212,7 @@ def test_a_goal_ranked_first_gets_the_surplus_until_the_bill_is_due(home):
     SavingsGoal.objects.filter(pk=fund.pk).update(priority=3)
     SavingsGoal.objects.filter(pk=trip.pk).update(target_amount_minor=2 * PAY)
 
-    plan = build_funding_plan(home.owner, today=TODAY)
+    plan = build_funding_plan(home.owner, today=TODAY, horizon=3)
     # The bill has to be paid in January, so it comes before the trip then.
     assert [month.surplus_display for month in plan.months] == _money(PAY, PAY - 60_000, PAY)
     assert {row.goal.pk: row.funded_month for row in plan.rows} == {trip.pk: FEBRUARY, fund.pk: JANUARY}
