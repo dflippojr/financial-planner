@@ -2196,6 +2196,13 @@ def _validated_manual_selection(person, name, cadence, transaction_ids):
     ordered = sorted((eligible[pk] for pk in requested), key=lambda row: (row.transaction_date, row.pk))
     if len({row.currency for row in ordered}) != 1:
         raise ManualSeriesError("Selected charges must share one currency.")
+    same = RecurringSeries.objects.filter(person=person, fingerprint=_fingerprint(requested)).first()
+    if same is not None:
+        dismissed = same.status == RecurringSeries.Status.DISMISSED
+        raise ManualSeriesError(
+            f"{'You dismissed a' if dismissed else 'A'} series with exactly these charges"
+            f"{'' if dismissed else ' already exists'}, so it cannot be created again. Add a charge or leave one out."
+        )
     return name, requested, ordered
 
 
@@ -2218,8 +2225,6 @@ def create_manual_series(principal, name, cadence, transaction_ids):
     person = require_person(principal)
     lock_ledger_writer(person)
     name, requested, ordered = _validated_manual_selection(person, name, cadence, transaction_ids)
-    if _fingerprint_taken(person, _fingerprint(requested), exclude_pk=None):
-        raise PermissionDenied(DENIED)
     descriptions = Counter(merchant_key(row.description) for row in ordered)
     series = RecurringSeries.objects.create(
         person=person,

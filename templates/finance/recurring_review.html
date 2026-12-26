@@ -143,8 +143,9 @@
             <td class="sm:pl-5"><span class="font-semibold">{{ item.series.display_name }}</span><span class="block text-sm opacity-80 md:hidden">{{ item.series.get_cadence_display }} · typical {% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</span>{% include "finance/_recurring_kind_label.html" with series=item.series %}</td>
             <td class="whitespace-nowrap max-md:hidden">{{ item.series.get_cadence_display }}</td>
             <td class="whitespace-nowrap text-right max-md:hidden">{% include "finance/_amount.html" with value=item.series.amount_display tone="" %}</td>
-            <td>{% if item.resumed %}{% include "finance/_status.html" with word="May have resumed" %}{% else %}Cancelled{% endif %}</td>
-            <td class="text-right">{% with label="Actions for "|add:item.series.display_name %}{% include "finance/_row_menu.html" with items="finance/_recurring_cancelled_items.html" %}{% endwith %}</td>
+            <td>{% if item.resumed %}{% include "finance/_status.html" with word="May have resumed" %}{% else %}Cancelled{% endif %}{% if not item.series.is_active %}<span class="block text-sm opacity-80">None of its charges count now</span>{% endif %}</td>
+            {# Every action needs a charge that counts, so an emptied bill (an archived card, say) offers none (#1079). #}
+            <td class="text-right">{% if item.series.is_active %}{% with label="Actions for "|add:item.series.display_name %}{% include "finance/_row_menu.html" with items="finance/_recurring_cancelled_items.html" %}{% endwith %}{% endif %}</td>
           </tr>
         {% endfor %}
         </tbody>
