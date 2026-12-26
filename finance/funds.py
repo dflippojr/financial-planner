@@ -524,5 +524,5 @@ def open_funds(principal, *, scope=""):
     )
     if scope:
         goals = goals.filter(scope=scope)
-    goals = goals.select_related("linked_account", "funds_planned_item").order_by("pk")
+    goals = goals.select_related("owner", "linked_account", "funds_planned_item").order_by("pk")
     return [goal for goal in goals if fund_matches_account(goal, goal.linked_account)]

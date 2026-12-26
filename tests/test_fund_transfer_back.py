@@ -11,6 +11,8 @@ from unittest.mock import patch
 import pytest
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -498,6 +500,28 @@ class Shared:
         pair = confirm_transfer_pair(self.member, TransferPair.objects.get().pk)
         apply_fund_draw_downs(today=TODAY)
         return pair
+
+
+@pytest.mark.parametrize("page", ["savings-goals", "fund-set-asides", "savings-goal-plan", "home", "bills-calendar", "planned-items"])
+def test_a_page_of_private_funds_loads_no_owner_per_fund(db, page):
+    """Whose view decides about a fund's transfers is asked for every fund, so the lists bring its owner along."""
+    owner = make_person("owner")
+    savings = make_account(owner)
+    add_balance(savings, 300_000)
+    client = signed_in(owner)
+
+    def owners_loaded():
+        client.get(reverse(page))
+        with CaptureQueriesContext(connection) as queries:
+            assert client.get(reverse(page)).status_code == 200
+        return sum('FROM "finance_person" WHERE "finance_person"."id" =' in query["sql"] for query in queries)
+
+    loaded = []
+    for number in range(3):
+        fund = make_fund(owner, savings, name=f"Synthetic Fund {number}")
+        link_item(fund, make_item(owner, name=f"Synthetic Bill {number}", start=date(2027, 6, 10)))
+        loaded.append(owners_loaded())
+    assert loaded == loaded[:1] * 3
 
 
 @pytest.fixture
