@@ -8,7 +8,7 @@ The steps are a typo in each row and its correction, a narrower match window and
 Not a transfer, Undo and Restore on each pair, each by every member who can take it. Clicks go through the Transfers
 page's own view. From the start the test takes every possible step, then every step from each result, and so on. Results that
 are the same in everything the rule and the code can tell apart are continued once, so a walk that ends covers every
-sequence of any length. All rows are synthetic.
+sequence of any length. HYPOTHESIS_PROFILE=deep goes further, in about ten minutes. All rows are synthetic.
 """
 
 import os
@@ -31,7 +31,7 @@ from finance.transfer_pairing import (
 )
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
 
-pytestmark = [pytest.mark.property, pytest.mark.django_db]
+pytestmark = pytest.mark.django_db
 
 AUTO, CONFIRMED = TransferPair.Status.AUTO_MARKED, TransferPair.Status.CONFIRMED
 SUGGESTED, DISMISSED, UNDONE = TransferPair.Status.SUGGESTED, TransferPair.Status.DISMISSED, TransferPair.Status.UNDONE
@@ -136,17 +136,21 @@ class Ledger:
     def key(self):
         """All that decides what the app does next, besides `Rule.key`.
 
-        Of a waiting pair the status it had, and of those the app had found the order in which they lost their rows.
+        Of a waiting pair the status it had, and of those the app had found the order in which they lost their rows. Of
+        the confirmed ones the order of their stored times, which must be the order of the decisions in `Rule.key`.
         A pair that gave way is found again as if it were new, so it counts as one the app has not found.
         """
-        kept, waiting = [], []
+        kept, waiting, decided = [], [], []
         for pair, stored in sorted(self.stored().items()):
             waits_as = next((status for status, reason in UNPAIRED_REASONS.items() if reason in stored.reasons), None)
             if stored.status != UNDONE or stored.undone_at or waits_as:
                 kept.append((pair, stored.status, waits_as if stored.status == UNDONE else None))
             if stored.status == UNDONE and not stored.undone_at and waits_as in (AUTO, SUGGESTED):
                 waiting.append((stored.updated_at, pair))
-        return tuple(kept), tuple(pair for _time, pair in sorted(waiting))
+            if CONFIRMED in (stored.status, waits_as) and getattr(stored, "decided_at", None):
+                decided.append((stored.decided_at, pair))
+        return (tuple(kept), tuple(pair for _time, pair in sorted(waiting)),
+                tuple(pair for _time, pair in sorted(decided)))
 
     def steps(self, rule, leave_out=()):
         """Every step some member can take now: (what, on which row or pair, who)."""
@@ -361,8 +365,8 @@ def _go(world, wording, starts=((),), **limits):
 @only_or_marks
 @pytest.mark.parametrize("world", list(WORLDS)[:2])
 def test_every_sequence_of_any_length_ends_where_the_rule_says(world, wording):
-    """All steps but the match window; under the deep profile that too."""
-    _go(world, wording, leave_out=() if DEEP else WINDOW)
+    """All steps but the match window, and a shared row edited by the owner only; under the deep profile those too."""
+    _go(world, wording, leave_out=() if DEEP else (*WINDOW, EITHER_MEMBER))
 
 
 @only_or_marks
