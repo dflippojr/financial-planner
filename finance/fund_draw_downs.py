@@ -108,7 +108,8 @@ def _draw_again(goal, reader, entry):
             return
     entry.amount_minor = max(entry.amount_minor, -max(assigned_minor(goal), 0))
     entry.undone_at = None
-    entry.save(update_fields=("amount_minor", "undone_at"))
+    entry.by_app = False
+    entry.save(update_fields=("amount_minor", "undone_at", "by_app"))
     _record_draw_down(goal, reader, entry.transaction_id, operation="fund_drawn_again")
 
 
@@ -171,7 +172,7 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
         if rest:
             FundEntry.objects.create(
                 goal=goal, kind=FundEntry.Kind.RELEASE, reason=FundEntry.Reason.BALANCE_DROP, amount_minor=-rest,
-                entry_date=txn.transaction_date,
+                entry_date=txn.transaction_date, by_app=True,
             )
             _record_draw_down(goal, reader, txn.pk, operation="fund_rest_released")
         created.append(entry)

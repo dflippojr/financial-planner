@@ -27,7 +27,6 @@ from .audit_services import owned_audience, record
 from .cash_flow import format_minor
 from .edit_permission_services import check_can_edit
 from .funds import (
-    app_releases,
     assigned_by_goal,
     assigned_minor,
     fund_due_date,
@@ -37,7 +36,6 @@ from .funds import (
     linked_item,
     matching_funds,
     open_funds,
-    put_back_draw_downs,
     transfer_draw_downs,
 )
 from .lifecycle_services import lock_actor_household, lock_ledger_writer
@@ -413,7 +411,8 @@ def put_back(person, goal, entry, *, by, drawn_again=0):
         _check_undo_room(_lock_account(person, goal), restored)
     entry.undone_at = timezone.now()
     entry.undone_by = by
-    entry.save(update_fields=("undone_at", "undone_by"))
+    entry.by_app = by is None
+    entry.save(update_fields=("undone_at", "undone_by", "by_app"))
 
 
 def put_back_refusal(goal, entry):
@@ -474,10 +473,6 @@ def fund_history(principal, goal):
     )
     counted = set(FundEntry.objects.filter(goal=goal).filter(FundEntry.counted_filter()).values_list("pk", flat=True))
     waiting = set(transfer_draw_downs(goal).values_list("pk", flat=True))
-    by_app = set(put_back_draw_downs(goal).values_list("pk", flat=True))
-    released_by_app = {entry.pk for entry in entries if entry.kind == FundEntry.Kind.RELEASE and entry.actor is None}
-    if released_by_app:
-        released_by_app = set(app_releases(goal).values_list("pk", flat=True))
     rows = []
     for entry in entries:
         transaction_id = entry.transaction.pk if entry.transaction is not None else None
@@ -488,8 +483,8 @@ def fund_history(principal, goal):
                 visible_transaction=entry.transaction if transaction_id in visible else None,
                 counted=is_counted,
                 can_undo=entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is None and is_counted,
-                put_back=entry.pk in by_app,
-                released_by_app=entry.pk in released_by_app,
+                put_back=entry.by_app and entry.kind == FundEntry.Kind.DRAW_DOWN,
+                released_by_app=entry.by_app and entry.kind == FundEntry.Kind.RELEASE,
                 waiting=entry.pk in waiting,
                 refusal=put_back_refusal(goal, entry) if entry.pk in waiting else "",
             )

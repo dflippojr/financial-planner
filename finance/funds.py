@@ -188,44 +188,15 @@ def funds_with_transfers(*, transaction_ids=None, put_back=False):
         entries = entries.filter(transaction__in=transaction_ids)
     wanted = Q(undone_at__isnull=True) & Q(marked_pair_leg(Transaction.objects.values("pk"), leg="transaction_id"))
     if put_back:
-        wanted |= Q(undone_at__isnull=False, undone_by__isnull=True)
+        wanted |= Q(by_app=True)
     return SavingsGoal.objects.filter(
         share_of_account=True, pk__in=entries.filter(wanted).values("goal_id")
     ).order_by("pk")
 
 
-def _without_deleted_members(goal, entries, moment):
-    """Leave out the entries whose `moment` a member who has since deleted their data may be behind.
-
-    Such an entry names nobody, like the app's own. The member's place in the
-    household keeps its dates, so whatever happened within them may be theirs.
-    """
-    if goal.scope != SavingsGoal.Scope.HOUSEHOLD:
-        return entries
-    return entries.exclude(Exists(Membership.objects.filter(
-        household_id=goal.household_id, person__isnull=True,
-        joined_at__lte=OuterRef(moment), ended_at__gte=OuterRef(moment),
-    )))
-
-
-def app_releases(goal):
-    """What the app took out because a transfer's money had no room beside the real payment (#1111)."""
-    return _without_deleted_members(goal, FundEntry.objects.filter(
-        goal_id=goal.pk, kind=FundEntry.Kind.RELEASE, reason=FundEntry.Reason.BALANCE_DROP, actor__isnull=True,
-    ), "created_at")
-
-
 def put_back_draw_downs(goal):
-    """The fund's draw-downs that the app undid because their payment was half of a transfer (#1111).
-
-    They carry no member. Neither do those of an archived payment, which are
-    left out, nor those that a member undid who has since deleted their data,
-    which count as undone by hand.
-    """
-    return _without_deleted_members(goal, FundEntry.objects.filter(
-        goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN, undone_at__isnull=False, undone_by__isnull=True,
-        transaction__status=Transaction.Status.ACTIVE,
-    ), "undone_at")
+    """The fund's draw-downs that the app undid because their payment was half of a transfer (#1111)."""
+    return FundEntry.objects.filter(goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN, by_app=True)
 
 
 def countable_outflows(goal, reader, household_only):
