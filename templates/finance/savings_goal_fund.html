@@ -31,6 +31,9 @@
     <div class="card-body gap-2 p-4">
       <h2 id="fund-history-heading" class="card-title text-base">History</h2>
       {% if entries %}
+      {% for row in entries %}{% if row.waiting %}
+      <p role="note" class="text-sm">The payment of {{ row.entry.entry_date|date:"Y-m-d" }} is half of a transfer, so it did not pay the bill. {% if row.refusal %}Its money is not back in the fund: {{ row.refusal }} The app tries again every day.{% else %}The app puts its money back at the next daily check.{% endif %}</p>
+      {% endif %}{% endfor %}
       <div class="overflow-x-auto">
       <table class="table table-sm">
         <caption class="sr-only">Every change to this fund, newest first</caption>
@@ -42,7 +45,7 @@
             <td>
               {{ row.entry.get_kind_display }} · {{ row.entry.get_reason_display }}{% if row.entry.month %} ({{ row.entry.month|date:"F Y" }}){% endif %}
               {% if row.visible_transaction %}<span class="block text-xs break-words">{{ row.visible_transaction.description }}</span>{% endif %}
-              {% if row.put_back %}<span class="block text-xs">Put back by the app {{ row.entry.undone_at|date:"Y-m-d" }}: this payment was marked as half of a transfer</span>{% elif row.entry.undone_at %}<span class="block text-xs">Undone{% if row.entry.undone_by %} by {{ row.entry.undone_by.display_name }}{% endif %} {{ row.entry.undone_at|date:"Y-m-d" }}</span>{% elif not row.counted %}<span class="block text-xs">Not counted: its transaction was removed</span>{% elif row.waiting %}<span class="block text-xs">Half of a transfer, so it did not pay the bill. {% if row.refusal %}The money is not back in the fund: {{ row.refusal }} The app tries again every day.{% else %}The app puts the money back at its next daily check.{% endif %}</span>{% endif %}
+              {% if row.put_back %}<span class="block text-xs">Put back by the app {{ row.entry.undone_at|date:"Y-m-d" }}: this payment was marked as half of a transfer</span>{% elif row.entry.undone_at %}<span class="block text-xs">Undone{% if row.entry.undone_by %} by {{ row.entry.undone_by.display_name }}{% endif %} {{ row.entry.undone_at|date:"Y-m-d" }}</span>{% elif not row.counted %}<span class="block text-xs">Not counted: its transaction was removed</span>{% elif row.waiting %}<span class="block text-xs">Half of a transfer: the money is not back yet</span>{% endif %}
               {% if row.entry.actor %}<span class="block text-xs opacity-80">By {{ row.entry.actor.display_name }}</span>{% endif %}
             </td>
             <td class="whitespace-nowrap text-right tabular-nums">{{ row.entry.amount_display|amount_text }}</td>

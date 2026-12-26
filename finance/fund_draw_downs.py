@@ -191,8 +191,8 @@ def apply_fund_draw_downs(*, today=None, transaction_ids=None):
 
     A fund whose recorded payment became half of a transfer, or stopped being
     one, is brought in line first, also when it is closed or linked elsewhere
-    since. Returns the new draw-downs only. `transaction_ids` narrows the search to given rows. One fund's
-    failure is logged by id and error type only and the rest still run.
+    since. Returns the new draw-downs only. `transaction_ids` narrows the
+    search to given rows. One fund's failure is logged by id and error type only and the rest still run.
     """
     today = today or timezone.localdate()
     moved = funds_with_transfers(transaction_ids=transaction_ids, put_back=True)

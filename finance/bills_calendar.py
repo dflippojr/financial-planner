@@ -132,7 +132,8 @@ def _recorded_by_funds(principal, transaction_ids):
     The first are the transactions of counted draw-downs of a fund for the item
     it is linked to, as {transaction id: (item id, occurrence date)}. The second
     are (transaction id, item id) pairs of undone draw-downs: a member said that
-    it is not that item's payment.
+    it is not that item's payment, or the app found that it is half of a
+    transfer (#1111).
     """
     entries = FundEntry.objects.filter(
         goal__in=visible_rows(SavingsGoal, principal), transaction__in=transaction_ids, planned_item__isnull=False

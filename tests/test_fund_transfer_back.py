@@ -235,7 +235,7 @@ def test_without_room_nothing_is_put_back_and_the_member_sees_what_is_missing_an
     assert account_position(no_room.savings, today=TODAY).unassigned_minor == 20_000
 
     page = signed_in(no_room.owner).get(reverse("savings-goal-fund", args=[no_room.fund.pk])).content.decode()
-    assert "Half of a transfer, so it did not pay the bill." in page
+    assert "is half of a transfer, so it did not pay the bill." in page
     assert ("Undoing would put 1,200.00 USD back, more than Synthetic Cash Plus&#x27;s unassigned balance of "
             "200.00 USD.") in page
     assert "Put back by the app" not in page
@@ -254,12 +254,24 @@ def test_the_money_goes_back_as_soon_as_there_is_room(no_room):
     assert account_position(no_room.savings, today=TODAY).unassigned_minor == 0
 
 
-def test_without_room_the_bill_is_unpaid_on_every_page_that_reads_it(no_room):
-    today = date(2026, 12, 12)
+def _late_in_the_calendar(paid):
+    (bill,) = [row for row in calendar_inputs(paid.owner, today=TODAY, selected_ids=[paid.checking.pk])
+               if row.source_id == paid.item.pk]
+    return bill.due_on == TODAY and DUE not in bill.paid_dates
+
+
+def test_without_room_the_bill_is_unpaid_all_the_same(no_room):
     assert no_room.due == DUE
-    (bill,) = [row for row in calendar_inputs(no_room.owner, today=today, selected_ids=[no_room.checking.pk])
-               if row.source_id == no_room.item.pk]
-    assert DUE not in bill.paid_dates
+    assert _late_in_the_calendar(no_room)
+
+
+@pytest.mark.parametrize("mark", MARKS)
+def test_the_late_bill_is_back_in_the_calendar_from_the_mark_on(paid, mark):
+    assert not _late_in_the_calendar(paid)
+    mark(paid)
+    assert _late_in_the_calendar(paid)
+    paid.daily_pass()
+    assert _late_in_the_calendar(paid)
 
 
 def test_without_room_the_real_payment_takes_the_money_right_away(no_room):
@@ -506,7 +518,7 @@ def test_without_room_every_member_is_told_and_no_account_of_the_pair_is_named(s
     assert {alert.recipient for alert in alerts} == {shared.owner, shared.member}
     for person in (shared.owner, shared.member):
         page = signed_in(person).get(reverse("savings-goal-fund", args=[shared.fund.pk])).content.decode()
-        assert "The money is not back in the fund" in page and "Synthetic Second Shared" not in page
+        assert "Its money is not back in the fund" in page and "Synthetic Second Shared" not in page
 
 
 # -- a SimpleFIN row replaces either half (#1032, #1047) --
