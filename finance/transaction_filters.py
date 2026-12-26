@@ -57,11 +57,7 @@ def apply_transaction_filters(transactions, filters, principal):
     transactions = _apply_provisional(transactions, filters.get("provisional") or "")
     category = filters.get("category")
     if category == "uncategorized":
-        return transactions.filter(
-            Q(category__isnull=True)
-            | Q(category__code=Category.Code.UNCATEGORIZED)
-            | ~Q(category__in=Category.objects.visible_to(principal))
-        ).exclude(_excluded=True).exclude(category_source=Transaction.CategorySource.SPLIT)
+        return transactions.filter(_counts_as_uncategorized(principal)).exclude(_excluded=True)
     if category == "transfer":
         return transactions.filter(_excluded=True)
     if category:
@@ -69,6 +65,18 @@ def apply_transaction_filters(transactions, filters, principal):
             Q(category_id=category) | Q(splits__category_id=category)
         ).exclude(_excluded=True).distinct()
     return transactions
+
+
+def _counts_as_uncategorized(principal):
+    """Rows with money in the reports' Uncategorized row: their own category, or one of their parts'.
+
+    As in the reports, a category the viewer no longer sees is Uncategorized, and
+    a split row counts by its parts; its own category is always empty.
+    """
+    unnamed = Q(category__code=Category.Code.UNCATEGORIZED) | ~Q(category__in=Category.objects.visible_to(principal))
+    parts = TransactionSplit.objects.filter(transaction_id=OuterRef("pk"))
+    split = Q(category_source=Transaction.CategorySource.SPLIT) & Q(Exists(parts))
+    return (split & Q(Exists(parts.filter(unnamed)))) | (~split & (Q(category__isnull=True) | unnamed))
 
 
 def paginate_transactions(transactions, page_number):

@@ -31,6 +31,7 @@ from ..models import Account, Category, PlannedItem, RecurringSeries, RecurringS
 from ..net_worth import net_worth_report
 from ..planning_services import confine_recurring_series_to_accounts, projected_months_for
 from ..policy_services import household_ai_allowed, may_use_ai
+from ..recurring_services import household_review
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ HOUSEHOLD_SCOPE_WITHHELD = (
 # One answer for a missing category and a withheld one, so no tool is an oracle for
 # the household's own category names (#521). The chart tools use it too.
 CATEGORY_NOT_VISIBLE = "That category is not visible."
+RANGE_REVERSED = "date_from must be on or before date_to."
 # Transaction lists carry the sum of every matched row, not only the rows shown (#955).
 MATCHED_ROWS_SUM_NOTE = (
     "matched_rows_sum_minor_by_currency is the signed sum of every matched row's amount "
@@ -226,7 +228,7 @@ def default_tools():
         ),
         ToolSpec(
             name="recurring_series",
-            description="Confirmed recurring charges visible to this member.",
+            description="Confirmed recurring charges on the member's Recurring page, shared household bills included.",
             parameters={"type": "object", "properties": {}, "required": []},
             handler=recurring_series,
         ),
@@ -246,7 +248,11 @@ def default_tools():
         ),
         ToolSpec(
             name="list_budgets",
-            description="Budget amounts and spending for a calendar month.",
+            description=(
+                "Budget amounts and spending for a calendar month. With rollover on, carried_in is what earlier "
+                "months left over (negative when they overspent): available = amount + carried_in, and "
+                "remaining = available - spent."
+            ),
             parameters={
                 "type": "object",
                 "properties": {"month": {"type": "string"}, "scope": {"type": "string"}},
@@ -717,21 +723,35 @@ def search_transactions(person, args):
     return ToolResult(text=json.dumps(payload), figures=figures, account_ids=tuple(sorted(account_ids)))
 
 
+def _confirmed_series(person):
+    """The Recurring page's Confirmed rows that an AI backend may see, by name (#1073).
+
+    That is the member's own series plus each household bill only another member confirmed, grouped by
+    the page's own `household_review`. A shared row is built wholly from household charges, so another
+    member's private or mixed series is never one, and none is listed until household consent is complete.
+    """
+    accounts, include_household = _ai_scope(person)
+    # The review gets every own series, as on the page: a cancelled copy still links a bill's copies.
+    visible = RecurringSeries.objects.visible_to(person)  # pyright: ignore[reportAttributeAccessIssue] - custom queryset method on the untyped as_manager() manager
+    allowed = set(confine_recurring_series_to_accounts(visible, accounts).values_list("pk", flat=True))
+    own = list(visible.prefetch_related("members__transaction__account").order_by("display_name", "pk"))
+    listed = [series for series in own if series.pk in allowed]
+    if include_household:
+        listed += household_review(person, own).shared_rows
+    confirmed = [
+        series for series in listed
+        if series.status == RecurringSeries.Status.CONFIRMED and series.is_active and series.cancelled_at is None
+    ]
+    return sorted(confirmed, key=lambda series: (series.display_name, series.pk))
+
+
 def recurring_series(person, args):
-    accounts, _include_household = _ai_scope(person)
     url = reverse("recurring-review")
     rows = []
     figures = []
-    series_query = confine_recurring_series_to_accounts(
-        RecurringSeries.objects.visible_to(person).filter(  # pyright: ignore[reportAttributeAccessIssue] - custom queryset method on the untyped as_manager() manager
-            status=RecurringSeries.Status.CONFIRMED,
-            is_active=True,
-            cancelled_at__isnull=True,
-        ),
-        accounts,
-    ).order_by("display_name", "pk")
-    shown = list(series_query[:MAX_TOOL_ROWS])
-    extent = list_extent(series_query.count(), len(shown))
+    confirmed = _confirmed_series(person)
+    shown = confirmed[:MAX_TOOL_ROWS]
+    extent = list_extent(len(confirmed), len(shown))
     for series in shown:
         rows.append(
             {
@@ -818,14 +838,22 @@ def list_budgets(person, args):
             {
                 "name": name,
                 "amount_minor": card.amount_minor,
+                "rollover_enabled": card.rollover_enabled,
+                "carried_in_minor": card.carry_minor,
+                "available_minor": card.available_minor,
                 "spent_minor": card.spent_minor,
                 "remaining_minor": card.remaining_minor,
                 "amount_display": card.amount_display,
+                "carried_in_display": card.carry_display,
+                "available_display": card.available_display,
                 "spent_display": card.spent_display,
                 "url": card.drilldown_url,
             }
         )
         figures.append(_figure(f"{name} spent", card.spent_minor, card.drilldown_url))
+        if card.carry_minor:
+            # The Budgets page shows the carry; the transactions behind the spending do not.
+            figures.append(_figure(f"{name} carried in", card.carry_minor, url))
     return ToolResult(
         text=json.dumps({"month": month.isoformat()[:7], "page_url": url,
                          **list_extent(len(cards), len(rows)), "rows": rows}),
@@ -947,10 +975,22 @@ def _visible_account(person, account_id, name):
 
 
 def _dates(args, *, all_dates=False):
-    """The tools' date range; an impossible date raises ToolInputError naming its field (#955)."""
+    """The tools' date range; an impossible date raises ToolInputError naming its field (#955).
+
+    So does a range that ends before it starts, as in the chart tool: its zeros or empty rows would
+    read as facts about the member's money (#1073). A bound the model left out is named with its default.
+    """
     today = timezone.localdate()
     default_from, default_to = (None, None) if all_dates else default_date_range(today)
-    return parse_tool_date(args, "date_from", default_from), parse_tool_date(args, "date_to", default_to)
+    date_from = parse_tool_date(args, "date_from", default_from)
+    date_to = parse_tool_date(args, "date_to", default_to)
+    if date_from and date_to and date_from > date_to:
+        message = RANGE_REVERSED
+        for key, used in (("date_from", date_from), ("date_to", date_to)):
+            if args.get(key) in (None, ""):
+                message += f" {key} was left out, so it defaulted to {used.isoformat()}. Send both dates."
+        raise ToolInputError(message)
+    return date_from, date_to
 
 
 def _scope(value):

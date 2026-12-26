@@ -174,7 +174,7 @@
       {% for item in facts.unusual %}
       <li>
         {% if item.kind == "category" %}
-        <span class="flex flex-col"><a class="link" href="{{ item.url }}">{{ item.name }}</a><span class="text-sm opacity-80">6-month median {{ item.baseline_display|amount_text:"out" }}</span></span>
+        <span class="flex flex-col"><a class="link" href="{{ item.url }}">{{ item.name }}</a><span class="text-sm opacity-80">{{ item.baseline_months|default:6 }}-month median {{ item.baseline_display|amount_text:"out" }}</span></span>
         <span class="report-figure">spent {{ item.month_display|amount_text:"out" }}</span>
         {% elif item.kind == "new_merchant" %}
         <span class="flex flex-col"><a class="link" href="{{ item.url }}">{{ item.name }}</a><span class="text-sm opacity-80">{{ item.date }} · first charge</span></span>

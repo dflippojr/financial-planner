@@ -25,7 +25,8 @@ def _month_from_params(params, today):
         month = int(params.get("month", today.month))
     except (TypeError, ValueError):
         year, month = today.year, today.month
-    if month < 1 or month > 12 or year < 1 or year > 9998:
+    # Year 1 and year 9999 are out of range: their outer months have no month beside them to link to (#1081).
+    if month < 1 or month > 12 or year < 2 or year > 9998:
         year, month = today.year, today.month
     return year, month
 

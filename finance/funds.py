@@ -54,10 +54,16 @@ def latest_signed_balance(account, *, as_of):
     return signed_balance_minor(account.account_type, snapshot.source, snapshot.amount_minor), snapshot.snapshot_date
 
 
-def assigned_minor(goal):
-    """A share goal's assigned amount: the sum of its counted fund entries."""
-    total = FundEntry.objects.filter(goal_id=goal.pk).filter(FundEntry.counted_filter()).aggregate(total=Sum("amount_minor"))["total"]
-    return total or 0
+def assigned_minor(goal, *, as_of=None):
+    """A share goal's assigned amount: the sum of its counted fund entries, through `as_of` when given.
+
+    `as_of` is for showing a past day (#1072). A change to a fund's money
+    always reads every entry.
+    """
+    entries = FundEntry.objects.filter(goal_id=goal.pk).filter(FundEntry.counted_filter())
+    if as_of is not None:
+        entries = entries.filter(entry_date__lte=as_of)
+    return entries.aggregate(total=Sum("amount_minor"))["total"] or 0
 
 
 def assigned_by_goal(goal_ids):

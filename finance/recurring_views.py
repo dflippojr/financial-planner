@@ -92,6 +92,13 @@ def _say_no_longer_replaces(request, planned_names, reason=""):
         )
 
 
+# Actions that change no charge, so detection would find what it found before (#958).
+# The others (add, remove, merge, keep_cancelled) change a bill's charges and need the full refresh.
+_KEEPS_CHARGES = frozenset(
+    ("confirm", "dismiss", "cancel", "undo_cancel", "confirm_resume", "set_kind", "dismiss_price")
+)
+
+
 def _handle_recurring_post(request):
     try:
         series_id = int(request.POST.get("series_id", "0"))
@@ -148,7 +155,7 @@ def _handle_recurring_post(request):
         raise Http404
     _notice_unreplaced_planned_items(request, series_id, merged_names, reason="merged into another")
     _notice_unreplaced_planned_items(request, emptied_id, planned_names)
-    service_or_404(lambda: refresh_recurring_series(request.user))
+    service_or_404(lambda: refresh_recurring_series(request.user, only_if_changed=action in _KEEPS_CHARGES))
     shown = request.POST.get("shown_kind", "")
     if shown in RecurringSeries.Kind.values:
         # Keep the kind filter the member was looking at.

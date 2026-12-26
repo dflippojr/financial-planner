@@ -205,7 +205,9 @@ def apply_scenario(items, changes):
             for item in result:
                 if item.source == SOURCE_SERIES and item.source_id == change.source_id:
                     # Pausing from the first representable day pauses the whole series.
-                    item.end = change.pause_from - timedelta(days=1) if change.pause_from > date.min else date.min
+                    paused = change.pause_from - timedelta(days=1) if change.pause_from > date.min else date.min
+                    # A bill that a planned item replaces ends before that item; a later pause changes nothing (#1068).
+                    item.end = paused if item.end is None else min(item.end, paused)
                     break
     return result
 

@@ -50,7 +50,8 @@ def test_a_household_plan_replaces_the_bill_once_in_every_members_combined_view(
     owner, member, household, owner_series, _member_series = _joint_bill()
     _replace(owner, owner_series, household=household)
 
-    expected = (["Synthetic Electric plan"], ["Synthetic Electric plan"])
+    # The projection starts in November with the plan; the calendar still has October's own charge (#1068).
+    expected = (["Synthetic Electric plan"], ["Synthetic Electric", "Synthetic Electric plan"])
     for person in (owner, member):
         assert _views(person) == expected
         assert _views(person, scope="household") == expected

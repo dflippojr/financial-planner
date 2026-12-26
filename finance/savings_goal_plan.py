@@ -225,11 +225,12 @@ def _plan_goals(principal, scope):
     )
     if scope:
         goals = goals.filter(scope=scope)
-    return list(goals.select_related("depends_on"))
+    return list(goals.select_related("depends_on", "funds_planned_item"))
 
 
 def _goal_row(goal, progress, *, funded_index, months):
-    check = target_check(goal.target_date, funded_index, months)
+    # A fund for a planned item is due at the item's next unpaid date, as on Savings goals (#1072).
+    check = target_check(progress.due_date, funded_index, months)
     funded_month = months[funded_index].start if funded_index not in (None, ALREADY_FUNDED) else None
     return SimpleNamespace(
         goal=goal,
@@ -240,6 +241,7 @@ def _goal_row(goal, progress, *, funded_index, months):
         already_funded=funded_index == ALREADY_FUNDED,
         funded_month=funded_month,
         within_horizon=funded_index is not None,
+        due_date=progress.due_date,
         check=check,
         flagged=goal.time_sensitive and check == LATE,
         depends_on_name=goal.depends_on.name if goal.depends_on_id is not None else None,
@@ -260,10 +262,13 @@ def build_funding_plan(principal, *, today, scope=SCOPE_ALL, horizon=DEFAULT_HOR
     buffer_minor, buffer_source = _buffer(principal, household, accounts, today)
     everyday = everyday_baseline(principal, accounts, inputs, today)
     household_only = scope == SavingsGoal.Scope.HOUSEHOLD
-    ordered = order_goals(goals)
     progress_by_id = {
-        goal.pk: goal_progress(principal, goal, today=today, household_only=household_only) for goal in ordered
+        goal.pk: goal_progress(principal, goal, today=today, household_only=household_only) for goal in goals
     }
+    # A fund whose planned item has no date left to pay has nothing more to save
+    # for: like a completed goal, it takes no surplus and holds back no other.
+    progress_by_id = {pk: progress for pk, progress in progress_by_id.items() if not progress.finished}
+    ordered = order_goals([goal for goal in goals if goal.pk in progress_by_id])
     funded, filled = fill_goals(
         [(goal.pk, progress_by_id[goal.pk].remaining_minor) for goal in ordered],
         [month.net_minor - (everyday.minor or 0) for month in months],

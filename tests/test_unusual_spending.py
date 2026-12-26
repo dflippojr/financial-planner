@@ -22,6 +22,7 @@ from finance.models import (
     TransferPair,
 )
 from finance.monthly_review import compute_monthly_review_facts, store_monthly_review
+from finance.splits import split_transaction
 from finance.unusual_spending import (
     KIND_CATEGORY,
     KIND_MERCHANT,
@@ -391,3 +392,119 @@ def test_changing_unusual_thresholds_rebuilds_the_stored_review():
     _review, wrote = store_monthly_review(owner, date(2026, 9, 1), today=date(2026, 10, 4))
 
     assert wrote
+
+
+def _spend(owner, account, category, when, amount_minor):
+    row = make_transaction(
+        owner,
+        account,
+        transaction_date=when,
+        amount_minor=-amount_minor,
+        description=f"Synthetic shop {account.pk} {category.name} {when.isoformat()}",
+    )
+    assign_category(owner, row.pk, category.pk)
+
+
+@pytest.mark.django_db
+def test_months_before_the_first_import_are_left_out_of_the_baseline():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    for month in (7, 8, 9):
+        _spend(owner, checking, groceries, date(2026, month, 10), 40_000)
+
+    assert compute_unusual_flags(owner, SEP) == []
+
+    # A real jump is still flagged, against the months that are known.
+    _spend(owner, checking, groceries, date(2026, 9, 20), 40_000)
+    (flag,) = compute_unusual_flags(owner, SEP)
+    assert (flag["month_minor"], flag["baseline_minor"], flag["baseline_months"]) == (80_000, 40_000, 2)
+    store_monthly_review(owner, SEP, today=TODAY)
+    body = signed_in(owner).get(reverse("monthly-review") + "?month=2026-09").content.decode()
+    assert "2-month median" in body
+    assert "6-month median" not in body
+
+
+@pytest.mark.django_db
+def test_the_first_imported_month_has_nothing_to_compare_with():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    _spend(owner, checking, household.categories.get(name="Groceries"), date(2026, 9, 10), 40_000)
+    assert compute_unusual_flags(owner, SEP) == []
+
+
+@pytest.mark.django_db
+def test_a_month_with_imports_and_no_such_spending_counts_as_zero():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    dining = household.categories.get(name="Dining")
+    for month in (6, 7, 8):
+        _spend(owner, checking, household.categories.get(name="Groceries"), date(2026, month, 10), 10_000)
+    _spend(owner, checking, dining, date(2026, 9, 10), 20_000)
+
+    flags = compute_unusual_flags(owner, SEP)
+
+    assert [(flag["name"], flag["baseline_minor"], flag["baseline_months"]) for flag in flags] == [("Dining", 0, 3)]
+
+
+@pytest.mark.django_db
+def test_a_category_is_known_from_the_first_import_of_the_accounts_that_carry_it():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    card = make_account(owner, name="Synthetic Card", account_type=Account.Type.CREDIT_CARD)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    for month in (3, 4, 5, 6, 7, 8, 9):
+        _spend(owner, checking, housing, date(2026, month, 1), 90_000)
+    for month in (8, 9):
+        _spend(owner, card, groceries, date(2026, month, 10), 40_000)
+
+    # Checking's months say nothing about the groceries on a card added in August.
+    assert compute_unusual_flags(owner, SEP) == []
+
+    # Once checking has carried groceries too, its months are known for them.
+    _spend(owner, checking, groceries, date(2026, 4, 12), 1_000)
+    (flag,) = compute_unusual_flags(owner, SEP)
+    assert (flag["name"], flag["baseline_minor"], flag["baseline_months"]) == ("Groceries", 0, 6)
+
+
+@pytest.mark.django_db
+def test_a_split_part_is_known_from_its_own_account():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    card = make_account(owner, name="Synthetic Card", account_type=Account.Type.CREDIT_CARD)
+    groceries = household.categories.get(name="Groceries")
+    housing = household.categories.get(name="Housing")
+    for month in (3, 4, 5, 6, 7, 8, 9):
+        _spend(owner, checking, housing, date(2026, month, 1), 90_000)
+    for month in (8, 9):
+        row = make_transaction(
+            owner, card, transaction_date=date(2026, month, 10), amount_minor=-50_000,
+            description=f"Synthetic warehouse {month}",
+        )
+        split_transaction(owner, row.pk, (
+            {"category_id": groceries.pk, "amount_minor": -40_000},
+            {"category_id": housing.pk, "amount_minor": -10_000},
+        ))
+
+    assert compute_unusual_flags(owner, SEP) == []
+
+
+@pytest.mark.django_db
+def test_the_category_alert_names_its_month():
+    owner = make_person("owner")
+    household = make_household(owner)
+    checking = make_account(owner)
+    groceries = household.categories.get(name="Groceries")
+    _seed_category_history(owner, checking, groceries, 10_000)
+    _spend(owner, checking, groceries, date(2026, 9, 12), 20_000)
+
+    store_monthly_review(owner, SEP, today=TODAY)
+
+    alert = Alert.objects.get(recipient=owner, kind=Alert.Kind.UNUSUAL_SPENDING)
+    assert alert.title == "Unusual spending in Groceries in September 2026"

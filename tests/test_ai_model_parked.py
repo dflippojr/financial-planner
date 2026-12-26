@@ -33,6 +33,7 @@ from finance.models import AiConversationMessage, AiJob, AiUsageEvent
 from finance.policy_services import current_policy
 from finance.monthly_review import store_monthly_review
 from tests.chat_helpers import ask
+from tests.helpers import without_form_tokens
 from tests.test_category_suggestions import make_account, make_member, make_transaction
 from tests.test_monthly_review_ai import SEP, TODAY
 from tests.test_monthly_review_ai import make_account as review_account
@@ -203,7 +204,8 @@ def test_chat_shows_parked_state_with_retry_time_on_a_503(harness):
     body = chat_page(user, conversation)
     assert "try again in about 3 minutes" in body
     assert "could not complete" not in body.lower()
-    assert "Plex" not in body and "game" not in body
+    shown = without_form_tokens(body)
+    assert "Plex" not in shown and "game" not in shown
 
 
 @pytest.mark.django_db
