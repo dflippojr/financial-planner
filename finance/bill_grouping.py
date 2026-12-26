@@ -2,7 +2,7 @@
 
 Members may each confirm their own series for the same household bill. Series
 belong to one bill when shared charges link them, directly or through a third
-series, so a charge is one bill whatever name or cadence each member gave it.
+series (a charge a sync replaced counts as its replacement), so a charge is one bill whatever name or cadence each member gave it.
 The copy with the latest eligible charge holds the current price and schedule,
 then the lowest id. Everything here is pure grouping and eligibility; the page
 keeps its own presentation, and detection stays in `recurring_services`.
@@ -60,8 +60,27 @@ def stored_charge_ids(series_ids):
     return charges
 
 
-def group_bills(charges_by_series):
+def linking_charge_ids(series_ids):
+    """The charges that link copies into one bill, as {series id: set of transaction ids}.
+
+    A sync replaces a file's charge with SimpleFIN's row and brings only the
+    syncing member's copy up to date, so a charge counts here as the row that
+    replaced it. Without that, a sync that replaced every charge would leave
+    the copies with none in common (#1084). Only for linking: a charge that
+    was replaced no longer counts as one of its series' charges.
+    """
+    charges = {pk: set() for pk in series_ids}
+    rows = RecurringSeriesMember.objects.filter(series_id__in=list(series_ids)).values_list(
+        "series_id", "transaction_id", "transaction__retired_by_id"
+    )
+    for series_id, transaction_id, replaced_by_id in rows:
+        charges[series_id].add(replaced_by_id or transaction_id)
+    return charges
+
+
+def group_bills(series_ids):
     """Split series ids into bills: lists of ids linked by a shared charge, in input order."""
+    charges_by_series = linking_charge_ids(series_ids)
     parent = {pk: pk for pk in charges_by_series}
 
     def find(pk):

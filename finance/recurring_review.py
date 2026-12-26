@@ -264,7 +264,7 @@ def acknowledged_amounts(principal, series_list):
     (`household_bills`), and `_dismissals` decides which dismissals count, so
     the page, the digest and the alerts agree (#523).
     """
-    from .bill_grouping import group_bills, household_only_ids, stored_charge_ids
+    from .bill_grouping import group_bills, household_only_ids
 
     person = person_for(principal)
     if person is None or not series_list:
@@ -278,7 +278,7 @@ def acknowledged_amounts(principal, series_list):
     household = household_only_ids(own)
     household |= set(RecurringSeries.objects.shared_with(principal, linkers=True).values_list("pk", flat=True))
     copies_of = {}
-    for bill in group_bills(stored_charge_ids(household)):
+    for bill in group_bills(household):
         copies_of.update((pk, tuple(bill)) for pk in bill)
     found = _dismissals(
         [(copies_of.get(series.pk, (series.pk,)), _flagged_run_ids(series)) for series in series_list],

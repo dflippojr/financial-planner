@@ -2306,7 +2306,7 @@ def resolve_household_bills(copies, eligible):
     stored = stored_charge_ids(by_pk)
     rows = {txn.pk: txn for txn in charges_in(eligible, by_pk).select_related("account")}
     bills = []
-    for group in group_bills(stored):
+    for group in group_bills(by_pk):
         members = [by_pk[pk] for pk in group]
         latest, charges = {}, {}
         for series in members:
@@ -2563,7 +2563,7 @@ def _bill_copies(person, series):
     if not _household_only(next(copy for copy in candidates if copy.pk == series.pk)):
         return [series]
     by_pk = {copy.pk: copy for copy in candidates}
-    for bill in group_bills({copy.pk: _charge_ids(copy) for copy in candidates}):
+    for bill in group_bills(by_pk):
         if series.pk in bill:
             return [by_pk[pk] for pk in bill]
     return [series]
