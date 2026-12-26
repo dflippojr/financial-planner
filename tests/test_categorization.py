@@ -874,7 +874,9 @@ def test_category_filter_leaves_out_excluded_transfers():
 
 
 @pytest.mark.django_db
-def test_undoing_a_transfer_keeps_linked_refunds_with_the_restored_category():
+def test_undoing_a_transfer_changes_neither_the_purchase_nor_its_former_refund():
+    # The purchase keeps its newer category (#1096). Marking it deleted the link, and the undo
+    # does not restore a deleted one (#570), so the refund keeps the copy it had.
     owner = make_person("owner")
     household = make_household(owner)
     groceries = household.categories.get(name="Groceries")
@@ -894,13 +896,14 @@ def test_undoing_a_transfer_keeps_linked_refunds_with_the_restored_category():
     purchase.refresh_from_db()
     refund.refresh_from_db()
 
-    assert purchase.category_id == groceries.pk
-    assert refund.category_id == groceries.pk
-    assert dining.pk not in income_and_spending_totals(owner, by_category=True).spending_by_category_id
+    assert purchase.category_id == dining.pk
+    assert (refund.category_id, RefundLink.objects.exists()) == (groceries.pk, False)
+    assert groceries.pk not in income_and_spending_totals(owner, by_category=True).spending_by_category_id
 
 
 @pytest.mark.django_db
-def test_undo_records_the_restored_category_in_history():
+def test_undo_adds_no_category_change_to_the_history():
+    # The last change is still the member's own (#1096).
     owner = make_person("owner")
     household = make_household(owner)
     groceries = household.categories.get(name="Groceries")
@@ -924,8 +927,8 @@ def test_undo_records_the_restored_category_in_history():
         .first()
     )
 
-    assert latest.previous_description == "Dining"
-    assert latest.new_description == "Groceries"
+    assert latest.previous_description == "Groceries"
+    assert latest.new_description == "Dining"
 
 
 @pytest.mark.django_db
@@ -950,7 +953,7 @@ def test_archiving_shared_account_unmarks_pair_with_other_members_private_leg():
     private_leg.refresh_from_db()
 
     assert pair.status == TransferPair.Status.UNDONE
-    assert private_leg.category_id == groceries.pk
+    assert private_leg.category_id == dining.pk  # Chosen after the pairing, so it stays (#1096).
     assert income_and_spending_totals(member).income_minor == 2800
     assert TransactionCorrectionHistory.objects.filter(
         transaction=private_leg,
@@ -1092,7 +1095,8 @@ def test_last_member_leaving_keeps_pair_with_own_private_account():
 
 
 @pytest.mark.django_db
-def test_undoing_import_of_shared_leg_restores_other_members_snapshot_category():
+def test_undoing_import_of_shared_leg_keeps_the_other_members_newer_category():
+    # No history row in the other member's name either (#1096).
     owner = make_person("owner")
     member = make_person("member")
     household = make_household(owner, member)
@@ -1113,13 +1117,11 @@ def test_undoing_import_of_shared_leg_restores_other_members_snapshot_category()
     private_leg.refresh_from_db()
 
     assert pair.status == TransferPair.Status.UNDONE
-    assert private_leg.category_id == groceries.pk
+    assert private_leg.category_id == dining.pk
     assert income_and_spending_totals(owner).income_minor == 3000
-    assert TransactionCorrectionHistory.objects.filter(
+    assert not TransactionCorrectionHistory.objects.filter(
         transaction=private_leg,
         field_name=TransactionCorrectionHistory.Field.CATEGORY,
-        previous_description="Dining",
-        new_description="Groceries",
         actor=member,
     ).exists()
 

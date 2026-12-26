@@ -525,6 +525,7 @@ OBJECT_ROUTES = {
             ),
         },
     ),
+    "transaction-unlink-refund": ObjectRoute(_manual, post_only=True, body_reason=_PATH_ONLY),
     "planned-item-edit": ObjectRoute(
         lambda s: {"item_id": s.planned.pk},
         body={

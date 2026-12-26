@@ -205,6 +205,10 @@ def test_populated_database_migrates_to_head(start):
         assert not new_apps.get_model("finance", "TransactionCorrectionHistory").objects.filter(
             refund_original_id__isnull=False
         ).exists()
+        # 0110 (#1091) stores a refund's category from before its link, and guesses nothing for old links.
+        links = new_apps.get_model("finance", "RefundLink")
+        assert links.objects.exists()
+        assert not links.objects.exclude(category_id_before_link=None, category_source_before_link=None).exists()
         assert {key: _total(target) for key, target in MOVED_MONEY.items()} == moved
         assert not new_apps.get_model("finance", "RecurringSeries").objects.filter(
             display_name=DELETED_SERIES_NAME
