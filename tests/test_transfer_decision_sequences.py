@@ -452,16 +452,19 @@ def test_every_sequence_after_three_decisions_ends_where_the_rule_says(steps):
         _go("three pairs", False, starts, leave_out=(*WINDOW, EITHER_MEMBER), longest=3)
 
 
-def test_every_sequence_with_a_pair_of_the_app_beside_two_confirmed_ones():
+@pytest.mark.parametrize("steps", ["typos and windows", "clicks too"])
+def test_every_sequence_with_a_pair_of_the_app_beside_two_confirmed_ones(steps):
     """a-b was confirmed, then b-y, and the app marked a-x while b was mistyped. All four rows are in a pair.
 
-    Typos, corrections and window changes: every sequence of any length. A typo and its correction give the same pairs
-    and the same totals. With clicks: up to three steps, five under the deep profile.
+    Typos, corrections and window changes: every sequence of any length, and a typo with its correction gives the same
+    pairs and the same totals. With clicks: up to three steps, five under the deep profile.
     """
     both = [
         ("mistype", "x", OWNER), ("mistype", "y", MEMBER), ("refresh", None, OWNER), ("confirm", ("a", "b"), OWNER),
         ("mistype", "a", OWNER), ("correct", "y", MEMBER), ("refresh", None, MEMBER), ("confirm", ("b", "y"), MEMBER),
         ("mistype", "b", OWNER), ("correct", "a", OWNER), ("correct", "x", OWNER), ("correct", "b", OWNER),
     ]
-    _go("three pairs", "x", [both], same=True, leave_out=PAGE if DEEP else (*PAGE, EITHER_MEMBER))
-    _go("three pairs", "x", [both], leave_out=() if DEEP else (*WINDOW, EITHER_MEMBER), longest=5 if DEEP else 3)
+    if steps == "typos and windows":
+        _go("three pairs", "x", [both], same=True, leave_out=PAGE if DEEP else (*PAGE, EITHER_MEMBER))
+    else:
+        _go("three pairs", "x", [both], leave_out=() if DEEP else (*WINDOW, EITHER_MEMBER), longest=5 if DEEP else 3)

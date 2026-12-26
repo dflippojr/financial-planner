@@ -107,9 +107,9 @@ UNPAIRED_REASONS = {
     TransferPair.Status.AUTO_MARKED: f"{_UNPAIRED}; it was marked automatically",
     TransferPair.Status.SUGGESTED: f"{_UNPAIRED}; it was a suggestion",
 }
-# On a pair the app marked by itself and took back for an earlier pair. It never returns like the
-# pairs above, but scoring may find it again. Says nothing about the other pair, which a viewer of
-# this one may not be allowed to see.
+# On a suggestion a returning pair replaced, kept only for the history of its rows. It never returns
+# like the pairs above, but scoring may find it again. Says nothing about the other pair, which a
+# viewer of this one may not be allowed to see.
 GAVE_WAY = "taken back by the app, which may pair these rows again"
 
 
@@ -370,6 +370,7 @@ def _snapshot_and_mark(pair, left, right, status, actor):
                 "leg_a_category_id_at_mark",
                 "leg_b_category_id_at_mark",
                 "decided_at",
+                "created_at",
                 "updated_at",
             )
         )
@@ -437,9 +438,15 @@ def _update_existing_pair(pair, scored, person, freed=()):
     pair.kind = scored["kind"]
     pair.reasons = scored["reasons"]
     if scored["confidence"] == TransferPair.Confidence.HIGH and not _touches(pair, freed):
-        _snapshot_and_mark(pair, scored["left"], scored["right"], TransferPair.Status.AUTO_MARKED, person)
+        _mark_as_new(pair, scored["left"], scored["right"], person)
     else:
         pair.save(update_fields=("confidence", "kind", "reasons", "updated_at"))
+
+
+def _mark_as_new(pair, left, right, actor):
+    """Mark a pair the app just found, or had only suggested. It comes after every pair the app marked earlier."""
+    pair.created_at = timezone.now()
+    _snapshot_and_mark(pair, left, right, TransferPair.Status.AUTO_MARKED, actor)
 
 
 def _restore_snapshot_category(leg, category_id, actor, record_history):
@@ -547,7 +554,7 @@ def _auto_mark_no_longer_qualifies(pair, left, right):
 
 
 def _record_app_unpairing(pair, previous_status):
-    """Note on a pair the app just un-paired which status it had, so `_return_unpaired_pairs` can put it back."""
+    """Note on a pair the app just un-paired which status it had, so a later refresh can put it back."""
     pair.reasons = [*_reasons_without_unpairing(pair), UNPAIRED_REASONS[previous_status]]
     pair.save(update_fields=("reasons", "updated_at"))
 
@@ -563,37 +570,58 @@ def _status_before_unpairing(pair):
     return next((status for status, reason in UNPAIRED_REASONS.items() if reason in pair.reasons), None)
 
 
-def _settle_confirmed_pairs(existing, locked_by_id, actor):
-    """Give every row to the pair a member confirmed last, among the confirmed pairs that hold (#1067).
+def _settle_marked_pairs(existing, locked_by_id, actor):
+    """Give every row to the pair that holds it by the rule in docs/requirements.md, "Which transfer pair holds a row" (#1067).
 
-    A member's decision stands until a member decides again about that pair, so
-    one the app un-paired is confirmed again as soon as its rows hold, and an
-    older one that had come back meanwhile waits in turn. Another pair a member
-    undid on a row does not matter: that Undo was about that pair (#635 is
-    about pairs the app marks by itself). `existing` holds every stored pair
-    that these can reach through shared rows.
+    First the pairs a member confirmed, the latest decision leading. A decision
+    stands until a member decides again about that pair, and another pair a
+    member undid on a row does not matter. Then the pairs the app marked by
+    itself, the first one leading, on the rows that are left. A pair that loses
+    a row waits with the status it had, so it is back once the row is free.
+    `existing` holds every stored pair that these can reach through shared rows.
     """
-    confirmed = TransferPair.Status.CONFIRMED
-    if not any(_status_before_unpairing(pair) == confirmed for pair in existing.values()):
+    if not any(_status_before_unpairing(pair) in _MARKED_PAIR_STATUSES for pair in existing.values()):
         return
+    freed = _freed_transaction_ids(existing.values())
     taken, losing, returning = set(), [], []
-    for pair in sorted(existing.values(), key=_decision_order, reverse=True):
-        if confirmed not in (pair.status, _status_before_unpairing(pair)):
-            continue
+    for pair, status in _marked_pairs_in_order(existing.values()):
         legs = {pair.leg_a_id, pair.leg_b_id}
-        if not legs & taken and _confirmed_pair_still_holds(*_pair_legs(pair, locked_by_id)):
+        if not legs & taken and _holds_as_marked(pair, status, *_pair_legs(pair, locked_by_id), freed):
             taken |= legs
-            if pair.status != confirmed:
-                returning.append(pair)
-        elif pair.status == confirmed:
-            losing.append(pair)
-    for pair in losing:
+            if pair.status != status:
+                returning.append((pair, status))
+        elif pair.status == status:
+            losing.append((pair, status))
+    for pair, status in losing:
         _unmark_exclusion(pair, *_pair_legs(pair, locked_by_id), actor)
-        _record_app_unpairing(pair, confirmed)
-    for pair in returning:
-        for guess in _locked_pairs_on_legs(pair, (TransferPair.Status.AUTO_MARKED,), existing):
-            _take_back_guess(guess, locked_by_id, actor)
-        _mark_again(pair, confirmed, existing, locked_by_id, actor)
+        _record_app_unpairing(pair, status)
+    for pair, status in returning:
+        _mark_again(pair, status, existing, locked_by_id, actor)
+
+
+def _marked_pairs_in_order(pairs):
+    """(pair, status it has or had) of the pairs that are marked or wait to be, the one that goes first leading."""
+    ranked = {status: [] for status in _MARKED_PAIR_STATUSES}
+    for pair in pairs:
+        status = _status_before_unpairing(pair) or pair.status
+        if status in ranked:
+            ranked[status].append(pair)
+    ranked[TransferPair.Status.CONFIRMED].sort(key=_decision_order, reverse=True)
+    ranked[TransferPair.Status.AUTO_MARKED].sort(key=lambda pair: (pair.created_at, pair.pk))
+    return [(pair, status) for status in (TransferPair.Status.CONFIRMED, TransferPair.Status.AUTO_MARKED)
+            for pair in ranked[status]]
+
+
+def _holds_as_marked(pair, status, left, right, freed):
+    if status == TransferPair.Status.CONFIRMED:
+        return _confirmed_pair_still_holds(left, right)
+    return pair.status == status or _may_return_as_marked(pair, left, right, freed)
+
+
+def _may_return_as_marked(pair, left, right, freed):
+    """Whether refresh would mark this pair by itself, but for other pairs: the app marks nothing on a leg of a pair a
+    member undid (#635)."""
+    return _legs_still_cancel(left, right) and _meets_auto_mark_evidence(left, right) and not _touches(pair, freed)
 
 
 def _decision_order(pair):
@@ -604,51 +632,30 @@ def _decision_order(pair):
     return True, pair.decided_at, pair.pk
 
 
-def _returning_status(pair, previous_status, left, right):
-    """The status a pair the app had marked or suggested takes back now, or None while it must stay undone.
+def _return_suggestions(existing, locked_by_id):
+    """Suggest again what the app had found and un-paired, once its rows match and are free (#1067).
 
-    It returns when the check that would have kept it passes again, so it ends
-    where it would be had it never been un-paired. Two rules of refresh still
-    hold: marking needs the wording and direction evidence, and the app marks
-    nothing on a leg of a pair a member undid (#635). Such a pair returns as a
-    suggestion. A confirmed pair on a leg blocks it; an auto-marked one gives
-    way (`_take_back_later_guesses`), but not to a mere suggestion.
+    Also a pair the app had marked, if it may only be a suggestion now. One that
+    may be marked waits for `_settle_marked_pairs`. Works on stored pairs, not on
+    the rows the actor sees: a member's window change un-pairs another member's
+    private rows, so putting it back must reach them too.
     """
-    if not _legs_still_cancel(left, right) or _pairs_on_legs(pair, (TransferPair.Status.CONFIRMED,)).exists():
-        return None
-    if previous_status == TransferPair.Status.AUTO_MARKED and _meets_auto_mark_evidence(left, right):
-        if not _pairs_on_legs(pair, (TransferPair.Status.UNDONE,)).filter(undone_at__isnull=False).exists():
-            return previous_status
-    if _pairs_on_legs(pair, (TransferPair.Status.SUGGESTED, TransferPair.Status.AUTO_MARKED)).exists():
-        return None
-    return TransferPair.Status.SUGGESTED
-
-
-def _return_unpaired_pairs(existing, locked_by_id, actor, *, marked):
-    """Pair again the rows of pairs the app had found and un-paired, once the reason is gone (#1067).
-
-    Works on stored pairs, not on the rows the actor sees: a member's window
-    change un-pairs another member's private rows, so putting it back must reach
-    them too. The pair un-paired first goes first: rows are in one marked pair at
-    a time, so it held a shared row first. Nothing saves an un-paired pair until
-    it returns, so `updated_at` is when it was un-paired.
-    """
-    found_by_app = (TransferPair.Status.AUTO_MARKED, TransferPair.Status.SUGGESTED)
-    waiting = [pair for pair in existing.values() if _status_before_unpairing(pair) in found_by_app]
-    for pair in sorted(waiting, key=lambda pair: (pair.updated_at, pair.pk)):
-        # Read again: a pair that returned before this one may have taken its place.
+    freed = _freed_transaction_ids(existing.values())
+    occupied = _occupied_transaction_ids(existing.values())
+    for pair in sorted(existing.values(), key=lambda pair: (pair.created_at, pair.pk)):
         previous_status = _status_before_unpairing(pair)
-        if previous_status is None:
+        if previous_status not in (TransferPair.Status.AUTO_MARKED, TransferPair.Status.SUGGESTED):
             continue
-        status = _returning_status(pair, previous_status, *_pair_legs(pair, locked_by_id))
-        if status == TransferPair.Status.SUGGESTED:
-            pair.reasons = _reasons_without_unpairing(pair)
-            pair.status = status
-            pair.confidence = TransferPair.Confidence.LOW
-            pair.save(update_fields=("status", "confidence", "reasons", "updated_at"))
-        elif status is not None and marked:
-            _take_back_later_guesses(pair, existing, locked_by_id, actor)
-            _mark_again(pair, status, existing, locked_by_id, actor)
+        left, right = _pair_legs(pair, locked_by_id)
+        if _touches(pair, occupied) or not _legs_still_cancel(left, right):
+            continue
+        if previous_status == TransferPair.Status.AUTO_MARKED and _may_return_as_marked(pair, left, right, freed):
+            continue
+        pair.reasons = _reasons_without_unpairing(pair)
+        pair.status = TransferPair.Status.SUGGESTED
+        pair.confidence = TransferPair.Confidence.LOW
+        pair.save(update_fields=("status", "confidence", "reasons", "updated_at"))
+        occupied |= {pair.leg_a_id, pair.leg_b_id}
 
 
 def _mark_again(pair, status, existing, locked_by_id, actor):
@@ -663,27 +670,6 @@ def _mark_again(pair, status, existing, locked_by_id, actor):
         leg.refresh_from_db(fields=["category", "category_source"])
     pair.reasons = _reasons_without_unpairing(pair)
     _snapshot_and_mark(pair, left, right, status, actor)
-
-
-def _take_back_later_guesses(pair, existing, locked_by_id, actor):
-    """Undo what the app paired by itself on the legs of a returning auto-marked pair while it was un-paired (#1067).
-
-    An auto-marked pair on a leg was marked after the returning one lost it,
-    because a row is in one marked pair at a time and a pair that returned
-    before did this to every later one. A later one that is itself un-paired
-    stops waiting, or it would push this pair out in turn.
-    """
-    for guess in _locked_pairs_on_legs(pair, (TransferPair.Status.AUTO_MARKED,), existing):
-        _take_back_guess(guess, locked_by_id, actor)
-    for other in _locked_pairs_on_legs(pair, (TransferPair.Status.UNDONE,), existing):
-        waits_as = _status_before_unpairing(other)
-        if waits_as not in (None, TransferPair.Status.CONFIRMED) and other.updated_at > pair.updated_at:
-            _give_way(other)
-
-
-def _take_back_guess(guess, locked_by_id, actor):
-    _unmark_exclusion(guess, *_pair_legs(guess, locked_by_id), actor)
-    _give_way(guess)
 
 
 def _give_way(pair):
@@ -918,8 +904,8 @@ def refresh_transfer_pairs(principal, *, actor=None, transaction_ids=None, previ
     locked_by_id = {item.pk: item for item in locked}
     _revalidate_marked_pairs(existing, locked_by_id, actor)
     if bring_back:
-        _settle_confirmed_pairs(existing, locked_by_id, actor)
-    _return_unpaired_pairs(existing, locked_by_id, actor, marked=bring_back)
+        _settle_marked_pairs(existing, locked_by_id, actor)
+    _return_suggestions(existing, locked_by_id)
     occupied = _occupied_transaction_ids(existing.values())
     freed = _freed_transaction_ids(existing.values())
     created = []
@@ -958,7 +944,7 @@ def refresh_transfer_pairs(principal, *, actor=None, transaction_ids=None, previ
         occupied.add(left.pk)
         occupied.add(right.pk)
         if scored["confidence"] == TransferPair.Confidence.HIGH and not _touches(pair, freed):
-            _snapshot_and_mark(pair, left, right, TransferPair.Status.AUTO_MARKED, actor)
+            _mark_as_new(pair, left, right, actor)
         created.append(pair)
     return created
 
