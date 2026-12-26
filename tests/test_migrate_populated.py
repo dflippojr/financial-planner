@@ -205,7 +205,7 @@ def test_populated_database_migrates_to_head(start):
         assert not new_apps.get_model("finance", "TransactionCorrectionHistory").objects.filter(
             refund_original_id__isnull=False
         ).exists()
-        # 0109 (#1091) stores a refund's category from before its link, and guesses nothing for old links.
+        # 0110 (#1091) stores a refund's category from before its link, and guesses nothing for old links.
         links = new_apps.get_model("finance", "RefundLink")
         assert links.objects.exists()
         assert not links.objects.exclude(category_id_before_link=None, category_source_before_link=None).exists()
@@ -248,6 +248,9 @@ def test_populated_database_migrates_to_head(start):
         Pair = new_apps.get_model("finance", "TransferPair")
         assert not Pair.objects.filter(status="auto_marked", leg_a__description="Synthetic plain move").exists()
         assert Pair.objects.filter(status="auto_marked", kind="card_payment").exists()
+        # 0109 (#1067): when a member confirmed a stored pair is not known, so no pair gets a time.
+        assert Pair.objects.filter(status="confirmed").exists()
+        assert not Pair.objects.filter(decided_at__isnull=False).exists()
         Person = new_apps.get_model("finance", "Person")
         assert Person.objects.filter(privacy_policy_dismissed_version__isnull=False).count() == 1
         assert not new_apps.get_model("finance", "Budget").objects.filter(rollover_started_month__year__lt=2000).exists()

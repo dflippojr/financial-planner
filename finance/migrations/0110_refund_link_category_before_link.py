@@ -10,7 +10,7 @@ class Migration(migrations.Migration):
     """
 
     dependencies = [
-        ("finance", "0108_lost_replacement_own_private_item"),
+        ("finance", "0109_transfer_pair_decided_at"),
     ]
 
     operations = [
