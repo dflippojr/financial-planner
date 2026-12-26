@@ -6,7 +6,7 @@ import it: the rule services import auto_notes, which imports bulk edit.
 
 from django.db.models import Q
 
-from .models import RuleApplicationEntry, Transaction, TransactionCorrectionHistory
+from .models import BulkEditUndo, RuleApplicationEntry, Transaction, TransactionCorrectionHistory
 
 
 def categories_before(entries, application):
@@ -48,19 +48,22 @@ def categories_before(entries, application):
     return result
 
 
-def without_rules_reversed_since(rows, since):
+def without_rules_reversed_since(rows, since, mark_actions):
     """Bulk-edit snapshot rows as they would read without the rules reversed after `since` (#1076).
 
     A snapshot taken at `since` may hold a category or an untracked-transfer mark
     that a rule had made. If that application was reversed later, reversal could
     not take it off the row, which held the bulk edit's value by then, so undo
     must not bring it back. A value a member set, or one from a rule still in
-    force, is returned as stored. The caller holds the rows' locks.
+    force, is returned as stored. `mark_actions` are the bulk actions that change
+    the mark. The caller holds the rows' locks.
     """
     categories = _categories_without_reversed(
         [item["id"] for item in rows if item["previous_category_source"] == Transaction.CategorySource.RULE], since
     )
-    unmarked = _marks_of_reversed_rules([item["id"] for item in rows if item.get("previous_untracked_transfer")], since)
+    unmarked = _marks_of_reversed_rules(
+        [item["id"] for item in rows if item.get("previous_untracked_transfer")], since, mark_actions
+    )
     result = []
     for item in rows:
         changes = {}
@@ -101,13 +104,14 @@ def _categories_without_reversed(transaction_ids, since):
     return result
 
 
-def _marks_of_reversed_rules(transaction_ids, since):
+def _marks_of_reversed_rules(transaction_ids, since, mark_actions):
     """The rows whose mark at `since` was made by a rule application that was reversed later.
 
     `since` is just after a bulk edit cleared the mark, so the only mark history
     after the application must be that edit's own; any other means a member or
-    another rule had set the mark by then. A mark on a file row SimpleFIN
-    replaced is the replacing row's mark (#1075).
+    another rule had set the mark by then. An earlier bulk edit that was undone
+    is no such change: it left two entries and the mark as it was. A mark on a
+    file row SimpleFIN replaced is the replacing row's mark (#1075).
     """
     if not transaction_ids:
         return set()
@@ -128,7 +132,17 @@ def _marks_of_reversed_rules(transaction_ids, since):
     marked = set()
     for transaction_id, retired_by_id, applied_at in entries:
         row_id = retired_by_id or transaction_id
-        later = [at for pk in {transaction_id, row_id} for at in changed_at.get(pk, ()) if at > applied_at]
-        if len(later) == 1:
+        row_ids = {transaction_id, row_id}
+        later = sum(at > applied_at for pk in row_ids for at in changed_at.get(pk, ()))
+        if later == 1 or (later > 1 and later == 1 + 2 * _undone_edits(row_ids, mark_actions, applied_at, since)):
             marked.add(row_id)
     return marked
+
+
+def _undone_edits(row_ids, actions, after, before):
+    """How many bulk edits with these actions changed one of these rows and were undone, all between two moments."""
+    # The snapshot is JSON, which SQLite cannot search for a row; undone edits are few.
+    snapshots = BulkEditUndo.objects.filter(
+        created_at__gt=after, undone_at__lte=before, snapshot__action__in=actions,
+    ).values_list("snapshot", flat=True)
+    return sum(any(row["id"] in row_ids for row in snapshot.get("rows") or []) for snapshot in snapshots)
