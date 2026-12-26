@@ -17,7 +17,7 @@ from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 
-from finance import recurring_services, refund_links
+from finance import recurring_services, refund_unlink
 from finance.ai.tools import default_tools
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
 from finance.cash_flow import income_by_category_report
@@ -38,7 +38,8 @@ from finance.models import (
 )
 from finance.monthly_review import has_changed_refund_links, review_for_viewer
 from finance.recurring_services import confirm_recurring_series, refresh_recurring_series
-from finance.refund_links import REFUND_NOT_LINKED, link_refund, unlink_refund
+from finance.refund_links import link_refund
+from finance.refund_unlink import REFUND_NOT_LINKED, unlink_refund
 from finance.rule_services import apply_rule, save_category_rule
 from finance.splits import SPLIT_REFUND_ERROR, assign_split_part_category, split_transaction, unsplit_transaction
 from finance.transaction_services import REFUND_AMOUNT_ERROR
@@ -640,8 +641,8 @@ def test_an_unlink_locks_what_link_refund_locks_in_the_same_order(monkeypatch):
     owner, purchase, deposit = _linked()
     calls = []
     for name in ("lock_accounts_and_transactions", "locked_refund_links"):
-        original = getattr(refund_links, name)
-        monkeypatch.setattr(refund_links, name, lambda *args, _name=name, _original=original: (
+        original = getattr(refund_unlink, name)
+        monkeypatch.setattr(refund_unlink, name, lambda *args, _name=name, _original=original: (
             calls.append((_name, args[-1])), _original(*args))[1])
     unlink_refund(owner, deposit.pk)
     assert calls == [("lock_accounts_and_transactions", [deposit, purchase]), ("locked_refund_links", [purchase.pk])]
@@ -695,7 +696,7 @@ def test_a_second_unlink_is_refused_and_writes_nothing():
 def test_an_unlink_that_waited_checks_the_link_again_under_the_locks(monkeypatch, competing):
     owner, purchase, deposit = _linked()
     other = make_transaction(owner, purchase.account, amount_minor=-60_000, description="Synthetic other store")
-    lock = refund_links.lock_accounts_and_transactions
+    lock = refund_unlink.lock_accounts_and_transactions
 
     def commit_first():
         unlink_refund(owner, deposit.pk)
@@ -703,11 +704,11 @@ def test_an_unlink_that_waited_checks_the_link_again_under_the_locks(monkeypatch
             link_refund(owner, deposit.pk, (purchase if competing == "relink_same" else other).pk)
 
     def lock_after_the_other_request(*args):
-        monkeypatch.setattr(refund_links, "lock_accounts_and_transactions", lock)
+        monkeypatch.setattr(refund_unlink, "lock_accounts_and_transactions", lock)
         Context().run(commit_first)
         return lock(*args)
 
-    monkeypatch.setattr(refund_links, "lock_accounts_and_transactions", lock_after_the_other_request)
+    monkeypatch.setattr(refund_unlink, "lock_accounts_and_transactions", lock_after_the_other_request)
     with pytest.raises(ValidationError, match=REFUND_NOT_LINKED):
         # Without its own savepoint: on one connection, a refusal would roll the other request back too.
         unlink_refund.__wrapped__(owner, deposit.pk)
@@ -734,7 +735,7 @@ def test_postgres_two_requests_on_one_refund_wait_for_each_other(competing):
     }[competing]
 
     errors = race_two_transactions(
-        lambda: unlink_refund(owner, deposit.pk), action, refund_links, "lock_accounts_and_transactions",
+        lambda: unlink_refund(owner, deposit.pk), action, refund_unlink, "lock_accounts_and_transactions",
     )
 
     assert errors["first"] is None

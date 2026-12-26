@@ -71,7 +71,8 @@ from .possible_double_counts import PAIRS_PER_PAGE, possible_double_counts, with
 from .provisional_flags import overtaken_q
 from .provisional_rows import confirm_gap_row
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for, income_and_spending_totals, with_transfer_state
-from .refund_links import link_refund, REFUND_LINK_STANDS, unlink_refund
+from .refund_links import link_refund, REFUND_LINK_STANDS
+from .refund_unlink import unlink_refund
 from .splits import SPLIT_REFUND_ERROR, assign_split_part_category, split_transaction, unsplit_transaction
 from .transfer_pairing import (
     refresh_transfer_pairs,

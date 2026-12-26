@@ -16,7 +16,8 @@ from finance.category_services import assign_category
 from finance.ledger_counting import income_and_spending_totals
 from finance.lifecycle_services import leave_household
 from finance.models import Account, Transaction, TransactionCorrectionHistory, TransactionSplit, TransferPair
-from finance.refund_links import link_refund, unlink_refund
+from finance.refund_links import link_refund
+from finance.refund_unlink import unlink_refund
 from finance.splits import split_transaction
 from finance.transfer_pairing import refresh_transfer_pairs, undo_transfer_pair
 from tests import test_untracked_transfers as untracked
@@ -200,14 +201,14 @@ def test_a_whole_category_comes_back_also_after_a_correction_or_a_pair(before, c
 
 
 def test_a_split_unlink_locks_every_account_the_pair_refresh_reads_before_the_rows(world, monkeypatch):
-    from finance import refund_links
+    from finance import refund_unlink
 
     _purchase, deposit = _shared_linked_split(world)
     calls = []
-    real_rows = refund_links.lock_accounts_and_transactions
-    monkeypatch.setattr(refund_links, "lock_refund_dependency_accounts", lambda ids: (
+    real_rows = refund_unlink.lock_accounts_and_transactions
+    monkeypatch.setattr(refund_unlink, "lock_refund_dependency_accounts", lambda ids: (
         calls.append(set(ids)), lock_refund_dependency_accounts(ids))[1])
-    monkeypatch.setattr(refund_links, "lock_accounts_and_transactions", lambda *args: (
+    monkeypatch.setattr(refund_unlink, "lock_accounts_and_transactions", lambda *args: (
         calls.append("rows"), real_rows(*args))[1])
     unlink_refund(world["member"], deposit.pk)
     # Once: without the first call the refresh would find a new account and start the unlink again.

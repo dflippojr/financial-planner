@@ -23,7 +23,8 @@ from finance.models import (
     Transaction,
     TransferPair,
 )
-from finance.refund_links import link_refund, unlink_refund
+from finance.refund_links import link_refund
+from finance.refund_unlink import unlink_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule, set_rule_enabled
 from finance.splits import split_transaction
 from finance.transfer_pairing import confirm_transfer_pair, refresh_transfer_pairs, restore_transfer_pair, undo_transfer_pair

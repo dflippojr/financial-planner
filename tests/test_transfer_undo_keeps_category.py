@@ -13,7 +13,8 @@ from django.urls import reverse
 from finance.bulk_edit_services import ACTION_CATEGORY, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category
 from finance.models import AuditEvent, RefundLink, Transaction, TransactionCorrectionHistory, TransferPair
-from finance.refund_links import link_refund, unlink_refund
+from finance.refund_links import link_refund
+from finance.refund_unlink import unlink_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule
 from finance.transfer_pairing import (
     refresh_transfer_pairs,
