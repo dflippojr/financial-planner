@@ -30,6 +30,7 @@ from .models import (
     TransactionCorrectionHistory,
     person_for,
 )
+from .rule_history import without_rules_reversed_since
 from .tag_services import NOTE_TOO_LONG
 from .untracked_transfers import set_mark
 from .account_locks import refund_dependency_transaction, lock_refund_dependency_accounts
@@ -530,6 +531,9 @@ def undo_bulk_edit(principal, undo_id):
     locked, refunds, saved_refunds = _lock_rows(
         person, unlocked, with_refunds=action == ACTION_CATEGORY, optional_ids=_saved_refund_ids(rows)
     )
+    if action in SPENDING_ACTIONS:
+        # Under the row locks: a rule reversed since the bulk edit stays reversed (#1076).
+        rows = without_rules_reversed_since(rows, record.created_at, UNTRACKED_ACTIONS)
     # After the household lock: a membership exit either committed first and is
     # seen here, or waits for this undo to finish.
     boundary = CategoryBoundary(person)
