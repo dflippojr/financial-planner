@@ -30,6 +30,7 @@ from finance.recurring_services import (
 )
 from finance.transaction_services import correct_transaction
 from finance.untracked_transfers import mark_untracked_transfer
+from tests.helpers import without_form_tokens
 from tests.test_alerts import signed_in
 from tests.test_recurring import make_account, make_household, make_person, make_transaction
 
@@ -118,8 +119,7 @@ def _values(series):
 def _page(person, name, **params):
     response = signed_in(person).get(reverse(name), params, follow=True)
     assert response.status_code == 200
-    # Form tokens are random text and could spell anything.
-    return re.sub(r"[A-Za-z0-9]{64}", "", response.content.decode())
+    return without_form_tokens(response.content.decode())
 
 
 def _shown_to(person):
