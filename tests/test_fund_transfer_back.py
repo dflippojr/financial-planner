@@ -5,15 +5,17 @@ All data is synthetic.
 """
 
 import re
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils import timezone
 
 from finance import fund_draw_downs, fund_services
+from finance.audit_services import purge_old_events
 from finance.bills_calendar import calendar_inputs
 from finance.fund_draw_downs import apply_fund_draw_downs
 from finance.fund_projection import apply_fund_set_asides
@@ -559,6 +561,77 @@ def test_a_draw_down_undone_by_a_member_who_deleted_their_data_stays_undone(shar
     assert (shared.held, _entry(shared)) == (BILL, (-BILL, True, None))
     (row,) = [row for row in fund_history(shared.owner, shared.fund) if row.entry.kind == "draw_down"]
     assert not row.put_back
+
+
+def _draw_down_row(shared):
+    (row,) = [row for row in fund_history(shared.owner, shared.fund) if row.entry.kind == "draw_down"]
+    return row
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_an_app_put_back_is_drawn_again_after_a_member_deleted_their_data(shared, deleted):
+    pair = shared.member_marks(shared.savings)
+    assert shared.held == BILL
+    if deleted:
+        delete_member_data(shared.member)
+    assert _draw_down_row(shared).put_back
+    undo_transfer_pair(shared.owner, pair.pk)
+    apply_fund_draw_downs(today=TODAY)
+    assert (shared.held, fund_due_date(shared.fund, TODAY)) == (0, NEXT_DUE)
+
+
+def test_an_app_put_back_is_still_known_when_the_audit_trail_has_expired(shared):
+    pair = shared.member_marks(shared.savings)
+    purge_old_events(now=timezone.now() + timedelta(days=settings.AUDIT_RETENTION_DAYS + 1))
+    assert not AuditEvent.objects.filter(metadata__operation="fund_put_back").exists()
+    delete_member_data(shared.member)
+    assert _draw_down_row(shared).put_back
+    undo_transfer_pair(shared.owner, pair.pk)
+    apply_fund_draw_downs(today=TODAY)
+    assert (shared.held, fund_due_date(shared.fund, TODAY)) == (0, NEXT_DUE)
+
+
+def test_the_last_undo_decides_after_the_member_deleted_their_data(shared):
+    """The app puts the money back and draws it again; then a member undoes the same draw-down by hand."""
+    pair = shared.member_marks(shared.savings)
+    undo_transfer_pair(shared.owner, pair.pk)
+    apply_fund_draw_downs(today=TODAY)
+    undo_draw_down(shared.member, _draw_down_row(shared).entry)
+    delete_member_data(shared.member)
+    apply_fund_draw_downs(today=TODAY)
+    assert (shared.held, _entry(shared)) == (BILL, (-BILL, True, None))
+    assert not _draw_down_row(shared).put_back
+
+
+def test_an_app_put_back_is_known_on_the_row_that_replaced_the_payment(shared):
+    shared.member_marks(shared.savings)
+    synced = make_transaction(shared.owner, shared.checking, on=DUE, amount_minor=-BILL,
+                              description="SYNTHETIC CAR INSURANCE")
+    # What a sync does with the row it retires (provisional_rows).
+    FundEntry.objects.filter(transaction=shared.payment).update(transaction=synced)
+    Transaction.objects.filter(pk=shared.payment.pk).update(status="archived", archived_at=timezone.now())
+    delete_member_data(shared.member)
+    assert _draw_down_row(shared).put_back
+    apply_fund_draw_downs(today=TODAY)
+    assert (shared.held, fund_due_date(shared.fund, TODAY)) == (0, NEXT_DUE)
+
+
+@pytest.mark.parametrize("by_member", [False, True])
+def test_who_took_the_rest_out_is_still_known_after_a_member_deleted_their_data(shared, by_member):
+    if by_member:
+        # What releasing a shortfall by hand writes.
+        FundEntry.objects.create(goal=shared.fund, kind="release", reason="balance_drop", amount_minor=-5_000,
+                                 entry_date=TODAY, actor=shared.member)
+    else:
+        other = make_fund(shared.owner, shared.savings, name="Synthetic Trip", household=shared.household)
+        assign_to_fund(shared.owner, other, 300_000, today=TODAY)
+        shared.member_marks(shared.savings)
+        make_transaction(shared.owner, shared.checking, on=date(2026, 12, 12), amount_minor=-115_000,
+                         description="SYNTHETIC CAR INSURANCE CO")
+        apply_fund_draw_downs(today=TODAY)
+    delete_member_data(shared.member)
+    (row,) = [row for row in fund_history(shared.owner, shared.fund) if row.entry.kind == "release"]
+    assert (row.entry.actor, row.released_by_app) == (None, not by_member)
 
 
 def test_without_room_every_member_is_told_and_no_account_of_the_pair_is_named(shared):
