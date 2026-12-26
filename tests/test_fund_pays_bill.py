@@ -5,6 +5,7 @@ Synthetic data only.
 
 import json
 from datetime import date, timedelta
+from itertools import accumulate
 
 import pytest
 from django.urls import reverse
@@ -139,13 +140,105 @@ def test_a_full_fund_pays_its_bill_and_the_next_goal_is_funded_on_time(home):
 
 
 @pytest.mark.parametrize("held", [0, 60_000, BILL - 1])
-def test_a_fund_that_holds_less_than_its_bill_is_counted_as_before(home, held):
+def test_a_fund_that_is_not_full_pays_with_what_it_holds_and_the_rest_leaves_once(home, held):
+    """600.00 in the fund for a 1,200.00 bill: the plan takes 600.00 in total, not 1,800.00."""
     home.pay()
-    fund = home.fund(home.item(), held)
+    fund, trip = home.fund(home.item(), held), home.trip()
 
-    assert _surplus(home.owner) == _money(PAY - BILL, PAY, PAY)
-    (row,) = build_funding_plan(home.owner, today=TODAY).rows
-    assert (row.goal, row.remaining_minor) == (fund, BILL - held)
+    for person in home.people:
+        for scope in ("", fund.scope):
+            assert _surplus(person, scope=scope) == _money(PAY - (BILL - held), PAY, PAY)
+            assert [month.net_minor for month in _cash_flow(person, scope=scope)] == [PAY - (BILL - held), PAY, PAY]
+        rows = {row.goal.pk: row for row in build_funding_plan(person, today=TODAY).rows}
+        # The rest of the bill is found in its own month, so the fund is on time.
+        assert (rows[fund.pk].funded_month, rows[fund.pk].check) == (DECEMBER, "on_time")
+        assert rows[fund.pk].remaining_minor == BILL - held
+        assert rows[trip.pk].funded_month == JANUARY and _chat_month(person, trip) == "2027-01"
+
+
+def _taken(person, *, today=TODAY, pay=PAY, horizon=6):
+    """What the fund and its bill take in total by the end of each month: (funding plan, Cash flow page)."""
+    plan = build_funding_plan(person, today=today, horizon=horizon)
+    assert not plan.everyday_minor
+    by_plan = [pay - month.surplus_minor + month.goals_minor for month in plan.months]
+    by_cash_flow = [pay - month.net_minor for month in _cash_flow(person, today=today, horizon=horizon)]
+    return list(accumulate(by_plan)), list(accumulate(by_cash_flow))
+
+
+@pytest.mark.parametrize("held", [0, 60_000, BILL])
+@pytest.mark.parametrize("due", [date(2026, 12, 10), date(2027, 2, 10)])
+def test_the_plan_and_cash_flow_take_the_same_for_a_bill_by_the_month_it_is_due(home, held, due):
+    home.pay()
+    home.fund(home.item(due=due), held)
+
+    for person in home.people:
+        plan, cash_flow = _taken(person)
+        bill_month = (due.year - 2026) * 12 + due.month - 12
+        # Until then the plan fills the fund at once, and the Cash flow page a part each month.
+        assert plan[bill_month:] == cash_flow[bill_month:] == [BILL - held] * (6 - bill_month)
+        assert all(ours >= theirs for ours, theirs in zip(plan, cash_flow, strict=True))
+
+
+@pytest.mark.parametrize("held", [0, 4_000, 10_000, 25_000])
+@pytest.mark.parametrize("cadence", [Cadence.MONTHLY, Cadence.WEEKLY])
+def test_the_plan_and_cash_flow_take_the_same_every_month_for_a_repeating_bill(home, held, cadence):
+    home.pay()
+    home.fund(home.item(amount=10_000, due=date(2026, 11, 10), cadence=cadence), held)
+
+    for person in home.people:
+        plan, cash_flow = _taken(person)
+        assert plan == cash_flow
+
+
+def test_a_fund_that_is_still_being_filled_in_its_bills_month(home):
+    make_item(home.owner, name="Synthetic Pay", amount=50_000, start=DECEMBER, cadence=Cadence.MONTHLY,
+              household=home.household, kind=PlannedItem.Kind.INCOME)
+    fund, trip = home.fund(home.item(due=date(2027, 2, 10)), 10_000), home.trip()
+
+    # 500.00 goes into the fund in December and in January. February's bill still needs 100.00.
+    plan = build_funding_plan(home.owner, today=TODAY, horizon=6)
+    assert [month.surplus_display for month in plan.months] == _money(50_000, 50_000, 40_000, 50_000, 50_000, 50_000)
+    rows = {row.goal.pk: row for row in plan.rows}
+    assert (rows[fund.pk].funded_month, rows[fund.pk].check) == (FEBRUARY, "on_time")
+    assert rows[trip.pk].funded_month == date(2027, 4, 1)
+    trip.delete()
+    ours, theirs = _taken(home.owner, pay=50_000)
+    assert ours[2:] == theirs[2:] == [BILL - 10_000] * 4
+
+
+def test_a_goal_ranked_first_gets_the_surplus_until_the_bill_is_due(home):
+    home.pay()
+    fund, trip = home.fund(home.item(due=JANUARY), 60_000), home.trip()
+    SavingsGoal.objects.filter(pk=fund.pk).update(priority=3)
+    SavingsGoal.objects.filter(pk=trip.pk).update(target_amount_minor=2 * PAY)
+
+    plan = build_funding_plan(home.owner, today=TODAY)
+    # The bill has to be paid in January, so it comes before the trip then.
+    assert [month.surplus_display for month in plan.months] == _money(PAY, PAY - 60_000, PAY)
+    assert {row.goal.pk: row.funded_month for row in plan.rows} == {trip.pk: FEBRUARY, fund.pk: JANUARY}
+
+
+@pytest.mark.parametrize("cadence, funded", [(Cadence.ONE_TIME, None), (Cadence.ANNUAL, date(2027, 3, 1))])
+def test_a_bill_the_surplus_cannot_pay_leaves_its_fund_late(home, cadence, funded):
+    make_item(home.owner, name="Synthetic Pay", amount=50_000, start=DECEMBER, cadence=Cadence.MONTHLY,
+              household=home.household, kind=PlannedItem.Kind.INCOME)
+    fund = home.fund(home.item(cadence=cadence), 0)
+    SavingsGoal.objects.filter(pk=fund.pk).update(time_sensitive=True)
+
+    plan = build_funding_plan(home.owner, today=TODAY, horizon=6)
+    assert plan.months[0].surplus_display == format_minor(50_000 - BILL)
+    (row,) = plan.rows
+    # A one-time bill is over then, and nothing more is saved for it. A yearly one is saved for again.
+    assert (row.funded_month, row.check, row.flagged) == (funded, "late", True)
+    assert sum(month.goals_minor for month in plan.months) == (0 if funded is None else BILL)
+
+
+def test_a_one_time_bill_due_this_month_takes_nothing_from_later_months(home):
+    home.pay()
+    home.fund(home.item(due=date(2026, 11, 10)), 60_000)
+
+    plan, cash_flow = _taken(home.owner)
+    assert plan == cash_flow == [0] * 6
 
 
 @pytest.mark.parametrize("change", ["archived", "completed", "another bill", "unlinked"])
@@ -178,28 +271,31 @@ def test_a_fund_whose_account_the_other_member_cannot_see_pays_nothing_for_anyon
             assert _surplus(person, scope=scope) == _money(PAY - BILL, PAY, PAY)
 
 
-def test_a_fund_pays_only_the_bills_that_it_holds_enough_for(home):
+def test_a_fund_pays_no_more_than_it_holds(home):
     home.pay()
-    home.fund(home.item(amount=10_000, due=date(2026, 11, 10), cadence=Cadence.MONTHLY), 25_000, target=25_000)
+    home.fund(home.item(amount=10_000, due=date(2026, 11, 10), cadence=Cadence.MONTHLY), 25_000)
 
-    # 100.00 goes to November's bill, which is still to come, and 100.00 to December's. 50.00 cannot pay January's.
-    assert _surplus(home.owner) == _money(PAY, PAY - 10_000, PAY - 10_000)
+    # 100.00 goes to November's bill, which is still to come, 100.00 to December's and 50.00 to January's.
+    assert _surplus(home.owner) == _money(PAY, PAY - 5_000, PAY - 10_000)
 
 
-def test_a_weekly_bill_leaves_the_surplus_for_each_week_the_fund_cannot_pay(home):
+def test_a_weekly_bill_leaves_the_surplus_as_far_as_the_fund_cannot_pay(home):
     home.pay()
     home.fund(home.item(amount=10_000, due=DECEMBER, cadence=Cadence.WEEKLY), 35_000, target=40_000)
 
-    # Five Tuesdays in December, and the fund pays three of them.
-    assert _surplus(home.owner) == _money(PAY - 2 * 10_000, PAY - 4 * 10_000, PAY - 4 * 10_000)
+    # Five Tuesdays in December: the fund pays 350.00 of 500.00.
+    assert _surplus(home.owner) == _money(PAY - 15_000, PAY - 4 * 10_000, PAY - 4 * 10_000)
 
 
 def test_each_of_two_funds_pays_its_own_bill_on_the_same_day(home):
     home.pay()
     home.fund(home.item(amount=20_000), 20_000)
-    home.fund(home.item(name="Synthetic Tuition", amount=30_000), 29_000, name="Synthetic School")
+    home.fund(home.item(name="Synthetic Tuition", amount=30_000), 12_000, name="Synthetic School")
 
-    assert _surplus(home.owner) == _money(PAY - 30_000, PAY, PAY)
+    assert _surplus(home.owner) == _money(PAY - 18_000, PAY, PAY)
+    for person in home.people:
+        plan, cash_flow = _taken(person)
+        assert plan == cash_flow == [18_000] * 6
 
 
 @pytest.mark.parametrize("closing", ["open", "archived"])
@@ -464,3 +560,87 @@ def test_a_payment_from_before_the_link_ends_the_late_expense_too(home):
 
     for person in home.people:
         assert _late(person, home.checking) == SETTLED
+
+
+# -- 5: a bill that is paid early leaves the calendar as soon as its fund knows --
+
+
+SOON = date(2026, 11, 8)
+
+
+def _expected(person, account, *, today=TODAY, scope=""):
+    """The days the calendar expects a bill on, the month's last balance, and the day of the low-balance warning."""
+    save_calendar_settings(person, account_ids=[account.pk], threshold_minor=100_000)
+    calendar = build_month(person, year=2026, month=11, today=today, scope=scope, account_ids=[account.pk])
+    days = [row.date for row in calendar.days for item in row.items if item.expected]
+    assert [entry.date for entry in calendar.upcoming] == [day for day in days if day < today + timedelta(days=7)]
+    return days, calendar.days[-1].balance_minor, first_below_in_next_days(person, today=today)
+
+
+COMING = ([SOON], 200_000 - BILL, SOON)
+GONE = ([], 200_000, None)
+
+
+@pytest.mark.parametrize("undo", ["undone", "import undone", "unlinked", "account deleted"])
+def test_a_bill_paid_early_leaves_the_calendar_at_once_and_comes_back(home, undo):
+    fund = home.fund(home.item(due=SOON, cadence=Cadence.ANNUAL), BILL)
+    payment = home.payment(date(2026, 11, 4), 110_000, account=home.account("Synthetic Other"))
+    for person in home.people:
+        assert _expected(person, home.checking) == COMING
+
+    (entry,) = apply_fund_draw_downs(today=TODAY)
+    for person in home.people:
+        for scope in ("", fund.scope):
+            assert _expected(person, home.checking, scope=scope) == GONE
+        assert _expected(person, home.checking, today=SOON) == GONE
+    # Also with no account chosen, when there is no balance to show.
+    calendar = build_month(home.owner, year=2026, month=11, today=TODAY)
+    assert not [item for row in calendar.days for item in row.items if item.expected]
+
+    if undo == "undone":
+        undo_draw_down(home.owner, entry)
+    elif undo == "import undone":
+        Transaction.objects.filter(pk=payment.pk).update(status=Transaction.Status.ARCHIVED, archived_at=timezone.now())
+    elif undo == "unlinked":
+        link_item(fund, None, linked_on=None)
+    else:
+        payment.delete()
+    for person in home.people:
+        assert _expected(person, home.checking) == COMING
+
+
+def test_only_the_paid_date_of_a_repeating_bill_leaves_the_calendar(home):
+    home.fund(home.item(amount=10_000, due=SOON, cadence=Cadence.WEEKLY), 10_000)
+    home.payment(date(2026, 11, 5), 10_000, account=home.account("Synthetic Other"))
+    assert len(apply_fund_draw_downs(today=TODAY)) == 1
+
+    days = [date(2026, 11, 15), date(2026, 11, 22), date(2026, 11, 29)]
+    assert _expected(home.owner, home.checking)[:2] == (days, 200_000 - 3 * 10_000)
+
+
+def test_a_bill_paid_early_stays_for_a_member_who_cannot_see_the_payments_account(db, set_today):
+    home = Home(shared=True)
+    home.fund(home.item(due=SOON), BILL)
+    other = home.account("Synthetic Other")
+    home.payment(date(2026, 11, 4), account=other)
+    apply_fund_draw_downs(today=TODAY)
+    Account.objects.filter(pk=other.pk).update(scope=Account.Scope.PRIVATE, household=None, share_mode="")
+
+    assert _expected(home.owner, home.checking) == GONE
+    assert _expected(home.member, home.checking) == COMING
+
+
+def test_a_bill_paid_early_before_the_link_leaves_the_calendar(home):
+    home.payment(date(2026, 11, 4), account=home.account("Synthetic Other"))
+    home.fund(home.item(due=SOON), 0, linked_on=LINKED)
+
+    for person in home.people:
+        assert _expected(person, home.checking) == GONE
+
+
+def test_a_bill_due_today_that_is_paid_from_the_chosen_account_counts_once(home):
+    home.fund(home.item(due=TODAY), BILL)
+    home.payment(TODAY)
+    assert _expected(home.owner, home.checking)[1] == 200_000 - 2 * BILL
+    apply_fund_draw_downs(today=TODAY)
+    assert _expected(home.owner, home.checking)[:2] == ([], 200_000 - BILL)
