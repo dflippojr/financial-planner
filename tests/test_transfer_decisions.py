@@ -1,0 +1,283 @@
+"""A member's decision about a transfer pair stands, whatever the app does with its rows (#1067).
+
+The rule is in docs/requirements.md, "Which transfer pair holds a row".
+tests/test_transfer_decision_sequences.py goes through every sequence of steps;
+these are the cases a person would tell. All rows are synthetic.
+"""
+
+from datetime import date
+
+import pytest
+from django.test import Client
+from django.urls import reverse
+
+from finance.models import Account, Transaction, TransactionCorrectionHistory, TransferPair
+from finance.transfer_pairing import (
+    confirm_transfer_pair,
+    refresh_transfer_pairs,
+    restore_transfer_pair,
+    set_transfer_window_days,
+    undo_transfer_pair,
+)
+from tests.test_categorization import make_account, make_transaction
+from tests.test_transfer_pair_guesses import (
+    RentWorld,
+    _assert_settled,
+    _between,
+    _fix,
+    _legs,
+    _marked,
+    _row,
+    _shared_rent,
+    _shown,
+    _typo,
+)
+from tests.test_transfer_pair_returns import AUTO, CONFIRMED, SUGGESTED, UNDONE, World
+
+pytestmark = pytest.mark.django_db
+
+
+def _click(world, action, pair, person=None):
+    client = Client()
+    client.force_login((person or world.owner).user)
+    response = client.post(reverse("transfer-review"), {"action": action, "pair_id": pair.pk})
+    assert response.status_code == 302
+
+
+# An Undo is about its own pair ------------------------------------------------
+
+
+def test_a_confirmed_pair_returns_as_confirmed_after_the_wrong_guess_was_undone():
+    world = RentWorld()
+    before = _shown(world.owner)
+    _typo(world, world.out)
+    assert world.guess.status == AUTO
+    _click(world, "undo", world.guess)
+
+    _fix(world, world.out)
+
+    assert world.pair.status == CONFIRMED and world.guess.status == UNDONE
+    assert _shown(world.owner) == before
+    _assert_settled(world)
+
+
+def test_a_confirmed_pair_beside_an_undone_guess_survives_a_typo():
+    world = RentWorld()
+    _typo(world, world.out)
+    undo_transfer_pair(world.owner, world.guess.pk)
+    Transaction.objects.filter(pk=world.out.pk).update(amount_minor=-50000)
+    TransferPair.objects.filter(pk=world.pair.pk).update(status=SUGGESTED, reasons=[])
+    confirm_transfer_pair(world.owner, world.pair.pk)
+    before = _shown(world.owner)
+    _assert_settled(world)
+
+    _typo(world, world.out)
+    _fix(world, world.out)
+
+    assert world.pair.status == CONFIRMED
+    assert _shown(world.owner) == before
+    _assert_settled(world)
+
+
+def test_another_members_undo_of_a_pair_the_owner_cannot_see_leaves_the_owners_pair_confirmed():
+    world = World(wording=False)
+    TransferPair.objects.all().delete()
+    joint = make_account(world.owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD,
+                         household=world.household, share_mode=Account.ShareMode.CO_OWNED)
+    Transaction.objects.filter(pk=world.into.pk).update(account=joint)
+    refresh_transfer_pairs(world.owner)
+    confirm_transfer_pair(world.owner, world.pair.pk)
+    private = make_transaction(world.member, make_account(world.member, name="Synthetic Private"),
+                               transaction_date=date(2026, 1, 3), amount_minor=-50000,
+                               description="Synthetic online transfer")
+    _typo(world, world.out)
+    refresh_transfer_pairs(world.member)
+    hidden = _between(private, world.into)
+    assert hidden.status == AUTO
+    _click(world, "undo", hidden, world.member)
+
+    _fix(world, world.out)
+
+    assert world.pair.status == CONFIRMED
+    _assert_settled(world)
+
+
+# The latest decision holds the row --------------------------------------------
+
+
+def _two_confirmed():
+    """The transfer was confirmed first; the rent cheque's pair on the same credit was confirmed last."""
+    world = RentWorld()
+    # Without wording the second pair is only suggested, and the member confirms it.
+    Transaction.objects.filter(pk=world.into.pk).update(description="SYN MOVE IN")
+    Transaction.objects.filter(pk=world.out.pk).update(description="SYN MOVE OUT")
+    _typo(world, world.out)
+    assert world.guess.status == SUGGESTED
+    confirm_transfer_pair(world.owner, world.guess.pk)
+    _fix(world, world.out)
+    assert world.guess.status == CONFIRMED and world.pair.status == UNDONE
+    return world
+
+
+def test_the_pair_confirmed_last_returns_after_its_own_typo():
+    world = _two_confirmed()
+    before = _shown(world.owner)
+
+    _typo(world, world.rent)
+    assert world.pair.status == CONFIRMED  # nothing newer wants the row now
+    _assert_settled(world)
+    _fix(world, world.rent)
+
+    assert world.guess.status == CONFIRMED and world.pair.status == UNDONE
+    assert _shown(world.owner) == before
+    _assert_settled(world)
+
+
+def test_restore_is_a_decision_like_confirm():
+    world = _two_confirmed()
+    undo_transfer_pair(world.owner, world.guess.pk)
+    refresh_transfer_pairs(world.owner)
+    assert world.pair.status == CONFIRMED
+    undo_transfer_pair(world.owner, world.pair.pk)
+    restore_transfer_pair(world.owner, world.guess.pk)
+    _typo(world, world.rent)
+    restore_transfer_pair(world.owner, world.pair.pk)  # now the first pair is the latest decision
+
+    _fix(world, world.rent)
+    assert _marked() == {_legs(world.out, world.into)}
+    _assert_settled(world)
+    _typo(world, world.out)
+    assert _marked() == {_legs(world.rent, world.into)}
+    _fix(world, world.out)
+    assert _marked() == {_legs(world.out, world.into)}
+    _assert_settled(world)
+
+
+def _three_confirmed():
+    """Pairs a-x, a-b and b-y, each confirmed while the one before it could not hold."""
+    world = World(wording=False)
+    TransferPair.objects.all().delete()
+    Transaction.objects.filter(pk__in=(world.out.pk, world.into.pk)).delete()
+    joint = make_account(world.owner, name="Synthetic Joint", scope=Account.Scope.HOUSEHOLD,
+                         household=world.household, share_mode=Account.ShareMode.CO_OWNED)
+    second = make_account(world.owner, name="Synthetic Second Joint", scope=Account.Scope.HOUSEHOLD,
+                          household=world.household, share_mode=Account.ShareMode.CO_OWNED)
+    on = {"transaction_date": date(2026, 1, 5), "description": "SYN MOVE"}
+    a = make_transaction(world.owner, joint, amount_minor=-50000, **on)
+    b = make_transaction(world.owner, second, amount_minor=50000, **on)
+    x = make_transaction(world.owner, world.savings, amount_minor=50000, **on)
+    y = make_transaction(world.member, make_account(world.member, name="Synthetic Private"), amount_minor=-50000, **on)
+    rows = {"a": a, "b": b, "x": x, "y": y}
+
+    def set_amount(name, right):
+        row = rows[name]
+        wrong = {"a": -70001, "b": 70002, "x": 70003, "y": -70004}
+        amount = {"a": -50000, "b": 50000, "x": 50000, "y": -50000}[name] if right else wrong[name]
+        Transaction.objects.filter(pk=row.pk).update(amount_minor=amount)
+        for person in (world.owner, world.member):
+            refresh_transfer_pairs(person)
+
+    def confirm(one, other, person):
+        for name in rows:
+            if name not in (one, other):
+                set_amount(name, right=False)
+        set_amount(one, right=True)
+        set_amount(other, right=True)
+        refresh_transfer_pairs(person)
+        pair = _between(rows[one], rows[other])
+        if pair.status == SUGGESTED:
+            confirm_transfer_pair(person, pair.pk)
+        assert pair.status in (SUGGESTED, CONFIRMED)
+
+    return world, rows, set_amount, confirm
+
+
+def test_of_three_confirmed_pairs_a_freed_row_goes_to_the_latest_one():
+    world, rows, set_amount, confirm = _three_confirmed()
+    confirm("a", "x", world.owner)
+    confirm("a", "b", world.owner)
+    confirm("b", "y", world.member)
+    for name in rows:
+        set_amount(name, right=True)
+    outer = {_legs(rows["a"], rows["x"]), _legs(rows["b"], rows["y"])}
+    assert _marked() == outer
+
+    set_amount("y", right=False)
+    assert _marked() == {_legs(rows["a"], rows["b"])}  # decided after a-x, which had come back
+    _assert_settled(world)
+
+    set_amount("y", right=True)
+    assert _marked() == outer
+    _assert_settled(world)
+
+
+# The Transfers page (#635) ------------------------------------------------------
+
+
+def test_an_undo_on_the_transfers_page_brings_no_other_pair_back_under_the_cursor():
+    world = _two_confirmed()
+    other = _row(world, "Fourth", date(2026, 2, 10), -900, "SYN SMALL OUT"), _row(
+        world, "Fifth", date(2026, 2, 10), 900, "SYN SMALL IN")
+    refresh_transfer_pairs(world.owner)
+    confirm_transfer_pair(world.owner, _between(*other).pk)
+    page = reverse("transfer-review")
+    client = Client()
+    client.force_login(world.owner.user)
+
+    def excluded(html):
+        return [pair.pk for pair in html.context["exclusions"]]
+
+    before = excluded(client.get(page))
+    assert world.pair.pk not in before
+    shown = client.post(page, {"action": "undo", "pair_id": world.guess.pk}, follow=True)
+    assert excluded(shown) == before
+    # Any later click of the same visit, also on a pair nearby, leaves the rows where they are.
+    here = shown.redirect_chain[-1][0]
+    for action, pair in (("restore", world.guess), ("undo", world.guess), ("undo", _between(*other))):
+        shown = client.post(here, {"action": action, "pair_id": pair.pk}, follow=True)
+        assert excluded(shown) == before
+        assert world.pair.status == UNDONE
+
+    refresh_transfer_pairs(world.owner)  # as the next edit, import or sync does
+
+    assert world.pair.status == CONFIRMED and world.guess.status == UNDONE
+    _assert_settled(world)
+
+
+# Rows the member cannot see -----------------------------------------------------
+
+
+@pytest.mark.parametrize("first", ["owner", "member"])
+def test_a_full_refresh_gives_the_same_pairs_whoever_starts_it(first):
+    """The owner cannot see y, nor the pair the member confirmed last on it; settling a row still counts it."""
+    world, rows, set_amount, confirm = _three_confirmed()
+    confirm("a", "b", world.owner)
+    confirm("b", "y", world.member)
+    set_amount("b", right=False)
+    z = make_transaction(world.member, make_account(world.member, name="Synthetic Second Private"),
+                         transaction_date=date(2026, 1, 5), amount_minor=50000, description="SYN MOVE")
+    refresh_transfer_pairs(world.member)
+    confirm_transfer_pair(world.member, _between(rows["y"], z).pk)
+    # Both rows are right again, and nothing has refreshed since.
+    Transaction.objects.filter(pk=rows["a"].pk).update(amount_minor=-50000)
+    Transaction.objects.filter(pk=rows["b"].pk).update(amount_minor=50000)
+    expected = {_legs(rows["a"], rows["b"]), _legs(rows["y"], z)}
+
+    order = (world.owner, world.member) if first == "owner" else (world.member, world.owner)
+    for person in order:
+        refresh_transfer_pairs(person)
+        assert _marked() == expected
+    set_transfer_window_days(order[0], 0)
+    assert _marked() == expected
+    _assert_settled(world)
+
+
+def test_a_member_who_sees_only_the_shared_row_learns_nothing_new_when_the_latest_pair_takes_it():
+    world, _joint = _shared_rent()
+    seen = TransactionCorrectionHistory.objects.visible_to(world.member)
+    before = list(seen.values_list("transaction_id", "field_name"))
+    _typo(world, world.out)
+    _click(world, "undo", world.guess)
+    _fix(world, world.out)
+    assert world.pair.status == CONFIRMED
+    assert list(seen.values_list("transaction_id", "field_name")) == before
