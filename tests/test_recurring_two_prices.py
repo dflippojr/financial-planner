@@ -1,16 +1,18 @@
 """Bills of one merchant at different prices stay apart, and one bill whose price changes stays one (#1104). All data is synthetic."""
 
-from datetime import date
+from datetime import UTC, date, datetime
+from unittest.mock import patch
 
 import pytest
+from django.test import Client
+from django.urls import reverse
 
 from finance import recurring_services
-from finance.models import RecurringSeries, Transaction
+from finance.models import RecurringSeries
+from finance.recurring_review import is_resumed
 from finance.recurring_services import (
-    candidate_transactions,
     cancel_recurring_series,
     confirm_recurring_series,
-    detect_recurring_series_with_skips,
     refresh_recurring_series,
 )
 from tests.properties import harness as ledger
@@ -81,16 +83,19 @@ def test_cancelling_one_membership_leaves_the_others(prices, going_on, new, orde
         assert home.bills(member) == {price: ({price}, price == going_on) for price in prices}
 
 
-def detected(**bills):
-    """The prices of each detected chain, oldest first, for charges given as name=[(month, dollars), ...]."""
+def dollars_of(series):
+    """The prices of a series' charges, oldest first."""
+    minors = series.members.order_by("transaction__transaction_date", "transaction_id")
+    return [minor // -100 for minor in minors.values_list("transaction__amount_minor", flat=True)]
+
+
+def suggested(**bills):
+    """The prices of each bill suggested to a new member, for charges given as name=[(month, dollars), ...]."""
     owner = ledger.make_member()
     card = ledger.make_account(owner, "credit_card")
     ledger.import_rows(owner, card, APPLE_CARD, [charge(*item) for bill in bills.values() for item in bill])
-    rows = candidate_transactions(owner)
-    dollars = {row.pk: row.amount_minor // -100 for row in rows}
-    chains, _skipped = detect_recurring_series_with_skips(rows)
-    assert Transaction.objects.count() == len(rows)
-    return sorted([dollars[pk] for pk in chain.transaction_ids] for chain in chains)
+    refresh_recurring_series(owner)
+    return sorted(dollars_of(series) for series in RecurringSeries.objects.filter(person=owner))
 
 
 def at(dollars, *months):
@@ -101,15 +106,14 @@ def at(dollars, *months):
     "bills",
     [
         {"a": at(40, *range(5, 10)), "b": at(90, *range(8))},
-        {"a": at(40, 4, 5, 6, 8, 9), "b": at(90, *range(4, 8))},
         {"a": at(90, *range(4, 12)), "b": at(120, *range(8, 12))},
         {"a": at(90, *range(4, 12)), "b": at(40, *range(8, 12))},
         {"a": at(40, *range(7)), "b": at(60, *range(4, 10))},
     ],
-    ids=["the other is older", "a missing month", "a dearer one starts", "a cheaper one starts", "three months side by side"],
+    ids=["the other is older", "a dearer one starts", "a cheaper one starts", "three months side by side"],
 )
 def test_two_bills_side_by_side_are_two(bills):
-    assert detected(**bills) == sorted([dollars for _month, dollars in bill] for bill in bills.values())
+    assert suggested(**bills) == sorted([dollars for _month, dollars in bill] for bill in bills.values())
 
 
 @pytest.mark.parametrize(
@@ -133,12 +137,12 @@ def test_one_bill_whose_price_changes_stays_one(bill, beside):
     months = [month for month, _dollars in bill]
     others = {"beside": at(beside, *months)} if beside else {}
 
-    assert detected(bill=bill, **others) == sorted([[dollars for _m, dollars in b] for b in (bill, *others.values())])
+    assert suggested(bill=bill, **others) == sorted([[dollars for _m, dollars in b] for b in (bill, *others.values())])
 
 
 def test_one_charge_at_the_old_price_after_a_rise_does_not_split_the_bill():
     """The old price is billed once more in the month of the rise."""
-    chains = detected(bill=at(40, *range(5)) + at(60, *range(4, 9)))
+    chains = suggested(bill=at(40, *range(5)) + at(60, *range(4, 9)))
 
     assert [40, 40, 40, 40, 60, 60, 60, 60, 60] in chains
 
@@ -147,15 +151,15 @@ def test_a_bill_that_falls_near_the_price_of_one_that_just_ended_stays_one():
     """75.00 is within 25% of 90.00, but it is the 150.00 bill's new price, not the 90.00 bill going on."""
     falls, ended = at(150, *range(7)) + at(75, 7, 8), at(90, *range(7))
 
-    assert detected(a=falls, b=ended) == sorted([[dollars for _m, dollars in bill] for bill in (falls, ended)])
+    assert suggested(a=falls, b=ended) == sorted([[dollars for _m, dollars in bill] for bill in (falls, ended)])
 
 
 @pytest.mark.parametrize("new", [2, 4])
 def test_a_bill_stored_mixed_before_keeps_its_charges(new, monkeypatch):
-    """A member's merge looks the same, so the upgrade takes nothing off a confirmed bill."""
+    """A member's merge looks the same, so the upgrade takes nothing off a confirmed bill and adds nothing to it."""
     home = Home(40, 90)
     with monkeypatch.context() as before:
-        before.setattr(recurring_services, "_untangle", lambda chains: chains)
+        before.setattr(recurring_services, "_untangle", lambda chains, _held: chains)
         before.setattr(recurring_services, "DETECTION_VERSION", "6")
         home.sync(40, new, 1)
     mixed = RecurringSeries.objects.get(person=home.owner, status=RecurringSeries.Status.CONFIRMED)
@@ -167,4 +171,169 @@ def test_a_bill_stored_mixed_before_keeps_its_charges(new, monkeypatch):
 
     mixed.refresh_from_db()
     assert mixed.status == RecurringSeries.Status.CONFIRMED and mixed.is_active
-    assert held <= set(mixed.members.values_list("transaction_id", flat=True))
+    assert set(mixed.members.values_list("transaction_id", flat=True)) == held
+
+
+class Card:
+    """One member and a card with confirmed bills of one gym."""
+
+    def __init__(self, **bills):
+        self.me = ledger.make_member()
+        self.account = ledger.make_account(self.me, "credit_card")
+        self.add(*(item for bill in bills.values() for item in bill))
+        for series in RecurringSeries.objects.filter(person=self.me):
+            confirm_recurring_series(self.me, series.pk)
+        self.series = {name: self.priced(bill[-1][1]) for name, bill in bills.items()}
+
+    def priced(self, dollars):
+        return RecurringSeries.objects.get(person=self.me, typical_amount_minor=-100 * dollars)
+
+    def add(self, *charges):
+        ledger.import_rows(self.me, self.account, APPLE_CARD, [charge(*item) for item in charges])
+        refresh_recurring_series(self.me)
+
+    def cancel(self, name, month, day=20):
+        with patch("django.utils.timezone.now", return_value=datetime(2025, month + 1, day, tzinfo=UTC)):
+            cancel_recurring_series(self.me, self.series[name].pk)
+
+    def bills(self):
+        for series in self.series.values():
+            series.refresh_from_db()
+        return {name: dollars_of(series) for name, series in self.series.items()}
+
+    def resumed(self):
+        return [name for name, series in self.series.items() if is_resumed(series)]
+
+
+@pytest.mark.parametrize("change", [8, 9], ids=["the month after", "a month later"])
+def test_a_bill_that_moves_to_a_cancelled_bills_price_keeps_its_charges(change):
+    """Basic (40.00) was cancelled in its last month; Premium (60.00) then falls to 40.00."""
+    card = Card(premium=at(60, *range(change)), basic=at(40, *range(4, 8)))
+    card.cancel("basic", 7)
+
+    card.add(*at(40, change, change + 1))
+
+    assert card.bills() == {"premium": [60] * change + [40, 40], "basic": [40] * 4}
+    assert card.resumed() == []
+    card.add(*at(40, change + 2))  # So it stays with the next charge.
+    assert card.bills() == {"premium": [60] * change + [40] * 3, "basic": [40] * 4}
+
+
+@pytest.mark.parametrize("change", [8, 9], ids=["the month after", "a month later"])
+def test_two_charges_at_the_price_of_a_bill_nobody_cancelled_are_that_bill(change):
+    """Decision of 2026-12-26: one bill that stops beside another is ordinary, a change to exactly its price is rare."""
+    card = Card(premium=at(60, *range(change)), basic=at(40, *range(4, 8)))
+
+    card.add(*at(40, change, change + 1))
+
+    assert card.bills() == {"premium": [60] * change, "basic": [40] * 6}
+
+
+def test_a_running_bill_gets_its_charges_rather_than_a_cancelled_one():
+    """90.00 was cancelled and stopped, and 40.00 goes on."""
+    card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
+    card.cancel("gym", 3)
+
+    card.add(*at(40, 4, 5))
+
+    assert card.bills() == {"gym": [90] * 4, "pool": [40] * 6}
+    assert card.resumed() == []
+
+
+def test_a_charge_from_before_the_cancel_that_arrives_late_belongs_to_the_cancelled_bill():
+    """The date of the charge counts, not of its arrival: a sync gives every row a new arrival."""
+    card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
+    card.cancel("pool", 5)
+
+    card.add(*at(40, 4, 5))
+
+    assert card.bills() == {"gym": [90] * 4, "pool": [40] * 6}
+    assert card.resumed() == []
+
+
+@pytest.mark.parametrize("beside", [{}, {"gym": at(90, *range(7))}], ids=["alone", "beside a running one"])
+def test_a_cancelled_bill_that_goes_on_is_shown_as_resumed(beside):
+    card = Card(pool=at(40, *range(4)), **{name: bill[:4] for name, bill in beside.items()})
+    card.cancel("pool", 3)
+
+    card.add(*at(40, 4, 5, 6), *(item for bill in beside.values() for item in bill[4:]))
+
+    assert card.bills() == {"pool": [40] * 7, **{name: [90] * 7 for name in beside}}
+    assert card.resumed() == ["pool"]
+
+
+def test_a_confirmed_bill_goes_on_over_a_missing_month():
+    card = Card(pool=at(40, 4, 5, 6), gym=at(90, *range(4, 8)))
+
+    card.add(*at(40, 8, 9))
+
+    assert card.bills() == {"pool": [40] * 5, "gym": [90] * 4}
+
+
+def test_a_new_members_rising_bill_stays_whole_beside_one_that_ended_earlier():
+    """Nothing is confirmed yet, and only over a missing month could the 60.00 bill go on."""
+    rising, ended = at(40, *range(4)) + at(60, 4, 5), at(60, 1, 2)
+
+    assert suggested(rising=rising, ended=ended) == [[40, 40, 40, 40, 60, 60], [60, 60]]
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_the_bill_that_stopped_keeps_its_last_charge(cancelled):
+    """The 40.00 bill skips a month, so the chain that mixes the two has room for one of the last month's charges only."""
+    card = Card(pool=at(40, *range(4)), gym=at(90, *range(4)))
+    if cancelled:
+        card.cancel("pool", 3)
+
+    card.add(*at(40, 5, 6))
+
+    assert card.bills() == {"pool": [40] * 6, "gym": [90] * 4}
+
+
+def page(card, month):
+    """What the Recurring page shows at the end of the month: the charges of each row, by section, and its text."""
+    client = Client()
+    client.force_login(card.me.user)
+    with patch("django.utils.timezone.now", return_value=datetime(2025, month + 1, 28, tzinfo=UTC)):
+        response = client.get(reverse("recurring-review"))
+    rows = {name: sorted(dollars_of(row) for row in response.context[name]) for name in ("confirmed", "suggestions")}
+    rows["cancelled"] = [dollars_of(item.series) for item in response.context["cancelled_series"]]
+    return rows, "May have resumed" in response.content.decode()
+
+
+# The other membership of the gym: none, one that runs, and one whose charge of the last month is still to come.
+OTHER_MEMBERSHIP = pytest.mark.parametrize("other", [None, 0, 1], ids=["alone", "beside another", "beside a late one"])
+
+
+@OTHER_MEMBERSHIP
+@pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
+@pytest.mark.parametrize("pause", [0, 1])
+def test_subscribing_again_soon_shows_the_cancelled_bill_as_resumed(pause, together, other):
+    """Somebody cancels 40.00 and takes it again at the same price, with at most one month left out."""
+    first = 4 + pause
+    others = [] if other is None else at(90, *range(4, first + 2 - other))
+    card = Card(pool=at(40, *range(4)), **({} if other is None else {"gym": at(90, *range(4))}))
+    card.cancel("pool", 3)
+
+    batches = [[(first, 40), (first + 1, 40), *others]] if together else [[(first, 40), *others], [(first + 1, 40)]]
+    for batch in batches:
+        card.add(*batch)
+
+    running = [] if other is None else [[90] * (4 + len(others))]
+    assert page(card, first + 1) == ({"confirmed": running, "suggestions": [], "cancelled": [[40] * 6]}, True)
+
+
+@OTHER_MEMBERSHIP
+@pytest.mark.parametrize("pause", [2, 4])
+def test_subscribing_again_later_is_a_suggestion_of_its_own(pause, other):
+    """After a longer pause the cancelled bill stays as it is, and the new charges are a bill to confirm from the second on."""
+    first = 4 + pause
+    others = [] if other is None else at(90, *range(4, first + 2 - other))
+    card = Card(pool=at(40, *range(4)), **({} if other is None else {"gym": at(90, *range(4))}))
+    card.cancel("pool", 3)
+
+    card.add((first, 40), *others)
+    running = [] if other is None else [[90] * (4 + len(others))]
+    assert page(card, first) == ({"confirmed": running, "suggestions": [], "cancelled": [[40] * 4]}, False)
+    card.add((first + 1, 40))
+
+    assert page(card, first + 1) == ({"confirmed": running, "suggestions": [[40, 40]], "cancelled": [[40] * 4]}, False)
