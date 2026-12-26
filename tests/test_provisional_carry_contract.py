@@ -33,7 +33,9 @@ LEFT_BEHIND = {
     "RefundLink.original": "links on a retired row are dropped as undo drops them; open question on #923",
     "DeletedRefundLink.refund": "records links dropped from rows that were removed",
     "DeletedRefundLink.original": "records links dropped from rows that were removed",
-    "RuleApplicationEntry.transaction": "rules run on the SimpleFIN row in the same sync",
+    "RuleApplicationEntry.transaction": (
+        "rules run on the SimpleFIN row in the same sync; reversing a marking rule follows retired_by to it (#1075)"
+    ),
     "CategorySuggestion.transaction": "the sync queues suggestions for the SimpleFIN row",
     "RecurringPriceAcknowledgement.transaction": (
         "the dismissal is found by its series, which stays; the match by charge, for a copy that left a household "

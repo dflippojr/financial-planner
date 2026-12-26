@@ -21,6 +21,8 @@ tests/properties (marker `property`) states these rules as Hypothesis properties
 
     HYPOTHESIS_PROFILE=deep python -m pytest tests/properties -m property
 
+After changing transfer pairing, run tests/test_transfer_decision_sequences.py with that profile too. It is no Hypothesis test: it goes through every sequence of typos, window changes and member decisions on two or three pairs that want one row (#1067).
+
 A property that an open bug still breaks is `xfail(strict=True, reason="#N")` with the shrunk counterexample as an `@example`. When you fix that bug, remove the marker. When you add an importer or report path, add it to the strategies or properties.
 
 ## Build workflow

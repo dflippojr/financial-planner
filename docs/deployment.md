@@ -672,7 +672,10 @@ Routine edits, imports, undo and sync refresh only affected transfer candidates.
 To explicitly re-derive matching after maintenance, run `python manage.py
 rebuild_transfer_pairs --username <member>` in the app environment, or use
 `--all` for every member. This retains dismissed, undone and confirmed decisions
-and applies the same scoring and revalidation rules as normal refreshes. A full
+and applies the same scoring and revalidation rules as normal refreshes. Like
+them, it brings back pairs the app itself un-paired whose rows match again
+(#1067), never one a member undid. Of confirmed pairs that want one row, the one
+confirmed or restored last holds it. A full
 rebuild intentionally reads the selected member's complete visible active ledger;
 run it outside busy periods. Changing the household matching window also performs
 a full revalidation, since every historical candidate may change.
