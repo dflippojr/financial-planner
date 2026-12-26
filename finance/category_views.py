@@ -319,7 +319,8 @@ def transfer_review(request):
             raise Http404
         pair = service_or_404(lambda: handler(request.user, pair_id))
         service_or_404(lambda: refresh_transfer_pairs(
-            request.user, transaction_ids=[pair.leg_a_id, pair.leg_b_id]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute, as in models.py
+            request.user, transaction_ids=[pair.leg_a_id, pair.leg_b_id],  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute, as in models.py
+            bring_back=False,
         ))
         return redirect(_transfer_review_url(since, _excluded_month_param(request)))
     visible = visible_rows(TransferPair, request.user).select_related(

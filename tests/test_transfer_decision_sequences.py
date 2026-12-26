@@ -21,7 +21,12 @@ from django.test import RequestFactory
 
 from finance.category_views import transfer_review
 from finance.models import Account, Transaction, TransactionCorrectionHistory, TransferPair
-from finance.transfer_pairing import refresh_transfer_pairs, set_transfer_window_days, transfer_matching_key
+from finance.transfer_pairing import (
+    UNPAIRED_REASONS,
+    refresh_transfer_pairs,
+    set_transfer_window_days,
+    transfer_matching_key,
+)
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
 
 pytestmark = pytest.mark.django_db
@@ -125,14 +130,19 @@ class Ledger:
         type(self.household).objects.update(transfer_match_window_days=days)
 
     def key(self):
-        """All that decides what the app does next, besides `Rule.key`: times only by their order."""
-        stored = self.stored()
-        waiting = sorted((p for p, pair in stored.items() if pair.status == UNDONE and pair.undone_at is None),
-                         key=lambda p: stored[p].updated_at)
-        excluded_before = set(TransactionCorrectionHistory.objects.filter(
-            field_name=TransactionCorrectionHistory.Field.EXCLUSION).values_list("transaction_id", flat=True))
-        return (tuple((p, pair.status, pair.confidence, tuple(pair.reasons), pair.undone_at is not None)
-                      for p, pair in sorted(stored.items())), tuple(waiting), tuple(sorted(excluded_before)))
+        """All that decides what the app does next, besides `Rule.key`.
+
+        Of a waiting pair the status it had, and of those the app had found the order in which they lost their rows.
+        A pair that gave way is found again as if it were new, so it counts as one the app has not found.
+        """
+        kept, waiting = [], []
+        for pair, stored in sorted(self.stored().items()):
+            waits_as = next((status for status, reason in UNPAIRED_REASONS.items() if reason in stored.reasons), None)
+            if stored.status != UNDONE or stored.undone_at or waits_as:
+                kept.append((pair, stored.status, waits_as if stored.status == UNDONE else None))
+            if stored.status == UNDONE and not stored.undone_at and waits_as in (AUTO, SUGGESTED):
+                waiting.append((stored.updated_at, pair))
+        return tuple(kept), tuple(pair for _time, pair in sorted(waiting))
 
     def steps(self, rule):
         """Every step some member can take now: (what, on which row or pair, who)."""

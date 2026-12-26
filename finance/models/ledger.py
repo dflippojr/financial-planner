@@ -476,6 +476,10 @@ class TransferPair(models.Model):
     # reasons say which status it had, so refresh can bring it back (#1067).
     undone_at = models.DateTimeField(null=True, blank=True)
     undone_by = models.ForeignKey(Person, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    # When a member last confirmed or restored the pair: of two confirmed pairs that want
+    # one row, the later has it (#1067). Null for a pair confirmed before this was stored.
+    # Shown nowhere: it would tell a member of a decision about a pair they cannot see.
+    decided_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

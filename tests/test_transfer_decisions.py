@@ -5,13 +5,17 @@ tests/test_transfer_decision_sequences.py goes through every sequence of steps;
 these are the cases a person would tell. All rows are synthetic.
 """
 
-from datetime import date
+import json
+from datetime import UTC, date, datetime
 
 import pytest
 from django.test import Client
 from django.urls import reverse
 
-from finance.models import Account, Transaction, TransactionCorrectionHistory, TransferPair
+from finance import ai_tools
+from finance.chat.cleanup_cards import transfer_suggestions
+from finance.export import collect_export_tables
+from finance.models import Account, AuditEvent, Transaction, TransactionCorrectionHistory, TransferPair
 from finance.transfer_pairing import (
     confirm_transfer_pair,
     refresh_transfer_pairs,
@@ -281,3 +285,92 @@ def test_a_member_who_sees_only_the_shared_row_learns_nothing_new_when_the_lates
     _fix(world, world.out)
     assert world.pair.status == CONFIRMED
     assert list(seen.values_list("transaction_id", "field_name")) == before
+
+
+# The stored time of a decision --------------------------------------------------
+
+
+def _forget_times():
+    """As for pairs confirmed before migration 0109."""
+    TransferPair.objects.update(decided_at=None)
+
+
+def test_a_pair_without_a_time_takes_its_rows_back_from_a_guess():
+    world = RentWorld()
+    _forget_times()
+    _typo(world, world.out)
+    assert world.guess.status == AUTO
+    _fix(world, world.out)
+    assert _marked() == {_legs(world.out, world.into)}
+    assert world.pair.decided_at is None  # returning is no decision
+    _assert_settled(world)
+
+
+def test_between_pairs_without_a_time_the_one_that_holds_the_row_keeps_it():
+    world = _two_confirmed()
+    _forget_times()
+    _typo(world, world.rent)
+    assert world.pair.status == CONFIRMED
+    _fix(world, world.rent)
+    assert world.pair.status == CONFIRMED and world.guess.status == UNDONE
+    _assert_settled(world)
+
+
+@pytest.mark.parametrize("timed", ["pair", "guess"])
+def test_a_pair_with_a_time_goes_before_one_without(timed):
+    world = _two_confirmed()
+    TransferPair.objects.exclude(pk=getattr(world, timed).pk).update(decided_at=None)
+    for row in (world.rent, world.out, world.into):
+        _typo(world, row)
+        _fix(world, row)
+        assert getattr(world, timed).status == CONFIRMED
+        _assert_settled(world)
+
+
+def test_of_two_decisions_at_the_same_moment_the_later_pair_always_has_the_row():
+    world = _two_confirmed()
+    TransferPair.objects.update(decided_at=world.pair.decided_at)
+    last = max(world.pair, world.guess, key=lambda pair: pair.pk)
+    for row in (world.rent, world.out, world.into, world.rent):
+        _typo(world, row)
+        _fix(world, row)
+        last.refresh_from_db()
+        assert last.status == CONFIRMED
+        _assert_settled(world)
+
+
+def test_only_confirm_and_restore_set_the_time():
+    world = World()
+    assert world.pair.status == AUTO and world.pair.decided_at is None
+    _typo(world, world.out)
+    _fix(world, world.out)
+    undo_transfer_pair(world.owner, world.pair.pk)
+    assert world.pair.decided_at is None
+    restore_transfer_pair(world.owner, world.pair.pk)
+    restored = world.pair.decided_at
+    assert restored is not None
+    _typo(world, world.out)
+    _fix(world, world.out)
+    assert world.pair.status == CONFIRMED and world.pair.decided_at == restored
+
+
+def test_the_time_of_a_decision_shows_nowhere():
+    """It would tell a member of a decision about a pair whose other row they cannot see."""
+    world, _joint = _shared_rent()
+    moment = datetime(2031, 7, 19, 3, 14, 15, 926535, tzinfo=UTC)
+    TransferPair.objects.update(decided_at=moment)
+    _typo(world, world.out)
+    _fix(world, world.out)
+    assert world.pair.decided_at == moment
+    for person in (world.owner, world.member):
+        client = Client()
+        client.force_login(person.user)
+        shown = [json.dumps(collect_export_tables(person), default=str)]
+        shown += [client.get(url).content.decode() for url in (
+            reverse("transfer-review"), reverse("transaction-list"), reverse("transaction-edit", args=(world.into.pk,)),
+        ) if person == world.owner or url != reverse("transaction-edit", args=(world.into.pk,))]
+        shown += [repr(list(TransactionCorrectionHistory.objects.visible_to(person).values())),
+                  repr(list(AuditEvent.objects.values()))]
+        shown += [transfer_suggestions(person, {}).text, ai_tools.list_transactions(person, {}).text]
+        for text in shown:
+            assert "decided" not in text and "2031" not in text and "926535" not in text

@@ -6,7 +6,8 @@ that an Undo turns into a competing suggestion. It then picks spots in the
 Excluded list and clicks each one up to ten times, posting whatever form sits
 at that spot on the current page and following the redirect. Two states come
 from review r3: a pair confirmed outside a narrowed match window with a later
-credit inside it, and a pair undone in the same second just before the visit. The expected
+credit inside it, and a pair undone in the same second just before the visit. One comes from
+#1067: an older confirmed pair that waits for the row, which an Undo frees. The expected
 outcome comes from the clicks, not from the code: every click at a spot names
 the same pair, the rows above Recently undone never move, and only clicked
 pairs change, each ending undone or confirmed.
@@ -23,7 +24,7 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 
 from finance.models import Account, TransferPair
-from finance.transfer_pairing import refresh_transfer_pairs, undo_transfer_pair
+from finance.transfer_pairing import UNPAIRED_REASONS, refresh_transfer_pairs, undo_transfer_pair
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
 from tests.test_transfer_restore import EXCLUDED_START, UNDONE_START, _forms
 
@@ -33,7 +34,8 @@ pytestmark = [pytest.mark.property, pytest.mark.django_db]
 
 NARROWED = "confirmed outside a narrowed window"
 JUST_BEFORE = "undone just before the visit"
-KINDS = ("auto", "confirmed", "undone before the visit", NARROWED, JUST_BEFORE)
+WAITING = "confirmed with an older confirmed pair waiting for its debit"
+KINDS = ("auto", "confirmed", "undone before the visit", NARROWED, JUST_BEFORE, WAITING)
 MARKED = (TransferPair.Status.AUTO_MARKED, TransferPair.Status.CONFIRMED)
 
 
@@ -68,17 +70,28 @@ def _build(kinds, rivals):
     for pair, kind in zip(pairs, kinds, strict=True):
         if kind in ("confirmed", NARROWED):
             TransferPair.objects.filter(pk=pair.pk).update(status=TransferPair.Status.CONFIRMED)
+        elif kind == WAITING:
+            TransferPair.objects.filter(pk=pair.pk).update(
+                status=TransferPair.Status.CONFIRMED, decided_at=timezone.now(),
+            )
     if NARROWED in kinds:
         # A confirmed pair survives the narrower window; an auto-marked one four days apart would not exist.
         type(household).objects.filter(pk=household.pk).update(transfer_match_window_days=2)
     # A second credit added after pairing matches the debit again once Undo frees it.
     # A pair confirmed outside the narrowed window always gets one, on the debit's own day.
     for index, (rival, kind) in enumerate(zip(rivals, kinds, strict=True)):
-        if rival or kind == NARROWED:
-            make_transaction(
+        if rival or kind in (NARROWED, WAITING):
+            second = make_transaction(
                 owner, card, amount_minor=10_000 + 100 * index, transaction_date=date(2026, 3, 1) + timedelta(days=3 * index),
                 description=f"SYN SECOND CREDIT {index}", fingerprint=f"{index:x}".rjust(64, "e"),
             )
+            if kind == WAITING:
+                TransferPair.objects.create(
+                    leg_a=pairs[index].leg_a, leg_b=second, status=TransferPair.Status.UNDONE,
+                    kind=pairs[index].kind, confidence=TransferPair.Confidence.LOW,
+                    reasons=[UNPAIRED_REASONS[TransferPair.Status.CONFIRMED]],
+                    decided_at=timezone.now() - timedelta(days=2),
+                )
     refresh_transfer_pairs(owner)
     base = timezone.now() - timedelta(days=1)
     for index, pair in enumerate(pairs):
@@ -112,6 +125,7 @@ def _rows(html):
 @example((("undone before the visit", "auto", "confirmed"), (True, True, False), (1, 0), 10))
 @example(((NARROWED, "auto", "auto"), (False, False, False), (2,), 10))
 @example((("auto", JUST_BEFORE, "auto"), (False, False, False), (0,), 3))
+@example((("auto", WAITING, "auto"), (False, False, False), (1, 0), 5))
 def test_clicks_on_one_spot_change_only_the_pair_that_was_there(state):
     kinds, rivals, spots, clicks = state
     with ledger.isolated(), patch("django.utils.timezone.now", side_effect=_clock()):
