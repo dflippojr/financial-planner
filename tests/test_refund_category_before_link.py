@@ -11,7 +11,7 @@ from datetime import date
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 
-from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
+from finance.bulk_edit_services import ACTION_CATEGORY, ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
 from finance.cash_flow import income_by_category_report
 from finance.category_services import add_category, assign_category, rename_category
 from finance.category_suggestion_services import accept_suggestion, snapshot_hash
@@ -27,7 +27,7 @@ from finance.models import (
     TransferPair,
 )
 from finance.refund_links import link_refund, unlink_refund
-from finance.rule_services import apply_rule, reverse_application, save_category_rule
+from finance.rule_services import apply_rule, reverse_application, save_category_rule, set_rule_enabled
 from finance.splits import split_transaction, unsplit_transaction
 from finance.transfer_pairing import (
     confirm_transfer_pair,
@@ -341,19 +341,107 @@ def test_a_leg_linked_to_another_purchase_before_the_undo(world):
     assert _held(deposit) == own
 
 
-def test_a_category_that_the_purchase_replaced_while_paired_does_not_come_back():
+def test_a_category_chosen_while_linked_comes_back_after_the_purchase_replaced_it_while_paired():
     owner, purchase, deposit = _owner_with_rows()
     _give(owner, deposit, _named(owner, "Income"), "by a rule")
     link_refund(owner, deposit.pk, purchase.pk)
     assign_category(owner, deposit.pk, _named(owner, "Shopping").pk)
     pair = _mark_as_transfer(owner, deposit)
     assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    assert _held(deposit) == ("Dining", "inherited")
     unlink_refund(owner, deposit.pk)
-    assert _held(deposit) == ("Income", "rule")
+    assert _held(deposit) == ("Shopping", "manual")
 
     undo_transfer_pair(owner, pair.pk)
 
+    assert _held(deposit) == ("Shopping", "manual")
+
+
+# A category given while linked that a later copy replaced. The refund follows its purchase (#567), and
+# the unlink gives the refund's own back.
+
+def _bulk(owner, row, action, **kwargs):
+    _preview, undo = apply_bulk_edit(
+        owner, matching=Transaction.objects.none(), transaction_ids=[row.pk], action=action, **kwargs,
+    )
+    return undo
+
+
+def _purchase_moves(owner, purchase, how):
+    """Change the purchase's category in one of the ways that copy it on to the refund."""
+    dining = _named(owner, "Dining")
+    if how == "by hand":
+        assign_category(owner, purchase.pk, dining.pk)
+    elif how == "in bulk":
+        _bulk(owner, purchase, ACTION_CATEGORY, category_id=dining.pk)
+    elif how == "in bulk, undone":
+        undo_bulk_edit(owner, _bulk(owner, purchase, ACTION_CATEGORY, category_id=dining.pk).pk)
+    elif how == "by a rule":
+        _give_by_rule(owner, dining, "synthetic store")
+    elif how == "by a split":
+        split_transaction(owner, purchase.pk, [
+            (dining.pk, -50_000), (_named(owner, "Shopping").pk, -2_000),
+        ], refund_assignments={purchase.refunds.get().refund_id: 0})
+
+
+@pytest.mark.parametrize("chosen", ["Income", None])
+@pytest.mark.parametrize("old_link", [False, True])
+@pytest.mark.parametrize("how", ["by hand", "in bulk", "in bulk, undone", "by a rule", "by a split", "a rule reversed"])
+def test_a_category_chosen_while_linked_comes_back_after_the_purchase_moved(how, old_link, chosen):
+    owner = make_person("owner")
+    make_household(owner)
+    account = make_account(owner)
+    purchase = make_transaction(owner, account, amount_minor=-52_000, description="Synthetic store")
+    deposit = make_transaction(owner, account, amount_minor=50_000, description="Synthetic pay")
+    application = _give_by_rule(owner, _named(owner, "Groceries"), "synthetic store") if "revers" in how else None
+    link_refund(owner, deposit.pk, purchase.pk)
+    if old_link:
+        _forget_the_link(deposit)
+    assign_category(owner, deposit.pk, _named(owner, "Income").pk)
+    if chosen is None:
+        assign_category(owner, deposit.pk, None)
+    own = (chosen, "manual")
+    assert _held(deposit) == own
+    if application:
+        # Groceries goes and the refund, if it holds another category, follows its purchase.
+        reverse_application(owner, application.pk)
+    else:
+        _purchase_moves(owner, purchase, how)
+
+    unlink_refund(owner, deposit.pk)
+
+    assert _held(deposit) == own
+
+
+def test_a_category_chosen_while_linked_wins_over_a_reversed_rules_from_before_the_link():
+    owner, purchase, deposit = _owner_with_rows()
+    application = _give_by_rule(owner, _named(owner, "Income"))
+    link_refund(owner, deposit.pk, purchase.pk)
+    assign_category(owner, deposit.pk, _named(owner, "Shopping").pk)
+    assign_category(owner, purchase.pk, _named(owner, "Dining").pk)
+    reverse_application(owner, application.pk)
+    unlink_refund(owner, deposit.pk)
+    assert _held(deposit) == ("Shopping", "manual")
+
+
+# A rule reversed while a bulk mark on the purchase had taken the link away.
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_a_rule_reversed_while_a_bulk_mark_had_the_link_does_not_come_back(stacked):
+    owner, purchase, deposit = _owner_with_rows()
+    application = _give_by_rule(owner, _named(owner, "Shopping" if stacked else "Income"))
+    if stacked:
+        set_rule_enabled(owner, application.rule_id, False)
+        application = _give_by_rule(owner, _named(owner, "Income"))
     assert _held(deposit) == ("Income", "rule")
+    link_refund(owner, deposit.pk, purchase.pk)
+    undo = _bulk(owner, purchase, ACTION_MARK_UNTRACKED)
+    assert not RefundLink.objects.exists()
+    reverse_application(owner, application.pk)
+    undo_bulk_edit(owner, undo.pk)
+    assert RefundLink.objects.exists()
+    unlink_refund(owner, deposit.pk)
+    assert _held(deposit) == (("Shopping", "rule") if stacked else (None, ""))
 
 
 # Links that end or start in another way.
