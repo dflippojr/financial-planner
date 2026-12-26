@@ -157,8 +157,10 @@ def test_restore_is_a_decision_like_confirm():
     _assert_settled(world)
 
 
-def _three_confirmed():
-    """Pairs a-x, a-b and b-y, each confirmed while the one before it could not hold."""
+def _rows_in_a_chain():
+    """Equal amounts whose rows fit in the pairs a-x, a-b, b-y, y-z and z-w. Both members see a and b, the owner
+    alone sees x, and the member alone y, z and w. Returns also how to correct or mistype a row, and how to confirm
+    a pair while all other rows are mistyped."""
     world = World(wording=False)
     TransferPair.objects.all().delete()
     Transaction.objects.filter(pk__in=(world.out.pk, world.into.pk)).delete()
@@ -170,13 +172,17 @@ def _three_confirmed():
     a = make_transaction(world.owner, joint, amount_minor=-50000, **on)
     b = make_transaction(world.owner, second, amount_minor=50000, **on)
     x = make_transaction(world.owner, world.savings, amount_minor=50000, **on)
-    y = make_transaction(world.member, make_account(world.member, name="Synthetic Private"), amount_minor=-50000, **on)
-    rows = {"a": a, "b": b, "x": x, "y": y}
+    y, z, w = (
+        make_transaction(world.member, make_account(world.member, name=f"Synthetic Private {name}"),
+                         amount_minor=amount, **on)
+        for name, amount in (("y", -50000), ("z", 70005), ("w", -70006))
+    )
+    rows = {"a": a, "b": b, "x": x, "y": y, "z": z, "w": w}
 
     def set_amount(name, right):
         row = rows[name]
-        wrong = {"a": -70001, "b": 70002, "x": 70003, "y": -70004}
-        amount = {"a": -50000, "b": 50000, "x": 50000, "y": -50000}[name] if right else wrong[name]
+        wrong = {"a": -70001, "b": 70002, "x": 70003, "y": -70004, "z": 70005, "w": -70006}
+        amount = (50000 if wrong[name] > 0 else -50000) if right else wrong[name]
         Transaction.objects.filter(pk=row.pk).update(amount_minor=amount)
         for person in (world.owner, world.member):
             refresh_transfer_pairs(person)
@@ -197,11 +203,11 @@ def _three_confirmed():
 
 
 def test_of_three_confirmed_pairs_a_freed_row_goes_to_the_latest_one():
-    world, rows, set_amount, confirm = _three_confirmed()
+    world, rows, set_amount, confirm = _rows_in_a_chain()
     confirm("a", "x", world.owner)
     confirm("a", "b", world.owner)
     confirm("b", "y", world.member)
-    for name in rows:
+    for name in "abxy":
         set_amount(name, right=True)
     outer = {_legs(rows["a"], rows["x"]), _legs(rows["b"], rows["y"])}
     assert _marked() == outer
@@ -253,19 +259,17 @@ def test_an_undo_on_the_transfers_page_brings_no_other_pair_back_under_the_curso
 
 @pytest.mark.parametrize("first", ["owner", "member"])
 def test_a_full_refresh_gives_the_same_pairs_whoever_starts_it(first):
-    """The owner cannot see y, nor the pair the member confirmed last on it; settling a row still counts it."""
-    world, rows, set_amount, confirm = _three_confirmed()
+    """What the owner's rows are paired with depends on a pair two steps away, on rows the owner cannot see."""
+    world, rows, _set_amount, confirm = _rows_in_a_chain()
     confirm("a", "b", world.owner)
     confirm("b", "y", world.member)
-    set_amount("b", right=False)
-    z = make_transaction(world.member, make_account(world.member, name="Synthetic Second Private"),
-                         transaction_date=date(2026, 1, 5), amount_minor=50000, description="SYN MOVE")
-    refresh_transfer_pairs(world.member)
-    confirm_transfer_pair(world.member, _between(rows["y"], z).pk)
-    # Both rows are right again, and nothing has refreshed since.
-    Transaction.objects.filter(pk=rows["a"].pk).update(amount_minor=-50000)
+    confirm("y", "z", world.member)
+    confirm("z", "w", world.member)
+    # All rows are right again, and nothing has refreshed since.
+    Transaction.objects.filter(pk__in=[rows[name].pk for name in "ay"]).update(amount_minor=-50000)
     Transaction.objects.filter(pk=rows["b"].pk).update(amount_minor=50000)
-    expected = {_legs(rows["a"], rows["b"]), _legs(rows["y"], z)}
+    # The last decision holds z, so y-z waits, b-y holds b, and a-b waits.
+    expected = {_legs(rows["b"], rows["y"]), _legs(rows["z"], rows["w"])}
 
     order = (world.owner, world.member) if first == "owner" else (world.member, world.owner)
     for person in order:
