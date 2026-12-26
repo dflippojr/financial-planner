@@ -17,7 +17,7 @@ from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 
-from finance import refund_links
+from finance import recurring_services, refund_links
 from finance.ai.tools import default_tools
 from finance.bulk_edit_services import ACTION_MARK_UNTRACKED, apply_bulk_edit, undo_bulk_edit
 from finance.category_services import assign_category
@@ -28,6 +28,7 @@ from finance.models import (
     AiProposal,
     AuditEvent,
     DeletedRefundLink,
+    RecurringSeries,
     RefundLink,
     RefundLinkDrop,
     Transaction,
@@ -35,6 +36,7 @@ from finance.models import (
     TransferPair,
 )
 from finance.monthly_review import has_changed_refund_links, review_for_viewer
+from finance.recurring_services import confirm_recurring_series, refresh_recurring_series
 from finance.refund_links import REFUND_NOT_LINKED, link_refund, unlink_refund
 from finance.rule_services import apply_rule, save_category_rule
 from finance.splits import SPLIT_REFUND_ERROR, split_transaction
@@ -47,6 +49,7 @@ from tests.test_budgets import add_budget
 from tests.test_chat import add_txn, checking
 from tests.test_chat import harness as harness_fixture  # noqa: F401 - registers the harness fixture
 from tests.test_chat_proposals import _category, _propose, _setup
+from tests.test_recurring import add_monthly_charges
 from tests.test_refund_totals import _link_history, _private_refund_of_bobs_pair, _totals
 from tests.test_transaction_splits import make_account, make_household, make_person, make_transaction
 from tests.test_untracked_transfers import MONTH, TODAY
@@ -515,6 +518,37 @@ def test_an_unlink_locks_what_link_refund_locks_in_the_same_order(monkeypatch):
             calls.append((_name, args[-1])), _original(*args))[1])
     unlink_refund(owner, deposit.pk)
     assert calls == [("lock_accounts_and_transactions", [deposit, purchase]), ("locked_refund_links", [purchase.pk])]
+
+
+@pytest.mark.django_db
+def test_an_unlink_changes_no_charge_the_recurring_detection_reads(world, monkeypatch):
+    # Since #958 a page view detects again only when those charges changed.
+    detect = recurring_services.detect_recurring_series_with_skips
+    runs = []
+    monkeypatch.setattr(
+        recurring_services, "detect_recurring_series_with_skips", lambda rows: (runs.append(1), detect(rows))[1]
+    )
+    charges = add_monthly_charges(world["owner"], world["shared"], description="Synthetic Gym", amount_minor=-4_000, count=4)
+    refund = make_transaction(world["owner"], world["shared"], amount_minor=4_000, description="Synthetic Gym refund")
+    link_refund(world["owner"], refund.pk, charges[-1].pk)
+    people = (world["owner"], world["member"])
+    for person in people:
+        refresh_recurring_series(person)
+        confirm_recurring_series(person, RecurringSeries.objects.get(person=person, display_name="Synthetic Gym").pk)
+
+    def detects_on_the_next_page_view(person):
+        runs.clear()
+        assert _client(person).get(reverse("recurring-review")).status_code == 200
+        return bool(runs)
+
+    assert [detects_on_the_next_page_view(person) for person in people] == [False, False]
+    stored = list(RecurringSeries.objects.order_by("pk").values())
+    unlink_refund(world["owner"], refund.pk)
+    assert [detects_on_the_next_page_view(person) for person in people] == [False, False]
+    assert list(RecurringSeries.objects.order_by("pk").values()) == stored
+    # The same view does detect again once an action takes a charge out.
+    mark_untracked_transfer(world["owner"], charges[-1].pk)
+    assert [detects_on_the_next_page_view(person) for person in people] == [True, True]
 
 
 @pytest.mark.django_db

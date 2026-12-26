@@ -767,7 +767,7 @@ def unlink_refund(principal, refund_id):
     link = _visible_refund_link(person, refund_id)
     if link is None:
         raise ValidationError(REFUND_NOT_LINKED)
-    # The locks and order of link_refund: household, accounts, both rows, then the link.
+    # The locks and order of link_refund (household, accounts, both rows), then also the original's links.
     locked = lock_accounts_and_transactions(person, [link.refund, link.original])
     still_linked = {item.pk for item in locked_refund_links([link.original_id])}
     # Read again under the locks: another request may have unlinked or relinked the refund,

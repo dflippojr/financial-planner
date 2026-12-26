@@ -190,8 +190,8 @@ together, so it leaves nothing that could make the refund neutral later: no
 `DeletedRefundLink`, and a "linked" -> "unlinked" history row without
 `refund_original_id`, which the repair below counts as unnamed. It deletes the
 one `RefundLink` with its `RefundLinkDrop` rows, under the locks of
-`link_refund` in the same order (household, account graph, both rows, then the
-original's links), and reads the link again under them. `RefundLink.objects.visible_to`
+`link_refund` in the same order (household, account graph, both rows) and then
+the original's links, and reads the link again under them. `RefundLink.objects.visible_to`
 decides who may do it. A category with source `inherited` is cleared with its
 source, and so is the same category in the snapshot of a marked pair the refund
 is a leg of; any other category stays.
