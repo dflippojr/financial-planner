@@ -1287,16 +1287,22 @@ def _follow_replaced_charges(rows):
 
 
 def _confirmed_charges(person):
-    """For each charge of a member's confirmed bills, the bill and the day it was cancelled, or None.
+    """For each charge of a confirmed bill: the member's own bill that holds it, and the day it was cancelled.
 
-    A charge that a sync has replaced is named by the row that replaced it.
+    A household bill that another member cancelled counts as cancelled too,
+    also when this member never confirmed it; the bill is None then. A charge
+    that a sync has replaced is named by the row that replaced it.
     """
-    return {
-        replacement or pk: (series_id, cancelled_at and timezone.localdate(cancelled_at))
+    held = {}
+    own = RecurringSeries.objects.filter(person=person, status=RecurringSeries.Status.CONFIRMED)
+    others = RecurringSeries.objects.shared_with(person).filter(cancelled_at__isnull=False)
+    for bills in (own, others):
         for pk, replacement, series_id, cancelled_at in RecurringSeriesMember.objects.filter(
-            series__person=person, series__status=RecurringSeries.Status.CONFIRMED
-        ).values_list("transaction_id", "transaction__retired_by_id", "series_id", "series__cancelled_at")
-    }
+            series__in=bills
+        ).values_list("transaction_id", "transaction__retired_by_id", "series_id", "series__cancelled_at"):
+            bill, cancelled_on = held.get(replacement or pk, (series_id if bills is own else None, None))
+            held[replacement or pk] = (bill, cancelled_on or (cancelled_at and timezone.localdate(cancelled_at)))
+    return held
 
 
 def _goes_on(earlier, later, beside, cadence, held):
@@ -1308,14 +1314,16 @@ def _goes_on(earlier, later, beside, cadence, held):
     lie within its time. One charge is not enough: a bill can be charged
     twice in the month its price changes.
 
-    `held` is from _confirmed_charges. A bill that was cancelled before the
-    first later charge does not go on: that charge is more likely the other
-    bill's. As for "resumed?" the charge's date decides, not when it arrived,
-    since a sync replaces every row. Only a confirmed bill goes on over a
-    skipped period.
+    `held` is from _confirmed_charges. A cancelled bill does not go on with a
+    charge from after the cancel, which is more likely the other bill's,
+    unless it already holds the first later charge. As for "resumed?" the
+    charge's date decides, not when it arrived, since a sync replaces every
+    row. Only a confirmed bill goes on over a skipped period.
     """
-    known = [held[item.pk] for item in earlier if item.pk in held]
-    if any(cancelled_on and later[0].transaction_date > cancelled_on for _bill, cancelled_on in known):
+    known = {held[item.pk] for item in earlier if item.pk in held}
+    if held.get(later[0].pk) not in known and any(
+        cancelled_on and later[-1].transaction_date > cancelled_on for _bill, cancelled_on in known
+    ):
         return False
     tolerance = timedelta(days=cadence_tolerance_days(cadence))
     start, end = beside[0].transaction_date - tolerance, beside[-1].transaction_date + tolerance
@@ -1356,7 +1364,8 @@ def _untangle(chains, held):
                 before, after = chain[:cut], chain[cut:]
                 if _in_confirmed_amount_band(before[-1].amount_minor, after[0].amount_minor):
                     continue
-                if before[-1].pk in held and held[before[-1].pk] == held.get(after[0].pk):
+                bill_before, bill_after = (held.get(item.pk, (None,))[0] for item in (before[-1], after[0]))
+                if bill_before is not None and bill_before == bill_after:
                     continue
                 if bill[-1].transaction_date < after[0].transaction_date and _goes_on(
                     bill, after, before, cadence, held

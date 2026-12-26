@@ -251,6 +251,58 @@ def test_a_charge_from_before_the_cancel_that_arrives_late_belongs_to_the_cancel
     assert card.resumed() == []
 
 
+@pytest.mark.parametrize("confirms", [(), (60,), (40, 60)], ids=["nothing", "the running one", "both, after the cancel"])
+def test_a_bill_that_another_member_cancelled_takes_no_charge_either(confirms):
+    """The partner's own list holds the cancelled Basic as a suggestion, or as a bill confirmed later."""
+    owner, partner = ledger.make_member(), ledger.make_member("partner")
+    card = ledger.make_account(owner, "credit_card", household=ledger.make_household(owner, partner))
+    ledger.import_rows(owner, card, APPLE_CARD, [charge(*item) for item in at(60, *range(8)) + at(40, *range(4, 8))])
+    refresh_recurring_series(owner)
+    for series in RecurringSeries.objects.filter(person=owner):
+        confirm_recurring_series(owner, series.pk)
+    with patch("django.utils.timezone.now", return_value=datetime(2025, 8, 20, tzinfo=UTC)):
+        cancel_recurring_series(owner, RecurringSeries.objects.get(person=owner, typical_amount_minor=-4000).pk)
+    refresh_recurring_series(partner)
+    for dollars in confirms:
+        series = RecurringSeries.objects.get(person=partner, typical_amount_minor=-100 * dollars)
+        confirm_recurring_series(partner, series.pk)
+
+    ledger.import_rows(owner, card, APPLE_CARD, [charge(*item) for item in at(40, 8, 9)])
+
+    for person in (owner, partner):
+        refresh_recurring_series(person)
+        bills = RecurringSeries.objects.filter(person=person)
+        assert sorted(dollars_of(series) for series in bills) == [[40] * 4, [60] * 8 + [40, 40]]
+
+
+def test_charges_from_after_the_cancel_do_not_follow_a_late_one_to_the_cancelled_bill():
+    """Premium fell to 40.00 in month 8, Basic was cancelled in that month, and then all of the charges arrive."""
+    card = Card(premium=at(60, *range(8)), basic=at(40, *range(4, 8)))
+    card.cancel("basic", 8)
+
+    card.add(*at(40, 8, 9, 10))
+
+    assert card.bills() == {"premium": [60] * 8 + [40] * 3, "basic": [40] * 4}
+    assert card.resumed() == []
+
+
+def test_a_cancelled_bill_that_already_held_the_first_charge_goes_on():
+    """90.00 stopped, 40.00 went on, was cancelled later and is charged once more; a sync has replaced every charge."""
+    home = Home(40, 90)
+    ledger.import_rows(home.owner, home.card, APPLE_CARD, [charge(*item) for item in at(40, 4, 5)])
+    for person in (home.owner, home.partner):
+        refresh_recurring_series(person)
+    pool = RecurringSeries.objects.get(person=home.owner, typical_amount_minor=-4000)
+    with patch("django.utils.timezone.now", return_value=datetime(2025, 6, 20, tzinfo=UTC)):
+        cancel_recurring_series(home.owner, pool.pk)
+
+    home.sync(40, 3, 1)
+
+    for person in (home.owner, home.partner):
+        assert home.bills(person) == {40: ({40}, True), 90: ({90}, False)}
+    assert is_resumed(RecurringSeries.objects.get(pk=pool.pk))
+
+
 @pytest.mark.parametrize("beside", [{}, {"gym": at(90, *range(7))}], ids=["alone", "beside a running one"])
 def test_a_cancelled_bill_that_goes_on_is_shown_as_resumed(beside):
     card = Card(pool=at(40, *range(4)), **{name: bill[:4] for name, bill in beside.items()})
