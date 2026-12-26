@@ -26,8 +26,10 @@ from finance.cash_flow import selected_accounts
 from finance.refund_links import link_refund
 from finance.transfer_pairing import (
     confirm_transfer_pair,
+    refresh_transfer_pairs,
     restore_transfer_pair,
     set_transfer_window_days,
+    transfer_matching_key,
     undo_transfer_pair,
 )
 from finance.csv_import.parser import Mapping
@@ -976,6 +978,60 @@ def test_narrowing_the_match_window_and_putting_it_back_changes_no_total(case, w
             set_transfer_window_days(owner, days)
         set_transfer_window_days(owner, 5)
 
+        assert settled() == before
+
+
+LOOKALIKE = st.tuples(
+    st.integers(0, 3), st.sampled_from((-1, 1)), st.integers(-5, 8), st.sampled_from(tuple(ACCOUNT_SHAPES)),
+    st.sampled_from(("SYN RENT CHEQUE", "SYN TRANSFER")),
+)
+
+
+def _correct_amount(owner, pk, amount_minor):
+    """Correct a row's amount as its edit page does, with the refresh that follows."""
+    row = Transaction.objects.get(pk=pk)
+    previous = transfer_matching_key(row)
+    correct_transaction(owner, row, {"transaction_date": row.transaction_date, "description": row.description,
+                                     "amount": Decimal(amount_minor) / 100})
+    refresh_transfer_pairs(owner, transaction_ids=[pk], previous_keys=[previous])
+
+
+@given(transfer_cases(), st.lists(LOOKALIKE, min_size=1, max_size=4), st.data())
+def test_a_taken_back_change_leaves_the_same_rows_paired_among_equal_amounts(case, lookalikes, data):
+    """Rows of the same amount arrive later; typos and windows come and go; no guess outlives them (#1067)."""
+    transfers, _background = case
+    with ledger.isolated():
+        owner = ledger.make_member()
+        accounts = _household_ledger(owner, [leg for transfer in transfers for leg in transfer.legs()])
+        for number, (index, sign, offset, where, name) in enumerate(lookalikes):
+            like = transfers[index % len(transfers)]
+            row = Row(shifted(like.day, offset), sign * like.amount_minor, f"{name} {number}", "", f"SYN-9{number:04d}")
+            ledger.import_rows(owner, accounts[where], ACCOUNT_SHAPES[where], [row])
+        for _round in range(len(lookalikes)):
+            for pair in TransferPair.objects.filter(status=TransferPair.Status.SUGGESTED):
+                confirm_transfer_pair(owner, pair.pk)
+            refresh_transfer_pairs(owner)
+
+        def settled():
+            pairs = TransferPair.objects.excluding_income_and_spending().order_by("pk")
+            return list(pairs.values_list("pk", "status", "reasons")), ledger.totals(owner)
+
+        before = settled()
+        amounts = dict(ledger.active_rows(accounts.values()).values_list("pk", "amount_minor"))
+        mistyped = data.draw(st.lists(st.sampled_from(sorted(amounts)), max_size=4, unique=True), label="mistyped")
+        for number, pk in enumerate(mistyped):
+            _correct_amount(owner, pk, (1 if amounts[pk] > 0 else -1) * (MAX_MINOR + 1 + number))
+        for days in data.draw(st.lists(st.integers(0, 4), max_size=2), label="windows"):
+            set_transfer_window_days(owner, days)
+        put_back = [*mistyped, None]
+        for pk in data.draw(st.permutations(put_back), label="put back"):
+            if pk is None:
+                set_transfer_window_days(owner, 5)
+            else:
+                _correct_amount(owner, pk, amounts[pk])
+
+        assert settled() == before
+        refresh_transfer_pairs(owner)
         assert settled() == before
 
 

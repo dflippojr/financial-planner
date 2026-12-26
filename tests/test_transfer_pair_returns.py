@@ -290,17 +290,18 @@ def test_a_returning_pair_remembers_the_categories_the_rows_have_now():
 # What keeps a pair from coming back -------------------------------------------
 
 
-def test_a_pair_does_not_return_on_a_leg_another_pair_took():
+def test_a_pair_does_not_return_on_a_leg_of_a_pair_a_member_confirmed():
+    """One the app marked by itself gives way instead: tests/test_transfer_pair_guesses.py."""
     world = World()
     world.edit(world.out, amount="-5000.00")
-    # The credit finds another debit while the first one is mistyped.
+    Transaction.objects.filter(pk=world.into.pk).update(description="SYN MOVE IN")
+    # The member confirms the credit with another debit while the first one is mistyped.
     third = make_account(world.owner, name="Synthetic Third")
     debit = make_transaction(
-        world.owner, third, transaction_date=date(2026, 1, 4), amount_minor=-50000,
-        description="Synthetic online transfer to savings",
+        world.owner, third, transaction_date=date(2026, 1, 4), amount_minor=-50000, description="SYN MOVE",
     )
     refresh_transfer_pairs(world.owner, transaction_ids=[debit.pk])
-    assert TransferPair.objects.get(leg_b=debit).status == AUTO
+    confirm_transfer_pair(world.owner, TransferPair.objects.get(leg_b=debit).pk)
 
     world.edit(world.out, amount="-500.00")
 
