@@ -530,9 +530,11 @@ def test_template_copy_refuses_a_file_swapped_after_the_check(tmp_path, monkeypa
     _schema(template)
     _schema(tmp_path / "other.sqlite3")
     checked = os.lstat(tmp_path / "other.sqlite3")
-    monkeypatch.setattr(ui_instance.os, "lstat", lambda _path: checked)
-    with pytest.raises(RuntimeError, match="Refusing the template database"):
-        ui_instance.copy_template(template, tmp_path / "db.sqlite3")
+    # Undone before the test ends: pytest itself calls os.lstat when it removes tmp_path.
+    with monkeypatch.context() as patched:
+        patched.setattr(ui_instance.os, "lstat", lambda _path: checked)
+        with pytest.raises(RuntimeError, match="Refusing the template database"):
+            ui_instance.copy_template(template, tmp_path / "db.sqlite3")
     assert not (tmp_path / "db.sqlite3").exists()
 
 
