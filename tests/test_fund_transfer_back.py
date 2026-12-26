@@ -12,7 +12,7 @@ from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils import timezone
 
-from finance import fund_draw_downs
+from finance import fund_draw_downs, fund_services
 from finance.bills_calendar import calendar_inputs
 from finance.fund_draw_downs import apply_fund_draw_downs
 from finance.fund_projection import apply_fund_set_asides
@@ -314,6 +314,34 @@ def test_undoing_by_hand_is_refused_for_the_same_reason(no_room):
         undo_draw_down(no_room.owner, no_room.entry)
     (row,) = [row for row in fund_history(no_room.owner, no_room.fund) if row.waiting]
     assert refused.value.messages == [row.refusal]
+
+
+def test_one_failing_alert_does_not_stop_the_others(no_room, caplog):
+    release_from_fund(no_room.owner, no_room.other, 50_000, today=TODAY)
+    second = make_fund(no_room.owner, no_room.savings, name="Synthetic Second Fund")
+    item = make_item(no_room.owner, name="Synthetic Home Insurance", amount=50_000, start=DUE)
+    link_item(second, item, linked_on=date(2026, 11, 1))
+    assign_to_fund(no_room.owner, second, 50_000, today=TODAY)
+    make_transaction(no_room.owner, no_room.checking, on=DUE, amount_minor=-50_000,
+                     description="SYNTHETIC HOME INSURANCE")
+    no_room.daily_pass()
+    assign_to_fund(no_room.owner, no_room.other, 50_000, today=TODAY)
+    half = make_transaction(no_room.owner, no_room.brokerage, on=DUE, amount_minor=50_000,
+                            description="SYNTHETIC TRANSFER IN")
+    refresh_transfer_pairs(no_room.owner, transaction_ids=[half.pk])
+    no_room.daily_pass()
+    real = fund_services.put_back_refusal
+
+    def fails_for_the_first(goal, entry):
+        if goal.pk == no_room.fund.pk:
+            raise KeyError("synthetic failure")
+        return real(goal, entry)
+
+    with patch.object(fund_services, "put_back_refusal", fails_for_the_first):
+        evaluate_fund_alerts(today=TODAY)
+    alert = Alert.objects.get(dedupe_key__startswith="fund-put-back:")
+    assert alert.title.startswith("Synthetic Second Fund:")
+    assert f"goal {no_room.fund.pk} failed (KeyError)" in caplog.text
 
 
 # -- history, audit and past months --

@@ -43,6 +43,7 @@ from .funds import (
 from .lifecycle_services import lock_actor_household, lock_ledger_writer
 from .models import Account, AuditEvent, FundEntry, SavingsGoal
 from .months import month_start
+from .pass_isolation import database_unavailable
 from .savings_goal_services import months_left
 from .account_locks import lock_account
 
@@ -508,7 +509,7 @@ def evaluate_fund_alerts(*, today=None):
     """
     from django.urls import reverse
 
-    from .alert_services import audience_for_account, raise_alert
+    from .alert_services import audience_for_account, current_household_members, raise_alert
     from .models import Alert, Person
 
     today = today or timezone.localdate()
@@ -555,37 +556,30 @@ def evaluate_fund_alerts(*, today=None):
         )
     for goal in funds_with_transfers().select_related("linked_account", "owner", "household"):
         try:
-            created.extend(_alert_no_room(goal))
+            for entry, account in _money_without_room(goal):
+                household = goal.scope == SavingsGoal.Scope.HOUSEHOLD
+                created.extend(
+                    raise_alert(
+                        current_household_members(goal.household) if household else [goal.owner],
+                        Alert.Kind.FUND,
+                        f"{goal.name}: a payment was half of a transfer, and its money has no room to go back "
+                        "into the fund",
+                        reverse("savings-goal-fund", args=[goal.pk]),
+                        f"fund-put-back:{entry.pk}",
+                        source_accounts=[account],
+                    )
+                )
         except Exception as exc:  # One fund must not stop the others.
-            from .pass_isolation import database_unavailable
-
             if database_unavailable(exc):
                 raise
             logger.error("Put-back alert for goal %s failed (%s).", goal.pk, type(exc).__name__)
     return created
 
 
-def _alert_no_room(goal):
-    """Tell everyone who sees the fund that a transfer's money is not back in it. No other account is named."""
-    from django.urls import reverse
-
-    from .alert_services import current_household_members, raise_alert
-    from .models import Alert
-
-    household = goal.scope == SavingsGoal.Scope.HOUSEHOLD
-    created = []
-    for entry in transfer_draw_downs(goal).select_related("transaction__account"):
-        payment = entry.transaction
-        if payment is None or not put_back_refusal(goal, entry):
-            continue
-        created.extend(
-            raise_alert(
-                current_household_members(goal.household) if household else [goal.owner],
-                Alert.Kind.FUND,
-                f"{goal.name}: a payment was half of a transfer, and its money has no room to go back into the fund",
-                reverse("savings-goal-fund", args=[goal.pk]),
-                f"fund-put-back:{entry.pk}",
-                source_accounts=[payment.account],
-            )
-        )
-    return created
+def _money_without_room(goal):
+    """(draw-down, its payment's account) for each transfer whose money can't go back into the fund now."""
+    return [
+        (entry, entry.transaction.account)
+        for entry in transfer_draw_downs(goal).select_related("transaction__account")
+        if entry.transaction is not None and put_back_refusal(goal, entry)
+    ]
