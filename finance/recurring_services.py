@@ -1319,8 +1319,9 @@ def _goes_on(earlier, later, beside, cadence, held):
     bill's, and none of them moves, unless the cancelled bill already holds
     it. Dated before, the bill goes on, also with the charges after the cancel,
     as when they arrive one by one. As for "resumed?" the charge's date counts,
-    not when it arrived, since a sync replaces every row. Only a confirmed bill
-    goes on over a skipped period.
+    not when it arrived, since a sync replaces every row. A bill goes on over a
+    skipped period only when this member confirmed it or another one cancelled
+    it, so both members' lists treat that bill alike.
     """
     known = {held[item.pk] for item in earlier if item.pk in held}
     if held.get(later[0].pk) not in known and any(

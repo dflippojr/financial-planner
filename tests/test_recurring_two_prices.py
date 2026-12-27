@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime
 from unittest.mock import patch
 
 import pytest
+from django.db import transaction
 from django.test import Client
 from django.urls import reverse
 
@@ -11,6 +12,7 @@ from finance import recurring_services
 from finance.models import RecurringSeries
 from finance.recurring_review import is_resumed
 from finance.recurring_services import (
+    add_recurring_members,
     cancel_recurring_series,
     confirm_recurring_series,
     refresh_recurring_series,
@@ -61,7 +63,6 @@ class Home:
         }
 
 
-@pytest.mark.parametrize("by", ["owner", "partner"])
 @pytest.mark.parametrize("order", [1, -1], ids=["file order", "newest first"])
 @pytest.mark.parametrize("new", [1, 2, 3, 4, 6])
 @pytest.mark.parametrize(
@@ -69,18 +70,21 @@ class Home:
     [((40, 90), 40), ((40, 90), 90), ((40, 90, 150), 40), ((40, 90, 150), 90), ((40, 90, 150), 150)],
     ids=["40 of two", "90 of two", "40 of three", "90 of three", "150 of three"],
 )
-def test_cancelling_one_membership_leaves_the_others(prices, going_on, new, order, by):
+def test_cancelling_one_membership_leaves_the_others(prices, going_on, new, order):
+    """Whoever of the two members cancels it: each does so in turn, from the same state."""
     home = Home(*prices)
     home.sync(going_on, new, order)
-    person = getattr(home, by)
 
-    row = RecurringSeries.objects.get(person=person, typical_amount_minor=-100 * going_on, is_active=True)
-    cancel_recurring_series(person, row.pk)
-    for member in (home.owner, home.partner):
-        refresh_recurring_series(member)
+    for person in (home.owner, home.partner):
+        with transaction.atomic():
+            row = RecurringSeries.objects.get(person=person, typical_amount_minor=-100 * going_on, is_active=True)
+            cancel_recurring_series(person, row.pk)
+            for member in (home.owner, home.partner):
+                refresh_recurring_series(member)
 
-    for member in (home.owner, home.partner):
-        assert home.bills(member) == {price: ({price}, price == going_on) for price in prices}
+            for member in (home.owner, home.partner):
+                assert home.bills(member) == {price: ({price}, price == going_on) for price in prices}
+            transaction.set_rollback(True)
 
 
 def dollars_of(series):
@@ -293,6 +297,37 @@ def test_a_bill_that_another_member_cancelled_takes_no_charge_either(confirms):
         refresh_recurring_series(person)
         bills = RecurringSeries.objects.filter(person=person)
         assert sorted(dollars_of(series) for series in bills) == [[40] * 4, [60] * 8 + [40, 40]]
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["household charges only", "one private charge"])
+def test_another_members_cancel_counts_only_when_the_page_shows_it(private):
+    """A bill with a private charge is its owner's alone, so nothing in the partner's list may depend on its cancel.
+
+    40.00 skips month 8 and is charged in months 9 and 10; the owner cancels it after month 9. The partner never
+    confirmed it. Knowing of the cancel, they see it go on over the missing month, as the owner does.
+    """
+    owner, partner = ledger.make_member(), ledger.make_member("partner")
+    card = ledger.make_account(owner, "credit_card", household=ledger.make_household(owner, partner))
+    ledger.import_rows(owner, card, APPLE_CARD, [charge(*item) for item in at(60, *range(9)) + at(40, *range(4, 8))])
+    refresh_recurring_series(owner)
+    basic = RecurringSeries.objects.get(person=owner, typical_amount_minor=-4000)
+    confirm_recurring_series(owner, basic.pk)
+    if private:
+        own_card = ledger.make_account(owner, "credit_card", name="Own card")
+        ledger.import_rows(owner, own_card, APPLE_CARD, [charge(3, 40)])
+        add_recurring_members(owner, basic.pk, list(own_card.transactions.values_list("pk", flat=True)))
+    with patch("django.utils.timezone.now", return_value=datetime(2025, 10, 20, tzinfo=UTC)):
+        cancel_recurring_series(owner, basic.pk)
+    ledger.import_rows(owner, card, APPLE_CARD, [charge(*item) for item in at(40, 9, 10)])
+
+    refresh_recurring_series(partner)
+
+    page = Client()
+    page.force_login(partner.user)
+    shown = [item.series.pk for item in page.get(reverse("recurring-review")).context["cancelled_series"]]
+    assert shown == ([] if private else [basic.pk])
+    bills = sorted(dollars_of(series) for series in RecurringSeries.objects.filter(person=partner))
+    assert bills == ([[40] * 4, [60] * 9 + [40, 40]] if private else [[40] * 6, [60] * 9])
 
 
 @pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
