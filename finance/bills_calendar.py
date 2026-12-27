@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import CharField, Exists, OuterRef, Q, Sum, Value
+from django.db.models import BooleanField, Case, CharField, Exists, OuterRef, Q, Sum, Value, When
 from django.db.models.functions import Cast, Concat
 from django.urls import reverse
 from django.utils import timezone
@@ -26,7 +26,7 @@ from .models import (
     SavingsGoal,
     Transaction,
 )
-from .funds import occurrence_tolerance_days, visible_payments
+from .funds import occurrence_tolerance_days, paid_by_transfer, visible_payments
 from .months import add_months, month_end
 from .balance_history import source_rank_expression
 from .pass_isolation import for_each_member
@@ -131,16 +131,22 @@ def _recorded_by_funds(principal, transaction_ids):
 
     The first are the transactions of counted draw-downs of a fund for the item
     it is linked to, as {transaction id: (item id, occurrence date)}. The second
-    are (transaction id, item id) pairs of undone draw-downs: a member said that
-    it is not that item's payment.
+    are (transaction id, item id) pairs of draw-downs that paid nothing: a member
+    undid it, the app put it back (which stands until the next daily pass), or
+    it is half of a transfer and waits for room (#1111).
     """
     entries = FundEntry.objects.filter(
         goal__in=visible_rows(SavingsGoal, principal), transaction__in=transaction_ids, planned_item__isnull=False
-    ).values_list("transaction_id", "planned_item_id", "goal__funds_planned_item_id", "undone_at", "occurrence_date")
+    ).annotate(
+        paid_nothing=Case(
+            When(Q(undone_at__isnull=False) | paid_by_transfer(principal), then=True), default=False,
+            output_field=BooleanField(),
+        )
+    ).values_list("transaction_id", "planned_item_id", "goal__funds_planned_item_id", "paid_nothing", "occurrence_date")
     recorded = {}
     refused = set()
-    for transaction_id, item_id, linked_id, undone_at, occurrence in entries:
-        if undone_at is not None:
+    for transaction_id, item_id, linked_id, paid_nothing, occurrence in entries:
+        if paid_nothing:
             refused.add((transaction_id, item_id))
         elif item_id == linked_id:
             recorded[transaction_id] = (item_id, occurrence)
