@@ -28,7 +28,7 @@ from finance.fund_services import (
     release_from_fund,
     undo_draw_down,
 )
-from finance.funds import assigned_minor, fund_due_date
+from finance.funds import assigned_minor, fund_due_date, held_up_draw_downs
 from finance.models import Account, Alert, AuditEvent, FundEntry, Transaction, TransferPair
 from tests.test_sinking_funds import (
     add_balance,
@@ -360,7 +360,7 @@ class Search:
 
     def go(self, depth, begin=()):
         saved = never = self.save()
-        during = frozenset()
+        during = ()
         for step in begin:
             never = self.unmarked(never, step)
             saved, during, _late = self.follow(saved, during, step)
@@ -390,8 +390,8 @@ class Search:
         new = self.save()
         if new[1]:
             known = {row["id"] for row in saved[2]}
-            during |= {self.world.names[row["transaction_id"]] for row in new[2]
-                       if row["transaction_id"] and row["id"] not in known}
+            during += tuple(self.world.names[row["transaction_id"]] for row in new[2] if row["transaction_id"]
+                            and row["id"] not in known and self.world.names[row["transaction_id"]] not in during)
         return new, during, late
 
     def look(self, saved, never, during, order):
@@ -405,7 +405,8 @@ class Search:
             new, now_during, late = followed
             if late:
                 assert self.trip_holds(new[2]), f"Order {(*order, step)}: one pass is not enough"
-                self.examples.setdefault("took a second pass", ((*order, step), self.now(new), self.now(new_never)))
+                self.examples.setdefault("took a second pass", []).append(
+                    ((*order, step), self.now(new), self.now(new_never)))
             kind = self.compare(new, new_never, now_during, (*order, step))
             yield (self.key(new), self.key(new_never), now_during), step, new, new_never, kind, late
 
@@ -425,31 +426,42 @@ class Search:
         posted, marks, rows = saved
         if marks:
             return "a mark is set"
-        if self.trip_holds(rows) or self.trip_holds(never[2]):
-            return "no room"
-        now, expected = self.now(saved), self.now(never)
+        room = "" if not (self.trip_holds(rows) or self.trip_holds(never[2])) else "no room: "
+        # The marked world last: `cause` asks about it.
+        expected, now = self.now(never), self.now(saved)
         if now == expected:
-            return "same"
+            return f"{room}same"
+        cause = self.cause(posted, rows, during, now, expected, room)
+        if cause is None:
+            raise AssertionError(f"Order {order}: now {now}, without the marks {expected}")
+        self.examples.setdefault(room + cause, []).append((order, now, expected))
+        return room + cause
+
+    def cause(self, posted, rows, during, now, expected, room):
+        """Why this end may differ from the one without the marks; None when it may not."""
+        if room and any(held_up_draw_downs(fund) for fund in self.world.funds.values()):
+            return "a payment waits for its date"
         rests = dict.fromkeys(self.world.funds, 0)
         for number, amount in self.rests(rows):
             rests[number] += amount
         if any(rests.values()):
             # What had no room at a hand-over left the fund for good; everything else is the same.
             pays = {name: -txn.amount_minor for name, txn in self.world.payments.items()}
-            left = [
-                (payer, pot - min(pays[payer], pot) if payer else pot, paid)
-                for (payer, _held, paid), pot in zip(
-                    expected, (self.world.bills[number - 1][0] + rests[number] for number in self.world.funds_in_order),
-                    strict=True)
-            ]
+            pots = [self.world.bills[number - 1][0] + rests[number] for number in self.world.funds_in_order]
+            left = [(payer, pot - min(pays[payer], pot) if payer else pot, paid)
+                    for (payer, _held, paid), pot in zip(expected, pots, strict=True)]
             if now == left:
-                self.examples.setdefault("a rest had no room", (order, now, expected))
                 return "a rest had no room"
-        # The date that a later payment of the mark's time holds stays with it, though an earlier one would have had it.
-        if len(posted) == 3 and len(during) >= 2:
-            self.examples.setdefault("a third payment", (order, now, expected))
-            return "a third payment"
-        raise AssertionError(f"Order {order}: now {now}, without the marks {expected}")
+        # Q and then P were recorded while a mark was set. Q gave its date back, but P holds the one Q would have had.
+        changed = [(has[0], had[0]) for has, had in zip(now, expected, strict=True) if has != had]
+        for holder, freed in changed:
+            if (
+                len(posted) == 3 and holder in during and freed in during
+                and during.index(freed) < during.index(holder)
+                and all({has, had} <= {holder, freed, None} for has, had in changed)
+            ):
+                return "a third payment"
+        return None
 
 
 @pytest.fixture
@@ -469,6 +481,7 @@ def test_every_order_ends_as_without_the_marks(name, loud):
     search.go(DEPTH or 3, begin=() if DEPTH else ("+A", "mA"))
     print(f"\nSEARCH {name}: {search.orders} orders, {len(search.states)} states, {time.monotonic() - began:.0f} s, "
           f"{dict(search.ends)}")
-    for cause, (order, now, expected) in search.examples.items():
-        print(f"  EXAMPLE {cause}: {' '.join(order)} | now {now} | without the marks {expected}")
+    for cause, examples in search.examples.items():
+        for order, now, expected in examples:
+            print(f"  END {cause}: {' '.join(order)} | now {now} | without the marks {expected}")
     assert search.ends["same"] > 10
