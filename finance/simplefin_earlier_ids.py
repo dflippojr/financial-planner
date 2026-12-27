@@ -64,7 +64,6 @@ class Overlap:
     """The rows of earlier ids a cut-over would make SimpleFIN send again."""
 
     account_name: str
-    cutover: date
     count: int
     first: date
     last: date
@@ -83,7 +82,7 @@ def overlap_with_earlier_ids(account, simplefin_account_id, cutover: date) -> Ov
     again = [day for day in days if day >= cutover]
     if not again:
         return None
-    return Overlap(account.name, cutover, len(again), min(again), max(again))
+    return Overlap(account.name, len(again), min(again), max(again))
 
 
 class EarlierIdOverlaps(Exception):

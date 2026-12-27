@@ -242,6 +242,15 @@ def test_a_corrected_old_row_still_matches_its_new_copy(bank):
     assert bank.totals() == (1, -1234)
 
 
+def test_rows_from_before_ids_were_stored_count_as_an_earlier_id(bank):
+    bank.sends(OLD, txn("x1", march(4)))
+    bank.link(OLD, march(1))
+    ImportBatch.objects.filter(account=bank.account).update(simplefin_account_id="")
+    bank.reconnects(txn("y1", march(4)), txn("y2", march(8)))
+    bank.link(NEW, march(1), overlap="again")
+    assert bank.totals() == (2, -2000)
+
+
 def test_undoing_the_old_imports_lets_the_new_id_supply_their_days(bank):
     bank.sends(OLD, *_history("x", 5))
     bank.link(OLD, march(1))
