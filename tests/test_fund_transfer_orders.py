@@ -6,22 +6,19 @@ undo the draw-down by hand, let another fund take all the room, give it back.
 What must hold after a pass is worked out here from those facts alone.
 
 Orders that lead to the same stored rows go on the same way, so each state is
-looked at once and the orders are counted as the ways through the states. The
-suite takes the orders that start with the steps below; for all of them, and
-for a run without merging, set FUND_ORDERS, for example
+looked at once, and an order is counted for each way that leads to it. The
+suite takes every order of three more steps once A is marked. All orders of up
+to six steps, for all amounts, take minutes:
 FUND_ORDERS=6 python -m pytest tests/test_fund_transfer_orders.py -s
-FUND_ORDERS_MERGED=0 FUND_ORDERS=4 python -m pytest tests/test_fund_transfer_orders.py -s
-Synthetic data only.
+FUND_ORDERS_MERGED=0 looks at every order by itself. Synthetic data only.
 """
 
 import os
 import time
 from collections import namedtuple
-from functools import cache
 
 import pytest
 from django.core.exceptions import ValidationError
-from django.db import transaction
 
 from finance import fund_draw_downs
 from finance.fund_services import account_position, assign_to_fund, release_from_fund, undo_draw_down
@@ -30,9 +27,12 @@ from finance.models import FundEntry, TransferPair
 from tests.test_fund_transfer_back import BILL, DUE, NEXT_DUE, TODAY, Paid
 from tests.test_sinking_funds import make_fund, make_transaction
 
+# The number of steps for all orders; without it, the suite's part.
 DEPTH = int(os.environ.get("FUND_ORDERS", "0"))
 MERGED = os.environ.get("FUND_ORDERS_MERGED", "1") == "1"
 MARKED = ("auto_marked", "confirmed")
+# The app's mark and a member's are read by one rule, so the suite's part takes one of them.
+MARKS = MARKED if DEPTH else MARKED[1:]
 # A's and B's amounts: the same, B less, B more, and more than the fund holds.
 AMOUNTS = [(120_000, 120_000), (120_000, 115_000), (115_000, 120_000), (120_000, 130_000), (130_000, 110_000)]
 
@@ -59,8 +59,6 @@ class Orders:
                                     description="SYNTHETIC MONEY IN")
             self.pairs[name] = TransferPair.objects.create(
                 leg_a=txn, leg_b=half, kind="transfer", confidence="high", reasons=[], status="undone")
-        self.next = {}
-        self.seen = {}
         self.passes = 0
         self.daily_pass()
 
@@ -72,7 +70,7 @@ class Orders:
         found = []
         for name in self.payments:
             marked = dict(state.marks)[name] in MARKED
-            found += [("unmark", name)] if marked else [("mark", name, status) for status in MARKED]
+            found += [("unmark", name)] if marked else [("mark", name, status) for status in MARKS]
         if any(entry.live for entry in state.entries):
             found.append(("undo by hand",))
         if self.position().unassigned_minor > 0:
@@ -160,30 +158,49 @@ class Orders:
 
     # -- all orders --
 
-    def walk(self, depth, order=()):
-        state = self.state()
-        if depth == 0 or (MERGED and self.seen.get(state, 0) >= depth):
-            return
-        self.seen[state] = depth
-        ways = self.next[state] = {}
-        for step in self.steps():
-            with transaction.atomic():
-                try:
-                    taken = self.take(step)
-                except AssertionError as exc:
-                    raise AssertionError(f"{exc}\nAmounts {self.amounts}, order: {[*order, step]}") from exc
-                if taken:
-                    ways[step] = self.state()
-                    self.walk(depth - 1, (*order, step))
-                transaction.set_rollback(True)
-            self.passed = state.passed
+    def rows(self):
+        return (list(FundEntry.objects.order_by("pk").values()), list(TransferPair.objects.values_list("pk", "status")),
+                self.passed)
 
-    def count(self, state, depth):
-        """How many orders of exactly `depth` steps lead on from a state."""
-        @cache
-        def ways(state, depth):
-            return 1 if depth == 0 else sum(ways(after, depth - 1) for after in self.next.get(state, {}).values())
-        return ways(state, depth)
+    def put_rows(self, rows):
+        """Go back to a state by its own stored rows."""
+        entries, pairs, self.passed = rows
+        FundEntry.objects.all().delete()
+        FundEntry.objects.bulk_create(FundEntry(**values) for values in entries)
+        for pk, status in pairs:
+            TransferPair.objects.filter(pk=pk).update(status=status)
+
+    def go(self, depth):
+        """Take every step from every state, level by level, and count the orders that lead there."""
+        level = [(self.state(), (), 1, self.rows())]
+        self.orders = 0
+        self.states = {level[0][0]}
+        after = {}
+        for _step in range(depth):
+            reached = {}
+            for state, order, ways, rows in level:
+                if state not in after or not MERGED:
+                    after[state] = self.follow(order, rows)
+                for number, (new, step, new_rows) in enumerate(after[state]):
+                    key = new if MERGED else (new, *order, step, number)
+                    known = reached.get(key)
+                    reached[key] = (new, (*order, step), ways + (known[2] if known else 0), new_rows)
+                    self.orders += ways
+            level = list(reached.values())
+            self.states |= {state for state, *_rest in level}
+
+    def follow(self, order, rows):
+        self.put_rows(rows)
+        found = []
+        for step in self.steps():
+            self.put_rows(rows)
+            try:
+                taken = self.take(step)
+            except AssertionError as exc:
+                raise AssertionError(f"{exc}\nAmounts {self.amounts}, order: {[*order, step]}") from exc
+            if taken:
+                found.append((self.state(), step, self.rows()))
+        return found
 
 
 @pytest.fixture
@@ -195,13 +212,15 @@ def loud(monkeypatch):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("lazy", [False, True])
-@pytest.mark.parametrize("amounts", AMOUNTS)
-@pytest.mark.skipif(not DEPTH, reason="all orders take minutes; set FUND_ORDERS to the number of steps")
+@pytest.mark.parametrize(("amounts", "lazy"), [(amounts, lazy) for lazy in (False, True) for amounts in AMOUNTS]
+                         if DEPTH else [((115_000, 120_000), False)])
 def test_every_order(amounts, lazy, loud):
+    """Lazy orders may also leave out the pass after a step, as when a member takes several steps in one day."""
     orders = Orders(*amounts, lazy=lazy)
-    began, start = time.monotonic(), orders.state()
-    orders.walk(DEPTH)
-    total = sum(orders.count(start, depth) for depth in range(1, DEPTH + 1)) if MERGED else 0
-    print(f"\nORDERS {amounts} lazy={lazy} merged={MERGED} up to {DEPTH} steps: {total} orders, "
-          f"{len(orders.seen)} states, {orders.passes} passes, {time.monotonic() - began:.0f} s")
+    began = time.monotonic()
+    if not DEPTH:
+        orders.take(("mark", "A", "confirmed", False))
+    orders.go(DEPTH or 3)
+    assert orders.orders > 20
+    print(f"\nORDERS {amounts} lazy={lazy} merged={MERGED} up to {DEPTH} steps: {orders.orders} orders, "
+          f"{len(orders.states)} states, {orders.passes} passes, {time.monotonic() - began:.0f} s")

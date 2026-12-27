@@ -42,7 +42,9 @@ METADATA_ENUM_KEYS = {
     "operation": frozenset({"simplefin_sync", "ai_claim", "ai_attempt", "ai_recovery", "ai_job", "ai_inference", "chat_turn",
                             "monthly_review", "alert_delivery", "email_delivery", "ntfy_delivery", "transfer_rebuild",
                             # A draw-down undone because its payment is half of a transfer, and back again (#1111).
-                            "fund_put_back", "fund_drawn_again", "fund_rest_released"}),
+                            "fund_put_back", "fund_drawn_again", "fund_rest_released",
+                            # A draw-down undone because the payment recorded before it counts again (#1111).
+                            "fund_gave_way"}),
     "failure": frozenset({"provider_error", "unavailable", "authorization_required", "limit_reached",
                           "app_tools_only_unsupported", "end_user_login_required", "model_parked", "access_denied",
                           "import_failed", "stale"}),

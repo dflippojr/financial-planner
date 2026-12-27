@@ -169,11 +169,14 @@ def _half_of_transfer(goal):
     return marked_pair_leg(rows.values("pk"), leg="transaction_id")
 
 
+def transfer_halves(goal):
+    """The fund's draw-downs whose payment is half of a transfer, counted or undone (#1111)."""
+    return FundEntry.objects.filter(_half_of_transfer(goal), goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN)
+
+
 def transfer_draw_downs(goal):
     """The fund's counted draw-downs whose payment is half of a transfer: their money still has to go back (#1111)."""
-    return FundEntry.objects.filter(
-        FundEntry.counted_filter(), _half_of_transfer(goal), goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN
-    )
+    return transfer_halves(goal).filter(FundEntry.counted_filter())
 
 
 def funds_with_transfers(*, transaction_ids=None, put_back=False):
@@ -195,7 +198,7 @@ def funds_with_transfers(*, transaction_ids=None, put_back=False):
 
 
 def put_back_draw_downs(goal):
-    """The fund's draw-downs that the app undid because their payment was half of a transfer (#1111)."""
+    """The fund's draw-downs that the app undid: a transfer's, or one whose date an earlier payment took back (#1111)."""
     return FundEntry.objects.filter(goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN, by_app=True)
 
 
@@ -278,7 +281,12 @@ def _is_open(goal):
 
 
 def _paying_draw_downs(goal, item):
-    """The counted draw-downs that paid a date of the item: a half of a transfer paid none (#1111)."""
+    """The counted draw-downs that paid a date of the item: a half of a transfer paid none (#1111).
+
+    The one rule for "which draw-down pays a date". Reads across funds use its
+    other form, `paid_by_transfer`. Sums of a fund's money do not: a transfer
+    that waits for room paid nothing but its money is still out.
+    """
     return FundEntry.objects.filter(
         FundEntry.counted_filter(), ~_half_of_transfer(goal),
         goal_id=goal.pk, planned_item_id=item.pk, kind=FundEntry.Kind.DRAW_DOWN,

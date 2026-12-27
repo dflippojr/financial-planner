@@ -279,7 +279,7 @@ def _payment_account_ids(principal, item_ids, goals, paid):
     rows = FundEntry.objects.filter(
         FundEntry.counted_filter(), goal__in=visible_rows(SavingsGoal, principal), kind=FundEntry.Kind.DRAW_DOWN,
         planned_item__in=item_ids,
-    ).values_list("goal__linked_account_id", "transaction__account_id")
+    ).exclude(paid_by_transfer(principal)).values_list("goal__linked_account_id", "transaction__account_id")
     ids = {account_id for row in rows for account_id in row}
     before_link = [
         txn_id for goal in goals if goal.funds_planned_item_id in item_ids for txn_id in paid.get(goal.pk, {}).values()

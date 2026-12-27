@@ -37,6 +37,7 @@ from .funds import (
     matching_funds,
     open_funds,
     transfer_draw_downs,
+    transfer_halves,
 )
 from .lifecycle_services import lock_actor_household, lock_ledger_writer
 from .models import Account, AuditEvent, FundEntry, SavingsGoal
@@ -460,7 +461,8 @@ def fund_history(principal, goal):
 
     A draw-down names its transaction only while the viewer can still see it.
     `put_back` marks one that the app undid because its payment was half of a
-    transfer, `waiting` one whose money still has to go back, with why it can't
+    transfer, `gave_way` one of those that counts as a payment while another one
+    pays its date, `waiting` one whose money still has to go back, with why it can't
     yet in `refusal`, and `released_by_app` what had no room beside the real
     payment (#1111).
     """
@@ -479,19 +481,28 @@ def fund_history(principal, goal):
         .values_list("pk", flat=True)
     )
     counted = set(FundEntry.objects.filter(goal=goal).filter(FundEntry.counted_filter()).values_list("pk", flat=True))
-    waiting = set(transfer_draw_downs(goal).values_list("pk", flat=True))
+    halves = set(transfer_halves(goal).values_list("pk", flat=True))
+    waiting = halves & counted
+    paid_dates = {
+        (entry.planned_item_id, entry.occurrence_date)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        for entry in entries
+        if entry.kind == FundEntry.Kind.DRAW_DOWN and entry.pk in counted - halves
+    }
     refusals = put_back_refusals(goal, [entry for entry in entries if entry.pk in waiting])
     rows = []
     for entry in entries:
         transaction_id = entry.transaction.pk if entry.transaction is not None else None
         is_counted = entry.pk in counted
+        put_back = entry.by_app and entry.kind == FundEntry.Kind.DRAW_DOWN
+        date_paid = (entry.planned_item_id, entry.occurrence_date) in paid_dates  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
         rows.append(
             SimpleNamespace(
                 entry=entry,
                 visible_transaction=entry.transaction if transaction_id in visible else None,
                 counted=is_counted,
                 can_undo=entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is None and is_counted,
-                put_back=entry.by_app and entry.kind == FundEntry.Kind.DRAW_DOWN,
+                put_back=put_back,
+                gave_way=put_back and entry.pk not in halves and date_paid,
                 released_by_app=entry.by_app and entry.kind == FundEntry.Kind.RELEASE,
                 waiting=entry.pk in waiting,
                 refusal=refusals.get(entry.pk, ""),

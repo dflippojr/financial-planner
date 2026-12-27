@@ -27,7 +27,8 @@ then undoes the draw-down as a member would, by the same rule: the account must
 have room for the money (`fund_services.put_back`). Without room the draw-down
 waits, and the fund's page and an alert say why. Either way it no longer pays
 its date (`funds.paid_by_transfer`), so the real payment can. When the mark is
-gone the same draw-down counts again, unless another payment took its date.
+gone the same draw-down counts again and takes its date back: from a transfer
+that waits, or from a payment that the fund recorded later.
 """
 
 import logging
@@ -84,33 +85,77 @@ def _record_draw_down(goal, reader, transaction_id, *, operation=None):
     )
 
 
-def _put_back_transfer(goal, reader, entry, *, drawn_again=0):
-    """Undo one draw-down whose payment is half of a transfer; False when its account has no room, so it waits."""
+def _put_back(goal, reader, entry, *, drawn_again=0, operation="fund_put_back"):
+    """Undo one draw-down for the app; False when its account has no room, so it stays."""
     try:
         put_back(reader, goal, entry, by=None, drawn_again=drawn_again)
     except (ValidationError, PermissionDenied):
         return False
-    _record_draw_down(goal, reader, entry.transaction_id, operation="fund_put_back")
+    _record_draw_down(goal, reader, entry.transaction_id, operation=operation)
     return True
+
+
+def _hand_over(goal, reader, holder, amount, *, waits):
+    """Undo the draw-down that holds a date, for a payment of `amount` that takes the date over.
+
+    The payment takes its money out of the fund at once, so only what it leaves
+    of the undone draw-down needs room. Without it, a payment that counts keeps
+    the date and None is returned. A transfer that `waits` paid nothing, so it
+    gives the date away all the same: returns the rest that has no room, for
+    `_release_rest`, once the payment is counted.
+    """
+    returned = -holder.amount_minor
+    drawn = min(amount, max(assigned_minor(goal), 0) + returned)
+    operation = "fund_put_back" if waits else "fund_gave_way"
+    if _put_back(goal, reader, holder, drawn_again=drawn, operation=operation):
+        return 0
+    if not waits:
+        return None
+    _put_back(goal, reader, holder, drawn_again=returned)
+    return returned - drawn
+
+
+def _release_rest(goal, reader, rest, transaction_id, on):
+    """Take out what `_hand_over` found no room for, so the fund holds what it held."""
+    if not rest:
+        return
+    FundEntry.objects.create(
+        goal=goal, kind=FundEntry.Kind.RELEASE, reason=FundEntry.Reason.BALANCE_DROP, amount_minor=-rest,
+        entry_date=on, by_app=True,
+    )
+    _record_draw_down(goal, reader, transaction_id, operation="fund_rest_released")
 
 
 def _draw_again(goal, reader, entry):
     """Count a draw-down that the app had put back, for at most what the fund holds now.
 
-    Not when another payment has taken its date: a date is paid once.
+    A date is paid once, so whatever holds it now has to give it up. A transfer
+    that waits for room always does. Another payment that counts does when the
+    fund recorded it later: then the first one pays again, as if it had never
+    been marked, and the later one stands by, put back by the app.
     """
+    rest = 0
     if entry.planned_item_id is not None:
         _retire_stale(goal, entry.planned_item_id, entry.occurrence_date)
-        if FundEntry.objects.filter(
+        # Not `_paying_draw_downs`: a waiting transfer holds the date too, and a date has one counted draw-down.
+        holder = FundEntry.objects.filter(
             goal=goal, planned_item=entry.planned_item_id, occurrence_date=entry.occurrence_date,
             kind=FundEntry.Kind.DRAW_DOWN, undone_at__isnull=True,
-        ).exists():
-            return
+        ).first()
+        if holder is not None:
+            waits = transfer_draw_downs(goal).filter(pk=holder.pk).exists()
+            # One whose transaction is gone could never count again, so it stays.
+            if not waits and (holder.pk < entry.pk or holder.transaction is None):
+                return
+            rest = _hand_over(goal, reader, holder, -entry.amount_minor, waits=waits)
+            if rest is None:
+                return
     entry.amount_minor = max(entry.amount_minor, -max(assigned_minor(goal), 0))
     entry.undone_at = None
     entry.by_app = False
     entry.save(update_fields=("amount_minor", "undone_at", "by_app"))
     _record_draw_down(goal, reader, entry.transaction_id, operation="fund_drawn_again")
+    _release_rest(goal, reader, rest, entry.transaction_id, entry.entry_date)
 
 
 def _follow_transfer_marks(goal, *, transaction_ids=None):
@@ -124,8 +169,9 @@ def _follow_transfer_marks(goal, *, transaction_ids=None):
         waiting = waiting.filter(transaction__in=transaction_ids)
         unmarked = unmarked.filter(transaction__in=transaction_ids)
     for entry in waiting.order_by("entry_date", "pk"):
-        _put_back_transfer(goal, reader, entry)
-    for entry in unmarked.order_by("entry_date", "pk"):
+        _put_back(goal, reader, entry)
+    # The oldest date first, and of its payments the one recorded first.
+    for entry in unmarked.order_by("occurrence_date", "pk"):
         _draw_again(goal, reader, entry)
 
 
@@ -143,21 +189,13 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
         payments = {occurrence: txn for occurrence, txn in payments.items() if txn.pk in wanted}
     created = []
     for occurrence, txn in sorted(payments.items()):
+        # A transfer that waits for room gives its date to the real payment, which takes the money right away.
+        waiting = transfer_draw_downs(goal).filter(planned_item=item, occurrence_date=occurrence).first()
+        rest = _hand_over(goal, reader, waiting, abs(txn.amount_minor), waits=True) if waiting is not None else 0
+        _retire_stale(goal, item, occurrence)
         # An empty fund still records the payment (drawing nothing), so money
         # assigned later is never taken for an occurrence already paid.
         held = max(assigned_minor(goal), 0)
-        # A transfer that waits for room gives its date to the real payment, which takes the money right away.
-        waiting = transfer_draw_downs(goal).filter(planned_item=item, occurrence_date=occurrence).first()
-        rest = 0
-        if waiting is not None:
-            returned = -waiting.amount_minor
-            held += returned
-            drawn = min(abs(txn.amount_minor), held)
-            if not _put_back_transfer(goal, reader, waiting, drawn_again=drawn):
-                # What the payment leaves has no room either. It is taken out below, so the fund holds what it held.
-                rest = returned - drawn
-                _put_back_transfer(goal, reader, waiting, drawn_again=returned)
-        _retire_stale(goal, item, occurrence)
         entry = FundEntry.objects.create(
             goal=goal,
             kind=FundEntry.Kind.DRAW_DOWN,
@@ -169,12 +207,7 @@ def draw_down_goal(goal, *, today, transaction_ids=None):
             occurrence_date=occurrence,
         )
         _record_draw_down(goal, reader, txn.pk)
-        if rest:
-            FundEntry.objects.create(
-                goal=goal, kind=FundEntry.Kind.RELEASE, reason=FundEntry.Reason.BALANCE_DROP, amount_minor=-rest,
-                entry_date=txn.transaction_date, by_app=True,
-            )
-            _record_draw_down(goal, reader, txn.pk, operation="fund_rest_released")
+        _release_rest(goal, reader, rest, txn.pk, txn.transaction_date)
         created.append(entry)
     return created
 

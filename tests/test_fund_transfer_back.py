@@ -16,7 +16,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from finance import fund_draw_downs, fund_services
+from finance import fund_draw_downs, fund_projection, fund_services
 from finance.audit_services import purge_old_events
 from finance.bills_calendar import calendar_inputs
 from finance.fund_draw_downs import apply_fund_draw_downs
@@ -31,7 +31,7 @@ from finance.fund_services import (
 )
 from finance.funds import assigned_minor, fund_due_date
 from finance.lifecycle_services import delete_member_data
-from finance.models import Account, Alert, AuditEvent, FundEntry, SavingsGoal, Transaction, TransferPair
+from finance.models import Account, Alert, AuditEvent, FundEntry, PlannedItem, SavingsGoal, Transaction, TransferPair
 from finance.planning_services import projected_months_for
 from finance.savings_goal_services import set_savings_goal_archived, set_savings_goal_completed
 from finance.transfer_pairing import (
@@ -357,6 +357,23 @@ def test_undoing_by_hand_is_refused_for_the_same_reason(no_room):
         undo_draw_down(no_room.owner, no_room.entry)
     (row,) = [row for row in fund_history(no_room.owner, no_room.fund) if row.waiting]
     assert refused.value.messages == [row.refusal]
+
+
+def test_a_waiting_transfer_does_not_end_the_late_bill_whose_date_was_corrected(no_room):
+    """The payment that a fund recorded for the old date still ends the late bill, but a transfer paid nothing."""
+    PlannedItem.objects.filter(pk=no_room.item.pk).update(start_date=date(2026, 12, 9))
+    assert _late_in_the_calendar(no_room)
+    undo_transfer_pair(no_room.owner, no_room.pair.pk)
+    assert not _late_in_the_calendar(no_room)
+
+
+def test_a_waiting_transfer_is_no_payment_behind_the_funding_plan(no_room):
+    def accounts():
+        return fund_projection._payment_account_ids(no_room.owner, {no_room.item.pk}, [no_room.fund], {})
+
+    assert accounts() == set()
+    undo_transfer_pair(no_room.owner, no_room.pair.pk)
+    assert accounts() == {no_room.savings.pk, no_room.checking.pk}
 
 
 def test_more_waiting_payments_add_no_query_to_the_history(no_room):
