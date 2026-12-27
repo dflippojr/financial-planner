@@ -180,7 +180,8 @@ def test_every_date_a_message_of_the_flow_names_keeps_the_history_once(bank):
         bank.link(NEW, day, overlap="again")
         assert bank.totals() == (3, -6000), day
         AccountLink.objects.all().delete()
-        shown = [str(message) for message in page.context["messages"]] + [str(page.context.get("overlaps") or "")]
+        question = re.search(r'id="simplefin-overlap".*?</section>', page.content.decode(), re.S)
+        shown = [str(message) for message in page.context["messages"]] + [question.group() if question else ""]
         waiting += [named for named in _dates_named(" ".join(shown)) if named not in tried]
 
 

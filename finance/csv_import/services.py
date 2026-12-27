@@ -40,6 +40,7 @@ from finance.models import (
 )
 from finance.pass_isolation import database_unavailable
 from finance.provisional_rows import GAP, classify_after_cutover
+from finance.simplefin_earlier_ids import earlier_rows_before_cutover
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
 
@@ -118,7 +119,9 @@ def classify_overlap(account, preview: Preview) -> Preview:
     new when the account has no matching active rows, and only extras beyond
     the stored count are new on a reimport. Matching is limited to this
     account so a private ledger cannot hide overlap on a household account,
-    and archived (undone) rows do not count.
+    and archived (undone) rows do not count. Rows an earlier SimpleFIN id of a
+    relinked account supplied before the cut-over match by day and amount
+    instead, as SimpleFIN rows after it do (#837).
 
     On or after the cut-over, compared by the day SimpleFIN dates a row (a
     card row's posted date), rows match the rows earlier files stored by day
@@ -134,6 +137,10 @@ def classify_overlap(account, preview: Preview) -> Preview:
         if row.is_valid and window is not None and cast(date, row.cutover_date) >= window.cutover
     ]
     labels = {}
+    earlier = Counter()
+    if window is not None:
+        fingerprints, earlier = earlier_rows_before_cutover(account, window.link)
+        remaining.subtract(fingerprints)
     if window is not None and after:
         fingerprints = {row.row_number: _fingerprint_for(account, row) for row in after}
         labels = classify_after_cutover(account, window.link, after, fingerprints)
@@ -152,6 +159,9 @@ def classify_overlap(account, preview: Preview) -> Preview:
         digest = _fingerprint_for(account, row)
         if remaining[digest] > 0:
             remaining[digest] -= 1
+            classified.append(row.classified("duplicate"))
+        elif earlier[(row.cutover_date, row.amount_minor)] > 0:
+            earlier[(row.cutover_date, row.amount_minor)] -= 1
             classified.append(row.classified("duplicate"))
         else:
             classified.append(row.classified("new"))
