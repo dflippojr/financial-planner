@@ -60,7 +60,7 @@ def test_the_overlap_is_shown_and_answered(page_session, monkeypatch, viewport, 
 
         question.get_by_role("button", name=answer).click()
         expect(page.get_by_text("Account links saved and synced.")).to_be_visible()
-        expect(page.get_by_text(f"transactions dated {cutover} or later come from SimpleFIN")).to_be_visible()
+        expect(page.get_by_text(f"transactions dated {cutover} or later come from this SimpleFIN link")).to_be_visible()
         amounts = Transaction.objects.filter(account=account, status=Transaction.Status.ACTIVE)
         assert sorted(amounts.values_list("amount_minor", flat=True)) == [-700, -500, -500]
         assert AccountLink.objects.get().cutover_date == cutover

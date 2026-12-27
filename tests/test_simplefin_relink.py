@@ -352,6 +352,26 @@ def test_an_overlap_is_shown_before_anything_is_saved(bank):
     assert bank.totals() == (12, -12000)
 
 
+def test_no_start_day_is_offered_that_the_save_would_refuse(bank):
+    """The new id's own row on 2026-03-05 bounds its cut-over, so it cannot start after the old rows (#671)."""
+    bank.sends(OLD, *_history("x", 9))
+    bank.link(OLD, march(1))
+    bank.reconnects(*_history("y", 9), txn("y-own", march(5), "-2.00"))
+    bank.link(NEW, march(4), overlap="again")
+    assert bank.totals() == (10, -9200)
+
+    page = bank.link(NEW, march(3))
+
+    assert "7 transactions from 2026-03-03 to 2026-03-09" in _text(page)
+    assert "start on" not in _text(page)
+    assert "Start after them" not in _text(page)
+    assert "Nothing is saved yet" in _text(bank.link(NEW, march(3), overlap="after"))
+    assert bank.cutover() == march(4)
+    bank.link(NEW, march(3), overlap="again")
+    assert bank.cutover() == march(3)
+    assert bank.totals() == (10, -9200)
+
+
 def test_a_date_after_the_old_rows_needs_no_question(bank):
     bank.sends(OLD, *_history("x", 9))
     bank.link(OLD, march(1))
@@ -371,9 +391,9 @@ def test_after_an_undo_a_blank_date_says_from_which_day_rows_come(bank):
 
     today = timezone.localdate()
     assert bank.totals() == (0, 0)
-    assert f"Synthetic Checking: transactions dated {today.isoformat()} or later come from SimpleFIN" in _text(page)
+    assert f"Synthetic Checking: transactions dated {today.isoformat()} or later come from this SimpleFIN link" in _text(page)
     # An unchanged link is not announced again.
-    assert "come from SimpleFIN" not in _text(bank.link(NEW, today))
+    assert "come from this SimpleFIN link" not in _text(bank.link(NEW, today))
 
 
 def test_the_start_day_is_said_when_the_sync_waits_or_fails(bank, monkeypatch):

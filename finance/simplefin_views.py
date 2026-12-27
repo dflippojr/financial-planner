@@ -139,13 +139,17 @@ def _handle_claim(request, connection, form):
     return redirect("simplefin-connections")
 
 
+def _can_start_after(overlaps):
+    return all(overlap.day_after is not None for overlap in overlaps)
+
+
 def _save_links(request, connection, choices):
     """Save the posted links; raise EarlierIdOverlaps when the member has not yet answered for an overlap (#837)."""
     answer = request.POST.get("overlap")
     try:
         save_account_links(request.user, connection.pk, choices, ask_overlaps=answer != "again")
     except EarlierIdOverlaps as found:
-        if answer != "after":
+        if answer != "after" or not _can_start_after(found.overlaps.values()):
             raise
         for choice in choices:
             overlap = found.overlaps.get(choice["simplefin_account_id"])
@@ -167,7 +171,7 @@ def _start_days(connection):
 def _say_start_days(request, before, after):
     """Name the first day of each new or moved link: a blank date can start it on a day with no rows yet (#837)."""
     said = [
-        f"{name}: transactions dated {day.isoformat()} or later come from SimpleFIN; earlier ones do not."
+        f"{name}: transactions dated {day.isoformat()} or later come from this SimpleFIN link, which reads no earlier days."
         for remote_id, (account_id, name, day) in after.items()
         if before.get(remote_id) != [account_id, name, day]
     ]
@@ -220,7 +224,8 @@ def _overlap_question(request, found):
     fields = [
         (name, value) for name, value in request.POST.items() if name not in {"csrfmiddlewaretoken", "overlap"}
     ]
-    return {"overlaps": list(found.overlaps.values()), "overlap_fields": fields}
+    overlaps = list(found.overlaps.values())
+    return {"overlaps": overlaps, "overlap_fields": fields, "can_start_after": _can_start_after(overlaps)}
 
 
 def _orphaned_links(person, connection, remotes, load_error):

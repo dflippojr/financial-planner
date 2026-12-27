@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 
-from finance.imported_values import imported_values
+from finance.imported_values import imported_days, imported_values
 from finance.models import ImportBatch, Transaction
 
 
@@ -67,11 +67,8 @@ class Overlap:
     count: int
     first: date
     last: date
-
-    @property
-    def day_after(self) -> date:
-        """The first cut-over that reads none of them again."""
-        return self.last + timedelta(days=1)
+    # The first cut-over that reads none of them again, or None when the id's own rows rule it out (#671).
+    day_after: date | None
 
 
 def overlap_with_earlier_ids(account, simplefin_account_id, cutover: date) -> Overlap | None:
@@ -82,7 +79,11 @@ def overlap_with_earlier_ids(account, simplefin_account_id, cutover: date) -> Ov
     again = [day for day in days if day >= cutover]
     if not again:
         return None
-    return Overlap(account.name, len(again), min(again), max(again))
+    day_after = max(again) + timedelta(days=1)
+    own = imported_days(simplefin_rows(account).filter(import_batch__simplefin_account_id=simplefin_account_id))
+    if own is not None and own[0] < day_after:
+        day_after = None
+    return Overlap(account.name, len(again), min(again), max(again), day_after)
 
 
 class EarlierIdOverlaps(Exception):
