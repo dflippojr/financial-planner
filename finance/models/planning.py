@@ -248,6 +248,8 @@ class FundEntry(models.Model):
     Assignments add (positive), releases and draw-downs take out (negative). A
     draw-down records the transaction that paid the linked planned item; undoing
     it keeps the row, so the same transaction never draws the fund down again.
+    An undone row without a transaction is history only: its payment was let go
+    for another bill, or deleted (#1111).
     """
 
     class Kind(models.TextChoices):
@@ -289,6 +291,9 @@ class FundEntry(models.Model):
     undone_by = models.ForeignKey(
         Person, on_delete=models.SET_NULL, null=True, blank=True, related_name="undone_fund_entries"
     )
+    # The app, not a member, undid this draw-down or took this release out (#1111). An empty name can't
+    # say so: a member who deleted their data leaves one too. Saved together with undone_at.
+    by_app = models.BooleanField(default=False, db_default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     @staticmethod

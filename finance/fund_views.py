@@ -18,6 +18,7 @@ from .fund_services import (
     monthly_set_asides,
     release_from_fund,
     resolve_shortfall,
+    free_payment,
     undo_draw_down,
 )
 from .funds import fund_matches_account
@@ -90,6 +91,22 @@ def fund_undo(request, goal_id, entry_id):
         messages.error(request, exc.messages[0])
     else:
         messages.success(request, "Draw-down undone; the money is back in the fund.")
+    return redirect("savings-goal-fund", goal.pk)
+
+
+@post_only("savings-goal-fund", "goal_id")
+@never_cache
+def fund_free_payment(request, goal_id, entry_id):
+    goal = _visible_fund(request.user, goal_id)
+    entry = get_object_or_404(FundEntry.objects.filter(goal=goal), pk=entry_id)
+    try:
+        free_payment(request.user, entry)
+    except PermissionDenied as exc:
+        raise Http404 from exc
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        messages.success(request, "That payment can pay another bill. The next daily check looks for one it fits.")
     return redirect("savings-goal-fund", goal.pk)
 
 

@@ -10,6 +10,8 @@ Not a transfer, Undo and Restore on each pair, each by every member who can take
 page's own view. From the start the test takes every possible step, then every step from each result, and so on. Results that
 are the same in everything the rule and the code can tell apart are continued once, so a walk that ends covers every
 sequence of any length. HYPOTHESIS_PROFILE=deep goes further, in about ten minutes. All rows are synthetic.
+
+The long walks are divided, so that the test workers can share them (#1110): see `PARTS`.
 """
 
 import os
@@ -19,6 +21,7 @@ from datetime import date
 from itertools import permutations
 
 import pytest
+from django.db import transaction
 from django.http import Http404
 from django.test import RequestFactory
 
@@ -69,6 +72,10 @@ class Rule:
     def confirmations(self):
         """Confirmed pairs, the latest first."""
         return sorted((p for p, d in self.decided.items() if isinstance(d, int)), key=lambda p: -self.decided[p])
+
+    def kept(self):
+        """Pairs a member confirmed or undid. Undo and Restore change one into the other, so no pair ever leaves."""
+        return {pair for pair, decision in self.decided.items() if decision != "dismiss"}
 
     def settle(self):
         taken = set()
@@ -283,10 +290,11 @@ def _check(ledger, rule, step, marked_before):
         assert set(marked) <= set(marked_before) | {step[1]}, "a click made another pair appear"
 
 
-def _walk(ledger, starts=((),), *, leave_out=(), longest=None):
+def _walk(ledger, starts=((),), *, leave_out=(), longest=None, kept=None, with_totals=False):
     """Every sequence of steps, shortest first: (first sequence to each state, what the state marks, results by step).
 
     `starts` are sequences to take first. With `longest`, sequences of more steps after the start are left out.
+    With `kept`, a step that confirms or undoes another pair than those is taken and checked, but not continued.
     """
     fresh, rule = ledger.save(), Rule(ledger.pairs)
     rule.learn(ledger.stored())
@@ -297,7 +305,8 @@ def _walk(ledger, starts=((),), *, leave_out=(), longest=None):
         state = (ledger.key(), after.key())
         if state not in paths:
             paths[state], length[state], marked[state] = path, steps, ledger.marked()
-            totals[state] = ledger.totals()
+            if with_totals:
+                totals[state] = ledger.totals()
             queue.append((state, ledger.save(), after))
         return state
 
@@ -311,20 +320,19 @@ def _walk(ledger, starts=((),), *, leave_out=(), longest=None):
         reach(after, tuple(start), 0)
     while queue and len(failures) < 10:
         state, saved, rule = queue.popleft()
-        if length[state] == longest:
+        if length[state] == longest or kept is not None and rule.kept() != kept:
             continue
         ledger.load(saved)
-        for index, step in enumerate(list(ledger.steps(rule, leave_out))):
-            if index:
-                ledger.load(saved)
+        for step in list(ledger.steps(rule, leave_out)):
             after = rule.copy()
             try:
-                ledger.take(step, after)
-                _check(ledger, after, step, marked[state])
+                with transaction.atomic():
+                    ledger.take(step, after)
+                    _check(ledger, after, step, marked[state])
+                    results[state, step] = reach(after, (*paths[state], step), length[state] + 1)
+                    transaction.set_rollback(True)  # the next step starts from the same state
             except AssertionError as exc:
                 failures.append(f"{str(exc).splitlines()[0]}: {(*paths[state], step)}")
-                continue
-            results[state, step] = reach(after, (*paths[state], step), length[state] + 1)
     assert not failures, "\n".join(failures)
     return paths, marked, totals, results, [state for state in paths if not length[state]]
 
@@ -398,26 +406,71 @@ DEEP = os.environ.get("HYPOTHESIS_PROFILE") == "deep"
 only_or_marks = pytest.mark.parametrize("wording", [False, True], ids=["only suggestions", "the app marks pairs itself"])
 
 
-def _go(world, wording, starts=((),), *, same=False, **limits):
+def _go(world, wording, starts=((),), *, same=False, size=None, **limits):
     rows, pairs = WORLDS[world]
     ledger = Ledger(rows, pairs, wording=wording)
-    paths, marked, totals, results, first = _walk(ledger, starts, **limits)
+    paths, marked, totals, results, first = _walk(ledger, starts, with_totals=same, **limits)
     _check_pairs_of_steps(paths, marked, totals, results, same=same)
     steps = limits.get("longest") or 10
     print(f"{world}, {wording=}, {limits}: {len(paths)} states, {len(results)} steps; "
           f"{_sequences(first, results, steps):,} sequences of up to {steps} steps")
+    assert size in (None, (len(paths), len(results))), (
+        f"{len(paths)} states and {len(results)} steps instead of {size}. If the rule changed, see `PARTS`")
+
+
+# The walk over all sequences of any length, in four parts by the pairs that a member confirmed or undid. Such a pair stays
+# one, so a sequence passes through the parts in one direction. Each part starts with a sequence that leads into it, and
+# from there reaches every state in which another part ends. A part cannot see that itself, hence its number of states,
+# with those where it leaves, and of steps. When a change of the rule changes a number, walk the whole once more with
+# kept=None: its states and steps must be the ones of the four parts together. The deep profile always walks the whole.
+CONFIRM_AB, UNDO_AB = ("confirm", ("a", "b"), OWNER), ("undo", ("a", "b"), OWNER)
+A_WRONG, REFRESH = ("mistype", "a", OWNER), ("refresh", None, MEMBER)
+SEES_ALL, SEES_ONE = list(WORLDS)[:2]
+PARTS = {
+    (SEES_ALL, False): (
+        ((), (56, 250)),
+        ((CONFIRM_AB,), (48, 259)),
+        ((A_WRONG, ("confirm", ("b", "y"), OWNER)), (48, 259)),
+        ((CONFIRM_AB, A_WRONG, ("confirm", ("b", "y"), OWNER)), (42, 254)),
+    ),
+    (SEES_ALL, True): (
+        ((), (69, 311)),
+        ((CONFIRM_AB,), (61, 331)),
+        ((A_WRONG, ("undo", ("b", "y"), OWNER)), (61, 331)),
+        ((CONFIRM_AB, A_WRONG, ("undo", ("b", "y"), OWNER)), (42, 254)),
+    ),
+    (SEES_ONE, False): (
+        ((), (59, 265)),
+        ((CONFIRM_AB,), (51, 276)),
+        ((A_WRONG, REFRESH, ("confirm", ("b", "y"), MEMBER)), (51, 276)),
+        ((CONFIRM_AB, A_WRONG, REFRESH, ("confirm", ("b", "y"), MEMBER)), (42, 254)),
+    ),
+    (SEES_ONE, True): (
+        ((), (21, 85)),
+        ((UNDO_AB,), (66, 355)),
+        ((A_WRONG, REFRESH, ("undo", ("b", "y"), MEMBER)), (66, 355)),
+        ((UNDO_AB, REFRESH, ("confirm", ("b", "y"), MEMBER)), (42, 254)),
+    ),
+}
 
 
 @only_or_marks
-@pytest.mark.parametrize("world", list(WORLDS)[:2])
-def test_every_sequence_of_any_length_ends_where_the_rule_says(world, wording):
+@pytest.mark.parametrize("world", [SEES_ALL, SEES_ONE])
+@pytest.mark.parametrize("part", [None] if DEEP else range(4), ids=lambda part: "whole" if part is None else f"part {part + 1}")
+def test_every_sequence_of_any_length_ends_where_the_rule_says(world, wording, part):
     """All steps but the match window, and a shared row edited by the owner only; under the deep profile those too."""
-    _go(world, wording, leave_out=() if DEEP else (*WINDOW, EITHER_MEMBER))
+    if part is None:
+        _go(world, wording)
+    else:
+        start, size = PARTS[world, wording][part]
+        kept = {on for what, on, _person in start if what in PAGE}
+        _go(world, wording, [start], kept=kept, size=size, leave_out=(*WINDOW, EITHER_MEMBER))
 
 
 @only_or_marks
 @pytest.mark.parametrize("world", list(WORLDS)[:2])
 def test_every_short_sequence_with_the_match_window_ends_where_the_rule_says(world, wording):
+    """In one walk: divided by the first step, it would miss a typo and its correction that end at the limit."""
     _go(world, wording, longest=4)
 
 
@@ -434,15 +487,17 @@ def _decide(order):
     return (*steps, *(("correct", name, MEMBER if name == "y" else OWNER) for name in sorted(wrong)))
 
 
+@pytest.mark.parametrize("confirmed_first", [None] if DEEP else THREE_PAIRS, ids=lambda pair: "-".join(pair or ["whole"]))
 @pytest.mark.parametrize("steps", ["typos", "typos, Undo and Restore"])
-def test_every_sequence_after_three_decisions_ends_where_the_rule_says(steps):
-    """Three pairs want two rows. From each order in which they were confirmed, in one walk.
+def test_every_sequence_after_three_decisions_ends_where_the_rule_says(steps, confirmed_first):
+    """Three pairs want two rows. From each order in which they were confirmed: one walk for the two orders with the same first
+    pair, under the deep profile one for all.
 
     Typos and corrections in all rows: every sequence of any length. With Undo and Restore, and what the app then
     suggests: up to three steps. Left out here and taken under the deep profile: more of those steps, the match window,
     and a shared row edited by the other member.
     """
-    starts = [_decide(order) for order in permutations(THREE_PAIRS)]
+    starts = [_decide(order) for order in permutations(THREE_PAIRS) if confirmed_first in (None, order[0])]
     if DEEP:
         _go("three pairs", False, starts, longest=None if steps == "typos" else 5,
             leave_out=PAGE if steps == "typos" else ())

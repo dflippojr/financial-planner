@@ -385,6 +385,11 @@ urlpatterns = [
         fund_views.fund_undo,
         name="savings-goal-fund-undo",
     ),
+    path(
+        "planning/goals/<int:goal_id>/fund/entries/<int:entry_id>/free-payment/",
+        fund_views.fund_free_payment,
+        name="savings-goal-fund-free-payment",
+    ),
     path("planning/goals/<int:goal_id>/edit/", savings_goal_views.savings_goal_edit, name="savings-goal-edit"),
     path("planning/goals/<int:goal_id>/complete/", savings_goal_views.savings_goal_complete, name="savings-goal-complete"),
     path("planning/goals/<int:goal_id>/reopen/", savings_goal_views.savings_goal_reopen, name="savings-goal-reopen"),
