@@ -60,6 +60,7 @@ ALREADY_CONFIRMED_ERROR = "{goal}'s set-aside for this month is already confirme
 NOTHING_CHOSEN_ERROR = "Choose at least one fund to set money aside for."
 NOT_DRAW_DOWN_ERROR = "Only a draw-down can be undone."
 ALREADY_UNDONE_ERROR = "That draw-down was already undone."
+NOT_FREE_ERROR = "That payment can't pay another bill yet: first another payment has to pay this due date."
 NOT_ON_ACCOUNT_ERROR = "That fund is not in this account."
 UNDO_ROOM_ERROR = (
     "Undoing would put {amount} back, more than {account}'s unassigned balance of {unassigned}. "
@@ -458,10 +459,59 @@ def undo_draw_down(principal, entry):
     return current
 
 
+def _paid_dates(entries, counted, waiting):
+    """{(item id, due date)} that a counted draw-down among these entries pays; a waiting transfer pays none."""
+    return {
+        (entry.planned_item_id, entry.occurrence_date)
+        for entry in entries
+        if entry.kind == FundEntry.Kind.DRAW_DOWN and entry.pk in counted and entry.pk not in waiting
+    }
+
+
+def _can_free(entry, paid_dates):
+    """Whether a member may let the payment of this draw-down pay another bill: they undid it, and its date is paid."""
+    return (
+        entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is not None and not entry.by_app
+        and entry.transaction is not None and entry.transaction.status == "active"
+        and (entry.planned_item_id, entry.occurrence_date) in paid_dates
+    )
+
+
+def free_payment(principal, entry):
+    """Let the payment of a draw-down that a member undid pay another bill (#1111).
+
+    An undo keeps the payment from every bill. This is for a payment that was
+    recorded for the wrong one of two similar bills. Another payment has to pay
+    the date first, or the next pass would give it straight back.
+    """
+    person = _person(principal, check_authenticated=False)
+    with transaction.atomic():
+        lock_ledger_writer(person)
+        goal = _lock_goals(person, [entry.goal])[entry.goal_id]
+        entries = list(FundEntry.objects.select_for_update(of=("self",)).filter(goal=goal).select_related("transaction"))
+        current = next((row for row in entries if row.pk == entry.pk), None)
+        if current is None:
+            raise PermissionDenied(DENIED)
+        counted, waiting = _counted_and_waiting(goal)
+        if current.transaction is None or not _can_free(current, _paid_dates(entries, counted, waiting)):
+            raise ValidationError(NOT_FREE_ERROR)
+        _record(person, goal, metadata={"transaction_id": current.transaction.pk, "operation": "fund_payment_freed"})
+        current.transaction = None
+        current.save(update_fields=("transaction",))
+    return current
+
+
+def _counted_and_waiting(goal):
+    """(ids of the fund's counted entries, ids of those whose money still has to go back from a transfer)."""
+    counted = FundEntry.objects.filter(FundEntry.counted_filter(), goal=goal)
+    return set(counted.values_list("pk", flat=True)), set(transfer_draw_downs(goal).values_list("pk", flat=True))
+
+
 def fund_history(principal, goal):
     """A fund's entries, newest first, for a viewer who can see the goal.
 
     A draw-down names its transaction only while the viewer can still see it.
+    `can_free` marks one whose payment the viewer may let pay another bill.
     `put_back` marks one that the app undid, `let_go` one of those whose payment
     is free for another bill, `waiting` a transfer's whose money still has to go
     back and `held_up` one that counts again while a later payment has its date,
@@ -482,8 +532,8 @@ def fund_history(principal, goal):
         .filter(pk__in=[entry.transaction.pk for entry in entries if entry.transaction is not None])
         .values_list("pk", flat=True)
     )
-    counted = set(FundEntry.objects.filter(goal=goal).filter(FundEntry.counted_filter()).values_list("pk", flat=True))
-    waiting = set(transfer_draw_downs(goal).values_list("pk", flat=True))
+    counted, waiting = _counted_and_waiting(goal)
+    paid_dates = _paid_dates(entries, counted, waiting)
     held_up = _left_over(
         goal, held_up_draw_downs(goal) if any(entry.by_app and entry.transaction for entry in entries) else []
     )
@@ -501,6 +551,7 @@ def fund_history(principal, goal):
                 visible_transaction=entry.transaction if transaction_id in visible else None,
                 counted=is_counted,
                 can_undo=entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is None and is_counted,
+                can_free=_can_free(entry, paid_dates),
                 put_back=put_back,
                 let_go=put_back and entry.transaction is None,
                 released_by_app=entry.by_app and entry.kind == FundEntry.Kind.RELEASE,

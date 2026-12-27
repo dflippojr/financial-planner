@@ -579,6 +579,9 @@ OBJECT_ROUTES = {
     "savings-goal-fund-undo": ObjectRoute(
         lambda s: {"goal_id": s.fund.pk, "entry_id": s.fund_entry.pk}, post_only=True, body_reason=_PATH_ONLY
     ),
+    "savings-goal-fund-free-payment": ObjectRoute(
+        lambda s: {"goal_id": s.fund.pk, "entry_id": s.fund_entry.pk}, post_only=True, body_reason=_PATH_ONLY
+    ),
     "fund-shortfall": ObjectRoute(
         _account,
         data=lambda s: {f"reduce_{s.fund.pk}": "0.01"},

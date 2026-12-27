@@ -44,7 +44,9 @@ METADATA_ENUM_KEYS = {
                             # A draw-down undone because its payment is half of a transfer, and back again (#1111).
                             "fund_put_back", "fund_drawn_again", "fund_rest_released",
                             # A draw-down undone because the payment recorded before it counts again (#1111).
-                            "fund_gave_way"}),
+                            "fund_gave_way",
+                            # A member let the payment of a draw-down they undid pay another bill (#1111).
+                            "fund_payment_freed"}),
     "failure": frozenset({"provider_error", "unavailable", "authorization_required", "limit_reached",
                           "app_tools_only_unsupported", "end_user_login_required", "model_parked", "access_denied",
                           "import_failed", "stale"}),

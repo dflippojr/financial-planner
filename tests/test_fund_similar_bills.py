@@ -13,7 +13,7 @@ from collections import Counter
 from datetime import date
 
 import pytest
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.urls import reverse
 from django.utils import timezone
 
@@ -23,12 +23,13 @@ from finance.fund_services import (
     account_position,
     assign_to_fund,
     evaluate_fund_alerts,
+    free_payment,
     fund_history,
     release_from_fund,
     undo_draw_down,
 )
 from finance.funds import assigned_minor, fund_due_date
-from finance.models import Account, Alert, FundEntry, Transaction, TransferPair
+from finance.models import Account, Alert, AuditEvent, FundEntry, Transaction, TransferPair
 from tests.test_sinking_funds import (
     add_balance,
     link_item,
@@ -183,18 +184,53 @@ def test_with_a_third_payment_one_bill_can_stay_unpaid(db):
     assert world.now == [("A", 0, True), ("C", 2_000, True), (None, 110_000, False)]
 
 
-def test_by_hand_the_second_bill_is_put_right_and_the_third_ones_money_released(db):
-    """The member undoes the draw-down of the wrong payment. That ties C for good, so bill 3 has no payment left."""
+def test_by_hand_every_bill_gets_its_payment(db):
+    """The way out: undo the wrong payment, let the next pass pay its bill, then free it for the other one."""
     world = _chain()
-    world.take("hC")
-    right = [("A", 0, True), ("B", 0, True)]
-    assert world.now == [*right, (None, 110_000, False)]
-    world.take("mC", "uC")
-    assert world.now == [*right, (None, 110_000, False)]
-    release_from_fund(world.owner, world.funds[3], 110_000, today=TODAY)
+    wrong = world.live("C")
+    client = signed_in(world.owner)
+
+    def press(name):
+        return client.post(reverse(name, args=[world.funds[2].pk, wrong.pk]), follow=True).content.decode()
+
+    # Not before another payment has the date: C would take bill 2 again.
+    press("savings-goal-fund-undo")
+    assert "Use for another bill" not in world.page(2)
+    assert "first another payment has to pay this due date" in press("savings-goal-fund-free-payment")
     world.daily_pass()
-    assert world.now == [*right, (None, 0, False)]
-    assert [fund_due_date(world.funds[3], date(2026, 12, day)).year for day in (19, 20)] == [2026, 2027]
+    # An undo keeps the payment from every bill, so bill 3 waits for the member's word.
+    assert world.now == [("A", 0, True), ("B", 0, True), (None, 110_000, False)]
+    assert "Use for another bill" in world.page(2)
+    assert "That payment can pay another bill" in press("savings-goal-fund-free-payment")
+    for _pass in range(2):
+        world.daily_pass()
+        assert world.now == [("A", 0, True), ("B", 0, True), ("C", 0, True)]
+    assert "Use for another bill" not in world.page(2)
+    event = AuditEvent.objects.get(metadata__operation="fund_payment_freed")
+    assert (event.actor, event.metadata["transaction_id"]) == (world.owner, world.payments["C"].pk)
+
+
+def test_only_a_payment_that_a_member_undid_can_be_freed(db):
+    world = _chain()
+    for name in "AC":
+        with pytest.raises(ValidationError):
+            free_payment(world.owner, world.live(name))
+    with pytest.raises(PermissionDenied):
+        free_payment(make_person("stranger"), world.live("C"))
+
+
+def test_an_undone_import_is_not_a_payment_to_free(db):
+    """Its draw-down ends when a new copy pays the date. No member undid it, and there is no payment left."""
+    world = Bills(TWO_BILLS[:1], ((120_000, 10), (120_000, 10)))
+    world.take("+A")
+    old = world.live("A")
+    world.posted = ""
+    world.take("+B")
+    old.refresh_from_db()
+    assert world.now == [("B", 0, True)] and old.undone_at is not None
+    assert "Use for another bill" not in world.page(1)
+    with pytest.raises(ValidationError):
+        free_payment(world.owner, old)
 
 
 # -- no room --

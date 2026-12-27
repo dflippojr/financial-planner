@@ -57,6 +57,11 @@
                 {% csrf_token %}
                 <button type="submit" class="btn btn-sm">Undo<span class="sr-only"> draw-down of {{ row.entry.entry_date|date:"Y-m-d" }}</span></button>
               </form>
+              {% elif row.can_free %}
+              <form method="post" action="{% url 'savings-goal-fund-free-payment' goal.pk row.entry.pk %}">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm">Use for another bill<span class="sr-only">: payment of {{ row.entry.entry_date|date:"Y-m-d" }}</span></button>
+              </form>
               {% endif %}
             </td>
           </tr>
