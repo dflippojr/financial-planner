@@ -61,9 +61,9 @@ BILL = 120_000
 
 
 class Paid:
-    """A full 1,200.00 fund that recorded a payment from checking for its yearly bill, so it holds nothing."""
+    """A full 1,200.00 fund that recorded a payment from checking for its yearly bill, of 1,200.00 unless told."""
 
-    def __init__(self, *, balance=300_000):
+    def __init__(self, *, balance=300_000, payment=BILL):
         self.owner = make_person("owner")
         self.savings = make_account(self.owner)
         self.checking = make_account(self.owner, name="Synthetic Checking", account_type=Account.Type.CHECKING)
@@ -73,11 +73,11 @@ class Paid:
         self.item = make_item(self.owner, amount=BILL, start=DUE)
         link_item(self.fund, self.item, linked_on=date(2026, 11, 1))
         assign_to_fund(self.owner, self.fund, BILL, today=date(2026, 11, 5))
-        self.payment = make_transaction(self.owner, self.checking, on=DUE, amount_minor=-BILL,
+        self.payment = make_transaction(self.owner, self.checking, on=DUE, amount_minor=-payment,
                                         description="SYNTHETIC CAR INSURANCE")
         self.daily_pass()
         self.entry = FundEntry.objects.get(kind="draw_down")
-        assert (self.held, self.due) == (0, NEXT_DUE)
+        assert (self.held, self.due) == (max(BILL - payment, 0), NEXT_DUE)
 
     def daily_pass(self, *, today=TODAY):
         return apply_fund_draw_downs(today=today)
@@ -90,8 +90,8 @@ class Paid:
     def due(self):
         return fund_due_date(self.fund, TODAY)
 
-    def other_half(self, description):
-        return make_transaction(self.owner, self.brokerage, on=date(2026, 12, 11), amount_minor=BILL,
+    def other_half(self, description, amount=BILL):
+        return make_transaction(self.owner, self.brokerage, on=date(2026, 12, 11), amount_minor=amount,
                                 description=description)
 
     def marked_by_the_app(self):
@@ -101,8 +101,8 @@ class Paid:
         assert pair.status == TransferPair.Status.AUTO_MARKED
         return pair
 
-    def marked_by_a_member(self):
-        half = self.other_half("SYNTHETIC MONEY IN")
+    def marked_by_a_member(self, amount=BILL):
+        half = self.other_half("SYNTHETIC MONEY IN", amount)
         refresh_transfer_pairs(self.owner, transaction_ids=[half.pk])
         pair = TransferPair.objects.get()
         assert pair.status == TransferPair.Status.SUGGESTED
@@ -189,20 +189,58 @@ def test_a_draw_down_a_member_undid_by_hand_stays_undone(paid, when):
     assert _events(paid) == ["drawn"]
 
 
-def test_the_payment_does_not_come_back_once_the_real_one_paid_its_date(paid):
+def test_the_first_payment_takes_its_date_back_when_its_mark_goes(paid):
+    """Both payments count then, and a date is paid once: by the one the fund recorded first, as without any mark."""
     pair = paid.marked_by_a_member()
     paid.daily_pass()
     real = make_transaction(paid.owner, paid.checking, on=date(2026, 12, 12), amount_minor=-115_000,
                             description="SYNTHETIC CAR INSURANCE CO")
     paid.daily_pass()
+    assert (paid.held, paid.due) == (5_000, NEXT_DUE)
     undo_transfer_pair(paid.owner, pair.pk)
-    paid.daily_pass()
-    assert (paid.held, _entry(paid)) == (5_000, (-BILL, True, None))
+    for _pass in range(2):
+        paid.daily_pass()
+        assert (paid.held, paid.due, _entry(paid)) == (0, NEXT_DUE, (-BILL, False, None))
+    assert _events(paid) == ["drawn", "fund_put_back", "drawn", "fund_gave_way", "fund_drawn_again"]
+    page = signed_in(paid.owner).get(reverse("savings-goal-fund", args=[paid.fund.pk])).content.decode()
+    assert "another payment pays this date" in page and "marked as half of a transfer" not in page
 
-    # The real payment's import is undone: its date is free, so the first payment counts again.
-    Transaction.objects.filter(pk=real.pk).update(status="archived", archived_at=timezone.now())
+    # A member says that the first one is not this bill's payment: the other one counts again.
+    undo_draw_down(paid.owner, paid.entry)
     paid.daily_pass()
-    assert (paid.held, _entry(paid)) == (0, (-BILL, False, None))
+    assert (paid.held, paid.due) == (5_000, NEXT_DUE)
+    assert FundEntry.objects.get(kind="draw_down", undone_at=None).transaction == real
+
+
+@pytest.mark.parametrize("room", [True, False])
+@pytest.mark.parametrize(("first", "second"), [(BILL, BILL), (BILL, 115_000), (115_000, BILL)])
+def test_a_corrected_mark_gives_the_date_back_to_the_payment(db, first, second, room):
+    """The verifier's case (PR 1112): the second payment was the transfer, the first one paid the bill."""
+    paid = Paid(payment=first)
+    wrong = paid.marked_by_a_member(first)
+    paid.daily_pass()
+    later = make_transaction(paid.owner, paid.checking, on=TODAY, amount_minor=-second,
+                             description="SYNTHETIC CAR INSURANCE CO")
+    paid.daily_pass()
+    if not room:
+        trip = make_fund(paid.owner, paid.savings, name="Synthetic Trip")
+        assign_to_fund(paid.owner, trip, account_position(paid.savings, today=TODAY).unassigned_minor, today=TODAY)
+    undo_transfer_pair(paid.owner, wrong.pk)
+    if first != second:
+        make_transaction(paid.owner, paid.brokerage, on=TODAY, amount_minor=second, description="SYNTHETIC MONEY IN")
+    refresh_transfer_pairs(paid.owner, transaction_ids=[later.pk])
+    (pair,) = TransferPair.objects.filter(status="suggested")
+    assert later.pk in (pair.leg_a_id, pair.leg_b_id)
+    confirm_transfer_pair(paid.owner, pair.pk)
+    # What the first payment leaves goes back into the fund, or out of it when the account has no room.
+    left = BILL - first
+    for _pass in range(3):
+        paid.daily_pass()
+        assert (paid.held, paid.due) == (left if room else 0, NEXT_DUE)
+    rests = FundEntry.objects.filter(goal=paid.fund, kind="release").values_list("amount_minor", "by_app")
+    assert list(rests) == ([] if room or not left else [(-left, True)])
+    evaluate_fund_alerts(today=TODAY)
+    assert not Alert.objects.filter(dedupe_key__startswith="fund-put-back:").exists()
 
 
 def test_drawing_again_takes_no_more_than_the_fund_holds_now(paid):
