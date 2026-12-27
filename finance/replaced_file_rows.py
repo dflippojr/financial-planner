@@ -12,8 +12,9 @@ already, and a second undo would go unnoticed. So a purchase is missing when an
 active file import holds more copies of a row than still count, and the undone
 import supplied that day and amount. A file row that still counts stands for
 its own fingerprint only, and a SimpleFIN row for its day and amount, as in
-provisional_rows.classify_after_cutover: importing the file again would store
-exactly the rows named here.
+provisional_rows.classify_after_cutover, which decides what importing the file
+again would store. So a different purchase that SimpleFIN sent with the same
+day and amount stands in for a missing one here, as it does there.
 
 Only reads. Callers pass batches of accounts the member can see.
 """
@@ -44,7 +45,7 @@ class ReplacedRows:
     # The days the file gave them, which its date range covers; a card row posts later.
     days: tuple[date, ...]
     row_count: int
-    # Whether the account's link would send these days again on its next sync.
+    # Whether the next sync would send these rows again.
     next_sync: bool
 
 
@@ -144,7 +145,12 @@ def _missing(ledger, bucket, undone):
 
 
 def _next_sync_reach(account_ids):
-    """A function (account id, day) -> whether the account's link would send that day on its next sync."""
+    """A function (SimpleFIN batch, day) -> whether the next sync would send that day's rows of the batch again.
+
+    Only the account id the batch came from is known to hold them: a bank that
+    came back under a new id (#837) need not send what the earlier one did. A
+    batch from before ids were stored counts as another id, as it does there.
+    """
     first_day = {}
     oldest = timezone.localdate() - timedelta(days=BRIDGE_WINDOW_DAYS - 1)
     for link in AccountLink.objects.select_related("connection").filter(
@@ -152,10 +158,16 @@ def _next_sync_reach(account_ids):
     ):
         if link_is_failing(link):
             continue
-        owned = file_owned_through(link.account_id, link.cutover_date)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        account_id = link.account_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        owned = file_owned_through(account_id, link.cutover_date)
         after_files = owned + timedelta(days=1) if owned is not None else oldest
-        first_day[link.account_id] = max(oldest, link.cutover_date, after_files)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
-    return lambda account_id, day: account_id in first_day and day >= first_day[account_id]
+        first_day[account_id, link.simplefin_account_id] = max(oldest, link.cutover_date, after_files)
+
+    def reaches(batch, day):
+        first = first_day.get((batch.account_id, batch.simplefin_account_id))
+        return first is not None and day >= first
+
+    return reaches
 
 
 def losses_of_undoing(batches, *, undone_ids=()) -> dict[int, UndoLoss]:
@@ -166,8 +178,8 @@ def losses_of_undoing(batches, *, undone_ids=()) -> dict[int, UndoLoss]:
     one its undo was announced with. A fixed number of queries, plus one for
     each linked account, however many imports there are.
     """
-    synced = {batch.pk: batch.account_id for batch in batches if batch.source == ImportBatch.Source.SIMPLEFIN}
-    account_ids = set(synced.values())
+    synced = {batch.pk: batch for batch in batches if batch.source == ImportBatch.Source.SIMPLEFIN}
+    account_ids = {batch.account_id for batch in synced.values()}
     ledger = _read_ledger(account_ids, undone_ids) if synced else None
     if ledger is None:
         return {}
@@ -182,7 +194,7 @@ def losses_of_undoing(batches, *, undone_ids=()) -> dict[int, UndoLoss]:
             for fingerprint, day in missing:
                 held = ledger.held[account_id, fingerprint]
                 holder = max(held, key=lambda pk: (held[pk], pk))
-                found[batch_id, holder, reaches(account_id, posted)].append(day)
+                found[batch_id, holder, reaches(synced[batch_id], posted)].append(day)
     rows = defaultdict(list)
     for (batch_id, holder, next_sync), days in sorted(found.items()):
         rows[batch_id].append(ReplacedRows(ledger.batches[holder], tuple(sorted(set(days))), len(days), next_sync))

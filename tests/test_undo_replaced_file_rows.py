@@ -281,6 +281,57 @@ def test_a_failing_link_does_not_promise_a_sync(bank):
     assert RETURNS not in text
 
 
+@pytest.mark.parametrize("stored_id", ["CON-1:" + OLD, ""], ids=["earlier-id", "before-ids-were-stored"])
+def test_an_import_of_an_earlier_simplefin_id_does_not_promise_a_sync(bank, stored_id):
+    """The account's link asks for its own id (#837), whose feed need not hold what the earlier one sent."""
+    bank.linked()
+    file_then_sync(bank)
+    old = bank.synced()
+    ImportBatch.objects.filter(pk=old.pk).update(simplefin_account_id=stored_id)
+    AccountLink.objects.all().delete()
+    bank.sends(NEW)
+    bank.sync()
+    bank.link(NEW, ago(30), overlap="again")
+    assert bank.cutover() == ago(30)
+
+    assert RETURNS not in _text(bank.page())
+    text = _text(bank.undo(old))
+
+    assert named(2, 5, 4) in text
+    assert RETURNS not in text
+    assert f"{AGAIN} to restore them." in text
+    assert bank.sync() == 0
+    bank.import_file((ago(5), *GROCER), (ago(4), *SHOP))
+    assert bank.totals() == (2, -3000)
+
+
+def test_undoing_an_older_sync_names_only_its_own_day(bank):
+    bank.linked()
+    bank.import_file((ago(5), *GROCER), (ago(4), *SHOP))
+    grocer, shop = txn("a", ago(5)), txn("b", ago(4), "-20.00")
+    bank.sends(OLD, grocer)
+    bank.sync()
+    older = bank.synced()
+    # As if that sync ran on the grocer's day; the next one covers the days since.
+    ImportBatch.objects.filter(pk=older.pk).update(date_range_end=ago(5))
+    bank.sends(OLD, grocer, shop)
+    assert bank.sync() == 1
+    assert bank.totals() == (2, -3000)
+
+    before = {batch.pk: warnings for batch, warnings in bank.page().context["undoable_imports"]}
+    newer = bank.rows().get(amount_minor=-2000).import_batch
+    assert newer.pk != older.pk
+    assert [named(1, 5) in warning for warning in before[older.pk]] == [True]
+    assert [named(1, 4) in warning for warning in before[newer.pk]] == [True]
+
+    response = bank.undo(older)
+    [warning] = response.context["import_result"]["hole_warnings"]
+    assert warning.startswith(named(1, 5)) and f"{RETURNS} it back" in warning
+    assert bank.totals() == (1, -2000)
+    assert bank.sync() == 1
+    assert bank.totals() == (2, -3000)
+
+
 # What stays as it was.
 
 def test_undoing_a_file_import_says_nothing_new(bank):
