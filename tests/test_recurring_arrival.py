@@ -14,7 +14,7 @@ from tests.test_recurring_two_prices import Card, at, charge, dollars_of
 
 pytestmark = pytest.mark.django_db
 
-LAYOUTS = 40
+LAYOUTS = 60
 # Layouts that still end differently: two bills change price within a month of each other, the first one cancelled.
 DIFFERENT = {11}
 
