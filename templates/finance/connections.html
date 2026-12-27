@@ -4,6 +4,31 @@
 {% block settings_content %}
 <h2 class="mb-4 text-xl font-semibold">Connections</h2>
 {% include "finance/_messages.html" %}
+{% if overlaps %}
+<section class="card app-card mb-6" id="simplefin-overlap" aria-labelledby="simplefin-overlap-heading">
+  <div class="card-body">
+    <h2 class="card-title" id="simplefin-overlap-heading">These days were already imported</h2>
+    <p class="max-w-2xl">Nothing is saved yet. Your start date reads days again that an earlier SimpleFIN link already supplied:</p>
+    <ul class="list-disc pl-6 max-w-2xl">
+      {% for overlap in overlaps %}
+      <li class="break-words">{{ overlap.account_name }} already has {{ overlap.count }} transaction{{ overlap.count|pluralize }} from {{ overlap.first|date:"Y-m-d" }} to {{ overlap.last|date:"Y-m-d" }}.{% if overlap.day_after %} To leave them alone, start on {{ overlap.day_after|date:"Y-m-d" }}.{% endif %}</li>
+      {% endfor %}
+    </ul>
+    <p class="max-w-2xl">
+      If you read them again, a transaction with the same day, amount and description is not imported a second time.
+      One whose day or description the bank has changed since would count twice.
+    </p>
+    <form method="post" class="flex flex-wrap gap-2 mt-2">
+      {% csrf_token %}
+      {% for name, value in overlap_fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">
+      {% endfor %}
+      {% if can_start_after %}<button type="submit" class="btn btn-primary" name="overlap" value="after">Start after them</button>{% endif %}
+      <button type="submit" class="btn btn-outline" name="overlap" value="again">Read them again</button>
+      <a class="btn btn-ghost" href="{% url 'simplefin-connections' %}">Cancel</a>
+    </form>
+  </div>
+</section>
+{% endif %}
 <p class="mb-4 max-w-2xl">
   Create a setup token at
   <a class="link" href="https://bridge.simplefin.org/simplefin/create" rel="noopener noreferrer">SimpleFIN Bridge</a>,
@@ -115,14 +140,17 @@
   </div>
 </section>
 
-{% if rows %}
+{% if rows and not overlaps %}
 <section class="card app-card mb-6">
   <div class="card-body">
     <h2 class="card-title">SimpleFIN accounts</h2>
     <p class="text-sm opacity-80 mb-4">
-      For an existing account, the cut-over date defaults to the day after its latest transaction if you leave the
-      date blank. History before that date stays on CSV imports. A cut-over must fall after the rows file imports
-      already supplied and no later than the first transaction SimpleFIN already imported, so nothing is counted twice.
+      For an existing account, the cut-over date defaults to the day after its latest transaction, or to today when it
+      has none, if you leave the date blank. History before that date stays on CSV imports. A cut-over must fall after
+      the rows file imports already supplied and no later than the first transaction this SimpleFIN account already
+      imported, so no transaction counts once from a file and again from this SimpleFIN account. If the bank came back
+      as a new SimpleFIN account, link it to the account you already have: its transactions stay, and a date that would
+      read them again is shown before it is saved.
     </p>
     <form method="post">
       {% csrf_token %}
@@ -168,7 +196,7 @@
                 </select>
                 <label class="sr-only" for="cutover-{{ forloop.counter0 }}">Cut-over date for {{ row.name }}</label>
                 <input id="cutover-{{ forloop.counter0 }}" class="input input-bordered input-sm mb-2" type="date" name="cutover_{{ forloop.counter0 }}" value="{{ row.default_cutover }}" aria-describedby="cutover-help-{{ forloop.counter0 }}">
-                <p id="cutover-help-{{ forloop.counter0 }}" class="text-xs opacity-70 mb-2">Leave blank to start the day after the chosen account's latest transaction.</p>
+                <p id="cutover-help-{{ forloop.counter0 }}" class="text-xs opacity-70 mb-2">Leave blank to start the day after the chosen account's latest transaction, or today when it has none.</p>
                 {% include "finance/_file_owned_days.html" with owned=row.owned %}
                 <label class="sr-only" for="name-{{ forloop.counter0 }}">New account name for {{ row.name }}</label>
                 <input id="name-{{ forloop.counter0 }}" class="input input-bordered input-sm mb-2" type="text" name="name_{{ forloop.counter0 }}" value="{{ row.name }}" maxlength="150">
@@ -197,7 +225,7 @@
 </section>
 {% endif %}
 
-{% if orphans %}
+{% if orphans and not overlaps %}
 <section class="card app-card mb-6" aria-labelledby="simplefin-orphans-heading">
   <div class="card-body">
     <h2 class="card-title" id="simplefin-orphans-heading">No longer reported by SimpleFIN</h2>

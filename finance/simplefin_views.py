@@ -24,6 +24,7 @@ from .simplefin_budget import (
     interactive_requests_left,
     requests_used,
 )
+from .simplefin_earlier_ids import EarlierIdOverlaps
 from .simplefin_errors import SimpleFinAlreadyClaimed, SimpleFinError, SimpleFinRateLimited
 from .simplefin_flow import BRIDGE_URL, FlowError, cancel_flow, check_flow, start_flow
 from .simplefin_file_days import file_owned_days
@@ -138,20 +139,72 @@ def _handle_claim(request, connection, form):
     return redirect("simplefin-connections")
 
 
+def _can_start_after(overlaps):
+    return all(overlap.day_after is not None for overlap in overlaps)
+
+
+def _save_links(request, connection, choices):
+    """Save the posted links; raise EarlierIdOverlaps when the member has not yet answered for an overlap (#837)."""
+    answer = request.POST.get("overlap")
+    try:
+        save_account_links(request.user, connection.pk, choices, ask_overlaps=answer != "again")
+    except EarlierIdOverlaps as found:
+        if answer != "after" or not _can_start_after(found.overlaps.values()):
+            raise
+        for choice in choices:
+            overlap = found.overlaps.get(choice["simplefin_account_id"])
+            if overlap is not None:
+                choice["cutover_date"] = overlap.day_after
+        save_account_links(request.user, connection.pk, choices, ask_overlaps=True)
+
+
+def _start_days(connection):
+    """{SimpleFIN account id: (account id, its name, first day SimpleFIN supplies)} of the transactions-mode links."""
+    links = AccountLink.objects.filter(connection=connection, mode=AccountLink.Mode.TRANSACTIONS)
+    return {
+        remote_id: start for remote_id, *start in links.order_by("account__name", "pk").values_list(
+            "simplefin_account_id", "account_id", "account__name", "cutover_date"
+        )
+    }
+
+
+def _say_start_days(request, before, after):
+    """Name the first day of each new or moved link: a blank date can start it on a day with no rows yet (#837)."""
+    said = [
+        f"{name}: transactions dated {day.isoformat()} or later come from this SimpleFIN link, which reads no earlier days."
+        for remote_id, (account_id, name, day) in after.items()
+        if before.get(remote_id) != [account_id, name, day]
+    ]
+    if said:
+        messages.info(request, " ".join(said))
+
+
+def _sync_saved_links(request, connection):
+    """Sync the links just saved. None when the sync failed, so the page shows why."""
+    try:
+        sync_connection(request.user, connection.pk)
+    except SimpleFinBudgetExceeded:
+        messages.success(request, "Account links saved. They sync on the next scheduled run.")
+    except SimpleFinRateLimited:
+        # Saving links never bypasses the manual sync limit.
+        messages.success(request, "Account links saved. They sync on the next scheduled run, or with Sync now once the 15-minute wait is over.")
+    except SimpleFinError as exc:
+        messages.error(request, str(exc))
+        return None
+    except PermissionDenied as exc:
+        raise Http404 from exc
+    else:
+        messages.success(request, "Account links saved and synced.")
+    return redirect("simplefin-connections")
+
+
 def _handle_link(request, connection, remotes, load_error):
     if not remotes:
         messages.error(request, load_error or "SimpleFIN accounts could not be listed.")
         return redirect("simplefin-connections")
+    before = _start_days(connection)
     try:
-        save_account_links(request.user, connection.pk, _choices_from_post(request, remotes))
-        sync_connection(request.user, connection.pk)
-    except SimpleFinBudgetExceeded:
-        messages.success(request, "Account links saved. They sync on the next scheduled run.")
-        return redirect("simplefin-connections")
-    except SimpleFinRateLimited:
-        # Saving links never bypasses the manual sync limit.
-        messages.success(request, "Account links saved. They sync on the next scheduled run, or with Sync now once the 15-minute wait is over.")
-        return redirect("simplefin-connections")
+        _save_links(request, connection, _choices_from_post(request, remotes))
     except SimpleFinError as exc:
         messages.error(request, str(exc))
         return None
@@ -160,8 +213,19 @@ def _handle_link(request, connection, remotes, load_error):
     except ValueError:
         messages.error(request, "Check the cut-over dates and try again.")
         return None
-    messages.success(request, "Account links saved and synced.")
-    return redirect("simplefin-connections")
+    response = _sync_saved_links(request, connection)
+    # Read after the sync: a capped first sync moves the start (#640).
+    _say_start_days(request, before, _start_days(connection))
+    return response
+
+
+def _overlap_question(request, found):
+    """The overlaps to show, and the posted form to send again with the member's answer."""
+    fields = [
+        (name, value) for name, value in request.POST.items() if name not in {"csrfmiddlewaretoken", "overlap"}
+    ]
+    overlaps = list(found.overlaps.values())
+    return {"overlaps": overlaps, "overlap_fields": fields, "can_start_after": _can_start_after(overlaps)}
 
 
 def _orphaned_links(person, connection, remotes, load_error):
@@ -272,8 +336,12 @@ def connections(request):
         response = _handle_claim(request, connection, form)
         if response is not None:
             return response
+    question = {}
     if request.method == "POST" and request.POST.get("intent") == "link" and connection is not None:
-        response = _handle_link(request, connection, remotes, load_error)
+        try:
+            response = _handle_link(request, connection, remotes, load_error)
+        except EarlierIdOverlaps as found:
+            response, question = None, _overlap_question(request, found)
         if response is not None:
             return response
     orphans = _orphaned_links(person, connection, remotes, load_error)
@@ -313,6 +381,7 @@ def connections(request):
                 (value, label) for value, label in Account.Type.choices if value in Account.SIMPLEFIN_TYPES
             ],
             **_health_context(connection),
+            **question,
         },
     )
     response["Cross-Origin-Opener-Policy"] = OPENER_POLICY
