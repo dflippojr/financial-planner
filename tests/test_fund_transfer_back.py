@@ -63,12 +63,13 @@ BILL = 120_000
 class Paid:
     """A full 1,200.00 fund that recorded a payment from checking for its yearly bill, of 1,200.00 unless told."""
 
-    def __init__(self, *, balance=300_000, payment=BILL):
+    def __init__(self, *, balance=300_000, payment=BILL, before=None):
         self.owner = make_person("owner")
         self.savings = make_account(self.owner)
         self.checking = make_account(self.owner, name="Synthetic Checking", account_type=Account.Type.CHECKING)
         self.brokerage = make_account(self.owner, name="Synthetic Second Savings")
         add_balance(self.savings, balance)
+        self.other = before(self.owner, self.savings) if before else None
         self.fund = make_fund(self.owner, self.savings, target=BILL, target_date=DUE)
         self.item = make_item(self.owner, amount=BILL, start=DUE)
         link_item(self.fund, self.item, linked_on=date(2026, 11, 1))
@@ -241,6 +242,35 @@ def test_a_corrected_mark_gives_the_date_back_to_the_payment(db, first, second, 
     assert list(rests) == ([] if room or not left else [(-left, True)])
     evaluate_fund_alerts(today=TODAY)
     assert not Alert.objects.filter(dedupe_key__startswith="fund-put-back:").exists()
+
+
+@pytest.mark.parametrize("second_first", [False, True])
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_payment_that_gives_way_still_pays_its_own_bill(db, marked, second_first):
+    """The verifier's case (PR 1112): two similar bills, and the second one's payment took the first one's date."""
+    second_due = date(2026, 12, 12)
+
+    def second_fund(owner, savings):
+        fund = make_fund(owner, savings, name="Synthetic Second Car", target=115_000, target_date=second_due)
+        link_item(fund, make_item(owner, amount=115_000, start=second_due), linked_on=date(2026, 11, 2))
+        assign_to_fund(owner, fund, 115_000, today=date(2026, 11, 5))
+        return fund
+
+    paid = Paid(balance=600_000, before=second_fund if second_first else None)
+    second = paid.other or second_fund(paid.owner, paid.savings)
+    if marked:
+        wrong = paid.marked_by_a_member()
+        paid.daily_pass()
+    # The second car's bill posts while the first car's payment is wrongly marked.
+    make_transaction(paid.owner, paid.checking, on=date(2026, 12, 11), amount_minor=-118_000,
+                     description="SYNTHETIC CAR INSURANCE CO")
+    paid.daily_pass()
+    if marked:
+        undo_transfer_pair(paid.owner, wrong.pk)
+        # One pass is enough, whichever fund it comes to first.
+        paid.daily_pass()
+    assert (paid.held, paid.due) == (0, NEXT_DUE)
+    assert (assigned_minor(second), fund_due_date(second, TODAY)) == (0, date(2027, 12, 12))
 
 
 def test_drawing_again_takes_no_more_than_the_fund_holds_now(paid):
