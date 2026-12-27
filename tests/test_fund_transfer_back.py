@@ -832,3 +832,41 @@ def test_a_members_mark_that_the_sync_drops_waits_for_the_member_again(replaced)
     confirm_transfer_pair(world.owner, TransferPair.objects.get(status="suggested").pk)
     world.daily_pass()
     assert (world.held, FundEntry.objects.filter(kind="draw_down").count()) == (BILL, 1)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("room", [True, False])
+@pytest.mark.parametrize("amount", [BILL, 115_000])
+@pytest.mark.parametrize("replaced", ["payment", "other half"])
+def test_a_sync_that_drops_a_members_mark_gives_the_date_back_until_the_member_confirms_again(replaced, amount, room):
+    """The real payment is recorded already; the bill stays paid, once, and the fund loses nothing it could keep."""
+    world = Synced(replaced, other_half="SYN MONEY IN")
+    world.import_file("other half")
+    confirm_transfer_pair(world.owner, TransferPair.objects.get().pk)
+    world.daily_pass()
+    elsewhere = ledger.make_account(world.owner, "checking", name="Synthetic Third Checking")
+    real = make_transaction(world.owner, elsewhere, on=TODAY, amount_minor=-amount,
+                            description="SYN CAR INSURANCE CO")
+
+    def paid_by():
+        for _pass in range(2):
+            world.daily_pass()
+        assert fund_due_date(world.fund, TODAY) == NEXT_DUE
+        entry = FundEntry.objects.get(kind="draw_down", undone_at=None)
+        return entry.transaction == real, world.held
+
+    assert paid_by() == (True, BILL - amount)
+    world.sync()
+    # The app only suggests the pair again, so the first payment counts, as if it had never been marked.
+    assert (world.marked_pairs(), paid_by()) == (0, (False, 0))
+    if not room:
+        savings = world.fund.linked_account
+        trip = make_fund(world.owner, savings, name="Synthetic Trip", target=500_000)
+        assign_to_fund(world.owner, trip, account_position(savings, today=TODAY).unassigned_minor, today=TODAY)
+    pair = confirm_transfer_pair(world.owner, TransferPair.objects.get(status="suggested").pk)
+    # Of two equal payments the app may suggest the other one; whichever is not the transfer pays.
+    real_pays = real.pk not in (pair.leg_a_id, pair.leg_b_id)
+    assert real_pays or amount == BILL
+    assert paid_by() == (real_pays, BILL - amount if room else 0)
+    rests = list(FundEntry.objects.filter(goal=world.fund, kind="release").values_list("amount_minor", flat=True))
+    assert rests == ([] if room or amount == BILL else [amount - BILL])
