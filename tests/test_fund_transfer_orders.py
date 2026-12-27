@@ -122,7 +122,7 @@ class Orders:
         return _State(
             tuple((name, TransferPair.objects.get(pk=pair.pk).status) for name, pair in self.pairs.items()),
             tuple(_Entry(self.names[row.transaction_id], row.undone_at is None, row.by_app, row.undone_by_id is not None,
-                         row.amount_minor) for row in entries if row.kind == "draw_down"),
+                         row.amount_minor) for row in entries if row.kind == "draw_down" and row.transaction_id),
             tuple(row.amount_minor for row in entries if row.kind == "release"),
             assigned_minor(self.trip),
             self.passed,

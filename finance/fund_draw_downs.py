@@ -28,14 +28,15 @@ have room for the money (`fund_services.put_back`). Without room the draw-down
 waits, and the fund's page and an alert say why. Either way it no longer pays
 its date (`funds.paid_by_transfer`), so the real payment can. When the mark is
 gone the same draw-down counts again and takes its date back: from a transfer
-that waits, or from a payment that the fund recorded later.
+that waits, or from a payment that the fund recorded later. That payment is let
+go: it is matched again like one that no fund has recorded, so it can pay
+another bill. Only a member's undo keeps a payment from every bill for good.
 """
 
 import logging
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Q
 from django.utils import timezone
 
 from .audit_services import append_event, owned_audience
@@ -46,6 +47,7 @@ from .funds import (
     countable_outflows,
     fund_reader,
     funds_with_transfers,
+    left_over,
     linked_item,
     matched_payments,
     put_back_draw_downs,
@@ -95,24 +97,32 @@ def _put_back(goal, reader, entry, *, drawn_again=0, operation="fund_put_back"):
     return True
 
 
+def _let_go(entry):
+    """Free the payment of an undone draw-down for any bill it fits; the line stays in the fund's history."""
+    entry.transaction = None
+    entry.save(update_fields=("transaction",))
+
+
 def _hand_over(goal, reader, holder, amount, *, waits):
     """Undo the draw-down that holds a date, for a payment of `amount` that takes the date over.
 
     The payment takes its money out of the fund at once, so only what it leaves
     of the undone draw-down needs room. Without it, a payment that counts keeps
-    the date and None is returned. A transfer that `waits` paid nothing, so it
-    gives the date away all the same: returns the rest that has no room, for
-    `_release_rest`, once the payment is counted.
+    the date and None is returned; with it, that payment is let go. A transfer
+    that `waits` paid nothing, so it gives the date away all the same: returns
+    the rest that has no room, for `_release_rest`, once the payment is counted.
     """
+    rest = left_over(assigned_minor(goal), holder, amount)
     returned = -holder.amount_minor
-    drawn = min(amount, max(assigned_minor(goal), 0) + returned)
     operation = "fund_put_back" if waits else "fund_gave_way"
-    if _put_back(goal, reader, holder, drawn_again=drawn, operation=operation):
+    if _put_back(goal, reader, holder, drawn_again=returned - rest, operation=operation):
+        if not waits:
+            _let_go(holder)
         return 0
     if not waits:
         return None
     _put_back(goal, reader, holder, drawn_again=returned)
-    return returned - drawn
+    return rest
 
 
 def _release_rest(goal, reader, rest, transaction_id, on):
@@ -129,10 +139,9 @@ def _release_rest(goal, reader, rest, transaction_id, on):
 def _draw_again(goal, reader, entry):
     """Count a draw-down that the app had put back, for at most what the fund holds now.
 
-    A date is paid once, so whatever holds it now has to give it up. A transfer
-    that waits for room always does. Another payment that counts does when the
-    fund recorded it later: then the first one pays again, as if it had never
-    been marked, and the later one stands by, put back by the app.
+    A date is paid once. A transfer that waits for room gives it back, and so
+    does a payment that the fund recorded later. A payment that counts but does
+    not get the date is let go, so the matching can give it to any bill.
     """
     rest = 0
     if entry.planned_item_id is not None:
@@ -144,8 +153,10 @@ def _draw_again(goal, reader, entry):
         ).first()
         if holder is not None:
             waits = transfer_draw_downs(goal).filter(pk=holder.pk).exists()
-            # One whose transaction is gone could never count again, so it stays.
+            # One whose transaction is gone could never count again, so it keeps the date.
             if not waits and (holder.pk < entry.pk or holder.transaction is None):
+                _record_draw_down(goal, reader, entry.transaction_id, operation="fund_gave_way")
+                _let_go(entry)
                 return
             rest = _hand_over(goal, reader, holder, -entry.amount_minor, waits=waits)
             if rest is None:
@@ -236,37 +247,42 @@ def apply_fund_draw_downs(*, today=None, transaction_ids=None):
 
     A fund whose recorded payment became half of a transfer, or stopped being
     one, is brought in line first, also when it is closed or linked elsewhere
-    since. Returns the new draw-downs only. `transaction_ids` narrows the
-    search to given rows. One fund's failure is logged by id and error type only and the rest still run.
+    since. All funds are, before any payment is matched: one that a fund lets go
+    may pay another fund's bill. Returns the new draw-downs only.
+    `transaction_ids` narrows the search to given rows. One fund's failure is
+    logged by id and error type only and the rest still run.
     """
     today = today or timezone.localdate()
-    moved = funds_with_transfers(transaction_ids=transaction_ids, put_back=True)
-    goal_ids = list(
-        SavingsGoal.objects.filter(
-            Q(
-                share_of_account=True,
-                funds_planned_item__isnull=False,
-                funds_planned_item__enabled=True,
-                status=SavingsGoal.Status.ACTIVE,
-            )
-            | Q(pk__in=moved.order_by().values("pk"))
-        )
-        .order_by("pk")
-        .values_list("pk", flat=True)
-    )
+    moved = list(funds_with_transfers(transaction_ids=transaction_ids, put_back=True).values_list("pk", flat=True))
+    failed = _each_fund(moved, lambda goal: _follow_transfer_marks(goal, transaction_ids=transaction_ids))
+    goal_ids = SavingsGoal.objects.filter(
+        share_of_account=True,
+        funds_planned_item__isnull=False,
+        funds_planned_item__enabled=True,
+        status=SavingsGoal.Status.ACTIVE,
+    ).exclude(pk__in=failed).order_by("pk").values_list("pk", flat=True)
     created = []
+    _each_fund(
+        list(goal_ids),
+        lambda goal: created.extend(draw_down_goal(goal, today=today, transaction_ids=transaction_ids)),
+    )
+    return created
+
+
+def _each_fund(goal_ids, work):
+    """Do `work` on each fund, locked and in its own transaction; returns the ids of those that failed."""
+    failed = []
     for goal_id in goal_ids:
         try:
             with transaction.atomic():
                 goal = _lock_fund(goal_id)
-                if goal is None:
-                    continue
-                _follow_transfer_marks(goal, transaction_ids=transaction_ids)
-                created.extend(draw_down_goal(goal, today=today, transaction_ids=transaction_ids))
+                if goal is not None:
+                    work(goal)
         except Exception as exc:  # One fund must not stop the others.
             from .pass_isolation import database_unavailable
 
             if database_unavailable(exc):
                 raise
             logger.error("Fund draw-down for goal %s failed (%s).", goal_id, type(exc).__name__)
-    return created
+            failed.append(goal_id)
+    return failed

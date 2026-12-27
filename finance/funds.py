@@ -169,14 +169,11 @@ def _half_of_transfer(goal):
     return marked_pair_leg(rows.values("pk"), leg="transaction_id")
 
 
-def transfer_halves(goal):
-    """The fund's draw-downs whose payment is half of a transfer, counted or undone (#1111)."""
-    return FundEntry.objects.filter(_half_of_transfer(goal), goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN)
-
-
 def transfer_draw_downs(goal):
     """The fund's counted draw-downs whose payment is half of a transfer: their money still has to go back (#1111)."""
-    return transfer_halves(goal).filter(FundEntry.counted_filter())
+    return FundEntry.objects.filter(
+        FundEntry.counted_filter(), _half_of_transfer(goal), goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN
+    )
 
 
 def funds_with_transfers(*, transaction_ids=None, put_back=False):
@@ -198,8 +195,45 @@ def funds_with_transfers(*, transaction_ids=None, put_back=False):
 
 
 def put_back_draw_downs(goal):
-    """The fund's draw-downs that the app undid: a transfer's, or one whose date an earlier payment took back (#1111)."""
-    return FundEntry.objects.filter(goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN, by_app=True)
+    """The draw-downs that the app undid and that keep their payment, to count again when it is no transfer (#1111).
+
+    One whose payment the app let go has no transaction, and never counts again.
+    """
+    return FundEntry.objects.filter(
+        goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN, by_app=True, transaction__isnull=False
+    )
+
+
+def held_up_draw_downs(goal):
+    """[(draw-down, the later one that holds its date)] for payments that count again but do not have their date back.
+
+    The next pass gives it back, unless the account has no room for what is left over (#1111).
+    """
+    reader, household_only = fund_reader(goal)
+    if reader is None:
+        return []
+    entries = list(
+        put_back_draw_downs(goal)
+        .filter(planned_item__isnull=False, transaction__in=countable_outflows(goal, reader, household_only))
+        .select_related("transaction__account")
+    )
+    if not entries:
+        return []
+    holders = {
+        (row.planned_item_id, row.occurrence_date): row  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        for row in FundEntry.objects.filter(
+            FundEntry.counted_filter(), ~_half_of_transfer(goal), goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN,
+            transaction__isnull=False,
+        )
+    }
+    found = [(entry, holders.get((entry.planned_item_id, entry.occurrence_date))) for entry in entries]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    return [(entry, holder) for entry, holder in found if holder is not None and holder.pk > entry.pk]
+
+
+def left_over(held, holder, amount):
+    """What stays in a fund that holds `held` when a payment of `amount` takes the date of the draw-down `holder`."""
+    returned = -holder.amount_minor
+    return returned - min(amount, max(held, 0) + returned)
 
 
 def countable_outflows(goal, reader, household_only):

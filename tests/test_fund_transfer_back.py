@@ -204,7 +204,7 @@ def test_the_first_payment_takes_its_date_back_when_its_mark_goes(paid):
         assert (paid.held, paid.due, _entry(paid)) == (0, NEXT_DUE, (-BILL, False, None))
     assert _events(paid) == ["drawn", "fund_put_back", "drawn", "fund_gave_way", "fund_drawn_again"]
     page = signed_in(paid.owner).get(reverse("savings-goal-fund", args=[paid.fund.pk])).content.decode()
-    assert "another payment pays this date" in page and "marked as half of a transfer" not in page
+    assert "this payment does not pay this date" in page and "marked as half of a transfer" not in page
 
     # A member says that the first one is not this bill's payment: the other one counts again.
     undo_draw_down(paid.owner, paid.entry)
