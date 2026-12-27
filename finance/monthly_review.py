@@ -353,7 +353,7 @@ def _budget_facts(principal, start):
 def _goal_facts(principal, today):
     goals = SavingsGoal.objects.visible_to(principal).filter(status=SavingsGoal.Status.ACTIVE)
     rows = []
-    for goal in goals.order_by("name", "pk"):
+    for goal in goals.select_related("owner").order_by("name", "pk"):
         card = goal_progress(principal, goal, today=today)
         if card.source == SOURCE_NONE:
             rows.append(

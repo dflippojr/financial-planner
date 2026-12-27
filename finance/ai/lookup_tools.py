@@ -185,7 +185,7 @@ def savings_goals(person, _args):
     if not consent:
         goals = goals.filter(scope=SavingsGoal.Scope.PRIVATE, owner=person)
     # The Savings goals page's order.
-    goals = list(goals.select_related("depends_on", "funds_planned_item").order_by(
+    goals = list(goals.select_related("owner", "depends_on", "funds_planned_item").order_by(
         F("priority").asc(nulls_last=True), F("target_date").asc(nulls_last=True), "name", "pk"
     ))
     plan_rows, plan_url, plan_note, plan_accounts = _funding_plan(person, today, goals, consent=consent,

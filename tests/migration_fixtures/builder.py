@@ -510,6 +510,42 @@ class _Builder:
         self.member_records()
 
 
+def add_fund_entries(apps):
+    """A sinking fund with one entry of every shape stored before 0111 (#1111); returns their facts by pk.
+
+    The table is newer than the states `build` runs on, so the test adds these
+    rows later and takes them through 0111 backwards and forwards.
+    """
+    Entry = apps.get_model("finance", "FundEntry")
+    account = apps.get_model("finance", "Account").objects.get(name="Synthetic Alex savings")
+    goal = apps.get_model("finance", "SavingsGoal").objects.create(
+        owner_id=account.owner_id, scope="private", name="Synthetic insurance fund", target_amount_minor=120_000,
+        linked_account=account, share_of_account=True,
+    )
+    first, second = apps.get_model("finance", "Transaction").objects.filter(
+        account__name="Synthetic Alex checking", amount_minor__lt=0
+    ).order_by("pk")[:2]
+    now = datetime(2026, 11, 20, 12, tzinfo=UTC)
+    paid = {"kind": "draw_down", "reason": "planned", "occurrence_date": date(2026, 11, 10)}
+    for amount, values in (
+        (120_000, {"kind": "assign", "reason": "manual", "actor_id": account.owner_id}),
+        (-10_000, {"kind": "release", "reason": "balance_drop"}),
+        (-20_000, {**paid, "transaction": first}),
+        (-30_000, {**paid, "transaction": second, "undone_at": now, "undone_by_id": account.owner_id}),
+        # A member who deleted their data since, or a payment that was archived.
+        (-40_000, {**paid, "undone_at": now}),
+    ):
+        Entry.objects.create(goal=goal, amount_minor=amount, entry_date=date(2026, 11, 10), **values)
+    return fund_entry_facts(apps)
+
+
+def fund_entry_facts(apps):
+    rows = apps.get_model("finance", "FundEntry").objects.values_list(
+        "pk", "kind", "amount_minor", "undone_at", "undone_by_id", "transaction_id"
+    )
+    return {row[0]: row[1:] for row in rows}
+
+
 def build(apps, *, months=None, seed=532):
     """Populate the database through ``apps`` (a historical state) and return a short summary."""
     builder = _Builder(apps, months or months_for(), seed)

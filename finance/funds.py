@@ -16,7 +16,7 @@ from datetime import date, timedelta
 from django.db.models import Exists, OuterRef, Q, Sum
 
 from .access import visible_rows
-from .ledger_counting import exclusion_exists_for
+from .ledger_counting import exclusion_exists_for, marked_pair_leg
 from .models import Account, BalanceSnapshot, FundEntry, Membership, PlannedItem, SavingsGoal, Transaction
 from .balance_history import source_rank_expression
 from .net_worth import signed_balance_minor
@@ -143,20 +143,101 @@ def fund_reader(goal):
     return goal.owner, False
 
 
-def candidate_transactions(goal, item, reader, household_only):
-    """Outflows the fund may read that can still pay this item.
+def paid_by_transfer(principal):
+    """Which fund entries have a payment that is half of a marked transfer, so it paid no bill (#1111).
 
-    One that a fund recorded pays nothing else, and draws no second fund down.
-    One from before this fund's link draws nothing, so only the funds of its
-    scope count there (`_scope_funds`): a household's bill must not show that a
-    private fund recorded the payment. A counted recording for this very item
-    leaves it in, for a fund linked to the item later; an undone one does not,
-    since a member said that it is not this bill's payment.
+    For the funds that `principal` can see. Each fund is judged as its reader
+    sees it, so the answer is the same for every viewer: a household fund by
+    pairs with both halves in household accounts, a private one by pairs its
+    owner can see.
     """
-    recorded = FundEntry.objects.filter(transaction_id=OuterRef("pk"))
-    elsewhere = recorded.filter(goal__in=_scope_funds(goal, reader)).exclude(
-        planned_item_id=item.pk, undone_at__isnull=True
+    visible = visible_rows(Transaction, principal)
+    household = visible.filter(account__scope=Account.Scope.HOUSEHOLD)
+    return Q(goal__scope=SavingsGoal.Scope.HOUSEHOLD) & Q(
+        marked_pair_leg(household.values("pk"), leg="transaction_id")
+    ) | Q(goal__scope=SavingsGoal.Scope.PRIVATE) & Q(marked_pair_leg(visible.values("pk"), leg="transaction_id"))
+
+
+def _half_of_transfer(goal):
+    """`paid_by_transfer` for the entries of one fund, without looking up its reader."""
+    if goal.scope == SavingsGoal.Scope.HOUSEHOLD:
+        rows = Transaction.objects.filter(
+            account__scope=Account.Scope.HOUSEHOLD, account__household_id=goal.household_id
+        )
+    else:
+        rows = visible_rows(Transaction, goal.owner)
+    return marked_pair_leg(rows.values("pk"), leg="transaction_id")
+
+
+def transfer_draw_downs(goal):
+    """The fund's counted draw-downs whose payment is half of a transfer: their money still has to go back (#1111)."""
+    return FundEntry.objects.filter(
+        FundEntry.counted_filter(), _half_of_transfer(goal), goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN
     )
+
+
+def funds_with_transfers(*, transaction_ids=None, put_back=False):
+    """The funds that hold a counted draw-down whose payment is in a marked pair, whoever sees that pair (#1111).
+
+    With `put_back` also those with one that may have to be drawn down again.
+    Whatever the fund's status and link: `transfer_draw_downs` and
+    `put_back_draw_downs` then decide for each fund.
+    """
+    entries = FundEntry.objects.filter(kind=FundEntry.Kind.DRAW_DOWN, transaction__status=Transaction.Status.ACTIVE)
+    if transaction_ids is not None:
+        entries = entries.filter(transaction__in=transaction_ids)
+    wanted = Q(undone_at__isnull=True) & Q(marked_pair_leg(Transaction.objects.values("pk"), leg="transaction_id"))
+    if put_back:
+        wanted |= Q(by_app=True)
+    return SavingsGoal.objects.filter(
+        share_of_account=True, pk__in=entries.filter(wanted).values("goal_id")
+    ).order_by("pk")
+
+
+def put_back_draw_downs(goal):
+    """The draw-downs that the app undid and that keep their payment, to count again when it is no transfer (#1111).
+
+    One whose payment the app let go has no transaction, and never counts again.
+    """
+    return FundEntry.objects.filter(
+        goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN, by_app=True, transaction__isnull=False
+    )
+
+
+def held_up_draw_downs(goal):
+    """[(draw-down, the later one that holds its date)] for payments that count again but do not have their date back.
+
+    The next pass gives it back, unless the account has no room for what is left over (#1111).
+    """
+    reader, household_only = fund_reader(goal)
+    if reader is None:
+        return []
+    entries = list(
+        put_back_draw_downs(goal)
+        .filter(planned_item__isnull=False, transaction__in=countable_outflows(goal, reader, household_only))
+        .select_related("transaction__account")
+    )
+    if not entries:
+        return []
+    holders = {
+        (row.planned_item_id, row.occurrence_date): row  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        for row in FundEntry.objects.filter(
+            FundEntry.counted_filter(), ~_half_of_transfer(goal), goal_id=goal.pk, kind=FundEntry.Kind.DRAW_DOWN,
+            transaction__isnull=False,
+        )
+    }
+    found = [(entry, holders.get((entry.planned_item_id, entry.occurrence_date))) for entry in entries]  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    return [(entry, holder) for entry, holder in found if holder is not None and holder.pk > entry.pk]
+
+
+def left_over(held, holder, amount):
+    """What stays in a fund that holds `held` when a payment of `amount` takes the date of the draw-down `holder`."""
+    returned = -holder.amount_minor
+    return returned - min(amount, max(held, 0) + returned)
+
+
+def countable_outflows(goal, reader, household_only):
+    """The outflows the fund may read that count as spending for it."""
     if household_only:
         accounts = Account.objects.filter(scope=Account.Scope.HOUSEHOLD, household_id=goal.household_id)
     else:
@@ -172,6 +253,25 @@ def candidate_transactions(goal, item, reader, household_only):
         )
         .annotate(_excluded=exclusion_exists_for(reader, household_only=household_only))
         .filter(_excluded=False)
+    )
+
+
+def candidate_transactions(goal, item, reader, household_only):
+    """Outflows the fund may read that can still pay this item.
+
+    One that a fund recorded pays nothing else, and draws no second fund down.
+    One from before this fund's link draws nothing, so only the funds of its
+    scope count there (`_scope_funds`): a household's bill must not show that a
+    private fund recorded the payment. A counted recording for this very item
+    leaves it in, for a fund linked to the item later; an undone one does not,
+    since a member said that it is not this bill's payment.
+    """
+    recorded = FundEntry.objects.filter(transaction_id=OuterRef("pk"))
+    elsewhere = recorded.filter(goal__in=_scope_funds(goal, reader)).exclude(
+        planned_item_id=item.pk, undone_at__isnull=True
+    )
+    return (
+        countable_outflows(goal, reader, household_only)
         .exclude(Q(transaction_date__gte=goal.planned_item_linked_on) & Exists(recorded))
         .exclude(Q(transaction_date__lt=goal.planned_item_linked_on) & Exists(elsewhere))
     )
@@ -214,10 +314,17 @@ def _is_open(goal):
     )
 
 
-def _counted_draw_downs(goal, item):
+def _paying_draw_downs(goal, item):
+    """The counted draw-downs that paid a date of the item: a half of a transfer paid none (#1111).
+
+    The one rule for "which draw-down pays a date". Reads across funds use its
+    other form, `paid_by_transfer`. Sums of a fund's money do not: a transfer
+    that waits for room paid nothing but its money is still out.
+    """
     return FundEntry.objects.filter(
-        goal_id=goal.pk, planned_item_id=item.pk, kind=FundEntry.Kind.DRAW_DOWN
-    ).filter(FundEntry.counted_filter())
+        FundEntry.counted_filter(), ~_half_of_transfer(goal),
+        goal_id=goal.pk, planned_item_id=item.pk, kind=FundEntry.Kind.DRAW_DOWN,
+    )
 
 
 def _claims(goal, item, first, last, until):
@@ -235,7 +342,7 @@ def _claims(goal, item, first, last, until):
         return []
     days = occurrence_tolerance_days(item.cadence)
     tolerance = timedelta(days=days)
-    drawn = set(_counted_draw_downs(goal, item).values_list("occurrence_date", flat=True))
+    drawn = set(_paying_draw_downs(goal, item).values_list("occurrence_date", flat=True))
     occurrences = [
         hit
         for hit in occurrence_dates(
@@ -365,7 +472,7 @@ def paid_occurrences(goal, item, *, since=None):
     draws the fund down for it. `since` leaves out older occurrences of the
     second kind.
     """
-    drawn = dict(_counted_draw_downs(goal, item).values_list("occurrence_date", "transaction_id"))
+    drawn = dict(_paying_draw_downs(goal, item).values_list("occurrence_date", "transaction_id"))
     settled, _draws = matched_payments(goal, item)
     return {due: txn.pk for due, txn in settled.items() if since is None or due >= since} | drawn
 
@@ -459,5 +566,5 @@ def open_funds(principal, *, scope=""):
     )
     if scope:
         goals = goals.filter(scope=scope)
-    goals = goals.select_related("linked_account", "funds_planned_item").order_by("pk")
+    goals = goals.select_related("owner", "linked_account", "funds_planned_item").order_by("pk")
     return [goal for goal in goals if fund_matches_account(goal, goal.linked_account)]

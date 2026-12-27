@@ -50,6 +50,17 @@ def refund_exclusion_exists_for(principal, *, household_only=False):
     return ExpressionWrapper(neutral, output_field=BooleanField())
 
 
+def marked_pair_leg(visible_ids, *, leg="pk"):
+    """Whether the row named by `leg` is half of a marked transfer pair with both halves among `visible_ids`."""
+    return Exists(
+        TransferPair.objects.excluding_income_and_spending().filter(  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
+            Q(leg_a_id=OuterRef(leg)) | Q(leg_b_id=OuterRef(leg)),
+            leg_a_id__in=visible_ids,
+            leg_b_id__in=visible_ids,
+        )
+    )
+
+
 def exclusion_exists_for(principal, *, household_only=False, include_refunds=True):
     """Whether a row is left out of income and spending as a transfer, as `principal` sees it.
 
@@ -68,15 +79,7 @@ def exclusion_exists_for(principal, *, household_only=False, include_refunds=Tru
     visible = visible_rows(Transaction, principal)
     if household_only:
         visible = visible.filter(account__scope=Account.Scope.HOUSEHOLD)
-    visible = visible.values("pk")
-    is_pair_leg = Exists(
-        TransferPair.objects.excluding_income_and_spending().filter(  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other excluding_income_and_spending calls in the baseline
-            Q(leg_a_id=OuterRef("pk")) | Q(leg_b_id=OuterRef("pk")),
-            leg_a_id__in=visible,
-            leg_b_id__in=visible,
-        )
-    )
-    excluded = Q(untracked_transfer=True) | Q(is_pair_leg)
+    excluded = Q(untracked_transfer=True) | Q(marked_pair_leg(visible.values("pk")))
     if include_refunds:
         excluded |= Q(refund_exclusion_exists_for(principal, household_only=household_only))
     return ExpressionWrapper(excluded, output_field=BooleanField())
