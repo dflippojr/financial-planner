@@ -1,7 +1,8 @@
 """Sinking fund changes (#670): assign, release, confirm a month's set-asides, undo a draw-down.
 
 Money never moves on its own, except a draw-down when the linked planned
-expense posts (`fund_draw_downs`). Every change is a `FundEntry` row, so a
+expense posts, and its return when that payment turns out to be half of a
+transfer (`fund_draw_downs`). Every change is a `FundEntry` row, so a
 fund's history is its rows. Every write locks the writer's household
 memberships first, then the goal rows (in id order), then the account rows (in
 id order) when money comes back into a fund, so two members confirming at once
@@ -10,6 +11,7 @@ a chat edit and a membership exit take, and goals before accounts the order a
 chat edit takes, so none of them deadlock.
 """
 
+import logging
 from datetime import date
 from types import SimpleNamespace
 
@@ -29,16 +31,23 @@ from .funds import (
     assigned_minor,
     fund_due_date,
     fund_matches_account,
+    funds_with_transfers,
+    held_up_draw_downs,
     latest_signed_balance,
+    left_over,
     linked_item,
     matching_funds,
     open_funds,
+    transfer_draw_downs,
 )
 from .lifecycle_services import lock_actor_household, lock_ledger_writer
 from .models import Account, AuditEvent, FundEntry, SavingsGoal
 from .months import month_start
+from .pass_isolation import database_unavailable
 from .savings_goal_services import months_left
 from .account_locks import lock_account
+
+logger = logging.getLogger(__name__)
 
 NOT_A_FUND_ERROR = "This goal does not hold a share of an account."
 FUND_ACCOUNT_ERROR = "This fund's account can't take new money; edit the goal to choose its account."
@@ -51,6 +60,7 @@ ALREADY_CONFIRMED_ERROR = "{goal}'s set-aside for this month is already confirme
 NOTHING_CHOSEN_ERROR = "Choose at least one fund to set money aside for."
 NOT_DRAW_DOWN_ERROR = "Only a draw-down can be undone."
 ALREADY_UNDONE_ERROR = "That draw-down was already undone."
+NOT_FREE_ERROR = "That payment can't pay another bill yet: first another payment has to pay this due date."
 NOT_ON_ACCOUNT_ERROR = "That fund is not in this account."
 UNDO_ROOM_ERROR = (
     "Undoing would put {amount} back, more than {account}'s unassigned balance of {unassigned}. "
@@ -143,11 +153,15 @@ def _lock_account(person, goal):
     account = lock_account(goal.linked_account_id, queryset=visible_rows(Account, person))
     if account is None:
         raise PermissionDenied(DENIED)
+    _check_takes_money(goal, account)
+    return account
+
+
+def _check_takes_money(goal, account):
     if not fund_matches_account(goal, account):
         raise ValidationError(FUND_ACCOUNT_ERROR)
     if account.status != Account.Status.ACTIVE or account.archived_at is not None:
         raise ValidationError(ARCHIVED_ACCOUNT_ERROR)
-    return account
 
 
 def _lock_goals(person, goals):
@@ -375,6 +389,56 @@ def confirm_set_asides(principal, picks, *, today=None):
     return entries
 
 
+def _check_undo_room(position, amount_minor):
+    if amount_minor > position.unassigned_minor:
+        raise ValidationError(
+            UNDO_ROOM_ERROR.format(
+                amount=format_minor(amount_minor), account=position.account.name,
+                unassigned=format_minor(max(position.unassigned_minor, 0)),
+            )
+        )
+
+
+def put_back(person, goal, entry, *, by, drawn_again=0):
+    """Undo a draw-down of a locked fund: for the member `by`, or for the app when that is None (#1111).
+
+    The money comes back out of the account's unassigned balance, which another
+    fund may have taken since; the same check as an assignment. `person` is
+    whose view of the account counts. `drawn_again` is what the caller takes
+    out of the fund at once for the payment that replaces this one.
+    """
+    restored = -entry.amount_minor - drawn_again
+    counted = FundEntry.objects.filter(pk=entry.pk).filter(FundEntry.counted_filter()).exists()
+    if restored > 0 and counted and goal.linked_account_id is not None:
+        position = account_position(_lock_account(person, goal), today=timezone.localdate())
+        _check_undo_room(position, restored)
+    entry.undone_at = timezone.now()
+    entry.undone_by = by
+    entry.by_app = by is None
+    entry.save(update_fields=("undone_at", "undone_by", "by_app"))
+
+
+def put_back_refusals(goal, amounts):
+    """{entry id: why the account has no room now for this amount of it}, by the rule of `put_back`.
+
+    Each is judged alone. Reads without locks, for showing it, and the account once for all of them.
+    """
+    account = goal.linked_account
+    if account is None or not any(amounts.values()):
+        return {}
+    position = account_position(account, today=timezone.localdate())
+    refusals = {}
+    for entry_id, amount in amounts.items():
+        if amount <= 0:
+            continue
+        try:
+            _check_takes_money(goal, account)
+            _check_undo_room(position, amount)
+        except ValidationError as exc:
+            refusals[entry_id] = exc.messages[0]
+    return refusals
+
+
 def undo_draw_down(principal, entry):
     """Put a draw-down's money back in its fund; the row stays so the transaction never draws again."""
     person = _person(principal, check_authenticated=False)
@@ -390,31 +454,69 @@ def undo_draw_down(principal, entry):
             raise ValidationError(NOT_DRAW_DOWN_ERROR)
         if current.undone_at is not None:
             raise ValidationError(ALREADY_UNDONE_ERROR)
-        restored = -current.amount_minor
-        counted = FundEntry.objects.filter(pk=current.pk).filter(FundEntry.counted_filter()).exists()
-        if restored > 0 and counted and goal.linked_account_id is not None:
-            # The money comes back out of the account's unassigned balance, which
-            # another fund may have taken since; the same check as an assignment.
-            account = _lock_account(person, goal)
-            position = account_position(account, today=timezone.localdate())
-            if restored > position.unassigned_minor:
-                raise ValidationError(
-                    UNDO_ROOM_ERROR.format(
-                        amount=format_minor(restored), account=account.name,
-                        unassigned=format_minor(max(position.unassigned_minor, 0)),
-                    )
-                )
-        current.undone_at = timezone.now()
-        current.undone_by = person
-        current.save(update_fields=("undone_at", "undone_by"))
+        put_back(person, goal, current, by=person)
         _record(person, goal)
     return current
+
+
+def _paid_dates(entries, counted, waiting):
+    """{(item id, due date)} that a counted draw-down among these entries pays; a waiting transfer pays none."""
+    return {
+        (entry.planned_item_id, entry.occurrence_date)
+        for entry in entries
+        if entry.kind == FundEntry.Kind.DRAW_DOWN and entry.pk in counted and entry.pk not in waiting
+    }
+
+
+def _can_free(entry, paid_dates):
+    """Whether a member may let the payment of this draw-down pay another bill: they undid it, and its date is paid."""
+    return (
+        entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is not None and not entry.by_app
+        and entry.transaction is not None and entry.transaction.status == "active"
+        and (entry.planned_item_id, entry.occurrence_date) in paid_dates
+    )
+
+
+def free_payment(principal, entry):
+    """Let the payment of a draw-down that a member undid pay another bill (#1111).
+
+    An undo keeps the payment from every bill. This is for a payment that was
+    recorded for the wrong one of two similar bills. Another payment has to pay
+    the date first, or the next pass would give it straight back.
+    """
+    person = _person(principal, check_authenticated=False)
+    with transaction.atomic():
+        lock_ledger_writer(person)
+        goal = _lock_goals(person, [entry.goal])[entry.goal_id]
+        entries = list(FundEntry.objects.select_for_update(of=("self",)).filter(goal=goal).select_related("transaction"))
+        current = next((row for row in entries if row.pk == entry.pk), None)
+        if current is None:
+            raise PermissionDenied(DENIED)
+        counted, waiting = _counted_and_waiting(goal)
+        if current.transaction is None or not _can_free(current, _paid_dates(entries, counted, waiting)):
+            raise ValidationError(NOT_FREE_ERROR)
+        _record(person, goal, metadata={"transaction_id": current.transaction.pk, "operation": "fund_payment_freed"})
+        current.transaction = None
+        current.save(update_fields=("transaction",))
+    return current
+
+
+def _counted_and_waiting(goal):
+    """(ids of the fund's counted entries, ids of those whose money still has to go back from a transfer)."""
+    counted = FundEntry.objects.filter(FundEntry.counted_filter(), goal=goal)
+    return set(counted.values_list("pk", flat=True)), set(transfer_draw_downs(goal).values_list("pk", flat=True))
 
 
 def fund_history(principal, goal):
     """A fund's entries, newest first, for a viewer who can see the goal.
 
     A draw-down names its transaction only while the viewer can still see it.
+    `can_free` marks one whose payment the viewer may let pay another bill.
+    `put_back` marks one that the app undid, `let_go` one of those whose payment
+    is free for another bill, `waiting` a transfer's whose money still has to go
+    back and `held_up` one that counts again while a later payment has its date,
+    both with why the app can't change it yet in `refusal`, and
+    `released_by_app` what had no room beside the real payment (#1111).
     """
     from .models import Transaction
 
@@ -430,17 +532,32 @@ def fund_history(principal, goal):
         .filter(pk__in=[entry.transaction.pk for entry in entries if entry.transaction is not None])
         .values_list("pk", flat=True)
     )
-    counted = set(FundEntry.objects.filter(goal=goal).filter(FundEntry.counted_filter()).values_list("pk", flat=True))
+    counted, waiting = _counted_and_waiting(goal)
+    paid_dates = _paid_dates(entries, counted, waiting)
+    held_up = _left_over(
+        goal, held_up_draw_downs(goal) if any(entry.by_app and entry.transaction for entry in entries) else []
+    )
+    refusals = put_back_refusals(
+        goal, {entry.pk: -entry.amount_minor for entry in entries if entry.pk in waiting} | held_up
+    )
     rows = []
     for entry in entries:
         transaction_id = entry.transaction.pk if entry.transaction is not None else None
         is_counted = entry.pk in counted
+        put_back = entry.by_app and entry.kind == FundEntry.Kind.DRAW_DOWN
         rows.append(
             SimpleNamespace(
                 entry=entry,
                 visible_transaction=entry.transaction if transaction_id in visible else None,
                 counted=is_counted,
                 can_undo=entry.kind == FundEntry.Kind.DRAW_DOWN and entry.undone_at is None and is_counted,
+                can_free=_can_free(entry, paid_dates),
+                put_back=put_back,
+                let_go=put_back and entry.transaction is None,
+                released_by_app=entry.by_app and entry.kind == FundEntry.Kind.RELEASE,
+                waiting=entry.pk in waiting,
+                held_up=entry.pk in held_up,
+                refusal=refusals.get(entry.pk, ""),
             )
         )
     return rows
@@ -452,11 +569,13 @@ def evaluate_fund_alerts(*, today=None):
     One set-aside alert per member and month, while they have a pending
     suggestion; its sources are the accounts those funds sit in, so a member who
     loses sight of one no longer sees it. One shortfall alert per account and
-    balance date, to the account's audience. Titles carry no amounts.
+    balance date, to the account's audience. One alert per draw-down whose
+    payment was half of a transfer and whose money has no room to go back, and
+    one per payment that has no room to take its date back (#1111). Titles carry no amounts.
     """
     from django.urls import reverse
 
-    from .alert_services import audience_for_account, raise_alert
+    from .alert_services import audience_for_account, current_household_members, raise_alert
     from .models import Alert, Person
 
     today = today or timezone.localdate()
@@ -501,4 +620,47 @@ def evaluate_fund_alerts(*, today=None):
                 account=account,
             )
         )
+    for goal in funds_with_transfers(put_back=True).select_related("linked_account", "owner", "household"):
+        try:
+            for title, key, account in _money_without_room(goal):
+                household = goal.scope == SavingsGoal.Scope.HOUSEHOLD
+                created.extend(
+                    raise_alert(
+                        current_household_members(goal.household) if household else [goal.owner],
+                        Alert.Kind.FUND,
+                        f"{goal.name}: {title}",
+                        reverse("savings-goal-fund", args=[goal.pk]),
+                        key,
+                        source_accounts=[account],
+                    )
+                )
+        except Exception as exc:  # One fund must not stop the others.
+            if database_unavailable(exc):
+                raise
+            logger.error("Put-back alert for goal %s failed (%s).", goal.pk, type(exc).__name__)
     return created
+
+
+def _left_over(goal, held_up):
+    """{entry id: what needs room before this payment has its date back} for the pairs of `held_up_draw_downs`."""
+    held = assigned_minor(goal) if held_up else 0
+    return {entry.pk: left_over(held, holder, -entry.amount_minor) for entry, holder in held_up}
+
+
+def _money_without_room(goal):
+    """(alert text, its key, the payment's account) for each payment that the app can't put right now."""
+    waiting = list(transfer_draw_downs(goal).select_related("transaction__account"))
+    held_up = held_up_draw_downs(goal)
+    amounts = {entry.pk: -entry.amount_minor for entry in waiting} | _left_over(goal, held_up)
+    refusals = put_back_refusals(goal, amounts)
+    no_way_back = "a payment was half of a transfer, and its money has no room to go back into the fund"
+    no_date = "a payment counts again, but the account has no room to give it its due date back"
+    return [
+        (title, f"{key}:{entry.pk}", entry.transaction.account)
+        for title, key, entries in (
+            (no_way_back, "fund-put-back", waiting),
+            (no_date, "fund-date-back", [entry for entry, _holder in held_up]),
+        )
+        for entry in entries
+        if entry.transaction is not None and entry.pk in refusals
+    ]

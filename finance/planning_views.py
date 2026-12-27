@@ -24,7 +24,7 @@ def _attach_funding_cards(user, items):
         goal.funds_planned_item_id: goal
         for goal in visible_rows(SavingsGoal, user)
         .filter(share_of_account=True, funds_planned_item_id__in=[item.pk for item in items])
-        .select_related("funds_planned_item", "linked_account")
+        .select_related("owner", "funds_planned_item", "linked_account")
     }
     for item in items:
         goal = by_item.get(item.pk)

@@ -26,7 +26,7 @@ COLLECTED = {
 }
 
 
-# The suite split over two jobs, as --coverage-shard K/N splits it.
+# A suite split over two jobs, as --coverage-shard K/N splits it.
 SHARDS = {
     (SUITE, "1/2"): {"tests/a.py::test_a"},
     (SUITE, "2/2"): {"tests/b.py::test_b[x]"},
@@ -68,7 +68,7 @@ def test_the_real_workflow_shards_the_suite_beside_the_property_job_and_gate_nee
     # gate needs the caller job, which fails when any matrix job fails; fail-fast off lets all report.
     postgres = (ROOT / ".github/workflows/postgres.yml").read_text(encoding="utf-8")
     assert split.workflow_selections(postgres) == [
-        ("migration", None), (SUITE, "1/2"), (SUITE, "2/2"), (PROPERTY, "1/1"),
+        ("migration", None), (SUITE, "1/3"), (SUITE, "2/3"), (SUITE, "3/3"), (PROPERTY, "1/1"),
     ]
     assert "      fail-fast: false\n" in postgres
     assert "        run: python scripts/check_postgres_split.py\n" in postgres

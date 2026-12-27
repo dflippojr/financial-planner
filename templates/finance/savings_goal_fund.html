@@ -2,7 +2,7 @@
 {% load ui %}
 {% block title %}{{ goal.name }} fund · Financial Planner{% endblock %}
 {% block content %}
-{% include "finance/_page_header.html" with title=goal.name|add:" fund" helper="A sinking fund holds a share of one account. Money moves only when you assign or release it, or when the planned expense it funds posts." %}
+{% include "finance/_page_header.html" with title=goal.name|add:" fund" helper="A sinking fund holds a share of one account. Money moves only when you assign or release it, or when the planned expense it funds posts. If that payment turns out to be half of a transfer, the money goes back by itself." %}
 <p class="mb-4"><a class="link" href="{% url 'savings-goals' %}">Savings goals</a> · <a class="link" href="{% url 'savings-goal-edit' goal.pk %}">Edit goal</a></p>
 {% include "finance/_messages.html" %}
 <div class="page-columns">
@@ -31,6 +31,11 @@
     <div class="card-body gap-2 p-4">
       <h2 id="fund-history-heading" class="card-title text-base">History</h2>
       {% if entries %}
+      {% for row in entries %}{% if row.waiting %}
+      <p role="note" class="text-sm">The payment of {{ row.entry.entry_date|date:"Y-m-d" }} is half of a transfer, so it did not pay the bill. {% if row.refusal %}Its money is not back in the fund: {{ row.refusal }} The app tries again every day.{% else %}The app puts its money back at the next daily check.{% endif %}</p>
+      {% elif row.held_up %}
+      <p role="note" class="text-sm">The payment of {{ row.entry.entry_date|date:"Y-m-d" }} counts again, but a later payment still has its due date of {{ row.entry.occurrence_date|date:"Y-m-d" }}. {% if row.refusal %}The app can't change that yet: {{ row.refusal }} It tries again every day.{% else %}The app gives the date back at the next daily check.{% endif %}</p>
+      {% endif %}{% endfor %}
       <div class="overflow-x-auto">
       <table class="table table-sm">
         <caption class="sr-only">Every change to this fund, newest first</caption>
@@ -42,7 +47,7 @@
             <td>
               {{ row.entry.get_kind_display }} · {{ row.entry.get_reason_display }}{% if row.entry.month %} ({{ row.entry.month|date:"F Y" }}){% endif %}
               {% if row.visible_transaction %}<span class="block text-xs break-words">{{ row.visible_transaction.description }}</span>{% endif %}
-              {% if row.entry.undone_at %}<span class="block text-xs">Undone{% if row.entry.undone_by %} by {{ row.entry.undone_by.display_name }}{% endif %} {{ row.entry.undone_at|date:"Y-m-d" }}</span>{% elif not row.counted %}<span class="block text-xs">Not counted: its transaction was removed</span>{% endif %}
+              {% if row.let_go %}<span class="block text-xs">Put back by the app {{ row.entry.undone_at|date:"Y-m-d" }}: this payment does not pay this date</span>{% elif row.put_back %}<span class="block text-xs">Put back by the app {{ row.entry.undone_at|date:"Y-m-d" }}: this payment was marked as half of a transfer</span>{% elif row.entry.undone_at %}<span class="block text-xs">Undone{% if row.entry.undone_by %} by {{ row.entry.undone_by.display_name }}{% endif %} {{ row.entry.undone_at|date:"Y-m-d" }}</span>{% elif not row.counted %}<span class="block text-xs">Not counted: its transaction was removed</span>{% elif row.waiting %}<span class="block text-xs">Half of a transfer: the money is not back yet</span>{% elif row.released_by_app %}<span class="block text-xs">Taken out by the app: the account had no room for this rest of a transfer's money</span>{% endif %}
               {% if row.entry.actor %}<span class="block text-xs opacity-80">By {{ row.entry.actor.display_name }}</span>{% endif %}
             </td>
             <td class="whitespace-nowrap text-right tabular-nums">{{ row.entry.amount_display|amount_text }}</td>
@@ -51,6 +56,11 @@
               <form method="post" action="{% url 'savings-goal-fund-undo' goal.pk row.entry.pk %}">
                 {% csrf_token %}
                 <button type="submit" class="btn btn-sm">Undo<span class="sr-only"> draw-down of {{ row.entry.entry_date|date:"Y-m-d" }}</span></button>
+              </form>
+              {% elif row.can_free %}
+              <form method="post" action="{% url 'savings-goal-fund-free-payment' goal.pk row.entry.pk %}">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm">Use for another bill<span class="sr-only">: payment of {{ row.entry.entry_date|date:"Y-m-d" }}</span></button>
               </form>
               {% endif %}
             </td>
