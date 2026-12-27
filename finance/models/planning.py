@@ -248,6 +248,8 @@ class FundEntry(models.Model):
     Assignments add (positive), releases and draw-downs take out (negative). A
     draw-down records the transaction that paid the linked planned item; undoing
     it keeps the row, so the same transaction never draws the fund down again.
+    An undone row without a transaction is history only: its payment was let go
+    for another bill, or deleted (#1111).
     """
 
     class Kind(models.TextChoices):

@@ -283,19 +283,22 @@ class Search:
         return tuple(sorted((funds[row["goal_id"]], row["amount_minor"]) for row in rows
                             if row["kind"] == "release" and row["goal_id"] in funds))
 
+    def trip_holds(self, rows):
+        """What the other fund took of the room."""
+        trips = {trip.pk for trip in self.world.trips.values()}
+        return sum(row["amount_minor"] for row in rows if row["goal_id"] in trips)
+
     def steps(self, saved, never):
         posted, marks, rows = saved
         live = {self.world.names[row["transaction_id"]] for row in rows if row["transaction_id"] and not row["undone_at"]}
         # An undo by hand is a member's word on one payment, so both worlds have to take it.
         both = live & {self.world.names[row["transaction_id"]] for row in never[2]
                        if row["transaction_id"] and not row["undone_at"]}
-        trips = {trip.pk for trip in self.world.trips.values()}
-        taken = sum(row["amount_minor"] for row in rows if row["goal_id"] in trips)
         return [
             *(f"+{name}" for name in self.world.payments if name not in posted),
             *(f"u{name}" if name in marks else f"{self.mark}{name}" for name in sorted(posted)),
             *(f"h{name}" for name in sorted(both)),
-            "give" if taken else "take",
+            "give" if self.trip_holds(rows) else "take",
         ]
 
     def unmarked(self, never, step):
@@ -311,7 +314,7 @@ class Search:
         return self.never[key]
 
     def settle(self):
-        """More passes until nothing changes; one fund's payment can make room for another's. How many it took."""
+        """More passes until nothing changes, and how many. One fund's payment can make room for another's money."""
         for more in range(4):
             before = self.key(self.save())
             self.world.daily_pass()
@@ -364,8 +367,15 @@ class Search:
                 self.ends["refused"] += 1
                 continue
             new, now_during, late = followed
+            if late:
+                assert self.trip_holds(new[2]), f"Order {(*order, step)}: one pass is not enough"
+                self.examples.setdefault("took a second pass", ((*order, step), self.now(new), self.now(new_never)))
             kind = self.compare(new, new_never, now_during, (*order, step))
             yield (self.key(new), self.key(new_never), now_during), step, new, new_never, kind, late
+
+    def now(self, saved):
+        self.load(saved)
+        return self.world.now
 
     def sound(self):
         """No fund below zero, no account short, a payment or a date never counted twice."""
@@ -377,15 +387,11 @@ class Search:
 
     def compare(self, saved, never, during, order):
         posted, marks, rows = saved
-        trips = {trip.pk for trip in self.world.trips.values()}
         if marks:
             return "a mark is set"
-        if any(sum(row["amount_minor"] for row in side if row["goal_id"] in trips) for side in (rows, never[2])):
+        if self.trip_holds(rows) or self.trip_holds(never[2]):
             return "no room"
-        self.load(never)
-        expected = self.world.now
-        self.load(saved)
-        now = self.world.now
+        now, expected = self.now(saved), self.now(never)
         if now == expected:
             return "same"
         rests = dict.fromkeys(self.world.funds, 0)
