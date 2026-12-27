@@ -40,6 +40,7 @@ from finance.models import (
 )
 from finance.pass_isolation import database_unavailable
 from finance.provisional_rows import GAP, classify_after_cutover
+from finance.replaced_file_rows import ReplacedRows, UndoLoss, losses_of_undoing
 from finance.simplefin_earlier_ids import earlier_rows_before_cutover
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
@@ -530,6 +531,8 @@ class ImportUndoResult:
     # Rows moved to another active batch that also holds them, instead of being archived.
     rehomed_count: int = 0
     holes: tuple[CoverageHole, ...] = ()
+    # File rows the undone SimpleFIN import had replaced, which now count nowhere.
+    replaced: tuple[ReplacedRows, ...] = ()
 
 
 def undo_import_batch(principal, account_id, batch_id) -> ImportUndoResult:
@@ -538,7 +541,9 @@ def undo_import_batch(principal, account_id, batch_id) -> ImportUndoResult:
     A row that another active file import on the account skipped as a duplicate
     stays active and moves to that batch (#796); see _rehome_rows_other_batches_skipped.
     `holes` names each remaining batch that still covers an archived row's day
-    but could not take the row; see _coverage_holes. Manual entries are one-row
+    but could not take the row; see _coverage_holes. `replaced` names the file
+    rows a SimpleFIN import had retired (#923), which stay archived; see
+    replaced_file_rows. Manual entries are one-row
     batches too, but they are removed only through delete_manual_transaction,
     which also records the deletion in history.
     """
@@ -801,4 +806,7 @@ def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResul
                audience={"account": account},
                metadata={"batch_id": batch.pk, "row_count": len(removed_ids), "rehomed_count": len(rehomed_ids),
                          "format": batch.source})
-    return ImportUndoResult(batch, len(rehomed_ids), _coverage_holes(batch, others, removed_ids))
+    loss = losses_of_undoing([batch], undone_ids=removed_ids).get(batch.pk, UndoLoss())
+    # A row is named once: a missing file row says more than the hole its replacement leaves.
+    unexplained = [pk for pk in removed_ids if pk not in loss.replaced_by]
+    return ImportUndoResult(batch, len(rehomed_ids), _coverage_holes(batch, others, unexplained), loss.rows)

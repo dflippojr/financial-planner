@@ -12,6 +12,7 @@ from django.views.decorators.http import require_http_methods
 
 from finance.models import Account, AccountLink, ImportBatch
 from finance.post_only import post_only
+from finance.replaced_file_rows import losses_of_undoing
 
 from .forms import (
     OfxImportForm,
@@ -140,7 +141,7 @@ def _render_hub(request, *, upload_form=None, selected_account_id=""):
         {
             "accounts": accounts,
             "upload_form": upload_form or CsvUploadForm(),
-            "recent_batches": _recent_import_batches(request.user),
+            "recent_batches": _with_undo_warnings(list(_recent_import_batches(request.user))),
             "selected_account_id": str(selected_account_id or ""),
             "has_linked_accounts": any(account.simplefin_cutover for account in accounts),
         },
@@ -236,7 +237,8 @@ def _import_batches(request, account):
 def _render_preview(request, account, context):
     context.setdefault("upload_form", _upload_form(request, account))
     context["account"] = account
-    context["import_batches"] = _import_batches(request, account)
+    context["import_batches"] = list(_import_batches(request, account))
+    context["undoable_imports"] = _with_undo_warnings(context["import_batches"])
     if request.method == "GET":
         result = request.session.pop(RESULT_SESSION_KEY, None)
         if result and result.get("account_id") == account.pk:
@@ -259,17 +261,58 @@ def _prefill_date_range(post_data, preview):
 UNCOVERED_DAY_LIMIT = 10
 
 
-def _hole_warning(hole):
-    """What the undo message says about one batch left covering removed rows (#796)."""
-    days = [day.isoformat() for day in hole.days]
+def _listed_days(all_days):
+    days = [day.isoformat() for day in all_days]
     more = len(days) - UNCOVERED_DAY_LIMIT
     named = days[:UNCOVERED_DAY_LIMIT]
     if more > 0:
-        listed = f"{', '.join(named)} and {more} more day{'s' if more != 1 else ''}"
-    elif len(named) > 1:
-        listed = f"{', '.join(named[:-1])} and {named[-1]}"
+        return f"{', '.join(named)} and {more} more day{'s' if more != 1 else ''}"
+    if len(named) > 1:
+        return f"{', '.join(named[:-1])} and {named[-1]}"
+    return named[0]
+
+
+def _replaced_rows(rows):
+    """The file rows a SimpleFIN import replaced, and how they come back once it is undone."""
+    one = rows.row_count == 1
+    them = "it" if one else "them"
+    batch = rows.batch
+    named = (
+        f"{rows.row_count} row{'' if one else 's'} dated {_listed_days(rows.days)} from the "
+        f"{batch.get_source_display()} import for {batch.date_range_start.isoformat()} to "
+        f"{batch.date_range_end.isoformat()}"
+    )
+    if rows.next_sync:
+        # The member may undo first and disconnect after, so the file is named here as well.
+        back = (f"The next SimpleFIN sync brings {them} back. "
+                "If you unlink the account or disconnect first, import that file again.")
     else:
-        listed = named[0]
+        back = f"Import that file again to restore {them}."
+    return named, back
+
+
+def _undo_warning(rows):
+    named, back = _replaced_rows(rows)
+    return f"Undoing this import stops {named} from counting, because it replaced {'it' if rows.row_count == 1 else 'them'}. {back}"
+
+
+def _replaced_warning(rows):
+    named, back = _replaced_rows(rows)
+    return f"{named} no longer count{'s' if rows.row_count == 1 else ''}: the undone import had replaced {'it' if rows.row_count == 1 else 'them'}. {back}"
+
+
+def _with_undo_warnings(batches):
+    """[(batch, what undoing it would take out of the totals)] for a list of imports with Undo buttons."""
+    losses = losses_of_undoing(batches)
+    return [
+        (batch, [_undo_warning(rows) for rows in losses[batch.pk].rows] if batch.pk in losses else [])
+        for batch in batches
+    ]
+
+
+def _hole_warning(hole):
+    """What the undo message says about one batch left covering removed rows (#796)."""
+    listed = _listed_days(hole.days)
     one = hole.row_count == 1
     batch = hole.batch
     return (
@@ -627,5 +670,6 @@ def csv_undo_import(request, account_id, batch_id):
         messages.error(request, exc.messages[0])
         return redirect("csv-import-preview", account_id=account.pk)
     _store_result(request, account.pk, undone=True, rehomed_count=result.rehomed_count,
-                  hole_warnings=[_hole_warning(hole) for hole in result.holes])
+                  hole_warnings=[_replaced_warning(rows) for rows in result.replaced]
+                  + [_hole_warning(hole) for hole in result.holes])
     return redirect("csv-import-preview", account_id=account.pk)
