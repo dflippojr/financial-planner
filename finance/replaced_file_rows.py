@@ -121,7 +121,7 @@ class _Ledger:
     counted: Counter = field(default_factory=Counter)
     # (account id, day, amount) -> SimpleFIN batch id -> [(row id, fingerprint)]
     synced: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
-    # (account id, fingerprint) -> hand entries that repeat a retired row word for word
+    # (account id, fingerprint) -> hand entries that repeat an archived row word for word, as the page lists them
     by_hand: Counter = field(default_factory=Counter)
     # (account id, day, amount) -> the other hand entries
     by_hand_otherwise: Counter = field(default_factory=Counter)
@@ -131,7 +131,7 @@ class _Ledger:
 def _hand_entries(account_ids) -> list[set]:
     """Each hand entry of the accounts that counts, as {(account id, day, amount, fingerprint)}: as entered and as corrected since.
 
-    The fingerprint is the one a file row with these values has; the stored one never matches a file (#503).
+    The fingerprint is the one an imported row with these values has; the stored one never matches an import (#503).
     """
     rows = Transaction.objects.filter(
         account_id__in=account_ids, status=Transaction.Status.ACTIVE, import_batch__source=ImportBatch.Source.MANUAL
@@ -139,10 +139,10 @@ def _hand_entries(account_ids) -> list[set]:
     entered = imported_values(rows)
     return [
         {
-            (account_id, day, amount, transaction_fingerprint(
-                account_id, day, amount, file_import_fingerprint_description(description)
-            ))
+            (account_id, day, amount, transaction_fingerprint(account_id, day, amount, words))
             for day, amount in {(day, amount), (entered.day(pk, day), entered.amount(pk, amount))}
+            # A file row and a SimpleFIN row hash some descriptions differently.
+            for words in {description, file_import_fingerprint_description(description)}
         }
         for pk, account_id, day, amount, description in rows.values_list(
             "pk", "account_id", "transaction_date", "amount_minor", "description"
@@ -183,9 +183,14 @@ def _read_ledger(account_ids, undone_ids) -> _Ledger | None:
     ).values_list("account_id", "import_batch_id", "fingerprint"):
         ledger.held[account_id, fingerprint][batch_id] += 1
         ledger.counted[account_id, fingerprint] += 1
-    replaced = {(bucket[0], fingerprint) for bucket, copies in ledger.retired.items() for fingerprint in copies}
-    for entry in _hand_entries(account_ids):
-        repeats = {(account_id, fingerprint) for account_id, _day, _amount, fingerprint in entry} & replaced
+    entries = _hand_entries(account_ids)
+    # The page lists replaced rows and removed SimpleFIN rows; all of them are archived.
+    archived = set(Transaction.objects.filter(
+        account_id__in=account_ids, status=Transaction.Status.ARCHIVED,
+        fingerprint__in={fingerprint for entry in entries for _account, _day, _amount, fingerprint in entry},
+    ).values_list("account_id", "fingerprint"))
+    for entry in entries:
+        repeats = {(account_id, fingerprint) for account_id, _day, _amount, fingerprint in entry} & archived
         ledger.by_hand.update(repeats)
         if not repeats:
             ledger.by_hand_otherwise.update({(account_id, day, amount) for account_id, day, amount, _words in entry})

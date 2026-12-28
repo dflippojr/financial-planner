@@ -507,21 +507,28 @@ def test_the_way_back_is_the_same_before_and_after_the_undo(bank):
     assert bank.totals() == (3, -3300)
 
 
-def test_a_row_added_by_hand_does_not_hide_another_card_row_of_its_day_and_amount(bank):
+@pytest.mark.parametrize("words", ["Sf grocer", "GROCER"], ids=["replaced", "skipped"])
+def test_a_row_added_by_hand_does_not_hide_another_card_row_of_its_day_and_amount(bank, words):
+    """The first one was replaced by SimpleFIN's row, or skipped because SimpleFIN had sent it in the file's own words."""
     bank.account = make_account(bank.owner, name="Synthetic Card", account_type="credit_card")
     bank.linked()
+    posted = 7 if words == "GROCER" else 6
+    sent = [txn("a", ago(posted), description=words), txn("b", ago(4)), txn("c", ago(3), "-3.00")]
+    if words == "GROCER":
+        bank.sends(OLD, sent[0])
+        bank.sync()
+        bank.batches().filter(date_range_end=ago(0)).update(date_range_end=ago(posted))
     ledger.import_file(bank.owner, bank.account, (
         "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n"
-        f"{ago(7)},{ago(6)},0000,GROCER,Merchandise,10.00,\n"
+        f"{ago(7)},{ago(posted)},0000,GROCER,Merchandise,10.00,\n"
         f"{ago(7)},{ago(4)},0000,BAKERY,Merchandise,10.00,\n"
         f"{ago(3)},{ago(3)},0000,KIOSK,Merchandise,3.00,\n"
     ).encode(), profile="capital_one")
-    sent = [txn("a", ago(6)), txn("b", ago(4)), txn("c", ago(3), "-3.00")]
-    for count, last in ((1, 6), (2, 4), (3, 3)):
+    for count, last in ((1, posted), (2, 4), (3, 3))[words == "GROCER":]:
         bank.sends(OLD, *sent[:count])
         bank.sync()
         bank.batches().filter(date_range_end=ago(0)).update(date_range_end=ago(last))
-    first, second = (bank.rows().get(transaction_date=ago(day)).import_batch for day in (6, 4))
+    first, second = (bank.rows().get(transaction_date=ago(day)).import_batch for day in (posted, 4))
     bank.disconnect()
 
     add_by_hand(bank, listed(bank.undo(first)))
