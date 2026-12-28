@@ -997,6 +997,8 @@ def _post_fund_edit(ann, goal, **changes):
     ("account", "target_date", (50_000, date(2090, 3, 15))),
     ("other item", "target_amount", (70_000, date(2090, 4, 30))),
     ("other item", "target_date", (50_000, date(2090, 6, 1))),
+    ("ended item", "target_amount", (70_000, date(2090, 4, 30))),
+    ("ended item", "target_date", (50_000, None)),
 ])
 def test_blank_takes_the_value_of_the_stored_item(change, blank, expected, monkeypatch):
     ann, ben, goal = _shared_fund()
@@ -1014,7 +1016,6 @@ def test_blank_takes_the_value_of_the_stored_item(change, blank, expected, monke
     ("no item", "target_amount"), ("no item", "target_date"),
     ("share", "target_amount"), ("share", "target_date"),
     ("private item", "target_amount"), ("private item", "target_date"),
-    ("ended item", "target_date"),
 ])
 def test_blank_that_no_stored_item_fills_is_answered_with_a_reason(change, blank, monkeypatch):
     ann, ben, goal = _shared_fund()
@@ -1055,3 +1056,46 @@ def test_date_cleared_without_the_item_field_stays_clear():
     save_savings_goal(ann, {"target_date": None}, goal=goal)
     goal.refresh_from_db()
     assert goal.target_date is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("when", ["before the page", "meanwhile", "meanwhile by a save", "newly chosen"])
+def test_blank_date_stays_blank_for_an_item_without_a_next_date(when, monkeypatch):
+    from finance.models import PlannedItem
+    from finance.planning_services import save_planned_item
+    from tests.test_sinking_funds import make_item
+
+    ann, ben, goal = _shared_fund()
+    ended = {"start_date": date(2020, 6, 1), "cadence": PlannedItem.Cadence.ONE_TIME}
+    item = goal.funds_planned_item
+    if when == "before the page":
+        PlannedItem.objects.filter(pk=item.pk).update(**ended)
+    elif when == "meanwhile":
+        _before_the_save(monkeypatch, lambda: PlannedItem.objects.filter(pk=item.pk).update(**ended))
+    elif when == "meanwhile by a save":
+        stored = PlannedItem.objects.get(pk=item.pk)
+        values = {name: getattr(stored, name) for name in ("scope", "name", "kind", "amount_minor")}
+        _before_the_save(monkeypatch, lambda: save_planned_item(ben, values | ended, item=stored))
+    else:
+        item = make_item(ben, name="Synthetic Tax", start=ended["start_date"], cadence=ended["cadence"],
+                         household=goal.household)
+    response = _post_fund_edit(ann, goal, name="Synthetic Trip 2", target_date="", funds_planned_item=item.pk)
+    assert response.status_code == 302
+    goal.refresh_from_db()
+    assert (goal.name, goal.target_date, goal.funds_planned_item_id) == ("Synthetic Trip 2", None, item.pk)
+
+
+@pytest.mark.django_db
+def test_new_fund_for_an_item_without_a_next_date_has_no_date():
+    from finance.models import PlannedItem
+    from tests.test_sinking_funds import make_item
+
+    ann, ben, goal = _shared_fund()
+    item = make_item(ben, name="Synthetic Tax", amount=70_000, start=date(2020, 6, 1),
+                     cadence=PlannedItem.Cadence.ONE_TIME, household=goal.household)
+    response = signed_in(ann).post(reverse("savings-goals"), {
+        "name": "Synthetic New", "target_amount": "", "target_date": "", "scope": "household",
+        "share_of_account": "on", "linked_account": goal.linked_account_id, "funds_planned_item": item.pk})
+    assert response.status_code == 302
+    new = SavingsGoal.objects.get(name="Synthetic New")
+    assert (new.target_amount_minor, new.target_date) == (70_000, None)

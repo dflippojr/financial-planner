@@ -571,7 +571,7 @@ PLANNED_FORM_GROUPS = (
     ("scope",), ("name",), ("kind",), ("amount_minor",), ("start_date", "end_date", "cadence"),
     ("category",), ("replaces_series",),
 )
-# A form that leaves one of these out clears it.
+# A payload without one of these keys counts as one that sends it blank.
 PLANNED_CLEARED_WHEN_ABSENT = {"end_date": None, "category": None, "replaces_series": None}
 
 
@@ -579,8 +579,7 @@ PLANNED_CLEARED_WHEN_ABSENT = {"end_date": None, "category": None, "replaces_ser
 def save_planned_item(principal, payload, *, item=None):
     """Create or edit a planned item.
 
-    A save starts from the item and its linked records as stored, and an edit
-    writes only the values that changes_on_stored counts as changed.
+    An edit starts from the item as stored and the payload that changes_on_stored leaves.
     """
     person = _person(principal, check_authenticated=False)
     lock_actor_household(person)

@@ -573,8 +573,8 @@ def _ensure_unique_active(person, *, scope, household, category, budget=None):
 def save_budget(principal, payload, *, budget=None):
     """Create a budget, or set its amount from a month on.
 
-    An edit starts from the budget as stored. It writes the amount when it differs
-    from the one the caller's copy holds, or when the month has no amount of its own yet.
+    An edit starts from the budget as stored. It writes the amount when it differs from
+    the one read before the locks, or when the month has no amount of its own yet.
     """
     try:
         with transaction.atomic():

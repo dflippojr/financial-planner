@@ -233,7 +233,7 @@ PLANNED_ITEM_KIND_ERROR = "Choose a planned expense to fund."
 PLANNED_ITEM_SCOPE_ERROR = "A goal can only fund a planned item in the same scope (private or household)."
 PLANNED_ITEM_TAKEN_ERROR = "Another goal already funds that planned item."
 TARGET_REQUIRED_ERROR = "Enter a target amount, or choose a planned item to take it from."
-DATE_REQUIRED_ERROR = "Enter a target date, or choose a planned item with a next date to take it from."
+DATE_REQUIRED_ERROR = "Enter a target date, or choose a planned item to take it from."
 
 
 def _planned_item_in_scope(person, item, *, scope, household):
@@ -316,11 +316,11 @@ def _apply_payload(person, goal, payload):
 def _fill_blanks(person, payload, sent, item, *, shown_date, scope, household):
     """The payload with a blank target and date taken from `item`, the planned item the saved goal will fund.
 
-    `sent` is the payload before changes_on_stored, which leaves the item out when
-    the stored goal keeps its own. That stored item fills the blanks then, if the
-    editor can see it and the link still holds. An edit that expected an item is
-    refused when nothing gives the value. A payload that never carried an item
-    clears the date with a blank one.
+    `sent` is the payload before changes_on_stored, which may leave the item out;
+    the item the goal keeps then fills the blanks only if the editor can see it and
+    it still fits the goal. An item without a next date gives a blank date. Without
+    an item a blank target is refused, and so is a date that the editor cleared
+    while sending an item. A payload without the item's key clears the date.
     """
     from .funds import next_occurrence
 
@@ -338,10 +338,9 @@ def _fill_blanks(person, payload, sent, item, *, shown_date, scope, household):
             raise ValidationError(TARGET_REQUIRED_ERROR)
         filled["target_amount_minor"] = item.amount_minor
     if blank_date:
-        filled["target_date"] = next_occurrence(item, timezone.localdate()) if item is not None else None
-        expected = "funds_planned_item" not in payload and sent["funds_planned_item"] is not None
-        if filled["target_date"] is None and expected and shown_date is not None:
+        if item is None and sent["funds_planned_item"] is not None and shown_date is not None:
             raise ValidationError(DATE_REQUIRED_ERROR)
+        filled["target_date"] = next_occurrence(item, timezone.localdate()) if item is not None else None
     return {**payload, **filled}
 
 
@@ -407,8 +406,8 @@ def _goal_payload_on_stored(payload, shown, goal, blanks):
 def save_savings_goal(principal, payload, *, goal=None):
     """Create or edit a goal. Optional payload keys that are absent are left unchanged.
 
-    A save starts from the goal and its linked records as stored, and an edit
-    writes only the values that changes_on_stored counts as changed.
+    An edit starts from the goal as stored and the payload that changes_on_stored
+    leaves; _fill_blanks and the rules for a fund then apply to the result.
     """
     person = _person(principal, check_authenticated=False)
     lock_actor_household(person)

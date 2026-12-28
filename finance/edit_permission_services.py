@@ -19,9 +19,8 @@ def check_can_edit(person, obj):
 def load_stored(row, locked):
     """Lock the row through the queryset `locked` and load the stored values into `row`.
 
-    Every check and decision after this call is about the row as stored.
-    Call it inside the transaction that saves, after lock_actor_household: every
-    other write locks the memberships first too (finance.lifecycle_services).
+    Call it inside the transaction that saves, after lock_actor_household: the
+    memberships are locked before the row (finance.lifecycle_services).
     """
     try:
         row.refresh_from_db(from_queryset=locked)
