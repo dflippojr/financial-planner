@@ -1030,10 +1030,11 @@ def _refresh_recurring(person, *, daily_pass_follows):
     """Bring the recurring series of everyone in the member's household in line with the synced charges (#958, #1084).
 
     A sync can replace every charge that the members' copies of a bill share,
-    and only up-to-date copies are known to be one bill. The syncing member
-    comes first. Runs after the sync's commit, so detection holds none of its
-    locks. One member's failure stops neither the sync nor the others: their
-    next page view or daily pass sees that the charges changed and refreshes.
+    and a copy not yet refreshed then shares none with the refreshed ones, so
+    an answer to those misses it. The syncing member comes first. Runs after
+    the sync's commit, so detection holds none of its locks. One member's
+    failure stops neither the sync nor the others: their next page view or
+    daily pass sees that the charges changed and refreshes.
     """
     from finance.alert_services import current_household_members
     from finance.recurring_services import refresh_recurring_series

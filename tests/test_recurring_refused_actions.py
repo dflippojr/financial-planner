@@ -7,8 +7,9 @@ import pytest
 from django.test import Client
 from django.urls import reverse
 
+from finance.households import current_household
 from finance.lifecycle_services import archive_account
-from finance.models import RecurringSeries
+from finance.models import Account, RecurringSeries
 from finance.recurring_services import (
     cancel_recurring_series,
     confirm_recurring_series,
@@ -99,6 +100,19 @@ def test_a_cancelled_bill_whose_card_was_archived_offers_no_action(owner, page):
     assert series.display_name in response.content.decode()
     assert actions(response) == set()
     assert "None of its charges count now" in response.content.decode()
+
+
+def test_a_cancelled_bill_on_a_co_owned_card_is_gone_once_the_card_is_archived(owner, page):
+    """Its charges were not the owner's alone, so nothing of it stays listed."""
+    account, series = cancelled_bill(owner)
+    Account.objects.filter(pk=account.pk).update(
+        scope=Account.Scope.HOUSEHOLD, household=current_household(owner), share_mode=Account.ShareMode.CO_OWNED
+    )
+
+    archive_account(owner, account.pk)
+
+    assert series.display_name not in page.get(reverse("recurring-review")).content.decode()
+    assert not RecurringSeries.objects.exists()
 
 
 def test_the_offered_undo_works(owner, page):

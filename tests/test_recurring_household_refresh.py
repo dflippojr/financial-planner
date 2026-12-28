@@ -1,4 +1,4 @@
-"""After a sync every household member's bills are up to date, so an answer reaches every copy (#1084). All data is synthetic."""
+"""A sync brings every household member's bills up to date, so an answer reaches the other copies too (#1084). All data is synthetic."""
 
 from datetime import date
 from decimal import Decimal
@@ -253,6 +253,28 @@ def test_another_bill_of_the_partner_with_the_same_name_stays(other, day):
     assert (copy.cancelled_at is not None, own.cancelled_at is None) == (True, True)
 
 
+@by_either
+@pytest.mark.parametrize("days", [(5, 5), (5, 6), (5, 26)], ids=["same day", "next day", "three weeks apart"])
+def test_two_memberships_at_one_price_the_answer_reaches_the_copy_with_the_same_charges(days, by):
+    """Nothing tells the two apart but their charges, and after the sync both members' bills hold the same ones."""
+    home = Home([gym(index, day=day) for index in range(HELD) for day in days])
+    home.sync([gym(index, day=day) for index in range(HELD + 2) for day in days])
+    mine = RecurringSeries.objects.filter(person=home.people[by], is_active=True)
+    assert mine.count() == 2
+
+    cancel_recurring_series(home.people[by], mine.order_by("pk")[0].pk)
+
+    def bills(person):
+        rows = RecurringSeries.objects.filter(person=person, is_active=True)
+        return {frozenset(row.members.values_list("transaction_id", flat=True)): bool(row.cancelled_at) for row in rows}
+
+    for refreshed in (False, True):
+        if refreshed:
+            home.refresh()
+        assert bills(home.people[OWNER]) == bills(home.people[PARTNER])
+        assert sorted(bills(home.people[by]).values()) == [False, True]
+
+
 def test_a_former_members_copy_stays():
     home = Home()
     home.sync()
@@ -395,6 +417,21 @@ def test_a_renamed_bill_is_a_suggestion_for_every_member():
         page = client.get(reverse("recurring-review"))
         assert [series.display_name for series in page.context["suggestions"]] == ["FITNESS HOLDINGS LLC"]
         assert page.context["confirmed"] == []
+
+
+@by_either
+def test_a_renamed_bill_keeps_the_charges_from_before_the_link(by):
+    """It goes on with them beside the new name, so a member can still answer it, and that reaches both copies."""
+    home = Home([gym(-1), *BILL])
+
+    home.sync([renamed(index) for index in range(HELD)])
+
+    for who in (OWNER, PARTNER):
+        assert home.bill(who).members.count() == 1
+        assert home.bill(who, "FITNESS HOLDINGS LLC").status == RecurringSeries.Status.SUGGESTED
+    cancel_recurring_series(home.people[by], home.bill(by).pk)
+    home.refresh()
+    assert home.cancelled() == [True, True]
 
 
 @pytest.mark.django_db(transaction=True)
