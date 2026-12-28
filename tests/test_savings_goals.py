@@ -1206,3 +1206,36 @@ def test_rename_leaves_an_item_alone_that_changed_meanwhile(change, monkeypatch)
     if "scope" in change:
         page = signed_in(ann).get(reverse("savings-goals")).content.decode()
         assert "Synthetic Trip 2" in page and "Synthetic Secret" not in page
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("record", "change"), [
+    ("item", {"kind": "income"}),
+    ("item", {"scope": "private", "household": None}),
+    ("account", {"scope": "private", "household": None, "share_mode": ""}),
+    ("goal to buy after", {"scope": "private", "household": None}),
+], ids=["item turned into income", "item made private", "account made private", "goal to buy after made private"])
+def test_edit_is_refused_when_the_form_no_longer_offers_a_linked_record(record, change, monkeypatch):
+    """The other member's change is stored after the page read the goal and before its form is built."""
+    from finance.models import AuditEvent, PlannedItem
+
+    ann, ben, goal = _shared_fund()
+    before = make_goal(ben, name="Synthetic First", scope="household", household=goal.household)
+    records, field = {
+        "item": (PlannedItem.objects.filter(pk=goal.funds_planned_item_id), "funds_planned_item"),
+        "account": (Account.objects.filter(pk=goal.linked_account_id), "linked_account"),
+        "goal to buy after": (SavingsGoal.objects.filter(pk=before.pk), "depends_on"),
+    }[record]
+    posted = {"depends_on": before.pk} if field == "depends_on" else {}
+    build, seen = savings_goal_views._form, []
+
+    def change_then_build(*args, **kwargs):
+        records.update(**change)
+        seen.append((_stored(goal), AuditEvent.objects.count()))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(savings_goal_views, "_form", change_then_build)
+    response = _post_fund_edit(ann, goal, name="Synthetic Trip 2", **posted)
+    assert response.status_code == 200
+    assert "Select a valid choice" in str(response.context["form"].errors[field])
+    assert [(_stored(goal), AuditEvent.objects.count())] == seen
