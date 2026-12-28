@@ -56,3 +56,42 @@ def test_both_import_pages_name_the_days_and_the_result_repeats_them(page_sessio
             assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("viewport", VIEWPORTS)
+def test_the_rows_to_add_by_hand_are_listed_and_lead_to_the_form(page_session, monkeypatch, viewport):  # noqa: F811 - pytest fixture
+    """Another SimpleFIN import still supplies a row of the file, and the account is unlinked."""
+    person = Person.objects.get(user__username="synthetic_alex")
+    account = Account.objects.create(name="Synthetic Undo Checking", account_type=Account.Type.CHECKING, owner=person)
+    first, second = (timezone.localdate() - timedelta(days=back) for back in (6, 5))
+    connection = connect_owner(person, monkeypatch, account_payload(transactions=[txn("a", first)]))
+    save_account_links(person, connection.pk, [{
+        "simplefin_account_id": "CON-1:sf-checking", "action": "link", "account_id": account.pk, "cutover_date": first,
+    }])
+    words = "SYNTHETIC " + "LONGNAME" * 9
+    ledger.import_file(person, account, huntington((first, "-10.00", "SHOP"), (second, "-1234.50", words)),
+                       profile="huntington")
+    sync_connection(person, connection.pk, ignore_rate_limit=True)
+    account.import_batches.filter(source="simplefin").update(date_range_end=first)
+    both_days = account_payload(transactions=[txn("a", first), txn("b", second, "-1234.50")])
+    monkeypatch.setattr("finance.simplefin_services.fetch_accounts", lambda *args, **kwargs: both_days)
+    sync_connection(person, connection.pk, ignore_rate_limit=True)
+    account.simplefin_link.delete()
+
+    context, page = page_session(VIEWPORTS[viewport], "light", f"/accounts/{account.pk}/imports/preview/")
+    try:
+        before = page.get_by_text(f"Undoing this import stops 1 row dated {second}")
+        expect(before).to_contain_text("Do not import that file again")
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.get_by_role("listitem").filter(has=before).get_by_role("button", name="Undo this import").click()
+        rows = page.get_by_role("region", name="Rows to add by hand")
+        expect(rows).to_contain_text(f"{second}, {words} - Purchase, 1234.50 out")
+        if CSS.exists():
+            assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+        assert_accessible(page.content())
+        with context.expect_page() as opened:
+            rows.get_by_role("link", name="Add transaction").click()
+        expect(opened.value.get_by_role("heading", name="Add transaction")).to_be_visible()
+        expect(rows).to_be_visible()
+    finally:
+        context.close()

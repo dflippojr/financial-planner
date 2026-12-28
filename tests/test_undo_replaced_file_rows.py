@@ -100,9 +100,10 @@ def test_undo_then_disconnect_names_the_days_and_how_they_come_back(bank):
     assert bank.totals() == (0, 0)
     assert f"{named(2, 5, 4)} for {ago(5)} to {ago(4)} no longer count" in text
     assert f"{RETURNS} them back" in text
-    assert "If you unlink the account or disconnect first, import that file again." in text
-    bank.disconnect()
+    assert ("To unlink the account or disconnect before that, import that file again first, "
+            "while the account is still linked.") in text
     bank.import_file((ago(5), *GROCER), (ago(4), *SHOP))
+    bank.disconnect()
     assert bank.totals() == (2, -3000)
 
 
@@ -116,6 +117,8 @@ def test_disconnect_then_undo_says_to_import_the_file_again(bank):
     assert named(2, 5, 4) in text
     assert f"{AGAIN} to restore them." in text
     assert RETURNS not in text
+    bank.import_file((ago(5), *GROCER), (ago(4), *SHOP))
+    assert bank.totals() == (2, -3000)
 
 
 def test_a_sync_brings_the_named_rows_back(bank):
@@ -204,8 +207,10 @@ def test_a_file_row_that_came_back_is_not_missing(bank):
     file_then_sync(bank)
     synced = bank.synced()
     bank.disconnect()
-    # Without a link only the description is compared (#837), so this row is stored beside SimpleFIN's.
+    # Without a link only the description is compared (#837), so the shop counts twice until the undo.
+    # No text on the page asks for this import (test_undo_way_back_sequences.py follows what they do ask).
     bank.import_file((ago(4), *SHOP))
+    assert bank.totals() == (3, -5000)
     assert named(1, 5) in _text(bank.undo(synced))
 
 
@@ -260,7 +265,7 @@ def test_days_the_next_sync_does_not_reach_say_to_import_the_file(bank):
     assert f"{named(1, 5)} for {ago(100)} to {ago(5)} no longer counts" in text
     assert f"{RETURNS} it back" in text
     assert f"{named(1, 100)} for {ago(100)} to {ago(5)} no longer counts" in text
-    assert f"{AGAIN} to restore it." in text
+    assert f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
 
 
 def test_days_before_a_later_start_date_say_to_import_the_file(bank):
@@ -269,7 +274,7 @@ def test_days_before_a_later_start_date_say_to_import_the_file(bank):
     AccountLink.objects.update(cutover_date=ago(4))
     text = _text(bank.undo())
     assert f"{named(1, 4)}" in text and f"{RETURNS} it back" in text
-    assert f"{named(1, 5)}" in text and f"{AGAIN} to restore it." in text
+    assert f"{named(1, 5)}" in text and f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
 
 
 def test_a_failing_link_does_not_promise_a_sync(bank):
@@ -299,7 +304,7 @@ def test_an_import_of_an_earlier_simplefin_id_does_not_promise_a_sync(bank, stor
 
     assert named(2, 5, 4) in text
     assert RETURNS not in text
-    assert f"{AGAIN} to restore them." in text
+    assert f"{AGAIN} to restore them, before you unlink the account or disconnect." in text
     assert bank.sync() == 0
     bank.import_file((ago(5), *GROCER), (ago(4), *SHOP))
     assert bank.totals() == (2, -3000)
@@ -330,6 +335,161 @@ def test_undoing_an_older_sync_names_only_its_own_day(bank):
     assert bank.totals() == (1, -2000)
     assert bank.sync() == 1
     assert bank.totals() == (2, -3000)
+
+
+# The way back brings the named rows and counts no other row twice.
+
+FILE = ((ago(5), *GROCER), (ago(4), *SHOP))
+BY_HAND = "Do not import that file again, because it can count other rows twice."
+
+
+def file_between_two_syncs(bank, monkeypatch):
+    """SimpleFIN sends the grocer; the file holds the grocer, skipped, and the shop, which the next sync replaces."""
+    now = timezone.now
+
+    def at(days_ago):
+        monkeypatch.setattr(timezone, "now", lambda: now() - timedelta(days=days_ago))
+
+    grocer, shop = txn("a", ago(5)), txn("b", ago(4), "-20.00")
+    at(5)
+    bank.sends(OLD, grocer)
+    bank.link(OLD, ago(30))
+    at(4)
+    assert bank.import_file(*FILE).duplicate_count == 1
+    at(2)
+    bank.sends(OLD, grocer, shop)
+    bank.sync()
+    monkeypatch.setattr(timezone, "now", now)
+    assert bank.totals() == (2, -3000)
+    return bank.rows().get(amount_minor=-2000).import_batch
+
+
+def listed(response):
+    """The rows the page asks the member to add by hand."""
+    return [row for entry in response.context["add_by_hand"] for row in entry["choices"]]
+
+
+def add_by_hand(bank, rows):
+    for day, description, amount, direction in rows:
+        assert bank.client.post(reverse("transaction-add"), {
+            "account": bank.account.pk, "transaction_date": day.isoformat(), "direction": direction,
+            "amount": amount, "description": description, "category": "", "note": "",
+        }).status_code == 302
+
+
+@pytest.mark.parametrize("disconnect_first", [True, False])
+def test_following_the_page_restores_only_the_missing_row(bank, monkeypatch, disconnect_first):
+    """SimpleFIN still supplies the grocer, which an import without a link would store a second time."""
+    newer = file_between_two_syncs(bank, monkeypatch)
+    if disconnect_first:
+        bank.disconnect()
+        assert f"{BY_HAND} Add it by hand instead; the page after the undo lists it." in _text(bank.page())
+
+    response = bank.undo(newer)
+
+    text = _text(response)
+    assert f"1 row dated {ago(4)} from the Huntington Bank import for {ago(5)} to {ago(4)} no longer counts" in text
+    if disconnect_first:
+        assert f"{BY_HAND} Add it by hand instead; this page lists it below." in text
+        assert f"{ago(4)}, SHOP - Purchase, 20.00 out" in text
+        add_by_hand(bank, listed(response))
+    else:
+        assert "import that file again first, while the account is still linked." in text
+        assert listed(response) == []
+        bank.import_file(*FILE)
+        bank.disconnect()
+    assert bank.totals() == (2, -3000)
+
+
+def test_a_row_added_by_hand_is_not_imported_again_after_a_later_undo(bank):
+    """Nothing SimpleFIN sent is left then, but the hand entry stands for a row of the file."""
+    bank.linked()
+    bank.import_file(*FILE)
+    bank.sends(OLD, txn("a", ago(5)))
+    bank.sync()
+    older = bank.synced()
+    ImportBatch.objects.filter(pk=older.pk).update(date_range_end=ago(5))
+    bank.sends(OLD, txn("a", ago(5)), txn("b", ago(4), "-20.00"))
+    bank.sync()
+    newer = bank.rows().get(amount_minor=-2000).import_batch
+    bank.disconnect()
+    add_by_hand(bank, listed(bank.undo(newer)))
+    assert bank.totals() == (2, -3000)
+
+    response = bank.undo(older)
+
+    assert BY_HAND in _text(response)
+    assert [row[1] for row in listed(response)] == ["GROCER - Purchase"]
+    add_by_hand(bank, listed(response))
+    assert bank.totals() == (2, -3000)
+
+
+def test_a_start_date_moved_past_the_missing_day_keeps_the_file_safe(bank, monkeypatch):
+    """Connections refuses a start after a row the link still supplies, so none is left to count twice."""
+    file_between_two_syncs(bank, monkeypatch)
+    bank.undo(bank.rows().get(amount_minor=-1000).import_batch)
+    start = bank.cutover()
+    bank.link(OLD, ago(3))
+    assert bank.cutover() == start < ago(5)
+    bank.link(OLD, ago(4))
+    assert bank.cutover() == ago(4)
+    bank.import_file(*FILE)
+    assert bank.totals() == (2, -3000)
+
+
+def test_an_old_link_that_starts_after_its_own_rows_does_not_say_to_import(bank, monkeypatch):
+    """A link saved before that refusal existed can still leave such rows, which an import compares by description."""
+    newer = file_between_two_syncs(bank, monkeypatch)
+    AccountLink.objects.update(cutover_date=ago(3))
+    response = bank.undo(newer)
+    assert BY_HAND in _text(response)
+    add_by_hand(bank, listed(response))
+    assert bank.totals() == (2, -3000)
+
+
+def test_a_linked_account_with_hand_entries_waits_for_the_sync(bank, monkeypatch):
+    """The skipped grocer has no known day, so it cannot be told from the hand entry: only the sync is sure."""
+    newer = file_between_two_syncs(bank, monkeypatch)
+    older = bank.rows().get(amount_minor=-1000).import_batch
+    add_by_hand(bank, [(ago(3), "Cash", "5.00", "out")])
+    bank.undo(older)
+    text = _text(bank.undo(newer))
+    assert f"{RETURNS} it back. Wait for it before you unlink the account or disconnect." in text
+    bank.sync()
+    assert bank.totals() == (3, -3500)
+
+
+def test_two_purchases_of_one_day_and_amount_are_both_shown_when_one_is_missing(bank):
+    """A new id sent the second one; SimpleFIN's words do not say which file row its other row stands for."""
+    bank.linked()
+    bank.import_file((ago(5), "-10.00", "GROCER"), (ago(5), "-10.00", "BAKERY"))
+    grocer = txn("a", ago(5), description="Sf grocer")
+    bank.sends(OLD, grocer)
+    bank.sync()
+    old = bank.synced()
+    AccountLink.objects.all().delete()
+    bank.sends(NEW, {**grocer, "id": "c"}, txn("d", ago(5), description="Sf bakery"))
+    bank.sync()
+    bank.link(NEW, ago(30), overlap="again")
+    assert bank.totals() == (2, -2000)
+    bank.disconnect()
+
+    response = bank.undo(old)
+
+    assert "1 of these, whichever Activity no longer shows" in _text(response)
+    assert [description for _day, description, _amount, _direction in listed(response)] == [
+        "BAKERY - Purchase", "GROCER - Purchase"]
+    assert bank.totals() == (1, -1000)
+
+
+def test_the_list_is_shown_once_and_keeps_only_row_ids(bank, monkeypatch):
+    newer = file_between_two_syncs(bank, monkeypatch)
+    bank.disconnect()
+    bank.client.post(reverse("csv-import-undo", args=[bank.account.pk, newer.pk]))
+    kept = str(dict(bank.client.session))
+    assert "SHOP" not in kept and "20.00" not in kept
+    assert "Rows to add by hand" in _text(bank.page())
+    assert "Rows to add by hand" not in _text(bank.page())
 
 
 # What stays as it was.
@@ -385,10 +545,13 @@ def test_a_member_who_cannot_see_the_account_learns_nothing(bank):
     assert bank.totals() == (2, -3000)
 
 
-def test_the_page_asks_no_more_queries_for_more_syncs(bank):
+@pytest.mark.parametrize("linked", [True, False])
+def test_the_page_asks_no_more_queries_for_more_syncs(bank, linked):
     """An account has one SimpleFIN batch for each day that brought a gap to cover."""
     bank.linked()
     file_then_sync(bank)
+    if not linked:
+        bank.disconnect()
 
     def count():
         with CaptureQueriesContext(db_connection) as queries:
