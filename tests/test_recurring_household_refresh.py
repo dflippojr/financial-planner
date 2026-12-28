@@ -2,6 +2,7 @@
 
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -13,11 +14,13 @@ from finance.alert_services import refresh_all_recurring_series
 from finance.lifecycle_services import leave_household
 from finance.models import (
     Alert,
+    PlannedItem,
     RecurringPriceAcknowledgement,
     RecurringSeries,
     RecurringSeriesMember,
     Transaction,
 )
+from finance.planning_services import hidden_item_links, save_planned_item
 from finance.recurring_services import (
     cancel_recurring_series,
     confirm_recurring_series,
@@ -455,3 +458,104 @@ def test_an_answer_given_while_the_sync_refreshes_is_never_lost(by):
     else:  # Refused, because the refresh came first: the member is told, and nothing is half done.
         assert outcomes["action"].startswith("PermissionDenied")
         assert not cancelled.exists()
+
+
+# A planned item that replaces the bill --------------------------------------
+
+LOST = "no longer replaces a bill"
+ENDS = [renamed(index) for index in range(HELD)]
+
+
+def plan_values(series, **changes):
+    return {
+        "scope": "private", "name": "Synthetic Gym Plan", "kind": "expense", "amount_minor": 4_000,
+        "start_date": date(2027, 1, 1), "end_date": None, "cadence": "monthly", "category": None,
+        "replaces_series": series,
+    } | changes
+
+
+def visit(person):
+    client = Client()
+    client.force_login(person.user)
+    return client.get(reverse("recurring-review")).content.decode()
+
+
+@by_either
+@pytest.mark.parametrize("sent", [BILL, ENDS], ids=["same name", "renamed"])
+def test_a_planned_item_keeps_the_bill_that_the_sync_keeps(sent, by):
+    home = Home([gym(-1), *BILL])
+    item = save_planned_item(home.people[by], plan_values(home.bill(by)))
+
+    home.sync(sent)
+
+    item.refresh_from_db()
+    assert item.replaces_series == home.bill(by)
+    assert LOST not in visit(home.people[by])
+
+
+@by_either
+@pytest.mark.parametrize("scope", ["private", "household"])
+def test_a_planned_item_loses_the_bill_that_ends_at_the_sync(scope, by):
+    """The next visit says so once, to each member who sees the item."""
+    home = Home()
+    item = save_planned_item(home.people[by], plan_values(home.bill(by), scope=scope))
+
+    home.sync(ENDS)
+
+    item.refresh_from_db()
+    assert item.replaces_series_id is None
+    for who, person in enumerate(home.people):
+        told = scope == "household" or who == by
+        assert [LOST in visit(person) for _ in range(2)] == [told, False]
+
+
+@pytest.mark.django_db(transaction=True)
+@by_either
+def test_a_planned_item_saved_while_the_sync_ends_its_bill(by):
+    """The save read the item with its bill and waits for the refresh: it stores the new name and not the ended bill."""
+    home = Home()
+    person = home.people[by]
+    item = save_planned_item(person, plan_values(home.bill(by)))
+    values, hidden = plan_values(home.bill(by), name="Synthetic Renamed"), hidden_item_links(person, item)
+    note, refresh_of = recurring_services._note_lost_replacements, SimpleNamespace(person=lambda: None)
+
+    def note_and_stop(member, replaced):
+        if member.pk == person.pk:  # The bill is gone and its member's refresh holds its locks.
+            refresh_of.person()
+        note(member, replaced)
+
+    with patch.object(recurring_services, "_note_lost_replacements", note_and_stop):
+        outcomes = run_during_sync(
+            lambda: save_planned_item(person, values, item=item, hidden=hidden),
+            lambda: home.sync(ENDS),
+            module=refresh_of,
+            pause_at="person",
+        )
+
+    assert outcomes == {"action": "ok", "sync": "ok"}
+    stored = PlannedItem.objects.get(pk=item.pk)
+    assert (stored.name, stored.replaces_series_id) == ("Synthetic Renamed", None)
+    assert LOST in visit(person)
+
+
+@by_either
+def test_a_planned_item_page_opened_before_the_sync_does_not_bring_back_the_ended_bill(by):
+    """The form comes back with an error at the bill, and nothing is saved until the member sends it again."""
+    home = Home()
+    person, bill = home.people[by], home.bill(by)
+    item = save_planned_item(person, plan_values(bill))
+    client = Client()
+    client.force_login(person.user)
+    url = reverse("planned-item-edit", args=[item.pk])
+    sent = {"name": "Synthetic Renamed", "kind": "expense", "amount": "40", "start_date": "2027-01-01",
+            "cadence": "monthly", "scope": "private"}
+    home.sync(ENDS)
+
+    page = client.post(url, sent | {"replaces_series": bill.pk})
+
+    assert page.status_code == 200 and list(page.context["form"].errors) == ["replaces_series"]
+    item.refresh_from_db()
+    assert (item.name, item.replaces_series_id) == ("Synthetic Gym Plan", None)
+    assert client.post(url, sent).status_code == 302
+    item.refresh_from_db()
+    assert (item.name, item.replaces_series_id) == ("Synthetic Renamed", None)
