@@ -632,6 +632,31 @@ def test_a_row_of_zero_corrected_since_is_listed_with_the_amount_it_counted(bank
     assert bank.totals() == (2, -1500)
 
 
+def test_a_corrected_row_of_zero_added_by_hand_is_not_imported_again(bank):
+    """The entry has the corrected amount, so only its day tells that the file's 0.00 row may be the same."""
+    bank.linked()
+    bank.import_file((ago(5), *GROCER), (ago(4), *FEE))
+    sent = [txn("a", ago(5)), txn("b", ago(4), "0.00")]
+    bank.sends(OLD, sent[0])
+    bank.sync()
+    older = bank.synced()
+    ImportBatch.objects.filter(pk=older.pk).update(date_range_end=ago(5))
+    bank.sends(OLD, *sent)
+    bank.sync()
+    fee = bank.rows().get(amount_minor=0)
+    correct_transaction(bank.owner, fee, {
+        "transaction_date": fee.transaction_date, "description": fee.description, "amount": Decimal("-5.00")})
+    bank.disconnect()
+    add_by_hand(bank, listed(bank.undo(fee.import_batch)))
+    assert bank.totals() == (2, -1500)
+
+    response = bank.undo(older)
+
+    assert f"{BY_HAND} Add it by hand instead" in _text(response)
+    add_by_hand(bank, listed(response))
+    assert bank.totals() == (2, -1500)
+
+
 def test_a_choice_between_rows_of_zero_needs_no_entry(bank):
     old = two_imports_for_one_day(bank, "0.00")
     bank.disconnect()

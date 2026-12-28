@@ -395,10 +395,18 @@ class _Reimport:
         return all(brings[place] - stands("compared", *place) >= copies for place, copies in missing.items())
 
     def _may_repeat(self, account_id, fingerprint, places, stands) -> bool:
-        """Whether a loose row under another description, or a hand entry, may stand for a row the import would store."""
+        """Whether a loose row under another description, or a hand entry, may stand for a row the import would store.
+
+        For a row of 0.00 that is a hand entry of any amount: only a corrected one is ever added by hand.
+        """
+        def by_hand(day, amount):
+            if amount:
+                return (account_id, day, amount) in self.by_hand
+            return any(entry[:2] == (account_id, day) for entry in self.by_hand)
+
         return any(
             stands("loose", *place) > stands("loose", *place, fingerprint)
-            or any((account_id, day, place[1]) in self.by_hand for day in days)
+            or any(by_hand(day, place[1]) for day in days)
             for place, days in places.items()
         )
 
