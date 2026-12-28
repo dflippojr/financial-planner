@@ -8,6 +8,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import OuterRef, Subquery
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
@@ -246,6 +247,7 @@ def _render_preview(request, account, context):
         if result and result.get("account_id") == account.pk:
             context["import_result"] = result
             context["add_by_hand"] = _rows_to_add(account, result.get("by_hand", ()))
+            context["today"] = timezone.localdate()
     return render(request, PREVIEW_TEMPLATE, context)
 
 
@@ -275,8 +277,33 @@ def _listed_days(all_days):
     return named[0]
 
 
-def _way_back(way, them, *, listed):
-    """How rows that count nowhere come back; `listed` says where the rows to add by hand are."""
+def _them(count):
+    return "it" if count == 1 else "them"
+
+
+def _by_hand(rows, listing):
+    """What to do about rows that only adding by hand brings back. Add transaction takes no 0.00, and none is needed."""
+    warning = "Do not import that file again, because it can count other rows twice."
+    left = rows.row_count - rows.zero_count
+    listed = listing.format(_them(left))
+    if not rows.zero_count:
+        return f"{warning} Add {_them(left)} by hand instead; {listed}."
+    one = rows.zero_count == 1
+    if left:
+        those = f"{rows.zero_count} of those rows {'was' if one else 'were'}"
+    else:
+        those = "That row was" if one else "Those rows were"
+    no_entry = "it changes no total and needs no entry" if one else "they change no total and need no entry"
+    text = f"{warning} {those} imported as 0.00, so {no_entry}."
+    if left:
+        others = "row" if left == 1 else f"{left} rows"
+        text += f" Add the other {others} by hand instead; {listed}."
+    return text
+
+
+def _way_back(way, rows, *, listing):
+    """How `rows`, which count nowhere, come back; `listing` says where the ones to add by hand are."""
+    them = _them(rows.row_count)
     if way is WayBack.SYNC:
         return (f"The next SimpleFIN sync brings {them} back. To unlink the account or disconnect before that, "
                 "import that file again first, while the account is still linked.")
@@ -286,8 +313,7 @@ def _way_back(way, them, *, listed):
     if way is WayBack.IMPORT_WHILE_LINKED:
         return f"Import that file again to restore {them}, before you unlink the account or disconnect."
     if way is WayBack.BY_HAND:
-        return ("Do not import that file again, because it can count other rows twice. "
-                f"Add {them} by hand instead; {listed}.")
+        return _by_hand(rows, listing)
     return f"Import that file again to restore {them}."
 
 
@@ -300,23 +326,30 @@ def _named_rows(rows):
     )
 
 
+LISTED_AFTER_UNDO = "the page after the undo lists {}"
+LISTED_BELOW = "this page lists {} below"
+
+
 def _undo_warning(rows):
-    them = "it" if rows.row_count == 1 else "them"
-    back = _way_back(rows.way, them, listed=f"the page after the undo lists {them}")
-    return f"Undoing this import stops {_named_rows(rows)} from counting, because it replaced {them}. {back}"
+    back = _way_back(rows.way, rows, listing=LISTED_AFTER_UNDO)
+    return (f"Undoing this import stops {_named_rows(rows)} from counting, "
+            f"because it replaced {_them(rows.row_count)}. {back}")
 
 
 def _replaced_warning(rows):
-    one = rows.row_count == 1
-    them = "it" if one else "them"
-    back = _way_back(rows.way, them, listed=f"this page lists {them} below")
-    return f"{_named_rows(rows)} no longer count{'s' if one else ''}: the undone import had replaced {them}. {back}"
+    back = _way_back(rows.way, rows, listing=LISTED_BELOW)
+    return (f"{_named_rows(rows)} no longer count{'s' if rows.row_count == 1 else ''}: "
+            f"the undone import had replaced {_them(rows.row_count)}. {back}")
+
+
+NO_DESCRIPTION = "(no description)"
 
 
 def _rows_to_add(account, by_hand):
     """What to type for each row to add by hand: [{count, choices: [(day, description, amount, "in" or "out")]}].
 
     The session holds only row ids. The day and amount are the ones the source gave, before any correction.
+    SimpleFIN may send a description of spaces only, which Add transaction does not take.
     """
     ids = [pk for _count, row_ids in by_hand for pk in row_ids]
     if not ids:
@@ -327,7 +360,8 @@ def _rows_to_add(account, by_hand):
         "pk", "transaction_date", "amount_minor", "description"
     ):
         amount = imported.amount(pk, amount)
-        rows[pk] = (imported.day(pk, day), description, f"{Decimal(abs(amount)) / 100:.2f}", "in" if amount > 0 else "out")
+        words = description if description.strip() else NO_DESCRIPTION
+        rows[pk] = (imported.day(pk, day), words, f"{Decimal(abs(amount)) / 100:.2f}", "in" if amount > 0 else "out")
     entries = [
         {"count": count, "choices": sorted(rows[pk] for pk in row_ids if pk in rows)} for count, row_ids in by_hand
     ]
@@ -348,9 +382,8 @@ def _hole_warning(hole):
     listed = _listed_days(hole.days)
     one = hole.row_count == 1
     batch = hole.batch
-    them = "it" if one else "them"
     # Undoing a file import names no way of its own (#796).
-    back = _way_back(hole.way or WayBack.IMPORT, them, listed=f"this page lists {them} below")
+    back = _way_back(hole.way or WayBack.IMPORT, hole, listing=LISTED_BELOW)
     return (
         f"{hole.row_count} removed row{'' if one else 's'} dated {listed} {'is' if one else 'are'} still marked "
         f"as covered by the {batch.get_source_display()} import for {batch.date_range_start.isoformat()} to "

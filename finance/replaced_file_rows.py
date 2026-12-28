@@ -12,14 +12,17 @@ already, and a second undo would go unnoticed. So a purchase is missing when an
 active file import holds more copies of a row than still count, and the undone
 import supplied that day and amount. A file row that still counts stands for
 its own fingerprint only, as does a hand entry typed as the page listed it;
-any other hand entry and a SimpleFIN row stand for their day and amount, as in provisional_rows.classify_after_cutover. So a different purchase
-of the same day and amount stands in for a missing one here, as it does there.
+any other hand entry and a SimpleFIN row stand for their day and amount, as in
+provisional_rows.classify_after_cutover. So a different purchase of the same
+day and amount stands in for a missing one here, as it does there.
 
 Importing the file again is a way back only while it stores the missing rows
 and no row that still counts under another description. With a link, an import
 compares with SimpleFIN's rows by day and amount and that holds. Without one it
 compares descriptions, which differ, so a purchase SimpleFIN still supplies
-would count twice (Reimport). Then the rows are listed to be added by hand.
+would count twice (Reimport). Then the rows are listed to be added by hand,
+except those imported as 0.00: they change no total, and Add transaction takes
+0.01 and more.
 The date range of the import form does not help: it is recorded, but never
 limits which rows are stored.
 
@@ -65,8 +68,14 @@ class CoverageHole:
     days: tuple[date, ...]
     row_count: int
     row_ids: tuple[int, ...] = ()
+    # Those of `row_ids` that were imported as 0.00.
+    zero_ids: tuple[int, ...] = ()
     # Only for an undone SimpleFIN import; undoing a file always says to import the named file again.
     way: WayBack | None = None
+
+    @property
+    def zero_count(self) -> int:
+        return len(self.zero_ids)
 
 
 @dataclass(frozen=True)
@@ -77,6 +86,8 @@ class ReplacedRows:
     # The days the file gave them, which its date range covers; a card row posts later.
     days: tuple[date, ...]
     row_count: int
+    # How many of them were imported as 0.00.
+    zero_count: int
     way: WayBack
 
 
@@ -446,25 +457,28 @@ def _loss(batch, found, holes, ledger, reaches, reimport) -> UndoLoss:
             held = ledger.held[account_id, row.fingerprint]
             holder = max(held, key=lambda pk: (held[pk], pk))
             wanted[holder][posted, amount] += 1
-            grouped[holder, reaches(batch, posted)].append(row.day)
+            grouped[holder, reaches(batch, posted)].append((row.day, amount == 0))
     safe = reimport.is_safe(batch, wanted)
 
     def way(next_sync):
         return reimport.way(batch.account_id, safe=safe, next_sync=next_sync)
 
     rows = tuple(
-        ReplacedRows(ledger.batches[holder], tuple(sorted(set(days))), len(days), way(next_sync))
-        for (holder, next_sync), days in sorted(grouped.items())
+        ReplacedRows(
+            ledger.batches[holder], tuple(sorted({day for day, _zero in group})), len(group),
+            sum(zero for _day, zero in group), way(next_sync),
+        )
+        for (holder, next_sync), group in sorted(grouped.items())
     )
     holes = tuple(replace(hole, way=way(all(reaches(batch, day) for day in hole.days))) for hole in holes)
     by_hand = {}
-    for (_account_id, posted, _amount), missing in found:
-        if way(reaches(batch, posted)) is WayBack.BY_HAND:
+    for (_account_id, posted, amount), missing in found:
+        if amount and way(reaches(batch, posted)) is WayBack.BY_HAND:
             for row_ids, count in Counter(row.candidates for row in missing).items():
                 by_hand[row_ids] = HandRows(count, row_ids)
     for hole in holes:
         if hole.way is WayBack.BY_HAND:
-            by_hand.update({(pk,): HandRows(1, (pk,)) for pk in hole.row_ids})
+            by_hand.update({(pk,): HandRows(1, (pk,)) for pk in hole.row_ids if pk not in hole.zero_ids})
     return UndoLoss(rows, holes, tuple(by_hand.values()))
 
 

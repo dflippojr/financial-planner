@@ -691,15 +691,17 @@ def _coverage_holes(batch, others, removed_ids):
     # current date when the date was never corrected. A row moved out of a
     # batch's range afterwards is still that batch's row.
     imported = imported_values(removed_ids)
+    rows = list(Transaction.objects.filter(pk__in=removed_ids).values_list(
+        "pk", "fingerprint", "transaction_date", "amount_minor"
+    ))
     removed = sorted(
         (
             (pk, fingerprint, imported.day(pk, day))
-            for pk, fingerprint, day in Transaction.objects.filter(pk__in=removed_ids).values_list(
-                "pk", "fingerprint", "transaction_date"
-            )
+            for pk, fingerprint, day, _amount in rows
         ),
         key=lambda row: (row[2], row[0]),
     )
+    zero = {pk for pk, _fingerprint, _day, amount in rows if imported.amount(pk, amount) == 0}
     fingerprints = {fingerprint for _pk, fingerprint, _day in removed}
     active = _active_counts_by_batch(batch.account_id, fingerprints) if recorded else {}
     holes = []
@@ -722,7 +724,8 @@ def _coverage_holes(batch, others, removed_ids):
                     uncovered.append((pk, day))
         if uncovered:
             days = tuple(sorted({day for _pk, day in uncovered}))
-            holes.append(CoverageHole(other, days, len(uncovered), tuple(pk for pk, _day in uncovered)))
+            row_ids = tuple(pk for pk, _day in uncovered)
+            holes.append(CoverageHole(other, days, len(uncovered), row_ids, tuple(pk for pk in row_ids if pk in zero)))
     return tuple(holes)
 
 

@@ -25,8 +25,8 @@
   <ul class="mb-2 list-disc space-y-1 pl-6" data-add-by-hand>
     {% for entry in add_by_hand %}
     <li>{% if entry.choices|length > entry.count %}{{ entry.count }} of these, whichever Activity no longer shows (SimpleFIN may describe a purchase differently):
-      <ul class="list-disc pl-6">{% for day, description, amount, direction in entry.choices %}<li class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}</li>{% endfor %}</ul>
-      {% else %}{% for day, description, amount, direction in entry.choices %}<span class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}</span>{% endfor %}{% endif %}</li>
+      <ul class="list-disc pl-6">{% for day, description, amount, direction in entry.choices %}<li class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}{% if day > today %} (Add transaction takes it from that day on; write it down){% endif %}</li>{% endfor %}</ul>
+      {% else %}{% for day, description, amount, direction in entry.choices %}<span class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}{% if day > today %} (Add transaction takes it from that day on; write it down){% endif %}</span>{% endfor %}{% endif %}</li>
     {% endfor %}
   </ul>
   <p>If SimpleFIN or a file import brings one of them later, delete the one you added.</p>
