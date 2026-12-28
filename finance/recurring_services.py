@@ -1126,7 +1126,8 @@ def _overlapping_owner(series_list, item):
 
     Shared transactions mean the same subscription, even after corrected
     amounts or new occurrences change its fingerprint and amount band, so it
-    must never become a second, overlapping series.
+    must never become a second, overlapping series. The exception, two chains
+    that ran side by side, is split before (_keep_side_by_side_apart).
     """
     detected_ids = set(item.transaction_ids)
     best, best_overlap = None, 0
@@ -1146,12 +1147,66 @@ def _confirmed_target(person, item, confirmed, kept_ids):
     return target
 
 
+def _ran_side_by_side(rows, others):
+    """Whether the times of two groups of charges, each oldest first, overlap."""
+    if not rows or not others:
+        return False
+    return rows[0].transaction_date <= others[-1].transaction_date and others[0].transaction_date <= rows[-1].transaction_date
+
+
+def _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerprints, rows_by_pk):
+    """Let no stored bill take two chains that ran side by side (#1104).
+
+    For a month detection can mix two bills in both of its chains. A bill
+    stored cleanly then shares charges with each, and with both in it the
+    bill would look like a merge and stay mixed. It keeps the chain at its own
+    price, or else the one with the latest charge it holds. Of the other chain
+    it keeps the charges it holds, and the rest is judged on its own.
+
+    A bill takes both when it held both side by side already, or has a charge
+    that a member added by hand, as every merge leaves one.
+    """
+    chains_of = defaultdict(list)
+    for item in detected:
+        if item.fingerprint not in dismissed_fingerprints:
+            owner = _preferred_owner(confirmed, confirmed + open_rows, item)
+            if owner is not None:
+                chains_of[owner].append(item)
+    shared = [owner for owner, items in chains_of.items() if len(items) > 1]
+    edited = _ids_with_manual_charges(shared) if shared else set()
+    parts_of = {}
+    for owner in shared:
+        if owner.pk in edited:
+            continue
+        members = _member_transaction_ids(owner)
+        rows = {item: [rows_by_pk[pk] for pk in item.transaction_ids] for item in chains_of[owner]}
+        held = {item: [row for row in rows[item] if row.pk in members] for item in rows}
+        own_price = {
+            item: _in_confirmed_amount_band(owner.typical_amount_minor, item.typical_amount_minor) for item in rows
+        }
+        kept = []
+        for item in sorted(rows, key=lambda item: (own_price[item], _charge_order(held[item][-1])), reverse=True):
+            if all(
+                _ran_side_by_side(held[item], held[other]) or not _ran_side_by_side(rows[item], rows[other])
+                for other in kept
+            ):
+                kept.append(item)
+                continue
+            parts_of[item] = [_detected_series(item.merchant_key, item.cadence, held[item])]
+            others = [row for row in rows[item] if row.pk not in members]
+            _detect_for_merchant(item.merchant_key, others, parts_of[item])
+    if not parts_of:
+        return detected
+    return sorted((part for item in detected for part in parts_of.get(item, [item])), key=_chain_order)
+
+
 def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_fingerprints, kept_ids):
     """Attach every overlapping chain for a series before pruning detected members.
 
     Refresh detects $100 and $130 as two clusters. After a merge both still
     overlap the surviving series; applying either cluster with deletion would
-    drop the other amount's detected members and undo the merge.
+    drop the other amount's detected members and undo the merge. Chains that
+    must not share a bill were split before, by _keep_side_by_side_apart.
     """
     pending = defaultdict(list)
     unmatched = []
@@ -1787,6 +1842,7 @@ def _write_detected(person, candidates, detected, skipped, signature, stored, *,
     detected = _untangle_detected(detected, _confirmed_charges(person), rows_by_pk)
     # The parts of a cut chain are shorter than it was, so sort again.
     detected = sorted(_cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk), key=_chain_order)
+    detected = _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerprints, rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
         open_rows,

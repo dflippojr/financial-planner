@@ -1,23 +1,25 @@
-"""Random households with and without the step that keeps a merchant's bills apart (#1104), run by hand. All data is synthetic.
+"""Random households with and without the steps that keep a merchant's bills apart (#1104), run by hand. All data is synthetic.
 
-Without the step, detection's chains are stored as they are, as before #1104.
+Without the steps, detection's chains are stored as they are, as before #1104.
 Each household has two members who confirmed every bill, then gets new charges;
 then, one at a time, each member cancels each bill. The suite does not collect this
-file. Ten seeds take about three minutes, all 240 about 20 as four parts at once:
+file. Ten seeds take about four minutes, all 240 about 25 as four parts at once:
 
     SEEDS=0-10 python -m pytest tests/compare_recurring_bills.py -s
     SEEDS=0-60 ..., SEEDS=60-120 ..., SEEDS=120-180 ..., SEEDS=180-240 ...
 
-`-k different_prices`, `-k moves_or_goes_on` or `-k several_merchants` runs one group.
+`-k different_prices`, `-k moves_or_goes_on`, `-k several_merchants` or `-k misses_a_charge` runs one group.
 
 It prints, for each group, how many households have a cancel that reaches
 another bill, a newest charge that no confirmed bill holds, or an earlier cancel
 that holds another bill's newest charge: before, now, and the seeds that got
-worse. `SHOW=1` prints the stored bills of every household that differs.
+worse, with "also before" where the household had such a mistake with another
+bill. `SHOW=1` prints the stored bills of every household that differs.
 """
 
 import os
 import random
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -134,6 +136,40 @@ def several_merchants(draw):
     )  # fmt: skip
 
 
+def misses_a_charge(draw):
+    """Two or three bills of one merchant: most miss a charge, many change their price, and most arrive month by month."""
+    prices = draw.sample([10, 23, 40, 57, 90, 149, 210, 330], draw.choice([2, 2, 3]))
+    held, taken = draw.randint(3, 6), {100 * price for price in prices}
+    bills, before, later = [], [], []
+    for price in prices:
+        start = draw.choice([0, 0, 1, 2]) if held > 4 else 0
+        end = held + draw.randint(0, 5)
+        day = draw.choice([5, 5, 5, 5, 5, 5, 5, 5, 2, 15])
+        cents = 100 * price
+        changed = round(cents * draw.choice([1, 1, 1, 1.1, 1.4, 1.7, 0.6, 0.8]))
+        while changed != cents and changed in taken:
+            changed += 7
+        taken.add(changed)
+        turn = draw.randint(start + 1, held + 2)
+        missed = draw.randint(start + 1, end - 1) if draw.random() < 0.7 else None
+        months = [month for month in range(start, end) if month != missed]
+        charges = {month: row(month, day, changed if month >= turn else cents) for month in months}
+        bills.append(list(charges.values()))
+        before += [item for month, item in charges.items() if month < held]
+        later += [(month, item) for month, item in charges.items() if month >= held]
+    steps = [[item for month, item in later if month == now] for now in range(held, held + 5)]
+    steps = [step for step in steps if step]
+    if draw.random() < 0.2:
+        steps = [sum(steps, [])]
+    synced = draw.random() < 0.2
+    if synced:  # A feed holds the earlier rows too.
+        steps = [before + sum(steps[: index + 1], []) for index in range(len(steps))]
+    return SimpleNamespace(
+        bills=bills, before=before, steps=steps, cut=date(2025, 1, 1) if synced else None, cancel=None,
+        fresh=draw.random() < 0.7, owner_too=True, kind="",
+    )  # fmt: skip
+
+
 def outcome(plan):
     """What the household's bills are at the end, and what each cancel by each member reaches."""
     bill_of = {(item.day, item.amount_minor): index for index, bill in enumerate(plan.bills) for item in bill}
@@ -223,11 +259,15 @@ def outcome(plan):
 
 
 def both(group, seed):
-    """The household's outcome without the step and with it."""
+    """The household's outcome without the steps and with them."""
+    without = {
+        "_untangle_detected": lambda detected, _held, _rows: detected,
+        "_keep_side_by_side_apart": lambda _confirmed, _open, detected, _dismissed, _rows: detected,
+    }
     results = []
-    for step in ({"side_effect": lambda detected, _held, _rows: detected}, {"wraps": recurring_services._untangle_detected}):
+    for steps in (without, {}):
         try:
-            with transaction.atomic(), patch.object(recurring_services, "_untangle_detected", **step):
+            with transaction.atomic(), patch.multiple(recurring_services, **steps) if steps else nullcontext():
                 results.append(outcome(group(random.Random(seed))))
                 raise Undo
         except Undo:
@@ -236,7 +276,9 @@ def both(group, seed):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("group", [different_prices, moves_or_goes_on, several_merchants], ids=lambda group: group.__name__)
+@pytest.mark.parametrize(
+    "group", [different_prices, moves_or_goes_on, several_merchants, misses_a_charge], ids=lambda group: group.__name__
+)
 def test_compare(group):
     found = {seed: both(group, seed) for seed in SEEDS}
     found = {seed: pair for seed, pair in found.items() if pair[0] is not None}
@@ -246,7 +288,8 @@ def test_compare(group):
         print(f"  {name}: before {old}, now {new}")
         for seed, pair in found.items():
             if pair[1][name] - pair[0][name]:
-                print(f"    worse: seed {seed} {group(random.Random(seed)).kind}")
+                also = " (also before)" if pair[0][name] else ""
+                print(f"    worse: seed {seed}{also} {group(random.Random(seed)).kind}")
     if os.environ.get("SHOW"):
         for seed, (old, new) in found.items():
             if old != new:

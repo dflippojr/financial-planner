@@ -15,8 +15,9 @@ from tests.test_recurring_two_prices import Card, at, charge, dollars_of
 pytestmark = pytest.mark.django_db
 
 LAYOUTS = 60
-# Layouts that still end differently: two bills change price within a month of each other, the first one cancelled.
-DIFFERENT = {11}
+# Layouts that still end differently: two bills change price or end within a month of each other, the first one cancelled.
+# test_two_bills_that_change_together states what happens in layout 49.
+DIFFERENT = {11, 49}
 
 
 def layout(seed):
@@ -67,6 +68,21 @@ def test_one_import_ends_like_one_import_a_month(seed):
     at_once, one_by_one = (bills_after(seed, together=together) for together in (True, False))
 
     assert (at_once == one_by_one) == (seed not in DIFFERENT)
+
+
+@pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
+def test_two_bills_that_change_together(together):
+    """Layout 49: 90.00 never changes, 150.00 ends after month 4, and 40.00 rises to 60.00 then and is cancelled in month 5.
+
+    Month by month every bill is right, and 60.00 is a new entry. One import mixes 90.00 with both, as before #1104.
+    """
+    cancelled = ("confirmed", True, [40] * 3)
+    if together:
+        mixed = [("confirmed", False, [90] * 5 + [60] * 2), ("confirmed", False, [150] * 4 + [90] * 2)]
+        assert bills_after(49, together=True) == [*mixed, cancelled]
+    else:
+        right = [("confirmed", False, [90] * 7), ("confirmed", False, [150] * 4)]
+        assert bills_after(49, together=False) == [*right, cancelled, ("possible", False, [60] * 2)]
 
 
 @pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])

@@ -9,12 +9,13 @@ from django.test import Client
 from django.urls import reverse
 
 from finance import recurring_services
-from finance.models import RecurringSeries
+from finance.models import RecurringSeries, RecurringSeriesMember
 from finance.recurring_review import is_resumed
 from finance.recurring_services import (
     add_recurring_members,
     cancel_recurring_series,
     confirm_recurring_series,
+    merge_recurring_series,
     refresh_recurring_series,
 )
 from tests.properties import harness as ledger
@@ -478,3 +479,82 @@ def test_subscribing_again_later_is_a_suggestion_of_its_own(pause, other):
     card.add((first + 1, 40))
 
     assert page(card, first + 1) == ({"confirmed": running, "suggestions": [[40, 40]], "cancelled": [[40] * 4]}, False)
+
+
+def side_by_side(new_price):
+    """90.00 never changes; 149.00 rises in month 3 and has no charge in month 4, after which both are confirmed.
+
+    In month 5 detection mixes the two in both of its chains, and the confirmed 90.00 bill shares charges with each.
+    """
+    card = Card.__new__(Card)  # Card(...) looks each bill up by price, and the first dearer charge has no bill yet.
+    card.me = ledger.make_member()
+    card.account = ledger.make_account(card.me, "credit_card")
+    card.add(*at(90, 1, 2, 3, 4), *at(149, 1, 2), (3, new_price))
+    for series in RecurringSeries.objects.filter(person=card.me):
+        confirm_recurring_series(card.me, series.pk)
+    return card
+
+
+def holding(card, dollars):
+    """The member's bill that holds the newest charge at this price."""
+    held = RecurringSeries.objects.filter(
+        person=card.me, is_active=True, members__transaction__amount_minor=-100 * dollars
+    )
+    return held.order_by("-members__transaction__transaction_date").first()
+
+
+@pytest.mark.parametrize("new_price", [209, 253])
+def test_cancelling_a_bill_that_rose_and_missed_a_month_leaves_the_steady_one(new_price):
+    card = side_by_side(new_price)
+    for month in (5, 6, 7):
+        card.add((month, 90), (month, new_price))
+        assert dollars_of(holding(card, 90)) == [90] * month
+
+    assert dollars_of(holding(card, new_price)) == [149] * 2 + [new_price] * 4
+    cancel_recurring_series(card.me, holding(card, new_price).pk)
+    refresh_recurring_series(card.me)
+
+    assert holding(card, 90).cancelled_at is None
+
+
+def test_bills_that_a_member_merged_stay_one():
+    """Both of the merged bill's prices go on, and it takes each month's charges."""
+    card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
+    merge_recurring_series(card.me, card.series["pool"].pk, card.series["gym"].pk)
+
+    for month in (4, 5):
+        card.add((month, 90), (month, 40))
+
+    (bill,) = RecurringSeries.objects.filter(person=card.me)
+    assert sorted(dollars_of(bill)) == [40] * 6 + [90] * 6
+
+
+def test_a_bill_that_held_both_chains_before_keeps_both():
+    """Stored as one bill before this rule, with no charge added by hand: nobody can tell it from a member's choice."""
+    card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
+    merge_recurring_series(card.me, card.series["pool"].pk, card.series["gym"].pk)
+    RecurringSeriesMember.objects.filter(series__person=card.me).update(source=RecurringSeriesMember.Source.DETECTED)
+
+    for month in (4, 5):
+        card.add((month, 90), (month, 40))
+
+    (bill,) = RecurringSeries.objects.filter(person=card.me)
+    assert sorted(dollars_of(bill)) == [40] * 6 + [90] * 6
+
+
+@pytest.mark.parametrize("dollars", [40, 90], ids=["the added price", "the bill's own price"])
+def test_a_bill_with_a_charge_added_by_hand_takes_both_chains(dollars):
+    """The member added the first 40.00 charge, after the bill's last 90.00 one so far, so the two never overlapped in it."""
+    card = Card(gym=at(90, *range(4)))
+    card.add((4, 40))
+    added = card.account.transactions.get(amount_minor=-4000)
+    add_recurring_members(card.me, card.series["gym"].pk, [added.pk])
+    if dollars == 90:  # The hand-made mark is on a charge at the bill's own price instead.
+        members = RecurringSeriesMember.objects.filter(series=card.series["gym"])
+        members.filter(transaction=added).update(source=RecurringSeriesMember.Source.DETECTED)
+        members.filter(transaction__transaction_date=date(2025, 1, 5)).update(source=RecurringSeriesMember.Source.MANUAL)
+
+    card.add(*at(90, 4, 5, 6), *at(40, 5, 6))
+
+    (bill,) = RecurringSeries.objects.filter(person=card.me)
+    assert sorted(dollars_of(bill)) == [40] * 3 + [90] * 7
