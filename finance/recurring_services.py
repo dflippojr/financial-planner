@@ -1154,6 +1154,28 @@ def _ran_side_by_side(rows, others):
     return rows[0].transaction_date <= others[-1].transaction_date and others[0].transaction_date <= rows[-1].transaction_date
 
 
+def _split_side_by_side(owner, items, rows_by_pk):
+    """For each chain that `owner` refuses: the chain of the charges it holds, and the chains found in the rest."""
+    members = _member_transaction_ids(owner)
+    rows = {item: [rows_by_pk[pk] for pk in item.transaction_ids] for item in items}
+    held = {item: [row for row in rows[item] if row.pk in members] for item in items}
+    own_price = {
+        item: _in_confirmed_amount_band(owner.typical_amount_minor, item.typical_amount_minor) for item in items
+    }
+    kept, refused = [], {}
+    for item in sorted(items, key=lambda item: (own_price[item], _charge_order(held[item][-1])), reverse=True):
+        if all(
+            _ran_side_by_side(held[item], held[other]) or not _ran_side_by_side(rows[item], rows[other])
+            for other in kept
+        ):
+            kept.append(item)
+            continue
+        rest = []
+        _detect_for_merchant(item.merchant_key, [row for row in rows[item] if row.pk not in members], rest)
+        refused[item] = _detected_series(item.merchant_key, item.cadence, held[item]), rest
+    return refused
+
+
 def _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerprints, rows_by_pk):
     """Let no stored bill take two chains that ran side by side (#1104).
 
@@ -1165,39 +1187,36 @@ def _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerpri
 
     A bill takes both when it held both side by side already, or has a charge
     that a member added by hand, as every merge leaves one.
+
+    The rest can share charges with another bill that also takes a chain, so
+    all chains are judged again until no bill refuses one. A bill refuses only
+    a chain that it holds a charge of, and those charges are settled then.
+    So every round leaves fewer charges to judge, and the rounds end.
     """
-    chains_of = defaultdict(list)
-    for item in detected:
-        if item.fingerprint not in dismissed_fingerprints:
-            owner = _preferred_owner(confirmed, confirmed + open_rows, item)
-            if owner is not None:
-                chains_of[owner].append(item)
-    shared = [owner for owner, items in chains_of.items() if len(items) > 1]
-    edited = _ids_with_manual_charges(shared) if shared else set()
-    parts_of = {}
-    for owner in shared:
-        if owner.pk in edited:
-            continue
-        members = _member_transaction_ids(owner)
-        rows = {item: [rows_by_pk[pk] for pk in item.transaction_ids] for item in chains_of[owner]}
-        held = {item: [row for row in rows[item] if row.pk in members] for item in rows}
-        own_price = {
-            item: _in_confirmed_amount_band(owner.typical_amount_minor, item.typical_amount_minor) for item in rows
-        }
-        kept = []
-        for item in sorted(rows, key=lambda item: (own_price[item], _charge_order(held[item][-1])), reverse=True):
-            if all(
-                _ran_side_by_side(held[item], held[other]) or not _ran_side_by_side(rows[item], rows[other])
-                for other in kept
-            ):
-                kept.append(item)
-                continue
-            parts_of[item] = [_detected_series(item.merchant_key, item.cadence, held[item])]
-            others = [row for row in rows[item] if row.pk not in members]
-            _detect_for_merchant(item.merchant_key, others, parts_of[item])
-    if not parts_of:
-        return detected
-    return sorted((part for item in detected for part in parts_of.get(item, [item])), key=_chain_order)
+    owners = confirmed + open_rows
+    chains = [(item, False) for item in detected]  # Each with whether it is settled.
+    while True:
+        chains_of = defaultdict(list)
+        for item, settled in chains:
+            if not settled and item.fingerprint not in dismissed_fingerprints:
+                owner = _preferred_owner(confirmed, owners, item)
+                if owner is not None:
+                    chains_of[owner].append(item)
+        shared = [owner for owner, items in chains_of.items() if len(items) > 1]
+        edited = _ids_with_manual_charges(shared) if shared else set()
+        refused = {}
+        for owner in shared:
+            if owner.pk not in edited:
+                refused |= _split_side_by_side(owner, chains_of[owner], rows_by_pk)
+        if not refused:
+            return sorted((item for item, _settled in chains), key=_chain_order)
+        judged, chains = chains, []
+        for item, settled in judged:
+            if item in refused:
+                own, rest = refused[item]
+                chains += [(own, True), *((part, False) for part in rest)]
+            else:
+                chains.append((item, settled))
 
 
 def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_fingerprints, kept_ids):

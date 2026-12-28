@@ -14,7 +14,9 @@ It prints, for each group, how many households have a cancel that reaches
 another bill, a newest charge that no confirmed bill holds, or an earlier cancel
 that holds another bill's newest charge: before, now, and the seeds that got
 worse, with "also before" where the household had such a mistake with another
-bill. `SHOW=1` prints the stored bills of every household that differs.
+bill. It also checks after every refresh that no bill took two chains that ran
+side by side; now that must be 0, and the run fails otherwise. `SHOW=1` prints
+the stored bills of every household that differs.
 """
 
 import os
@@ -32,8 +34,12 @@ from finance.models import RecurringSeries, Transaction
 from finance.recurring_services import cancel_recurring_series, confirm_recurring_series, refresh_recurring_series
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
+from tests.recurring_chains import chains_taken_side_by_side
 
 SEEDS = range(*map(int, os.environ.get("SEEDS", "0-240").split("-")))
+
+
+RULE = "a bill took two chains that ran side by side"
 
 
 class Undo(Exception):
@@ -267,8 +273,13 @@ def both(group, seed):
     results = []
     for steps in (without, {}):
         try:
-            with transaction.atomic(), patch.multiple(recurring_services, **steps) if steps else nullcontext():
-                results.append(outcome(group(random.Random(seed))))
+            with (
+                transaction.atomic(),
+                patch.multiple(recurring_services, **steps) if steps else nullcontext(),
+                chains_taken_side_by_side() as wrong,
+            ):
+                result = outcome(group(random.Random(seed)))
+                results.append(result and {**result, RULE: len(wrong)})
                 raise Undo
         except Undo:
             pass
@@ -282,7 +293,8 @@ def both(group, seed):
 def test_compare(group):
     found = {seed: both(group, seed) for seed in SEEDS}
     found = {seed: pair for seed, pair in found.items() if pair[0] is not None}
-    print(f"\n{group.__name__}: {len(found)} households, {sum(old != new for old, new in found.values())} differ")
+    differ = sum({**old, RULE: 0} != {**new, RULE: 0} for old, new in found.values())
+    print(f"\n{group.__name__}: {len(found)} households, {differ} differ")
     for name in ("a cancel reaches another bill", "a newest charge is in no confirmed bill", "an earlier cancel holds another bill"):
         old, new = (sum(bool(pair[version][name]) for pair in found.values()) for version in (0, 1))
         print(f"  {name}: before {old}, now {new}")
@@ -290,7 +302,10 @@ def test_compare(group):
             if pair[1][name] - pair[0][name]:
                 also = " (also before)" if pair[0][name] else ""
                 print(f"    worse: seed {seed}{also} {group(random.Random(seed)).kind}")
+    old, new = (sum(bool(pair[version][RULE]) for pair in found.values()) for version in (0, 1))
+    print(f"  {RULE}: before {old}, now {new} {[seed for seed, pair in found.items() if pair[1][RULE]] or ''}")
     if os.environ.get("SHOW"):
         for seed, (old, new) in found.items():
-            if old != new:
+            if {**old, RULE: 0} != {**new, RULE: 0}:
                 print(f"  seed {seed} {group(random.Random(seed)).kind}", *(f"    before {bill}" for bill in old["stored"]), *(f"    now {bill}" for bill in new["stored"]), sep="\n")
+    assert not new

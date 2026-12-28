@@ -20,6 +20,7 @@ from finance.recurring_services import (
 )
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
+from tests.recurring_chains import chains_taken_side_by_side
 
 pytestmark = pytest.mark.django_db
 
@@ -558,3 +559,48 @@ def test_a_bill_with_a_charge_added_by_hand_takes_both_chains(dollars):
 
     (bill,) = RecurringSeries.objects.filter(person=card.me)
     assert sorted(dollars_of(bill)) == [40] * 3 + [90] * 7
+
+
+def stored(confirmed, known, new):
+    """A member with the known charges stored, as confirmed bills or as suggestions, after an import with the new ones."""
+    card = Card()
+    card.add(*known)
+    if confirmed:
+        for series in RecurringSeries.objects.filter(person=card.me):
+            confirm_recurring_series(card.me, series.pk)
+    card.add(*new)
+    return card
+
+
+# (month, dollars, day): the known charges, and those of the next import.
+A_NEW_BILL_STARTS = (
+    [(0, 14, 5), (1, 14, 5), (2, 14, 6), (1, 37, 7), (2, 37, 6)],
+    [(3, 37, 6), (4, 37, 6), (5, 14, 6), (4, 95, 5), (5, 95, 5)],
+)
+DAYS = {37: (7, 7, 6, 6, 6, 7, 6, 7), 95: (6, 6, 5, 6, 5, 5, 5, 6), 14: (5, 5, 6, 6, 6, 6, 5, 5)}
+THREE_STEADY_BILLS = tuple(
+    [(month, dollars, days[month]) for dollars, days in DAYS.items() for month in months]
+    for months in (range(3), range(3, 8))
+)
+
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["bills", "suggestions"])
+@pytest.mark.parametrize("charges", [A_NEW_BILL_STARTS, THREE_STEADY_BILLS], ids=["a new bill starts", "three steady bills"])
+def test_the_rest_of_a_split_chain_does_not_join_a_bill_it_ran_beside(charges, confirmed):
+    """One chain mixes two bills in each layout. The part that its bill refuses shares charges with the 37.00 bill."""
+    with chains_taken_side_by_side() as wrong:
+        card = stored(confirmed, *charges)
+        refresh_recurring_series(card.me)
+        newest = [bill.pk for bill in (holding(card, dollars) for dollars in (14, 37, 95)) if bill]
+
+    assert wrong == []
+    assert len(set(newest)) == len(newest)  # So a cancel of one stops only that one.
+
+
+def test_cancelling_a_bill_leaves_a_new_one_that_started_beside_it():
+    """37.00 and 14.00 are confirmed. One import then brings two more 37.00, one 14.00 and a new 95.00 bill."""
+    card = stored(True, *A_NEW_BILL_STARTS)
+
+    cancel_recurring_series(card.me, holding(card, 37).pk)
+
+    assert holding(card, 95) is None or holding(card, 95).cancelled_at is None

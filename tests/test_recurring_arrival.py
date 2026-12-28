@@ -10,6 +10,7 @@ from finance.models import RecurringSeries
 from finance.recurring_services import cancel_recurring_series, confirm_recurring_series, refresh_recurring_series
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD
+from tests.recurring_chains import chains_taken_side_by_side
 from tests.test_recurring_two_prices import Card, at, charge, dollars_of
 
 pytestmark = pytest.mark.django_db
@@ -65,8 +66,10 @@ def bills_after(seed, *, together):
 
 @pytest.mark.parametrize("seed", range(LAYOUTS))
 def test_one_import_ends_like_one_import_a_month(seed):
-    at_once, one_by_one = (bills_after(seed, together=together) for together in (True, False))
+    with chains_taken_side_by_side() as wrong:
+        at_once, one_by_one = (bills_after(seed, together=together) for together in (True, False))
 
+    assert wrong == []
     assert (at_once == one_by_one) == (seed not in DIFFERENT)
 
 
