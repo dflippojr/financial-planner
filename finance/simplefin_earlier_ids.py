@@ -21,6 +21,7 @@ from decimal import Decimal
 
 from finance.imported_values import imported_days, imported_values
 from finance.models import ImportBatch, Transaction
+from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 
 
 def simplefin_rows(account):
@@ -86,6 +87,25 @@ def overlap_with_earlier_ids(account, simplefin_account_id, cutover: date) -> Ov
     return Overlap(account.name, len(again), min(again), max(again), day_after)
 
 
+def unread_days(account_id, simplefin_account_id, start: date) -> tuple[date, date] | None:
+    """The days before `start` on which an earlier id may have missed a purchase, first and last, or None (#1118).
+
+    The last day it sent a row for may have gone on after its final sync, and
+    nothing reads that day again. A file import that covers the days up to
+    `start` and goes past that day holds what posted then.
+    """
+    days = imported_days(earlier_id_rows(account_id, simplefin_account_id))
+    if days is None or days[1] >= start:
+        return None
+    first, last = days[1], start - timedelta(days=1)
+    covered = ImportBatch.objects.filter(
+        account=account_id, status=ImportBatch.Status.ACTIVE, archived_at__isnull=True,
+        source__in=FILE_IMPORT_SOURCES, date_range_start__lte=first, date_range_end__gte=last,
+        date_range_end__gt=first,
+    )
+    return None if covered.exists() else (first, last)
+
+
 class EarlierIdOverlaps(Exception):
     """Links not saved yet because their cut-overs read rows of earlier ids again; `overlaps` is by SimpleFIN account id."""
 
@@ -94,22 +114,25 @@ class EarlierIdOverlaps(Exception):
         self.overlaps = overlaps
 
 
-def earlier_rows_before_cutover(account, link) -> tuple[Counter, Counter]:
-    """The rows of earlier ids dated before the link's cut-over, for a file import to match.
+def rows_a_file_repeats(account, link) -> tuple[Counter, Counter]:
+    """The SimpleFIN rows a file import has to match itself: no link sends them again.
+
+    With a transactions-mode link, the rows of earlier ids dated before its
+    cut-over. Without one (`link` is None), every row an earlier link left (#1116).
 
     They are counted twice over: by fingerprint, so the import can leave them
     out of its own fingerprint match, and by the (day, amount) SimpleFIN sent,
     which is how a file row meets a SimpleFIN row after the cut-over as well,
     since the bank's file describes a transaction differently.
     """
-    rows = earlier_id_rows(account, link.simplefin_account_id)
+    rows = simplefin_rows(account) if link is None else earlier_id_rows(account, link.simplefin_account_id)
     imported = imported_values(rows)
     fingerprints, sent = Counter(), Counter()
     for pk, fingerprint, current_day, amount in rows.values_list(
         "pk", "fingerprint", "transaction_date", "amount_minor"
     ):
         day = imported.day(pk, current_day)
-        if day < link.cutover_date:
+        if link is None or day < link.cutover_date:
             fingerprints[fingerprint] += 1
             sent[(day, imported.amount(pk, amount))] += 1
     return fingerprints, sent

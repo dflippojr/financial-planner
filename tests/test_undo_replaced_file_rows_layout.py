@@ -9,6 +9,7 @@ import pytest
 from django.utils import timezone
 from playwright.sync_api import expect
 
+from finance.manual_entry_services import add_manual_transaction
 from finance.models import Account, Person
 from finance.simplefin_services import save_account_links, sync_connection
 from tests.a11y import assert_accessible
@@ -60,7 +61,7 @@ def test_both_import_pages_name_the_days_and_the_result_repeats_them(page_sessio
 
 @pytest.mark.parametrize("viewport", VIEWPORTS)
 def test_the_rows_to_add_by_hand_are_listed_and_lead_to_the_form(page_session, monkeypatch, viewport):  # noqa: F811 - pytest fixture
-    """Another SimpleFIN import still supplies a row of the file, and the account is unlinked."""
+    """A hand entry has the day and amount of another row of the file, and the account is unlinked."""
     person = Person.objects.get(user__username="synthetic_alex")
     account = Account.objects.create(name="Synthetic Undo Checking", account_type=Account.Type.CHECKING, owner=person)
     first, second = (timezone.localdate() - timedelta(days=back) for back in (6, 5))
@@ -73,6 +74,7 @@ def test_the_rows_to_add_by_hand_are_listed_and_lead_to_the_form(page_session, m
                        profile="huntington")
     sync_connection(person, connection.pk, ignore_rate_limit=True)
     account.import_batches.filter(source="simplefin").update(date_range_end=first)
+    add_manual_transaction(person, account.pk, transaction_date=first, amount_minor=-1000, description="Cash")
     both_days = account_payload(transactions=[txn("a", first), txn("b", second, "-1234.50")])
     monkeypatch.setattr("finance.simplefin_services.fetch_accounts", lambda *args, **kwargs: both_days)
     sync_connection(person, connection.pk, ignore_rate_limit=True)
