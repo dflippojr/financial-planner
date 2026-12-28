@@ -58,12 +58,13 @@
           </tr>
         </thead>
         <tbody>
-        {% for batch in recent_batches %}
+        {% for batch, undo_warnings in recent_batches %}
           <tr>
             <td class="align-top">
               <span class="font-semibold break-words">{{ batch.account.name }}</span>
               <span class="mt-1 block text-sm opacity-80">{{ batch.get_source_display }}</span>
               <span class="mt-1 block text-sm md:hidden">{{ batch.date_range_start|date:"Y-m-d" }} to {{ batch.date_range_end|date:"Y-m-d" }}</span>
+              {% for warning in undo_warnings %}<span class="mt-1 block text-sm opacity-80">{{ warning }}</span>{% endfor %}
             </td>
             <td class="max-md:hidden whitespace-nowrap align-top">{{ batch.date_range_start|date:"Y-m-d" }} to {{ batch.date_range_end|date:"Y-m-d" }}</td>
             <td class="align-top text-right">

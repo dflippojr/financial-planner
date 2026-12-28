@@ -1,5 +1,6 @@
 import logging
 from collections import namedtuple
+from decimal import Decimal
 from functools import partial
 
 from django.contrib import messages
@@ -7,11 +8,14 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import OuterRef, Subquery
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
-from finance.models import Account, AccountLink, ImportBatch
+from finance.imported_values import imported_values
+from finance.models import Account, AccountLink, ImportBatch, Transaction
 from finance.post_only import post_only
+from finance.replaced_file_rows import WayBack, losses_of_undoing
 
 from .forms import (
     OfxImportForm,
@@ -140,7 +144,7 @@ def _render_hub(request, *, upload_form=None, selected_account_id=""):
         {
             "accounts": accounts,
             "upload_form": upload_form or CsvUploadForm(),
-            "recent_batches": _recent_import_batches(request.user),
+            "recent_batches": _with_undo_warnings(list(_recent_import_batches(request.user))),
             "selected_account_id": str(selected_account_id or ""),
             "has_linked_accounts": any(account.simplefin_cutover for account in accounts),
         },
@@ -236,11 +240,14 @@ def _import_batches(request, account):
 def _render_preview(request, account, context):
     context.setdefault("upload_form", _upload_form(request, account))
     context["account"] = account
-    context["import_batches"] = _import_batches(request, account)
+    context["import_batches"] = list(_import_batches(request, account))
+    context["undoable_imports"] = _with_undo_warnings(context["import_batches"])
     if request.method == "GET":
         result = request.session.pop(RESULT_SESSION_KEY, None)
         if result and result.get("account_id") == account.pk:
             context["import_result"] = result
+            context["add_by_hand"] = _rows_to_add(account, result.get("by_hand", ()))
+            context["today"] = timezone.localdate()
     return render(request, PREVIEW_TEMPLATE, context)
 
 
@@ -259,28 +266,134 @@ def _prefill_date_range(post_data, preview):
 UNCOVERED_DAY_LIMIT = 10
 
 
-def _hole_warning(hole):
-    """What the undo message says about one batch left covering removed rows (#796)."""
-    days = [day.isoformat() for day in hole.days]
+def _listed_days(all_days):
+    days = [day.isoformat() for day in all_days]
     more = len(days) - UNCOVERED_DAY_LIMIT
     named = days[:UNCOVERED_DAY_LIMIT]
     if more > 0:
-        listed = f"{', '.join(named)} and {more} more day{'s' if more != 1 else ''}"
-    elif len(named) > 1:
-        listed = f"{', '.join(named[:-1])} and {named[-1]}"
+        return f"{', '.join(named)} and {more} more day{'s' if more != 1 else ''}"
+    if len(named) > 1:
+        return f"{', '.join(named[:-1])} and {named[-1]}"
+    return named[0]
+
+
+def _them(count):
+    return "it" if count == 1 else "them"
+
+
+def _by_hand(rows, listing):
+    """What to do about rows that only adding by hand brings back. Add transaction takes no 0.00, and none is needed."""
+    warning = "Do not import that file again, because it can count other rows twice."
+    left = rows.row_count - rows.zero_count
+    listed = listing.format(_them(left))
+    if not rows.zero_count:
+        return f"{warning} Add {_them(left)} by hand instead; {listed}."
+    one = rows.zero_count == 1
+    if left:
+        those = f"{rows.zero_count} of those rows {'was' if one else 'were'}"
     else:
-        listed = named[0]
+        those = "That row was" if one else "Those rows were"
+    no_entry = "it changes no total and needs no entry" if one else "they change no total and need no entry"
+    text = f"{warning} {those} imported as 0.00, so {no_entry}."
+    if left:
+        others = "row" if left == 1 else f"{left} rows"
+        text += f" Add the other {others} by hand instead; {listed}."
+    return text
+
+
+def _way_back(way, rows, *, listing):
+    """How `rows`, which count nowhere, come back; `listing` says where the ones to add by hand are."""
+    them = _them(rows.row_count)
+    if way is WayBack.SYNC:
+        return (f"The next SimpleFIN sync brings {them} back. To unlink the account or disconnect before that, "
+                "import that file again first, while the account is still linked.")
+    if way is WayBack.SYNC_ONLY:
+        return (f"The next SimpleFIN sync brings {them} back. "
+                "Wait for it before you unlink the account or disconnect.")
+    if way is WayBack.IMPORT_WHILE_LINKED:
+        return f"Import that file again to restore {them}, before you unlink the account or disconnect."
+    if way is WayBack.BY_HAND:
+        return _by_hand(rows, listing)
+    return f"Import that file again to restore {them}."
+
+
+def _named_rows(rows):
+    batch = rows.batch
+    return (
+        f"{rows.row_count} row{'' if rows.row_count == 1 else 's'} dated {_listed_days(rows.days)} from the "
+        f"{batch.get_source_display()} import for {batch.date_range_start.isoformat()} to "
+        f"{batch.date_range_end.isoformat()}"
+    )
+
+
+LISTED_AFTER_UNDO = "the page after the undo lists {}"
+LISTED_BELOW = "this page lists {} below"
+
+
+def _undo_warning(rows):
+    back = _way_back(rows.way, rows, listing=LISTED_AFTER_UNDO)
+    return (f"Undoing this import stops {_named_rows(rows)} from counting, "
+            f"because it replaced {_them(rows.row_count)}. {back}")
+
+
+def _replaced_warning(rows):
+    back = _way_back(rows.way, rows, listing=LISTED_BELOW)
+    return (f"{_named_rows(rows)} no longer count{'s' if rows.row_count == 1 else ''}: "
+            f"the undone import had replaced {_them(rows.row_count)}. {back}")
+
+
+NO_DESCRIPTION = "(no description)"
+
+
+def _rows_to_add(account, by_hand):
+    """What to type for each row to add by hand: [{count, choices: [(day, description, amount, "in" or "out")]}].
+
+    The session holds only row ids. The day and amount are the ones the source gave, before any correction,
+    except for a row of 0.00 a member corrected: only its corrected amount can be entered.
+    SimpleFIN may send a description of spaces only, which Add transaction does not take.
+    """
+    ids = [pk for _count, row_ids in by_hand for pk in row_ids]
+    if not ids:
+        return []
+    imported = imported_values(ids)
+    rows = {}
+    for pk, day, amount, description in Transaction.objects.filter(account=account, pk__in=ids).values_list(
+        "pk", "transaction_date", "amount_minor", "description"
+    ):
+        amount = imported.amount(pk, amount) or amount
+        words = description if description.strip() else NO_DESCRIPTION
+        rows[pk] = (imported.day(pk, day), words, f"{Decimal(abs(amount)) / 100:.2f}", "in" if amount > 0 else "out")
+    entries = [
+        {"count": count, "choices": sorted(rows[pk] for pk in row_ids if pk in rows)} for count, row_ids in by_hand
+    ]
+    return sorted((entry for entry in entries if entry["choices"]), key=lambda entry: entry["choices"])
+
+
+def _with_undo_warnings(batches):
+    """[(batch, what undoing it would take out of the totals)] for a list of imports with Undo buttons."""
+    losses = losses_of_undoing(batches)
+    return [
+        (batch, [_undo_warning(rows) for rows in losses[batch.pk].rows] if batch.pk in losses else [])
+        for batch in batches
+    ]
+
+
+def _hole_warning(hole):
+    """What the undo message says about one batch left covering removed rows (#796)."""
+    listed = _listed_days(hole.days)
     one = hole.row_count == 1
     batch = hole.batch
+    # Undoing a file import names no way of its own (#796).
+    back = _way_back(hole.way or WayBack.IMPORT, hole, listing=LISTED_BELOW)
     return (
         f"{hole.row_count} removed row{'' if one else 's'} dated {listed} {'is' if one else 'are'} still marked "
         f"as covered by the {batch.get_source_display()} import for {batch.date_range_start.isoformat()} to "
-        f"{batch.date_range_end.isoformat()}. Import that file again to restore {'it' if one else 'them'}."
+        f"{batch.date_range_end.isoformat()}. {back}"
     )
 
 
 def _store_result(request, account_id, *, new_count=0, duplicate_count=0, invalid_count=0, undone=False,
-                  rehomed_count=0, hole_warnings=()):
+                  rehomed_count=0, hole_warnings=(), by_hand=(), way_back_once=False):
     request.session[RESULT_SESSION_KEY] = {
         "account_id": account_id,
         "new_count": new_count,
@@ -289,6 +402,8 @@ def _store_result(request, account_id, *, new_count=0, duplicate_count=0, invali
         "undone": undone,
         "rehomed_count": rehomed_count,
         "hole_warnings": list(hole_warnings),
+        "by_hand": [[rows.count, list(rows.row_ids)] for rows in by_hand],
+        "way_back_once": way_back_once,
     }
 
 
@@ -627,5 +742,8 @@ def csv_undo_import(request, account_id, batch_id):
         messages.error(request, exc.messages[0])
         return redirect("csv-import-preview", account_id=account.pk)
     _store_result(request, account.pk, undone=True, rehomed_count=result.rehomed_count,
-                  hole_warnings=[_hole_warning(hole) for hole in result.holes])
+                  hole_warnings=[_replaced_warning(rows) for rows in result.replaced]
+                  + [_hole_warning(hole) for hole in result.holes], by_hand=result.by_hand,
+                  # The list of rows to add by hand says so itself, and undoing a file says nothing new.
+                  way_back_once=any(rows.way not in (None, WayBack.BY_HAND) for rows in (*result.replaced, *result.holes)))
     return redirect("csv-import-preview", account_id=account.pk)

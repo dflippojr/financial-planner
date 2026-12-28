@@ -18,6 +18,23 @@
 {% for warning in import_result.hole_warnings %}
 <div role="alert" class="alert alert-warning mb-4">{{ warning }}</div>
 {% endfor %}
+{% if import_result.way_back_once %}
+<p class="mb-4">The way back is shown only once, and no longer after you upload a file here. Write down what is still to do.</p>
+{% endif %}
+{% if add_by_hand %}
+<section class="mb-6 max-w-2xl" aria-labelledby="add-by-hand">
+  <h2 id="add-by-hand" class="mb-2 text-xl font-semibold">Rows to add by hand</h2>
+  <p class="mb-2">Enter each one on <a class="link" href="{% url 'transaction-add' %}" target="_blank" rel="noopener noreferrer">Add transaction</a>, which opens in a new tab. Keep this page open until you are done, because the list is shown only once.</p>
+  <ul class="mb-2 list-disc space-y-1 pl-6" data-add-by-hand>
+    {% for entry in add_by_hand %}
+    <li>{% if entry.choices|length > entry.count %}{{ entry.count }} of these, whichever Activity no longer shows (SimpleFIN may describe a purchase differently):
+      <ul class="list-disc pl-6">{% for day, description, amount, direction in entry.choices %}<li class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}{% if day > today %} (Add transaction takes it from that day on; write it down){% endif %}</li>{% endfor %}</ul>
+      {% else %}{% for day, description, amount, direction in entry.choices %}<span class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}{% if day > today %} (Add transaction takes it from that day on; write it down){% endif %}</span>{% endfor %}{% endif %}</li>
+    {% endfor %}
+  </ul>
+  <p>SimpleFIN or a file import may still bring one of them, perhaps with another description. Compare the day and amount in Activity: do not add a row if Activity already shows that purchase as often as you made it, and delete the one you added if it shows it once too often.</p>
+</section>
+{% endif %}
 {% endif %}
 <p class="mb-4"><a class="link" href="{% url 'csv-mapping-list' %}">Saved CSV mappings</a></p>
 {% if mapping_saved %}
@@ -116,13 +133,14 @@
 <h2 class="mb-3 text-xl font-semibold">Active imports</h2>
 <p class="mb-3 max-w-2xl text-sm opacity-80">Undoing an import deletes receipts attached to the transactions it removes.</p>
 <ul class="mb-6 space-y-3">
-  {% for batch in import_batches %}
+  {% for batch, undo_warnings in undoable_imports %}
     <li class="flex flex-wrap items-center gap-3">
       <span>{{ batch.get_source_display }} {{ batch.date_range_start }}–{{ batch.date_range_end }}</span>
       <form method="post" action="{% url 'csv-import-undo' account.pk batch.pk %}" data-confirm="Undoing this import deletes receipts on the rows it removes.">
         {% csrf_token %}
         <button type="submit" class="btn btn-sm btn-outline">Undo this import</button>
       </form>
+      {% for warning in undo_warnings %}<p class="basis-full max-w-2xl text-sm opacity-80">{{ warning }}</p>{% endfor %}
     </li>
   {% endfor %}
 </ul>
