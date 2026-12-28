@@ -1,4 +1,3 @@
-from decimal import Decimal
 
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -23,7 +22,7 @@ from .calculated_balances import (
 from .cash_flow import default_date_range, format_minor
 from .forms import AccountSortForm, DebtTermsForm, ManualBalanceForm, NetWorthFilterForm, PairLoanForm
 from .fund_services import account_fund_summary
-from .lifecycle_services import update_debt_terms
+from .lifecycle_services import debt_page_values, update_debt_terms
 from .models import Account, BalanceSnapshot
 from .net_worth import net_worth_chart_data, net_worth_preset_links, net_worth_report, signed_balance_minor
 from .performance import account_performance
@@ -114,21 +113,12 @@ def _manual_form(account, data=None, snapshot=None):
     return ManualBalanceForm(data, account=account, initial=initial)
 
 
-def _debt_terms_form(account, data=None):
+def _debt_page(account):
+    """The debt payoff details of a liability as they are opened now; None for another account."""
     if account.account_type not in Account.LIABILITY_TYPES:
         return None
-    initial = None
-    if data is None:
-        initial = {
-            "apr_percent": account.apr_percent,
-            "minimum_payment": (
-                Decimal(account.minimum_payment_minor) / Decimal(100)
-                if account.minimum_payment_minor is not None
-                else None
-            ),
-            "payment_day": account.payment_day,
-        }
-    return DebtTermsForm(data, account=account, initial=initial)
+    values = debt_page_values(account)
+    return new_page("debt details", values, DebtTermsForm(account=account, initial=values))
 
 
 @require_http_methods(["GET", "POST"])
@@ -154,6 +144,10 @@ def account_balances(request, account_id):
                 "Recorded estimate." if account.is_physical_asset() else "Recorded balance.",
             )
             return redirect("account-balances", account.pk)
+    return _render_balances(request, account, form, _debt_page(account))
+
+
+def _render_balances(request, account, form, debt_page):
     snapshots = list(account.balance_snapshots.order_by("-snapshot_date", "-source", "-pk"))
     for snapshot in snapshots:
         snapshot.amount_display = format_minor(
@@ -167,7 +161,6 @@ def account_balances(request, account_id):
     pair_form = None
     if account.account_type == Account.Type.LOAN:
         pair_form = PairLoanForm(loan=account, principal=request.user)
-    debt_terms_form = _debt_terms_form(account)
     return render(
         request,
         "finance/account_balances.html",
@@ -177,7 +170,7 @@ def account_balances(request, account_id):
             "snapshots": snapshots,
             "performance": performance,
             "pair_form": pair_form,
-            "debt_terms_form": debt_terms_form,
+            "debt_page": debt_page,
             "fund_position": account_fund_summary(request.user, account, today=timezone.localdate()),
             "can_calculate": is_calculable(account),
             "calculated_count": sum(1 for snapshot in snapshots if snapshot.source == BalanceSnapshot.Source.CALCULATED),
@@ -322,10 +315,10 @@ def account_pair_loan(request, account_id):
 @never_cache
 def account_debt_terms(request, account_id):
     account = _active_visible_account(request.user, account_id)
-    form = _debt_terms_form(account, request.POST)
-    if form is None:
+    if account.account_type not in Account.LIABILITY_TYPES:
         raise Http404
-    if form.is_valid():
+
+    def save(form, page):
         try:
             update_debt_terms(
                 request.user,
@@ -333,12 +326,20 @@ def account_debt_terms(request, account_id):
                 apr_percent=form.cleaned_data["apr_percent"],
                 minimum_payment_minor=form.minimum_payment_minor(),
                 payment_day=form.cleaned_data.get("payment_day"),
+                page=page,
             )
-            messages.success(request, "Updated debt details.")
         except ValidationError as exc:
-            messages.error(request, exc.messages[0] if getattr(exc, "messages", None) else str(exc))
+            form.add_error(None, exc)
+            return False
         except PermissionDenied as exc:
             raise Http404 from exc
-    else:
-        messages.error(request, form.errors.as_text())
+        return True
+
+    saved, page = save_or_ask(
+        "debt details", debt_page_values(account), request.POST, save=save,
+        build=lambda data: DebtTermsForm(data, account=account),
+    )
+    if not saved:
+        return _render_balances(request, account, _manual_form(account), page)
+    messages.success(request, "Updated debt details.")
     return redirect("account-balances", account.pk)

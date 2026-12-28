@@ -4,14 +4,15 @@
 <h2 class="mb-4 text-xl font-semibold">Rule: {{ rule.description_contains }}</h2>
 <p class="mb-4"><a class="link" href="{% url 'category-rule-list' %}">All rules</a></p>
 {% include "finance/_messages.html" %}
+{% include "finance/_changed_alert.html" %}
 {% if rule.inactive %}
 <p role="status" class="alert mb-4" data-rule-inactive="true">{% if rule.marks_untracked_transfer %}Inactive: this personal rule was made in a household you are no longer a member of.{% else %}Inactive: this personal rule's category belongs to a household you are no longer a member of.{% endif %}</p>
 {% endif %}
 {% if apply_error %}<p class="errorlist text-error mb-4" role="alert">{{ apply_error }}</p>{% endif %}
-<form method="post" class="max-w-lg mb-8">
+<form method="post" class="max-w-lg mb-8" autocomplete="off">
   {% csrf_token %}
   <input type="hidden" name="action" value="save">
-  {% include "finance/_form_fields.html" with form=form %}
+  {% include "finance/_edit_form_fields.html" %}
   <button type="submit" class="btn btn-primary">Save</button>
 </form>
 <div class="mb-6 flex flex-wrap gap-2">

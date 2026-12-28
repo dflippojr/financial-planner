@@ -6,6 +6,7 @@
 {% include "finance/_messages.html" %}
 {% include "finance/_changed_alert.html" %}
 {% include "finance/_changed_alert.html" with page=note_page %}
+{% include "finance/_changed_alert.html" with page=split_page %}
 {% if unlink_first %}
 <div role="alert" class="alert alert-error mb-6 max-w-2xl flex flex-wrap" data-unlink-first>
   <span class="min-w-0 break-words">{{ unlink_first }}</span>
@@ -137,10 +138,10 @@
 </section>
 {% endif %}
 {% if not refund_link and not transaction.is_excluded_transfer_for_editing %}
-<form method="post" action="{% url 'transaction-split' transaction.pk %}" class="mb-8 max-w-lg" id="split-form" data-parent-amount="{{ transaction.amount_minor }}" data-unsaved-section="Split"{% if split_form.is_bound %} data-unsaved{% endif %}>
+<form method="post" action="{% url 'transaction-split' transaction.pk %}" class="mb-8 max-w-lg" autocomplete="off" id="split-form" data-parent-amount="{{ transaction.amount_minor }}" data-unsaved-section="Split"{% if split_form.is_bound %} data-unsaved{% endif %}>
   <h2 class="mb-3 text-xl font-semibold">Split</h2>
   {% csrf_token %}
-  {% include "finance/_form_fields.html" with form=split_form %}
+  {% include "finance/_edit_form_fields.html" with page=split_page %}
   <p class="mb-3 text-sm" id="split-remaining">Remaining: —</p>
   <div class="flex flex-wrap gap-2">
     <button type="submit" class="btn btn-primary">Save split</button>

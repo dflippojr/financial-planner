@@ -45,6 +45,45 @@ def _parts_with_categories(parent):
     return list(TransactionSplit.objects.filter(transaction=parent).select_related("category"))
 
 
+def refunds_on_split_page(principal, parent):
+    """The refunds of a purchase that its split form offers this member a part for."""
+    return (
+        visible_rows(Transaction, principal)
+        .filter(
+            refund_link__original=parent,
+            status=Transaction.Status.ACTIVE,
+            pk__in=visible_rows(RefundLink, principal).values("refund_id"),
+        )
+        .select_related("refund_link")
+        .order_by("pk")
+    )
+
+
+def split_page_values(principal, txn):
+    """What the split form shows this member: the parts as one value, and the part of each refund they see.
+
+    A category that the form can't offer is blank. Without a form there is nothing to ask about.
+    """
+    if (
+        with_transfer_state(principal, txn).is_excluded_transfer_for_editing
+        or visible_rows(RefundLink, principal).filter(refund=txn).exists()
+    ):
+        return {}
+    parts = _parts_with_categories(txn)
+    offered = set(assignable_categories(principal).values_list("pk", flat=True))
+    index = {part.pk: number for number, part in enumerate(parts)}
+    return {
+        "parts": tuple(
+            (part.category.pk if part.category.pk in offered else None, Decimal(part.amount_minor) / 100)
+            for part in parts
+        ),
+        **{
+            f"refund_{refund.pk}_part": index.get(refund.refund_link.original_part_id)
+            for refund in refunds_on_split_page(principal, txn)
+        },
+    }
+
+
 def _normalized_parts(person, parent, parts):
     if parent.amount_minor == 0:
         raise ValidationError(SPLIT_SIGN_ERROR)
@@ -185,7 +224,8 @@ def _replace_splits(parent, normalized):
 
 
 @refund_dependency_transaction
-def split_transaction(principal, txn_id, parts, refund_assignments=None):
+def split_transaction(principal, txn_id, parts, refund_assignments=None, *, page=None):
+    """Split a transaction. `page` is the OpenedPage the split came from; it stops the save to ask."""
     person = require_person(principal)
     financial_transaction = (
         visible_rows(Transaction, person)
@@ -209,6 +249,8 @@ def split_transaction(principal, txn_id, parts, refund_assignments=None):
         raise ValidationError(SPLIT_TRANSFER_ERROR)
     if RefundLink.objects.filter(refund=financial_transaction).exists():
         raise ValidationError(SPLIT_REFUND_ERROR)
+    if page is not None:
+        page.check(split_page_values(person, financial_transaction))
     normalized = _normalized_parts(person, financial_transaction, parts)
     boundary = CategoryBoundary(person)
     previous_label = (

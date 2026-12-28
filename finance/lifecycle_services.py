@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import ProtectedError, Q, Subquery
@@ -331,9 +333,22 @@ def rename_account(principal, account_id, name):
     return account
 
 
+def debt_page_values(account):
+    """What the debt payoff details of a liability show; only a loan has a payment day."""
+    payment = account.minimum_payment_minor
+    return {
+        "apr_percent": account.apr_percent,
+        "minimum_payment": Decimal(payment) / 100 if payment is not None else None,
+        **({"payment_day": account.payment_day} if account.account_type == Account.Type.LOAN else {}),
+    }
+
+
 @transaction.atomic
-def update_debt_terms(principal, account_id, *, apr_percent, minimum_payment_minor, payment_day):
-    """Save APR, minimum payment, and loan due day for a visible liability."""
+def update_debt_terms(principal, account_id, *, apr_percent, minimum_payment_minor, payment_day, page=None):
+    """Save APR, minimum payment, and loan due day for a visible liability.
+
+    `page` is the OpenedPage the edit came from; it stops the save to ask.
+    """
     person = require_person(principal)
     lock_actor_household(person)
     account = _visible_account_for_update(person, account_id)
@@ -341,6 +356,8 @@ def update_debt_terms(principal, account_id, *, apr_percent, minimum_payment_min
         raise PermissionDenied(DENIED)
     if account.account_type not in Account.LIABILITY_TYPES:
         raise PermissionDenied(DENIED)
+    if page is not None:
+        page.check(debt_page_values(account))
     if account.account_type != Account.Type.LOAN:
         payment_day = None
     elif payment_day is not None and not 1 <= int(payment_day) <= 31:

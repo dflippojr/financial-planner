@@ -17,19 +17,25 @@ from .budget_services import (
     amount_for,
     budget_coverage,
     budget_label,
+    budget_marks_after_question,
+    budget_marks_for,
+    budget_page_values,
     month_budget_cards,
+    parse_budget_month,
     parse_coverage_scope,
     parse_month,
     reset_budget_rollover,
     save_budget,
     set_budget_archived,
     set_budget_rollover,
+    validate_budget_month,
     visible_categories_by_id,
 )
 from .households import current_household
 from .forms import BudgetForm
 from .models import Budget
 from .months import add_months
+from .opened_pages import ASKED_FIELD, MARK_FIELD, asked_about, new_page, save_or_ask
 from .post_only import post_only
 
 
@@ -123,29 +129,58 @@ def budget_edit(request, budget_id):
     budget = _visible_budget(request.user, budget_id)
     prefetch_related_objects([budget], "amounts")  # The save compares with the amounts as read here.
     month = parse_month(request.GET.get("month") or request.POST.get("month"))
-    form = _form(
+    if request.method == "POST":
+        saved, page = _save_budget_page(request, person, budget, month)
+        if saved:
+            return redirect(_list_url(month))
+    else:
+        page = new_page("budget", budget_page_values(budget, month), _form(request, person, instance=budget, month=month))
+    return render(
         request,
-        person,
-        request.POST if request.method == "POST" else None,
-        instance=budget,
-        month=month,
+        "finance/budget_edit.html",
+        {"budget": budget, "form": page.form, "page": page, "month": month, "cancel_url": _list_url(month)},
     )
-    if request.method == "POST" and form.is_valid():
+
+
+def _save_budget_page(request, person, budget, page_month):
+    """Save the amount for the month that was entered; returns (saved, page) as save_or_ask does."""
+    def valid(text):
+        try:
+            return validate_budget_month(parse_budget_month(text))
+        except ValidationError:
+            return None
+
+    post = request.POST.copy()
+    asked_month = valid(asked_about(post))
+    # The form refuses a month that is not valid; until then the page goes on with the one it was about.
+    month = valid(post.get("effective_month")) or asked_month or page_month
+    if month != asked_month:
+        post.pop(ASKED_FIELD, None)  # An answer counts only for the month that its question named.
+    post[MARK_FIELD] = budget_marks_for(post.get(MARK_FIELD, ""), month)
+
+    def save(form, page):
+        if page.kept_newer("amount"):
+            return True  # The form changes nothing else, so there is nothing to write.
         payload = form.save_payload()
         payload["scope"] = budget.scope
         payload["category"] = budget.category
         try:
-            save_budget(request.user, payload, budget=budget)
-            return redirect(_list_url(month))
+            save_budget(request.user, payload, budget=budget, page=page)
         except ValidationError as exc:
             form.add_error(None, exc)
+            return False
         except PermissionDenied as exc:
             raise Http404 from exc
-    return render(
-        request,
-        "finance/budget_edit.html",
-        {"budget": budget, "form": form, "month": month, "cancel_url": _list_url(month)},
+        return True
+
+    saved, page = save_or_ask(
+        "budget", budget_page_values(budget, month), post, save=save,
+        build=lambda data: _form(request, person, data, instance=budget, month=page_month),
     )
+    if page.questions:
+        page.about = f"{month:%Y-%m}"
+        page.marks = budget_marks_after_question(page, month)
+    return saved, page
 
 
 @post_only("budgets")

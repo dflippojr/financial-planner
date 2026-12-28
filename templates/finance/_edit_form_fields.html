@@ -6,7 +6,7 @@
 <div role="alert" class="alert alert-error mb-3">{{ page.form.non_field_errors.0 }}</div>
 {% endif %}
 {% for field, question in page.rows %}
-{% include "finance/_form_field.html" %}
+{% if field.is_hidden %}{{ field }}{% else %}{% include "finance/_form_field.html" %}{% endif %}
 {% if question %}
 <fieldset id="changed-{{ question.key }}" class="mb-6 rounded-box border border-warning p-4">
   <legend class="px-1 font-semibold">{% for line in question.lines %}{{ line.label }}{% if not forloop.last %}, {% endif %}{% endfor %}</legend>

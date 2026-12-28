@@ -7,6 +7,7 @@
 <p class="mb-4 max-w-2xl">Values are estimates, not appraisals or verified facts. An optional note can name the source, such as a county assessment or online estimate.</p>
 {% endif %}
 {% include "finance/_messages.html" %}
+{% if debt_page %}{% include "finance/_changed_alert.html" with page=debt_page %}{% endif %}
 {% if fund_position %}
 <div class="mb-6 max-w-lg">{% include "finance/_fund_account_panel.html" with position=fund_position %}</div>
 {% endif %}
@@ -23,14 +24,14 @@
   </div>
 </section>
 {% endif %}
-{% if debt_terms_form %}
+{% if debt_page %}
 <section class="card app-card mb-6 max-w-lg">
   <div class="card-body">
     <h2 class="card-title">Debt payoff details</h2>
     <p>Used by the debt payoff planner. These figures are estimates, not advice.</p>
-    <form method="post" action="{% url 'account-debt-terms' account.pk %}">
+    <form method="post" action="{% url 'account-debt-terms' account.pk %}" autocomplete="off">
       {% csrf_token %}
-      {% include "finance/_form_fields.html" with form=debt_terms_form %}
+      {% include "finance/_edit_form_fields.html" with page=debt_page %}
       <button type="submit" class="btn btn-primary">Save debt details</button>
     </form>
     <p class="mt-2"><a class="link" href="{% url 'debt-payoff' %}">Open debt payoff planner</a></p>
