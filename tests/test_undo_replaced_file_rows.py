@@ -7,11 +7,12 @@ missing and how to get it back, before and after the undo. The steps go
 through the real pages; only SimpleFIN's answer is replaced. Synthetic data only.
 """
 
-from datetime import datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
 from django.db import connection as db_connection
+from django.db import transaction
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
@@ -277,7 +278,8 @@ def test_days_the_next_sync_does_not_reach_say_to_import_the_file(bank):
 
 
 def local(day, hour, minute=0):
-    return timezone.make_aware(datetime.combine(day, time(hour, minute)))
+    """That time on the household's clock, in UTC as the app's own clock gives it, so that days before it are 24 hours each."""
+    return timezone.make_aware(datetime.combine(day, time(hour, minute))).astimezone(UTC)
 
 
 def capped_bridge(monkeypatch, feed):
@@ -331,11 +333,11 @@ def undone_in_the_evening(bank, monkeypatch, age, *, cash=False):
     return file, response, text, lambda days: at(local(today + timedelta(days=days), 6, 30))
 
 
-@pytest.mark.parametrize("age, later", [(5, 7), (82, 0), (82, 1), (82, 7), (83, 7), (88, 1), (89, 0), (89, 1), (90, 1)])
+@pytest.mark.parametrize("age, later", [(5, 7), (81, 0), (81, 1), (81, 7), (82, 7), (88, 1), (89, 0), (89, 1), (90, 1)])
 def test_a_promised_sync_may_come_a_week_late(bank, monkeypatch, age, later):
     """The next sync runs at 06:30 the next day, or later when the computer is off or the bank is down."""
     file, _response, text, morning = undone_in_the_evening(bank, monkeypatch, age)
-    assert (RETURNS in text) == (age <= 82)
+    assert (RETURNS in text) == (age <= 81)
     if later:
         morning(later)
     bank.sync()
@@ -343,6 +345,84 @@ def test_a_promised_sync_may_come_a_week_late(bank, monkeypatch, age, later):
         assert f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
         bank.import_file(*file)
     assert bank.totals() == (2, -3000)
+
+
+@pytest.mark.parametrize("age", [81, 82])
+def test_a_promised_sync_late_in_the_evening_after_the_clock_change(bank, monkeypatch, age):
+    """The window spans the end of summer time, so the 90 days end an hour later on the clock."""
+    def at(moment):
+        monkeypatch.setattr(timezone, "now", lambda: moment)
+
+    today = date(2026, 12, 28)
+    old, recent = today - timedelta(days=age), today - timedelta(days=5)
+    at(local(today - timedelta(days=30), 12))
+    bank.sends(OLD)
+    bank.link(OLD, today - timedelta(days=100))
+    at(local(today, 6, 30))
+    bank.import_file((old, *GROCER), (recent, *SHOP))
+    feed = [txn("a", old), txn("b", recent, "-20.00")]
+    capped_bridge(monkeypatch, lambda: (OLD, feed))
+    bank.sync()
+    at(local(today, 23, 45))
+    # Only this undo's text; the page also says what undoing the other import would do.
+    [text] = bank.undo(bank.rows().get(transaction_date=old).import_batch).context["import_result"]["hole_warnings"]
+    at(local(today + timedelta(days=7), 23, 30))  # 15 minutes less than 7 days later
+    assert (RETURNS in text) == (age == 81)
+    bank.sync()
+    if RETURNS not in text:
+        bank.import_file((old, *GROCER), (recent, *SHOP))
+    assert bank.totals() == (2, -3000)
+
+
+@pytest.mark.parametrize("age", range(80, 85))
+@pytest.mark.parametrize("today", [
+    pytest.param(date(2026, 10, 29), id="summer-time-ends"),
+    pytest.param(date(2027, 3, 11), id="summer-time-starts"),
+    pytest.param(date(2026, 9, 10), id="no-change"),
+])
+def test_every_promise_near_the_edge_is_kept(bank, monkeypatch, today, age):
+    """A sync 0 to 7 days after the undo, just after midnight, at the scheduled time and late in the evening.
+
+    The clocks change on the third day after the undo. Bridge counts its 90 days in
+    hours, so the first of them is only partly sent, and an hour more or less of it.
+    """
+    def at(day, *clock_time):
+        moment = local(day, *clock_time)
+        monkeypatch.setattr(timezone, "now", lambda: moment)
+        bank.client = signed_in(bank.owner)
+
+    old, recent = today - timedelta(days=age), today - timedelta(days=5)
+    file = ((old, *GROCER), (recent, *SHOP))
+    at(today - timedelta(days=30), 12)
+    bank.sends(OLD)
+    bank.link(OLD, today - timedelta(days=100))
+    at(today - timedelta(days=1), 6, 30)
+    bank.import_file(*file)
+    # Posted at the very start of its day, so a window that starts any later on that day misses it.
+    feed = [{**txn("a", old), "posted": int(local(old, 0).timestamp())}, txn("b", recent, "-20.00")]
+    capped_bridge(monkeypatch, lambda: (OLD, feed))
+    bank.sync()
+    assert bank.totals() == (2, -3000)
+    at(today, 0, 5)
+    response = bank.undo(bank.rows().get(transaction_date=old).import_batch)
+    # Only this undo's text; the page also says what undoing the other import would do.
+    [text] = response.context["import_result"]["hole_warnings"]
+    assert named(1, age) in text and (RETURNS in text or f"{AGAIN} to restore it, before you unlink" in text)
+    assert bank.totals() == (1, -2000)
+
+    broken = []
+    for later in range(8):
+        for clock_time in ((0, 15), (6, 30), (23, 30)):
+            with transaction.atomic():
+                at(today + timedelta(days=later), *clock_time)
+                bank.sync()
+                if RETURNS not in text:
+                    bank.import_file(*file)
+                if bank.totals() != (2, -3000):
+                    broken.append((later, clock_time, bank.totals()))
+                transaction.set_rollback(True)
+    assert not broken
+    assert (RETURNS in text) == (age <= 81)
 
 
 @pytest.mark.parametrize("file_first", [True, False], ids=["replaced", "skipped"])

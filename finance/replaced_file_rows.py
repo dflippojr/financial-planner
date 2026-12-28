@@ -52,6 +52,10 @@ BRIDGE_WINDOW_DAYS = 90
 # bank that is down makes it later. The window moves on meanwhile, so a sync is
 # promised only for rows Bridge still sends when it comes this many days later.
 SYNC_DELAY_DAYS = 7
+# An eighth day, because the 90 days are counted in hours: once summer time has
+# ended they start an hour later on the clock, so for a sync after 23:00 a day
+# later. That first day may be only partly sent, and the sync leaves it out.
+PARTLY_SENT_DAYS = 1
 
 
 class WayBack(Enum):
@@ -435,7 +439,7 @@ def _next_sync_reach(account_ids):
     batch from before ids were stored counts as another id, as it does there.
     """
     first_day = {}
-    oldest = timezone.localdate() - timedelta(days=BRIDGE_WINDOW_DAYS - 1 - SYNC_DELAY_DAYS)
+    oldest = timezone.localdate() - timedelta(days=BRIDGE_WINDOW_DAYS - 1 - SYNC_DELAY_DAYS - PARTLY_SENT_DAYS)
     for link in AccountLink.objects.select_related("connection").filter(
         account_id__in=account_ids, mode=AccountLink.Mode.TRANSACTIONS
     ):
