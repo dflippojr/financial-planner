@@ -7,7 +7,7 @@ missing and how to get it back, before and after the undo. The steps go
 through the real pages; only SimpleFIN's answer is replaced. Synthetic data only.
 """
 
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
@@ -20,12 +20,13 @@ from finance.csv_import.services import undo_import_batch
 from finance.models import AccountLink, ImportBatch, SimpleFinConnection, Transaction
 from finance.transaction_services import correct_transaction
 from tests.properties import harness as ledger
-from tests.test_simplefin import make_account, make_household, make_person, signed_in
+from tests.test_simplefin import account_payload, make_account, make_household, make_person, signed_in
 from tests.test_simplefin_relink import NEW, OLD, Bank, _text, txn
 
 SF = ImportBatch.Source.SIMPLEFIN
 RETURNS = "The next SimpleFIN sync brings"
 AGAIN = "Import that file again"
+SHOWN_ONCE = "The way back is shown only once, and no longer after you upload a file here. Write down what is still to do."
 
 
 def ago(days):
@@ -266,6 +267,87 @@ def test_days_the_next_sync_does_not_reach_say_to_import_the_file(bank):
     assert f"{RETURNS} it back" in text
     assert f"{named(1, 100)} for {ago(100)} to {ago(5)} no longer counts" in text
     assert f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
+
+
+def local(day, hour, minute=0):
+    return timezone.make_aware(datetime.combine(day, time(hour, minute)))
+
+
+def capped_bridge(monkeypatch, feed):
+    """Bridge as the app knows it: 90 days counted back from the end of the request, with its notice when that cuts it (#640).
+
+    `feed()` returns (SimpleFIN account id, transactions) as the bank has them at that moment.
+    """
+    def fetch(_url, start_date=None, end_date=None, **_kwargs):
+        end = end_date or int(timezone.now().timestamp()) + 1
+        first = max(start_date or 0, end - 90 * 86400)
+        account_id, transactions = feed()
+        payload = account_payload(account_id=account_id, transactions=[
+            item for item in transactions if first <= item["posted"] < end])
+        if start_date and start_date < first:
+            payload["errlist"] = [
+                {"code": "gen.api", "msg": "Requested date range exceeds limit of 90 days and was capped."}]
+        return payload
+
+    monkeypatch.setattr("finance.simplefin_services.fetch_accounts", fetch)
+
+
+def undone_in_the_evening(bank, monkeypatch, age, *, cash=False):
+    """A purchase `age` days old and one of 5 days, from a file and then SimpleFIN; the older one's import is undone at 20:00.
+
+    `cash` adds an equal purchase by hand on that day, so importing the file would not be safe.
+    """
+    today = timezone.localdate()
+    old, recent = today - timedelta(days=age), today - timedelta(days=5)
+    file = ((old, *GROCER), (recent, *SHOP))
+
+    def at(moment):
+        monkeypatch.setattr(timezone, "now", lambda: moment)
+
+    at(local(today - timedelta(days=30), 12))
+    bank.sends(OLD)
+    bank.link(OLD, today - timedelta(days=100))
+    at(local(today, 6, 30))
+    bank.import_file(*file)
+    feed = [txn("a", old), txn("b", recent, "-20.00")]
+    capped_bridge(monkeypatch, lambda: (OLD, feed))
+    bank.sync()
+    if cash:
+        # Two of that day and amount, so one is still missing after the undo.
+        feed.append(txn("c", old))
+        bank.import_file(*file, (old, "-10.00", "MARKET"))
+        bank.sync()
+        add_by_hand(bank, [(old, "Cash", "10.00", "out")])
+    at(local(today, 20))
+    response = bank.undo(bank.rows().filter(transaction_date=old, import_batch__source=SF).first().import_batch)
+    [text] = [text for text in response.context["import_result"]["hole_warnings"] if str(old) in text.split(" from ")[0]]
+    return file, response, text, lambda days: at(local(today + timedelta(days=days), 6, 30))
+
+
+@pytest.mark.parametrize("age, later", [(5, 7), (82, 0), (82, 1), (82, 7), (83, 7), (88, 1), (89, 0), (89, 1), (90, 1)])
+def test_a_promised_sync_may_come_a_week_late(bank, monkeypatch, age, later):
+    """The next sync runs at 06:30 the next day, or later when the computer is off or the bank is down."""
+    file, _response, text, morning = undone_in_the_evening(bank, monkeypatch, age)
+    assert (RETURNS in text) == (age <= 82)
+    if later:
+        morning(later)
+    bank.sync()
+    if RETURNS not in text:
+        assert f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
+        bank.import_file(*file)
+    assert bank.totals() == (2, -3000)
+
+
+def test_a_row_near_the_edge_that_a_sync_brought_is_not_added_by_hand(bank, monkeypatch):
+    """The page cannot promise the sync, but the sync may still come in time, before the member adds the row."""
+    _file, response, text, morning = undone_in_the_evening(bank, monkeypatch, 85, cash=True)
+    assert BY_HAND in text and RETURNS not in text
+    assert ("If SimpleFIN or a file import has brought one of them since this undo, do not add it. "
+            "If one comes after you added it, delete the one you added.") in _text(response)
+    before = bank.totals()
+    morning(1)
+    bank.sync()
+    assert bank.totals()[0] > before[0]
 
 
 def test_days_before_a_later_start_date_say_to_import_the_file(bank):
@@ -601,7 +683,7 @@ def test_a_missing_row_of_zero_needs_no_entry(bank, monkeypatch, later, said, by
         assert ("by hand" in text) == bool(by_hand)
     assert named(len(later), 4) in after
     assert len(listed(response)) == by_hand
-    for part in ("Rows to add by hand", "data-add-by-hand", "delete the one you added"):
+    for part in ("Rows to add by hand", "data-add-by-hand", "If SimpleFIN or a file import has brought"):
         assert (part in response.content.decode()) == bool(by_hand)
     add_by_hand(bank, listed(response))
     assert bank.totals() == (1 + by_hand, total)
@@ -721,13 +803,24 @@ def test_a_row_dated_after_today_says_when_it_can_be_added(bank, monkeypatch):
     assert bank.totals() == (3, -3300)
 
 
+def test_the_way_back_says_that_it_is_shown_once(bank):
+    """A member told to import two files would lose the second one's name with the first upload on this page."""
+    bank.linked()
+    file_then_sync(bank)
+    assert SHOWN_ONCE not in _text(bank.page())
+    assert SHOWN_ONCE in _text(bank.undo())
+    text = _text(bank.page())
+    assert SHOWN_ONCE not in text and RETURNS not in text
+
+
 def test_the_list_is_shown_once_and_keeps_only_row_ids(bank, monkeypatch):
     newer = file_between_two_syncs(bank, monkeypatch)
     bank.disconnect()
     bank.client.post(reverse("csv-import-undo", args=[bank.account.pk, newer.pk]))
     kept = str(dict(bank.client.session))
     assert "SHOP" not in kept and "20.00" not in kept
-    assert "Rows to add by hand" in _text(bank.page())
+    text = _text(bank.page())
+    assert "Rows to add by hand" in text and SHOWN_ONCE not in text
     assert "Rows to add by hand" not in _text(bank.page())
 
 

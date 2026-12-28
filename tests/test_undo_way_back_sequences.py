@@ -17,6 +17,11 @@ purchases it drew are the only thing it knows about the right ledger:
   when it says so of every row;
 - Add transaction takes every row the page lists, exactly as listed.
 
+Bridge sends 90 days and moves on: some purchases are 80 to 92 days old, and up
+to a week passes between an undo and the step its text asks for, with the
+scheduled syncs at 06:30 that the computer was on for. A sync the page promised
+may itself come that late.
+
 UNDO_WAY_BACK_SEEDS="0:400" runs other seeds. Synthetic data only.
 """
 
@@ -36,16 +41,17 @@ from finance.models import AccountLink, ImportBatch, SimpleFinConnection, Transa
 from finance.simplefin_services import disconnect_connection
 from finance.transaction_services import correct_transaction
 from tests.properties import harness as ledger
-from tests.test_simplefin import connect_owner, make_account
+from tests.test_simplefin import connect_owner, make_account, signed_in
 from tests.test_simplefin_relink import NEW, OLD, _text, huntington, txn
-from tests.test_undo_replaced_file_rows import Undo
+from tests.test_undo_replaced_file_rows import SHOWN_ONCE, Undo, capped_bridge, local
 
 FIRST, LAST = (int(part) for part in os.environ.get("UNDO_WAY_BACK_SEEDS", "0:40").split(":"))
 AMOUNTS = ("-10.00", "-20.00", "5.00", "0.00")
 CARD_HEADER = "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n"
 NAMED = re.compile(r"(\d+) (?:removed )?rows? dated ([-0-9, and]+?(?: more days?)?) (?:(?:is|are) still marked as covered by|from) "
                    r"the (?:Huntington Bank|Capital One) import for (\S+) to ([-0-9]+)")
-DELETE_AGAIN = "If SimpleFIN or a file import brings one of them later, delete the one you added."
+LATER = ("If SimpleFIN or a file import has brought one of them since this undo, do not add it. "
+         "If one comes after you added it, delete the one you added.")
 BACK = {
     "sync, or import first": r"The next SimpleFIN sync brings (?:it|them) back\. To unlink the account or disconnect before that, import that file again first",
     "sync only": r"The next SimpleFIN sync brings (?:it|them) back\. Wait for it before you unlink",
@@ -66,8 +72,8 @@ class Purchase:
     def __init__(self, number, posted, made, amount, name, same_words):
         self.number, self.posted, self.made, self.amount, self.name = number, posted, made, amount, name
         self.same_words = same_words
-        # Sent a day after it posted; paid in cash, so neither the bank nor a file knows it.
-        self.late = self.cash = False
+        # The day SimpleFIN first sends it; paid in cash, so neither the bank nor a file knows it.
+        self.sent, self.cash = posted, False
 
 
 class Member:
@@ -75,17 +81,23 @@ class Member:
 
     def __init__(self, bank, seed, monkeypatch):
         self.bank, self.draw, self.monkeypatch = bank, random.Random(seed), monkeypatch
-        self.now, self.today = timezone.now, timezone.localdate()
+        self.today = timezone.localdate()
+        # Days that passed between an undo and the step after it, on top of the calendar of the test.
+        self.passed = 0
         self.card = self.draw.random() < 0.3
         if self.card:
             bank.account = make_account(bank.owner, name="Synthetic Card", account_type="credit_card")
         self.purchases = []
+        # Half of the members have mostly purchases near the end of the 90 days.
+        self.old = self.draw.random() < 0.5
         for number in range(self.draw.randint(3, 7)):
             if self.purchases and self.draw.random() < 0.2:
                 twin = self.draw.choice(self.purchases)
                 self.purchases.append(Purchase(number, twin.posted, twin.made, twin.amount, twin.name, twin.same_words))
                 continue
-            posted = self.today - timedelta(days=self.draw.choice([2, 3, 4, 5, 6, 7, 95]))
+            edge = self.old and self.draw.random() < 0.7
+            posted = self.today - timedelta(
+                days=self.draw.randint(80, 92) if edge else self.draw.choice([2, 3, 4, 5, 6, 7, 95]))
             amount = self.draw.choice(AMOUNTS)
             if self.purchases and self.draw.random() < 0.3:
                 other = self.draw.choice(self.purchases)
@@ -93,7 +105,10 @@ class Member:
             made = posted - timedelta(days=self.draw.randint(0, 2) if self.card else 0)
             self.purchases.append(Purchase(number, posted, made, amount, f"SHOP{number}",
                                            self.draw.random() < 0.25))
-            self.purchases[-1].late = self.draw.random() < 0.25
+            self.purchases[-1].sent += timedelta(days=self.draw.random() < 0.25)
+            if edge:
+                # Banks may send their older days only some time after the account was linked, so a file has them first.
+                self.purchases[-1].sent = self.today - timedelta(days=self.draw.randint(3, 7))
             self.purchases[-1].cash = self.draw.random() < 0.08 and amount != "0.00"
         self.sf_id = OLD
         self.true = Counter(purchase.name for purchase in self.purchases)
@@ -103,27 +118,42 @@ class Member:
 
     # What the member can do.
 
-    def at(self, days_ago):
-        self.clock = self.today - timedelta(days=days_ago)
-        self.monkeypatch.setattr(timezone, "now", lambda: self.now() - timedelta(days=days_ago))
+    def at(self, days_ago, *clock_time):
+        self.days_ago = days_ago
+        self.clock = self.today - timedelta(days=days_ago - self.passed)
+        moment = local(self.clock, *(clock_time or (20,)))
+        self.monkeypatch.setattr(timezone, "now", lambda: moment)
+
+    def wait(self, days, syncs):
+        """`days` pass; each morning is a scheduled sync at 06:30 if `syncs(days left)` says the computer is on."""
+        for left in reversed(range(days)):
+            self.passed += 1
+            self.at(self.days_ago, 6, 30)
+            if self.linked() and syncs(left):
+                self.sync()
+                self.log.append(f"    {self.clock} 06:30 synced")
+                self.delete_what_came_later("sync")
+        if days:
+            self.at(self.days_ago)
+            self.bank.client = signed_in(self.bank.owner)
 
     def posted(self):
         return [purchase for purchase in self.purchases if purchase.posted <= self.clock and not purchase.cash]
 
     def feed(self):
-        """What the bank sends: 90 days, in SimpleFIN's words, now and then the file's own."""
+        """What the bank has, in SimpleFIN's words, now and then the file's own; Bridge cuts it at 90 days."""
         def words(purchase):
             if not purchase.same_words:
                 return f"Sf {purchase.name.lower()}"
             return purchase.name if self.card else f"{purchase.name} - Purchase"
         return [txn(f"{self.sf_id}-{p.number}", p.posted, p.amount, words(p)) for p in self.posted()
-                if p.posted + timedelta(days=p.late) <= self.clock and p.posted > self.clock - timedelta(days=90)]
+                if p.sent <= self.clock]
 
     def linked(self):
         return AccountLink.objects.filter(account=self.bank.account).exists()
 
     def sync(self):
-        self.bank.sends(self.sf_id, *self.feed())
+        capped_bridge(self.monkeypatch, lambda: (self.sf_id, self.feed()))
         self.bank.sync()
 
     def link(self):
@@ -132,8 +162,7 @@ class Member:
         if self.draw.random() < 0.4:
             # The bank comes back under a new id (#837).
             self.sf_id = NEW if self.sf_id == OLD else OLD
-        self.bank.sends(self.sf_id, *self.feed())
-        self.bank.sync()
+        self.sync()
         self.bank.link(self.sf_id, self.today - timedelta(days=120), overlap="again")
 
     def unlink(self):
@@ -148,7 +177,7 @@ class Member:
 
     def import_file(self, content=None):
         if content is None:
-            first = self.clock - timedelta(days=self.draw.choice([2, 4, 200]))
+            first = self.clock - timedelta(days=self.draw.choice([2, 200, 200, 200] if self.old else [2, 4, 200]))
             # An export is cut by the day it shows, which for a card is not the posted day.
             rows = [p for p in self.posted() if p.made >= first]
             if not rows:
@@ -232,13 +261,16 @@ class Member:
         if not batches:
             return
         batch = self.draw.choice(batches)
+        if self.old and self.draw.random() < 0.6:
+            batch = min(batches, key=lambda found: found.date_range_start)
         before, (_rows, total) = self.counts(), self.bank.totals()
         [announced] = [warnings for found, warnings in self.bank.page().context["undoable_imports"] if found.pk == batch.pk]
         response = self.bank.undo(batch)
         self.log.append(f"{self.clock} undo {source} {batch.date_range_start}..{batch.date_range_end}")
         after = self.counts()
         if source != "simplefin":
-            assert "Rows to add by hand" not in _text(response) and not announced
+            text = _text(response)
+            assert "Rows to add by hand" not in text and SHOWN_ONCE not in text and not announced
             return
         warnings = [unescape(re.sub(r"\s+", " ", text).strip()) for text in re.findall(
             r'<div role="alert" class="alert alert-warning mb-4">(.*?)</div>', response.content.decode(), re.S)]
@@ -256,7 +288,7 @@ class Member:
         if self.draw.random() < 0.2:
             self.seen["ignored"] += 1
             return
-        self.follow(warnings, response, after)
+        self.follow(warnings, response, before, after)
         shown = self.counts()
         lost = [name for name in named if shown[name] < before[name]]
         zero = {purchase.name for purchase in self.purchases if purchase.amount == "0.00"}
@@ -314,46 +346,62 @@ class Member:
                 named.append(name)
         return named
 
-    def follow(self, warnings, response, after):
-        """Do what every warning on the page says, in any order."""
+    def follow(self, warnings, response, before, after):
+        """Do what every warning on the page says, in any order, up to a week later."""
         steps = []
         for text in warnings:
-            (count, _days, start, end), way = self.read(text)
-            steps.append((way, int(count), self.files[start, end]))
+            (_count, _days, start, end), way = self.read(text)
+            steps.append((way, self.files[start, end]))
         self.draw.shuffle(steps)
-        ways = {way for way, _count, _file in steps}
-        leave = self.draw.random() < 0.5
+        ways = {way for way, _file in steps}
+        leave = self.draw.random() < 0.35
         listed = response.content.decode().partition("data-add-by-hand")[2].partition("</section>")[0]
-        for way in sorted(ways):
-            self.seen[way] += 1
-        if any("Add " in text and " by hand instead" in text for text in warnings):
-            self.add_by_hand(listed, after)
-        else:
+        by_hand = any("Add " in text and " by hand instead" in text for text in warnings)
+        if not by_hand:
             assert not listed and not any("by hand" in text for text in warnings)
         if any(self.no_entry(text) for text in warnings):
             self.seen["needs no entry" if listed else "needs no entry, and nothing to add"] += 1
-        if "sync only" in ways or ("sync, or import first" in ways and not leave) or (
-                "sync, or import after" in ways and not leave):
-            self.sync()
-            self.log.append("    synced")
-        elif "sync, or import after" in ways:
+        assert (SHOWN_ONCE in _text(response)) == (ways != {"by hand"})
+        for way in sorted(ways):
+            self.seen[way] += 1
+        imports_first = leave and "sync, or import first" in ways
+        waits = not imports_first and any(way.startswith("sync") for way in ways) and not (
+            leave and "sync, or import after" in ways)
+        days = self.draw.choice([0, 0, 1, 2, 3, 5, 6, 7])
+        if waits:
+            # The promised sync itself is late: it is the first one, on the last morning, or the same evening.
+            self.wait(days, lambda left: left == 0)
+            if not days:
+                self.sync()
+                self.log.append("    synced")
+        elif imports_first:
+            # The text says to import before the next sync, so none has run yet.
+            self.wait(days, lambda left: False)
+        else:
+            self.wait(days, lambda left: self.draw.random() < 0.5)
+        self.seen[f"{'the sync' if waits else 'the step'} came {'the same day' if not days else 'days later'}"] += 1
+        if by_hand:
+            self.add_by_hand(listed, after)
+        if "sync, or import after" in ways and leave:
             self.unlink()
             self.log.append("    unlinked, then imports")
-        for way, _count, content in steps:
+        for way, content in steps:
             if way in ("import", "import while linked") or (leave and way.startswith("sync, or")):
                 self.import_file(content)
                 self.log.append(f"    imported again ({way})")
+                self.delete_what_came_later("file")
         if leave and self.linked():
             self.unlink()
             self.log.append("    unlinked afterwards")
-        back = (self.counts() - after).total()
+        # Other purchases may have come with a sync since, so only the ones the undo took away are counted.
+        back = (self.per_day_and_amount(self.counts() - after) & self.per_day_and_amount(before - after)).total()
         named = self.rows_named(warnings, self.no_entry)
         shared = sum("had replaced" not in text for text in warnings) > 1
-        exact = ways == {"by hand"} and not shared
+        exact = ways == {"by hand"} and not shared and not days
         assert back == named if exact else back >= named, f"{named} named, {back} back\n" + "\n".join(self.log)
 
     def add_by_hand(self, listed, after):
-        assert DELETE_AGAIN in listed
+        assert LATER in listed
         entries = re.split(r"<li>", listed)[1:]
         assert entries
         for entry in entries:
@@ -372,11 +420,14 @@ class Member:
                 assert len(rows) == int(choice[1]), "\n".join(self.log)
             clean = not after - self.true
             for row in rows:
+                name = re.search(r"SHOP\d+", row.upper()).group()
+                if self.counts()[name] >= self.true[name]:
+                    self.seen["not added by hand, a sync had brought it"] += 1
+                    continue
                 day, description, amount = re.fullmatch(r"(\S+), (.+), (\S+ (?:in|out))", row).groups()
                 amount, direction = amount.split()
                 self.add(day, amount, direction, description)
                 self.log.append(f"    added by hand: {row}")
-                name = re.search(r"SHOP\d+", description.upper()).group()
                 assert not clean or self.counts()[name] <= self.true[name], "\n".join(self.log)
 
 
