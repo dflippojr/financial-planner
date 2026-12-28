@@ -19,7 +19,7 @@ from .access import service_or_404
 from .access import visible_rows
 from .alert_services import schedule_after_category_change
 from .auto_notes import name_recurring_sources
-from .opened_pages import new_page, save_or_ask
+from .opened_pages import ALL_TOGETHER, new_page, save_or_ask
 from .post_only import post_only
 from .transaction_services import REFUND_AMOUNT_ERROR, correct_transaction, correction_page_values
 from .forms import (
@@ -76,7 +76,13 @@ from .provisional_rows import confirm_gap_row
 from .ledger_counting import editing_exclusion_exists_for, exclusion_exists_for, income_and_spending_totals, with_transfer_state
 from .refund_links import link_refund, REFUND_LINK_STANDS
 from .refund_unlink import unlink_refund
-from .splits import SPLIT_REFUND_ERROR, assign_split_part_category, split_transaction, unsplit_transaction
+from .splits import (
+    SPLIT_REFUND_ERROR,
+    assign_split_part_category,
+    split_page_values,
+    split_transaction,
+    unsplit_transaction,
+)
 from .transfer_pairing import (
     refresh_transfer_pairs,
     transfer_matching_key,
@@ -337,7 +343,7 @@ def _refunds_to_unlink(principal, financial_transaction):
 
 
 def render_transaction_edit(
-    request, financial_transaction, *, page=None, refund_form=None, split_form=None, note_page=None, receipt_form=None,
+    request, financial_transaction, *, page=None, refund_form=None, split_page=None, note_page=None, receipt_form=None,
     refusal="",
 ):
     if getattr(financial_transaction, "_edit_excluded", None) is None:
@@ -353,6 +359,11 @@ def render_transaction_edit(
         note_page = new_page(
             "transaction note", note_values,
             TransactionNoteTagsForm(principal=request.user, initial=note_values),
+        )
+    if split_page is None:
+        split_page = new_page(
+            "split", split_page_values(request.user, financial_transaction),
+            SplitTransactionForm(principal=request.user, transaction=financial_transaction),
         )
     if receipt_form is None:
         receipt_form = ReceiptUploadForm()
@@ -429,8 +440,8 @@ def render_transaction_edit(
             "refund_search_form": refund_search_form,
             "refund_results": refund_results,
             "selected_original": selected_original,
-            "split_form": split_form
-            or SplitTransactionForm(principal=request.user, transaction=financial_transaction),
+            "split_form": split_page.form,
+            "split_page": split_page,
             "unsplit_form": UnsplitTransactionForm(principal=request.user),
             "part_forms": part_forms,
             "is_split": financial_transaction.category_source == Transaction.CategorySource.SPLIT,
@@ -599,9 +610,10 @@ def transaction_unlink_refund(request, transaction_id):
 @never_cache
 def transaction_split(request, transaction_id):
     financial_transaction = visible_active_transaction(request.user, transaction_id)
-    form = SplitTransactionForm(request.POST, principal=request.user, transaction=financial_transaction)
     refusal = ""
-    if form.is_valid():
+
+    def save(form, page):
+        nonlocal refusal
         try:
             service_or_404(
                 lambda: split_transaction(
@@ -609,14 +621,22 @@ def transaction_split(request, transaction_id):
                     transaction_id,
                     form.parts_payload(),
                     form.refund_assignments(),
+                    page=page,
                 )
             )
         except ValidationError as exc:
             refusal = first_message(exc, "The transaction could not be split.")
             form.add_error(None, refusal)
-        else:
-            return redirect("transaction-edit", transaction_id=transaction_id)
-    return render_transaction_edit(request, financial_transaction, split_form=form, refusal=refusal)
+            return False
+        return True
+
+    saved, page = save_or_ask(
+        "split", split_page_values(request.user, financial_transaction), request.POST, save=save, groups=ALL_TOGETHER,
+        build=lambda data: SplitTransactionForm(data, principal=request.user, transaction=financial_transaction),
+    )
+    if saved:
+        return redirect("transaction-edit", transaction_id=transaction_id)
+    return render_transaction_edit(request, financial_transaction, split_page=page, refusal=refusal)
 
 
 

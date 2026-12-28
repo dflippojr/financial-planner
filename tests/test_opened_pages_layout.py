@@ -10,8 +10,10 @@ from pathlib import Path
 import pytest
 from django.urls import reverse
 
+from finance.category_services import assignable_categories
 from finance.models import Account, SavingsGoal, Transaction
 from finance.opened_pages import WORDS
+from finance.splits import split_transaction
 from tests.browser_support import SCREEN_DIR, browser, page_session, sync_api  # noqa: F401 - fixtures
 from tests.test_planning_entry_pages_layout import SCROLLS_JS
 
@@ -82,6 +84,36 @@ def test_the_question_on_the_transaction_page_is_seen_first(page_session, live_r
     question = page.get_by_role("group", name="Amount")
     expect(question).to_be_in_viewport()
     expect(question.get_by_text("-$77.77")).to_be_visible()
+    context.close()
+
+
+@SIZES
+def test_the_question_about_a_split_names_all_parts(page_session, live_requests_paused, size):  # noqa: F811
+    with live_requests_paused():
+        row = Transaction.objects.filter(account__name="Synthetic Checking", amount_minor__lt=-300).order_by("pk").first()
+        person = row.account.owner
+        food, house = (assignable_categories(person).get(name=name) for name in ("Groceries", "Dining"))
+        split_transaction(person, row.pk, [(food.pk, row.amount_minor + 100), (house.pk, -100)])
+    context, page = page_session(size, "light", reverse("transaction-edit", args=[row.pk]))
+    with live_requests_paused():
+        split_transaction(person, row.pk, [(food.pk, row.amount_minor + 200), (house.pk, -100), (food.pk, -100)])
+        parts = list(row.splits.values_list("pk", flat=True))
+    page.locator("[name=part_1_category]").select_option(str(food.pk))
+    page.get_by_role("button", name="Save split").click()
+    expect(page.get_by_text(WORDS.title)).to_be_in_viewport()
+    assert not page.evaluate(SCROLLS_JS)
+    _shot(page, "question-split", size)
+    page.locator("[data-changed]").get_by_role("link", name="Split").click()
+    question = page.get_by_role("group", name="Split", exact=True)
+    expect(question).to_be_in_viewport()
+    expect(question.get_by_text(f"{house.name} -$1.00, {food.name} -$1.00")).to_be_visible()
+    question.screenshot(path=str(Path(SCREEN_DIR) / f"question-split-close-{size[0]}.png")) if SCREEN_DIR else None
+    question.get_by_text(WORDS.keep_one).click()
+    page.get_by_role("button", name="Save split").click()
+    page.wait_for_load_state("networkidle")
+    expect(page.locator("[data-changed]")).to_have_count(0)
+    with live_requests_paused():
+        assert list(row.splits.values_list("pk", flat=True)) == parts
     context.close()
 
 

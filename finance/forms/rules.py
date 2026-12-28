@@ -15,7 +15,7 @@ from ..models import (
 )
 from .common import AMOUNT_RANGE_ERROR, MAX_SIGNED_BIGINT, MIN_SIGNED_BIGINT
 from ..category_services import assignable_categories
-from ..access import visible_rows
+from ..rule_services import rule_form_accounts
 
 
 class CategoryRuleForm(forms.Form):
@@ -80,7 +80,7 @@ class CategoryRuleForm(forms.Form):
         super().__init__(*args, **kwargs)
 
         self.fields["account"].queryset = (  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
-            visible_rows(Account, principal).for_cash_flow().order_by("name", "pk")
+            rule_form_accounts(principal).order_by("name", "pk")
         )
         self.fields["category"].queryset = assignable_categories(principal)  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
 

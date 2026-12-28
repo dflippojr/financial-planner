@@ -1,5 +1,3 @@
-from decimal import Decimal
-
 from django.core.exceptions import ValidationError
 from django.http import Http404
 from django.shortcuts import redirect, render
@@ -8,14 +6,16 @@ from django.views.decorators.http import require_http_methods
 
 from .access import first_message
 from .access import service_or_404
-from .auto_notes import preview_token
+from .auto_notes import clean_note_line, preview_token
 from .auto_note_views import note_undo_for, remember_note_undo
 from .category_services import ensure_household_categories
 from .households import current_household
 from .forms import CategoryRuleForm
 from .models import CategoryRule, Person
+from .opened_pages import new_page, save_or_ask
 from .post_only import post_only
 from .rule_services import (
+    RULE_PAGE_GROUPS,
     apply_rule,
     apply_rule_note_to_existing,
     list_unreachable_applications,
@@ -25,25 +25,10 @@ from .rule_services import (
     preview_rule,
     reverse_application,
     rule_note_preview,
+    rule_page_values,
     save_category_rule,
     set_rule_enabled,
 )
-
-
-def _form_from_rule(rule, principal, data=None):
-    initial = {
-        "owner_kind": "household" if rule.owner_household_id else "personal",
-        "description_contains": rule.description_contains,
-        "account": rule.account_id,
-        "min_amount": None if rule.min_amount_minor is None else Decimal(rule.min_amount_minor) / Decimal(100),
-        "max_amount": None if rule.max_amount_minor is None else Decimal(rule.max_amount_minor) / Decimal(100),
-        "rule_action": rule.action,
-        "category": rule.category_id,
-        "priority": rule.priority,
-        "enabled": rule.enabled,
-        "note": rule.note,
-    }
-    return CategoryRuleForm(data, principal=principal, initial=initial)
 
 
 def _amount_to_minor(amount):
@@ -52,7 +37,7 @@ def _amount_to_minor(amount):
     return int(amount * 100)
 
 
-def _save_from_form(request, form, rule_id=None):
+def _save_from_form(request, form, rule_id=None, page=None):
     return save_category_rule(
         request.user,
         rule_id=rule_id,
@@ -66,6 +51,7 @@ def _save_from_form(request, form, rule_id=None):
         enabled=form.cleaned_data["enabled"],
         action=form.cleaned_data["rule_action"],
         note=form.cleaned_data.get("note") or "",
+        page=page,
     )
 
 
@@ -126,15 +112,25 @@ def _toggle_rule(request, rule, enabled):
     return redirect("category-rule-detail", rule_id=rule.pk)
 
 
-def _post_save_rule(request, rule, form):
-    if not form.is_valid():
-        return None
-    try:
-        saved = service_or_404(lambda: _save_from_form(request, form, rule_id=rule.pk))
-    except ValidationError as exc:
-        form.add_error(None, first_message(exc, "The rule could not be saved."))
-        return None
-    return redirect("category-rule-detail", rule_id=saved.pk)
+def _note_as_saved(form, _page):
+    """The note is stored with single spaces, so a form sent twice counts as saved."""
+    return {"note": clean_note_line(form.cleaned_data["note"])} if "note" in form.cleaned_data else {}
+
+
+def _post_save_rule(request, rule, values):
+    """Save the rule, or ask; returns (saved, page) as save_or_ask does."""
+    def save(form, page):
+        try:
+            service_or_404(lambda: _save_from_form(request, form, rule_id=rule.pk, page=page))
+        except ValidationError as exc:
+            form.add_error(None, first_message(exc, "The rule could not be saved."))
+            return False
+        return True
+
+    return save_or_ask(
+        "rule", values, request.POST, save=save, groups=RULE_PAGE_GROUPS, fill=_note_as_saved,
+        build=lambda data: CategoryRuleForm(data, principal=request.user),
+    )
 
 
 def _post_apply_rule(request, rule, errors):
@@ -170,9 +166,7 @@ def _post_reverse_rule(request):
     return redirect("category-rule-detail", rule_id=int(request.resolver_match.kwargs["rule_id"]))
 
 
-def _posted_rule_detail(request, rule, form, action, errors):
-    if action == "save":
-        return _post_save_rule(request, rule, form)
+def _posted_rule_detail(request, rule, action, errors):
     if action == "disable":
         return _toggle_rule(request, rule, False)
     if action == "enable":
@@ -197,11 +191,17 @@ def category_rule_detail(request, rule_id):
         raise Http404
     rule.inactive = personal_rule_is_inactive(rule)
     action = request.POST.get("action") if request.method == "POST" else None
-    form = _form_from_rule(rule, request.user, request.POST if action == "save" else None)
+    values = rule_page_values(request.user, rule)
     errors = {}
-    posted = _posted_rule_detail(request, rule, form, action, errors)
-    if posted is not None:
-        return posted
+    if action == "save":
+        saved, page = _post_save_rule(request, rule, values)
+        if saved:
+            return redirect("category-rule-detail", rule_id=rule.pk)
+    else:
+        page = new_page("rule", values, CategoryRuleForm(principal=request.user, initial=values))
+        posted = _posted_rule_detail(request, rule, action, errors)
+        if posted is not None:
+            return posted
     rule, matches = service_or_404(lambda: preview_rule(request.user, rule.pk))
     rule.inactive = personal_rule_is_inactive(rule)
     note_rows, note_left_out = service_or_404(lambda: rule_note_preview(request.user, rule))
@@ -211,7 +211,8 @@ def category_rule_detail(request, rule_id):
         "finance/category_rule_detail.html",
         {
             "rule": rule,
-            "form": form,
+            "form": page.form,
+            "page": page,
             "matches": matches,
             "match_count": len(matches),
             "applications": list_visible_applications(request.user, rule),

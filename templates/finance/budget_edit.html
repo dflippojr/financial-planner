@@ -3,12 +3,13 @@
 {% block content %}
 <h1 class="mb-4 text-2xl font-bold">Edit budget</h1>
 <p class="mb-4 max-w-2xl opacity-80">Amount changes apply from the chosen month onward. Earlier months keep their previous amounts.</p>
+{% include "finance/_changed_alert.html" %}
 <section class="card app-card max-w-lg">
   <div class="card-body">
-    <form method="post">
+    <form method="post" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="month" value="{{ month|date:'Y-m' }}">
-      {% include "finance/_form_fields.html" with form=form %}
+      {% include "finance/_edit_form_fields.html" %}
       <div class="flex flex-wrap gap-2">
         <button type="submit" class="btn btn-primary">Save</button>
         <a class="btn btn-ghost" href="{{ cancel_url }}">Cancel</a>

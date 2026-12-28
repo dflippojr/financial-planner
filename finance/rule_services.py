@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from decimal import Decimal
 from urllib.parse import urlencode
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -8,7 +9,7 @@ from django.db.models.functions import Cast, Coalesce
 from django.urls import reverse
 from django.utils import timezone
 
-from .access import DENIED, require_person
+from .access import DENIED, require_person, visible_rows
 from .alert_services import schedule_after_category_change
 from .category_services import assignable_categories, ensure_household_categories
 from .households import current_household
@@ -166,6 +167,38 @@ def _actor_audience(person, rule):
     return {"private_owner": person}
 
 
+# Fields of the edit page that share one question, as they are saved together.
+RULE_PAGE_GROUPS = (("min_amount", "max_amount"), ("rule_action", "category"))
+
+
+def rule_form_accounts(principal):
+    """The accounts that a rule's form offers this member."""
+    return visible_rows(Account, principal).for_cash_flow()
+
+
+def _account_out_of_sight(principal, rule):
+    return rule.account_id is not None and not rule_form_accounts(principal).filter(pk=rule.account_id).exists()
+
+
+def rule_page_values(principal, rule):
+    """What the edit page of a rule shows this member; a link the form can't offer is blank."""
+    def amount(minor):
+        return None if minor is None else Decimal(minor) / 100
+
+    return {
+        "owner_kind": "household" if rule.owner_household_id else "personal",
+        "description_contains": rule.description_contains,
+        "account": None if _account_out_of_sight(principal, rule) else rule.account_id,
+        "min_amount": amount(rule.min_amount_minor),
+        "max_amount": amount(rule.max_amount_minor),
+        "rule_action": rule.action,
+        "category": rule.category_id if assignable_categories(principal).filter(pk=rule.category_id).exists() else None,
+        "priority": rule.priority,
+        "enabled": rule.enabled,
+        "note": rule.note,
+    }
+
+
 @transaction.atomic
 def save_category_rule(
     principal,
@@ -181,8 +214,12 @@ def save_category_rule(
     enabled=True,
     action=CategoryRule.Action.CATEGORIZE,
     note=None,
+    page=None,
 ):
-    """Create or edit a rule. `note` None keeps the stored note (blank for a new rule)."""
+    """Create or edit a rule. `note` None keeps the stored note (blank for a new rule).
+
+    `page` is the OpenedPage the edit came from; it stops the save to ask.
+    """
     person = require_person(principal)
     household = current_household(person)
     if household is None:
@@ -190,18 +227,23 @@ def save_category_rule(
     note_line = None if note is None else validate_note_line(note)
     lock_actor_household(person)
     ensure_household_categories(household)
+    rule = _rule_for_save(person, household, rule_id, owner_kind, enabled)
+    if page is not None:
+        page.check(rule_page_values(person, rule))
     cleaned = (description_contains or "").strip()
     if not cleaned:
         raise ValidationError("Enter text to match in the description.")
     if min_amount_minor is not None and max_amount_minor is not None and min_amount_minor > max_amount_minor:
         raise ValidationError("The minimum amount must be at most the maximum.")
     category = _rule_category(person, action, category_id)
-    rule = _rule_for_save(person, household, rule_id, owner_kind, enabled)
     before = snapshot(rule, RULE_AUDIT_FIELDS) if rule.pk else None
     match_before = snapshot(rule, RULE_MATCH_FIELDS) if rule.pk else None
     _set_rule_owner(rule, person, household, owner_kind)
     rule.description_contains = cleaned
-    rule.account = _visible_rule_account(person, account_id)
+    # The form shows an account that the member can't see as blank, so a blank does not remove it.
+    keeps_account = not account_id and _account_out_of_sight(person, rule)
+    if not keeps_account:
+        rule.account = _visible_rule_account(person, account_id)
     rule.min_amount_minor = min_amount_minor
     rule.max_amount_minor = max_amount_minor
     _set_rule_action(rule, action, category, household)
@@ -213,7 +255,8 @@ def save_category_rule(
     # categorizes imports and syncs on its own; a note-only edit stays confirmed.
     if match_before is None or changed_names(match_before, snapshot(rule, RULE_MATCH_FIELDS)):
         rule.confirmed_at = None
-    _validate_rule_account(rule, person, household)
+    if not keeps_account:
+        _validate_rule_account(rule, person, household)
     _validate_rule_category(rule, household)
     rule.save()
     if before is None:

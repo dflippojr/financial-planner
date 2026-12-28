@@ -6,20 +6,22 @@ from django import forms
 
 from django.core.exceptions import ValidationError
 
+from ..money_display import format_minor_input
 from ..money_input import MoneyField
+from ..opened_pages import WORDS, WholeForm
 from ..templatetags.ui import amount_text
 
 from ..models import (
     Category,
-    RefundLink,
     Transaction,
     TransactionSplit,
 )
 from ..ledger_counting import editing_exclusion_exists_for
-from ..ledger_edits import CategoryBoundary
+from ..ledger_edits import CategoryBoundary, history_label
 from ..refund_links import REFUND_LINK_RULE, SPLIT_PART_MISMATCH
 from ..refund_links import SPLIT_PART_REQUIRED
 from ..category_services import assignable_categories
+from ..splits import refunds_on_split_page
 from ..access import visible_rows
 
 
@@ -117,7 +119,9 @@ class RefundLinkForm(forms.Form):
 
 
 
-class SplitTransactionForm(forms.Form):
+class SplitTransactionForm(WholeForm):
+    whole = "parts"
+    whole_label = "Split"
     part_count = forms.IntegerField(min_value=2, max_value=20, widget=forms.HiddenInput)
 
     def __init__(self, *args, principal=None, transaction=None, **kwargs):
@@ -132,16 +136,7 @@ class SplitTransactionForm(forms.Form):
         if transaction is not None:
             existing = list(transaction.splits.select_related("category").order_by("position"))
             if principal is not None:
-                self._refunds = list(
-                    visible_rows(Transaction, principal)
-                    .filter(
-                        refund_link__original=transaction,
-                        status=Transaction.Status.ACTIVE,
-                        pk__in=visible_rows(RefundLink, principal).values("refund_id"),
-                    )
-                    .select_related("refund_link")
-                    .order_by("pk")
-                )
+                self._refunds = list(refunds_on_split_page(principal, transaction))
         count = self._part_count(max(2, len(existing)))
         self.part_indexes = list(range(count))
         self.fields["part_count"].initial = count
@@ -150,10 +145,12 @@ class SplitTransactionForm(forms.Form):
             initial_amount = None
             if index < len(existing):
                 initial_amount = Decimal(existing[index].amount_minor) / Decimal(100)
+            # Given to the form and not to the field, which would leave out the blank choice: a category
+            # that is not on offer would show as the first one of the list.
+            self.initial.setdefault(f"part_{index}_category", initial_category)
             self.fields[f"part_{index}_category"] = forms.ModelChoiceField(
                 queryset=categories,
                 label=f"Part {index + 1} category",
-                initial=initial_category,
             )
             self.fields[f"part_{index}_amount"] = MoneyField(
                 max_digits=19,
@@ -188,6 +185,23 @@ class SplitTransactionForm(forms.Form):
             return self.fields["part_count"].clean(self["part_count"].data)
         except ValidationError:
             return saved
+
+    def whole_fields(self):
+        return [f"part_{index}_{name}" for index in self.part_indexes for name in ("category", "amount")]
+
+    def whole_value(self, read):
+        """The parts as entered, in their order; a part that is left blank altogether is none."""
+        parts = ((read(f"part_{index}_category"), read(f"part_{index}_amount")) for index in self.part_indexes)
+        return tuple(part for part in parts if any(value not in (None, "") for value in part))
+
+    def words(self, name, value):
+        if name != self.whole:
+            return WORDS.blank if value is None else f"Part {value + 1}"
+        names = {category.pk: category.name for category in self.fields["part_0_category"].queryset}  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
+        return ", ".join(
+            f"{names.get(category_id, history_label(None))} {format_minor_input(int(amount * 100))}"
+            for category_id, amount in value
+        ) or WORDS.none
 
     def parts_payload(self):
         parts = []

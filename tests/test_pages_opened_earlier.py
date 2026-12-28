@@ -3,6 +3,7 @@
 import logging
 import re
 from datetime import date
+from decimal import Decimal
 from html import unescape
 from types import SimpleNamespace
 
@@ -10,17 +11,32 @@ import pytest
 from django.db import connection, transaction
 from django.urls import reverse
 
-from finance import planning_services, savings_goal_services, snapshot_services, tag_services, transaction_views
+from finance import (
+    budget_services,
+    lifecycle_services,
+    planning_services,
+    rule_services,
+    savings_goal_services,
+    snapshot_services,
+    splits,
+    tag_services,
+    transaction_views,
+)
+from finance.category_services import ensure_household_categories
 from finance.lifecycle_services import leave_household
 from finance.models import (
     Account,
     BalanceSnapshot,
+    Budget,
+    BudgetAmount,
     Category,
+    CategoryRule,
     PlannedItem,
     RecurringSeries,
     SavingsGoal,
     Tag,
     Transaction,
+    TransactionSplit,
 )
 from finance.opened_pages import WORDS
 from tests.helpers import without_form_tokens
@@ -122,9 +138,83 @@ def _balance_case(home):
             lambda: _stored(BalanceSnapshot, balance.pk, "note", "amount_minor"), ("", 600_000))
 
 
+def _categories(home, *names):
+    ensure_household_categories(home.household)
+    return [Category.objects.get_or_create(household=home.household, name=name)[0] for name in names]
+
+
+def _budget(home, *amounts, **values):
+    """A household budget with (month, cents) amounts."""
+    category, = _categories(home, "Groceries")
+    budget = Budget.objects.create(**{
+        "owner": home.ben, "scope": "household", "household": home.household, "category": category} | values)
+    for month, amount in amounts:
+        BudgetAmount.objects.create(budget=budget, effective_month=month, amount_minor=amount)
+    return budget
+
+
+def _budget_url(budget, month="2026-11"):
+    return reverse("budget-edit", args=[budget.pk]) + f"?month={month}"
+
+
+def _amounts(budget):
+    return {f"{row.effective_month:%Y-%m}": row.amount_minor for row in BudgetAmount.objects.filter(budget=budget)}
+
+
+def _budget_case(home):
+    budget = _budget(home, (date(2026, 11, 1), 10_000))
+    return (_budget_url(budget), "effective_month", {"amount": "250"}, {"amount": "150"}, "$250.00",
+            lambda: (_amounts(budget),), ({"2026-11": 25_000},))
+
+
+def _rule(home, **values):
+    category, = _categories(home, "Groceries")
+    return CategoryRule.objects.create(**{
+        "owner_household": home.household, "description_contains": "SYNTHETIC GROCER", "category": category,
+        "priority": 1} | values)
+
+
+def _rule_case(home):
+    rule = _rule(home)
+    return (reverse("category-rule-detail", args=[rule.pk]), "priority", {"priority": "7"},
+            {"description_contains": "SYNTHETIC MARKET"}, "Newer value: 7",
+            lambda: _stored(CategoryRule, rule.pk, "description_contains", "priority"), ("SYNTHETIC GROCER", 7))
+
+
+def _debt_case(home):
+    loan = make_account(home.ben, name="Synthetic Loan", household=home.household, account_type=Account.Type.LOAN)
+    return (reverse("account-balances", args=[loan.pk]), "apr_percent", {"apr_percent": "19.990"},
+            {"minimum_payment": "35.00"}, "Newer value: 19.990",
+            lambda: _stored(Account, loan.pk, "minimum_payment_minor", "apr_percent"), (None, Decimal("19.990")))
+
+
+def _parts(row):
+    """The stored parts as (category, cents) in their order."""
+    return list(row.splits.values_list("category__name", "amount_minor"))
+
+
+def _split(row, *parts):
+    row.splits.all().delete()
+    for position, (category, amount) in enumerate(parts):
+        TransactionSplit.objects.create(transaction=row, category=category, amount_minor=amount, position=position)
+    Transaction.objects.filter(pk=row.pk).update(category=None, category_source="split" if parts else "")
+
+
+def _split_case(home):
+    food, house = _categories(home, "Groceries", "Household")
+    row = _transaction(home)
+    _split(row, (food, -500), (house, -537))
+    return (reverse("transaction-edit", args=[row.pk]), "part_count",
+            {"part_0_amount": "-3.00", "part_1_amount": "-7.37"}, {"part_0_amount": "-6.00", "part_1_amount": "-4.37"},
+            "Newer value: Groceries -$3.00, Household -$7.37",
+            lambda: (_parts(row),), ([("Groceries", -300), ("Household", -737)],))
+
+
 CASES = pytest.mark.parametrize("case", [
     _amount_case, _note_case, _tags_case, _goal_case, _item_case, _balance_case,
-], ids=["transaction amount", "note", "tags", "goal target", "planned item amount", "recorded balance"])
+    _budget_case, _rule_case, _debt_case, _split_case,
+], ids=["transaction amount", "note", "tags", "goal target", "planned item amount", "recorded balance",
+        "budget amount", "rule", "debt details", "split"])
 
 
 @CASES
@@ -166,7 +256,8 @@ def _question(home, case):
     open_form(home.ben_client, url, has).send(**bens)
     question = page.again(page.send(**anns))
     choices = [name for name in question.names if name.startswith("choice-")]
-    assert choices == [f"choice-{name}" for name in bens], "only the newer value is asked about"
+    fields = ["parts"] if case is _split_case else bens  # A split is asked about as a whole.
+    assert choices == [f"choice-{name}" for name in fields], "only the newer value is asked about"
     assert question.value(choices[0]) is None, "nothing is chosen for the member"
     return question, choices[0], stored, bens_state
 
@@ -177,6 +268,66 @@ def test_keeping_the_newer_value_saves_the_rest(home, case):
     assert question.send(**{choice: "keep"}).status_code == 302
     # Of the two values one is Ben's and the other Ann's.
     assert sum(value == bens for value, bens in zip(stored(), bens_state, strict=True)) == 1
+
+
+# Per case: a value typed anew for a field of the question, and the value the question was about in another form.
+TYPED_ANEW = {
+    _amount_case: ({"amount": "-$55.55"}, {"amount": "-$9.50"}, {"amount": "-9.5"}),
+    _note_case: ({"note": "Synthetic other"}, {"note": " one\ntwo "}, {"note": "one\ntwo"}),
+    _tags_case: ({"tags": "house"}, {"tags": "trip"}, {"tags": "trip"}),
+    _goal_case: ({"target_amount": "3500"}, {"target_amount": "1,500"}, {"target_amount": "$1500.00"}),
+    _item_case: ({"amount": "350"}, {"amount": "150.0"}, {"amount": "150"}),
+    _balance_case: ({"amount": "80"}, {"amount": "7,000"}, {"amount": "7000.00"}),
+    _budget_case: ({"amount": "300"}, {"amount": "150"}, {"amount": "$150.00"}),
+    _rule_case: ({"priority": "9"}, {"priority": "3"}, {"priority": "3"}),
+    _debt_case: ({"apr_percent": "7.125"}, {"apr_percent": "18.5"}, {"apr_percent": "18.500%"}),
+    _split_case: ({"part_0_amount": "-5.00", "part_1_amount": "-5.37"},
+                  {"part_0_amount": "-6", "part_1_amount": "-4.37"}, {"part_0_amount": "-6.00", "part_1_amount": "-$4.37"}),
+}
+
+
+def _typed_question(home, case):
+    """The question about a value that both members changed, what is stored, and the values of TYPED_ANEW."""
+    url, has, bens, _anns, _newer, stored, bens_state = case(home)
+    values = TYPED_ANEW[case]
+    if case is _tags_case:
+        tags = {name: Tag.objects.create(household=home.household, name=name).pk for name in ("house", "trip")}
+        values = [{"tags": tags[value["tags"]]} for value in values]
+    page = open_form(home.ann_client, url, has)
+    open_form(home.ben_client, url, has).send(**bens)
+    question = page.again(page.send(**values[1]))
+    def fresh(name):
+        return open_form(home.ann_client, url, has).value(name).removesuffix(".00")
+
+    return question, _choice(question), stored, bens_state, values, fresh
+
+
+@CASES
+def test_keep_with_a_value_that_was_typed_anew_asks_once_more(home, case):
+    question, choice, stored, bens_state, (anew, _typed, _same), _fresh = _typed_question(home, case)
+    answer = question.send(**{choice: "keep"}, **anew)
+    assert CHANGED in shown(answer), "the new value is gone without a word"
+    assert stored() == bens_state
+    again = question.again(answer)
+    assert {name: again.value(name) for name in anew} == {name: str(value) for name, value in anew.items()}
+    assert again.value(choice) is None
+    assert again.send(**{choice: "keep"}).status_code == 302
+    assert stored() == bens_state
+
+
+@CASES
+def test_replace_with_a_value_that_was_typed_anew_saves_it(home, case):
+    question, choice, _stored_now, _bens_state, (anew, _typed, _same), fresh = _typed_question(home, case)
+    assert question.send(**{choice: "replace"}, **anew).status_code == 302
+    assert {name: fresh(name) for name in anew} == {name: str(value).removesuffix(".00") for name, value in anew.items()}
+
+
+@CASES
+@pytest.mark.parametrize("same", [False, True], ids=["sent as shown", "in another form"])
+def test_keep_with_the_value_the_question_was_about_needs_one_question(home, case, same):
+    question, choice, stored, bens_state, (_anew, _typed, other), _fresh = _typed_question(home, case)
+    assert question.send(**{choice: "keep"}, **(other if same else {})).status_code == 302
+    assert stored() == bens_state
 
 
 @CASES
@@ -295,6 +446,10 @@ EDIT_PAGES = {
     "correction": (_amount_case, "transaction_date"),
     "note and tags": (_tags_case, "note"),
     "recorded balance": (_balance_case, "snapshot_date"),
+    "budget amount": (_budget_case, "effective_month"),
+    "rule": (_rule_case, "priority"),
+    "debt details": (_debt_case, "apr_percent"),
+    "split": (_split_case, "part_count"),
 }
 
 
@@ -305,8 +460,18 @@ def test_every_edit_form_carries_the_mark_of_each_field(home, name):
     marked = {part.partition(":")[0] for part in form.value("opened").split()}
     if name == "recorded balance":
         marked -= {"net_contribution"}  # Only the form of an investment account has it.
-    # Create tag adds something and shows nothing stored.
-    assert marked == form.names - {"csrfmiddlewaretoken", "opened", "new_tag"}
+    if name == "split":  # One mark for all parts.
+        assert marked == {"parts"}
+        marked = {field for field in form.names if field.startswith("part_")}
+    if name == "budget amount":  # The amount depends on the month that is entered, so each month has a mark.
+        assert {mark for mark in marked if mark.startswith("from-")} == {"from-2026-11"}
+        marked = {"amount"}
+    # Create tag adds something, the month says where the amount goes, and the scope and category of a budget
+    # are not sent: none of them is changed by the save.
+    assert marked == form.names - {
+        "csrfmiddlewaretoken", "opened", "new_tag", "action", "month", "effective_month",
+        *({"scope", "category"} if name == "budget amount" else ()),
+    }
     assert form.autocomplete == "off", "a page that is loaded again must not get its old typing back"
 
 
@@ -341,14 +506,17 @@ def test_a_record_out_of_sight_answers_like_one_that_does_not_exist(home, case, 
     if how == "left":
         leave_household(home.ann.user)
     else:
-        for model in (SavingsGoal, PlannedItem):
+        for model in (SavingsGoal, PlannedItem, Budget):
             model.objects.update(scope="private", household=None)
+        CategoryRule.objects.update(owner_household=None, owner_person=home.ben)
         Account.objects.update(scope="private", household=None, share_mode="")
     if how == "deleted":
-        for model in (SavingsGoal, PlannedItem, BalanceSnapshot, Transaction):
+        for model in (SavingsGoal, PlannedItem, BalanceSnapshot, Transaction, Budget, CategoryRule):
             model.objects.all().delete()
+    if how == "deleted" and case is _debt_case:
+        Account.objects.all().delete()
     answer = page.send(**anns)
-    page.url = re.sub(r"\d+(?=/(edit|note-tags)/$)", "999999", page.url)
+    page.url = re.sub(r"\d+(?=/((edit|note-tags|split|debt-terms)/)?(\?.*)?$)", "999999", page.url)
     absent = page.send(**anns)
     assert answer.status_code == absent.status_code == 404
     assert answer.content == absent.content
@@ -539,6 +707,14 @@ def _pick_case(home, kind):
         item = make_item(home.ann, amount=10_000, household=home.household)
         PlannedItem.objects.filter(pk=item.pk).update(**{name: made[0]})
         return reverse("planned-item-edit", args=[item.pk]), "cadence", item, name, made[1], {"amount": "250"}
+    if kind == "rule category":
+        stored, pick = _categories(home, "Groceries", "Synthetic New")
+        rule = _rule(home, category=stored)
+        return reverse("category-rule-detail", args=[rule.pk]), "priority", rule, "category", pick, {"priority": "7"}
+    if kind == "rule account":
+        rule = _rule(home, account=home.account)
+        pick = make_account(home.ben, name="Synthetic Other", household=home.household)
+        return reverse("category-rule-detail", args=[rule.pk]), "priority", rule, "account", pick, {"priority": "7"}
     items = [make_item(home.ben, name=f"Synthetic Item {n}", household=home.household) for n in range(2)]
     accounts = [home.account, make_account(home.ben, name="Synthetic Other", household=home.household)]
     goals = [_goal(home, name=f"Synthetic Goal {n}") for n in range(2)]
@@ -571,7 +747,8 @@ def _link(row, name):
     return _stored(type(row), row.pk, f"{name}_id")[0]
 
 
-PICKS = pytest.mark.parametrize("kind", ["account", "fund account", "item", "buy after", "category", "series", "tag"])
+PICKS = pytest.mark.parametrize("kind", ["account", "fund account", "item", "buy after", "category", "series", "tag",
+                                         "rule category", "rule account"])
 
 
 @PICKS
@@ -595,7 +772,8 @@ def test_a_pick_that_is_gone_is_refused_and_the_stored_link_stays(home, kind, as
         last = back.send(**({_choice(back): "keep"} if asked else {}))
         assert last.status_code == 302
         assert _link(row, name) == stored, "a refused pick removed the stored link"
-        pages.append(without_form_tokens(first.content))
+        # The page of a rule says when the rule was saved last.
+        pages.append(re.sub(rb'"rule_version" value="[^"]*"', b"", without_form_tokens(first.content)))
         transaction.savepoint_rollback(point)
     assert pages[0] == pages[1], "hidden and deleted read the same"
 
@@ -627,6 +805,19 @@ def test_a_pick_that_is_gone_is_named_in_the_question_of_its_group(home):
     assert _link(row, name) == stored
 
 
+def test_keep_beside_a_tag_that_is_gone_needs_one_question(home):
+    url, has, row, name, pick, _bens = _pick_case(home, "tag")
+    stored = _link(row, name)
+    third = Tag.objects.create(household=home.household, name="Synthetic Third")
+    page = open_form(home.ann_client, url, has)
+    _take_away(home, pick, "deleted")
+    open_form(home.ben_client, url, has).send(tags=[*stored, third.pk])
+    first = page.send(tags=[*stored, pick.pk])
+    assert WORDS.gone in shown(first)
+    assert page.again(first).send(**{"choice-tags": "keep"}).status_code == 302
+    assert _link(row, name) == [*stored, third.pk]
+
+
 def test_a_scope_that_is_gone_is_refused_and_the_stored_one_stays(home):
     goal = _goal(home, owner=home.ann, scope="private", household=None)
     url = reverse("savings-goal-edit", args=[goal.pk])
@@ -647,6 +838,10 @@ REFUSED = {
     "correction": (_amount_case, "transaction_date", {"transaction_date": "2999-01-01", "description": ""}),
     "note": (_tags_case, "note", {"note": "x" * 2001, "new_tag": "y" * 81}),
     "recorded balance": (_balance_case, "snapshot_date", {"snapshot_date": "2999-01-01", "note": "x" * 201}),
+    "budget amount": (_budget_case, "effective_month", {"amount": "0", "effective_month": "2026-13"}),
+    "rule": (_rule_case, "priority", {"description_contains": "", "min_amount": "12.345", "note": "x" * 2001}),
+    "debt details": (_debt_case, "apr_percent", {"apr_percent": "1000000", "minimum_payment": "-1", "payment_day": "32"}),
+    "split": (_split_case, "part_count", {"part_0_amount": "12.345", "part_1_amount": ""}),
 }
 
 
@@ -661,7 +856,7 @@ def test_a_refused_value_comes_back_as_typed_and_is_checked_again(home, name, fi
     assert CHANGED in shown(first)
     back = page.again(first)
     assert back.value(field) == refused[field]
-    second = back.send(**{_choice(back): "keep"})
+    second = back.send(**{_choice(back): "replace"})
     assert second.status_code == 200
     assert 'class="errorlist' in second.content.decode()
     assert stored() == bens_state
@@ -837,7 +1032,11 @@ def test_a_category_of_the_former_household_stays_until_the_item_moves(home):
     (_amount_case, (transaction_views, "correct_transaction")),
     (_note_case, (tag_services, "current_household")),
     (_balance_case, (snapshot_services, "_apply_manual_fields")),
-], ids=["goal", "planned item", "transaction", "note", "balance"])
+    (_budget_case, (budget_services, "save_changed_columns")),
+    (_rule_case, (rule_services, "snapshot")),
+    (_debt_case, (lifecycle_services, "append_event")),
+    (_split_case, (splits, "_replace_splits")),
+], ids=["goal", "planned item", "transaction", "note", "balance", "budget", "rule", "debt details", "split"])
 def test_a_save_that_waited_for_the_locks_asks(home, case, pause):
     """Ann's save starts before Ben's is stored, so only the look under the locks can see his value."""
     if connection.vendor != "postgresql":

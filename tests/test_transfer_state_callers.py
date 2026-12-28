@@ -148,6 +148,8 @@ CALLERS = {
         'attr:is_excluded_transfer_for_editing=1'),
     'finance/splits.py:earlier_split_label': ('ELIGIBILITY',
         'attr:is_excluded_transfer_for_editing=1|call:with_transfer_state=1'),
+    'finance/splits.py:split_page_values': ('ELIGIBILITY',
+        'attr:is_excluded_transfer_for_editing=1|call:with_transfer_state=1'),
     'finance/splits.py:split_transaction': ('ELIGIBILITY',
         'attr:is_excluded_transfer_for_editing=1|call:with_transfer_state=1'),
     'finance/transaction_export.py:iter_transaction_csv': ('COUNTING',

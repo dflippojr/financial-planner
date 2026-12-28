@@ -1,5 +1,6 @@
 import re
 from datetime import date, timedelta
+from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -35,6 +36,7 @@ from .input_limits import BUDGET_MONTH_FLOOR, BUDGET_FUTURE_MONTHS, MAX_CARRY_MO
 from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, Budget, BudgetAmount, BudgetRolloverReset, Category
 from .months import add_months, month_end, month_start
+from .opened_pages import BLANK_MARK, mark_of
 
 
 
@@ -570,20 +572,56 @@ def _ensure_unique_active(person, *, scope, household, category, budget=None):
         raise ValidationError(DUPLICATE_BUDGET)
 
 
-def save_budget(principal, payload, *, budget=None):
+_FROM = "from-"  # In the marks of the edit page: the amount from a month on.
+
+
+def budget_page_values(budget, month):
+    """What the edit page shows as the amount for `month`, and every month that has an amount of its own.
+
+    The member can enter another month than the page was opened for, and the save
+    replaces the amount of that one. The months have no field; only their marks go along.
+    """
+    amounts = {
+        row.effective_month: Decimal(row.amount_minor) / 100
+        for row in BudgetAmount.objects.filter(budget=budget).order_by("effective_month")
+    }
+    until = [amount for start, amount in amounts.items() if start <= month_start(month)]
+    return {
+        "amount": until[-1] if until else None,
+        **{f"{_FROM}{start:%Y-%m}": amount for start, amount in amounts.items()},
+    }
+
+
+def budget_marks_for(marks, month):
+    """The marks of a budget's page with the mark of its amount as it was for `month` when the page was opened."""
+    months = {name: mark for name, _, mark in (part.partition(":") for part in marks.split()) if name.startswith(_FROM)}
+    if not months:
+        return marks
+    until = [name for name in sorted(months) if name <= f"{_FROM}{month:%Y-%m}"]
+    amount = months[until[-1]] if until else BLANK_MARK
+    return " ".join([f"amount:{amount}", *(f"{name}:{mark}" for name, mark in months.items())])
+
+
+def budget_marks_after_question(page, month):
+    """The marks of a page that came back with a question: it named the amount for `month` only."""
+    return f"{page.marks} {_FROM}{month:%Y-%m}:{mark_of(page.values['amount'])}"
+
+
+def save_budget(principal, payload, *, budget=None, page=None):
     """Create a budget, or set its amount from a month on.
 
     An edit starts from the budget as stored. It writes the amount when it differs from
     the one read before the locks, or when the month has no amount of its own yet.
+    `page` is the OpenedPage the edit came from; it stops the save to ask.
     """
     try:
         with transaction.atomic():
-            return _save_budget(principal, payload, budget)
+            return _save_budget(principal, payload, budget, page)
     except IntegrityError as exc:
         raise ValidationError(DUPLICATE_BUDGET) from exc
 
 
-def _save_budget(principal, payload, budget):
+def _save_budget(principal, payload, budget, page):
     person = _person(principal, check_authenticated=False)
     stored = shown_amount = None
     if budget is not None:
@@ -594,6 +632,8 @@ def _save_budget(principal, payload, budget):
         payload = changes_on_stored(payload, shown, budget, (("scope",),))
         stored = stored_columns(budget)
         check_can_edit(person, budget)
+        if page is not None:
+            page.check(budget_page_values(budget, payload["effective_month"]))
         if budget.scope != payload.get("scope", budget.scope) and budget.owner_id != person.pk:
             raise PermissionDenied(DENIED)
         incoming_category = payload.get("category")
