@@ -11,14 +11,15 @@ from .cash_flow import format_minor
 from .households import current_household
 from .audit_services import changed_names, owned_audience, record, snapshot
 from .edit_permission_services import (
-    blank_links,
     changes_on_stored,
     check_can_edit,
+    hidden_links,
     load_stored,
     save_changed_columns,
     shown_values,
     stored_choice,
     stored_columns,
+    without_hidden_blanks,
 )
 from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, BalanceSnapshot, PlannedItem, SavingsGoal
@@ -369,14 +370,7 @@ def _apply_planned_item(goal, payload, *, today):
 def _linked_account(person, goal, linked_account):
     if linked_account is not None and linked_account.pk == goal.linked_account_id:
         return goal.linked_account
-    linked_account = stored_choice(visible_rows(Account, person), linked_account, None)
-    if linked_account is None and goal.linked_account_id is not None:
-        # The edit form cannot offer an account the editor cannot see (for
-        # example the owner's private account), so a blank choice there means
-        # "unchanged", not "unlink".
-        if not Account.objects.visible_to(person).filter(pk=goal.linked_account_id).exists():
-            return goal.linked_account
-    return linked_account
+    return stored_choice(visible_rows(Account, person), linked_account, None)
 
 
 # The goal fields a form carries; each group is saved together (see changes_on_stored).
@@ -387,12 +381,12 @@ GOAL_FORM_GROUPS = (
 )
 
 
-def _goal_blanks(person, payload, shown):
-    """The blank links to records this member cannot see now. A move to another scope chooses its item anew."""
-    links = {"linked_account": visible_rows(Account, person)}
-    if payload.get("scope", shown["scope"]) == shown["scope"]:
-        links["funds_planned_item"] = visible_rows(PlannedItem, person)
-    return blank_links(payload, shown, links)
+def hidden_goal_links(principal, goal):
+    """The links of the goal that its edit form cannot offer this member; see hidden_links."""
+    return hidden_links(goal, {
+        "linked_account": visible_rows(Account, principal),
+        "funds_planned_item": visible_rows(PlannedItem, principal).filter(kind=PlannedItem.Kind.EXPENSE),
+    })
 
 
 def _check_still_a_fund(payload, shown, goal):
@@ -410,11 +404,12 @@ def _check_still_a_fund(payload, shown, goal):
 
 
 @transaction.atomic
-def save_savings_goal(principal, payload, *, goal=None):
+def save_savings_goal(principal, payload, *, goal=None, hidden=None):
     """Create or edit a goal. Optional payload keys that are absent are left unchanged.
 
     An edit starts from the goal as stored and the payload that changes_on_stored
-    leaves; _fill_blanks and the rules for a fund then apply to the result.
+    leaves; _fill_blanks and the rules for a fund then apply to the result. `hidden`
+    is hidden_goal_links as the request read the goal; without it, as of this call.
     """
     person = _person(principal, check_authenticated=False)
     lock_actor_household(person)
@@ -426,12 +421,14 @@ def save_savings_goal(principal, payload, *, goal=None):
         sent = payload
     else:
         shown = shown_values(goal, GOAL_FORM_GROUPS)
-        blanks = _goal_blanks(person, payload, shown)
+        hidden = hidden_goal_links(person, goal) if hidden is None else hidden
+        if payload.get("scope", goal.scope) != goal.scope:
+            hidden = hidden - {"funds_planned_item"}  # A move to another scope chooses its item anew.
         load_stored(goal, SavingsGoal.objects.select_for_update(of=("self",)))
         check_can_edit(person, goal)
         shown_date = shown["target_date"]
-        sent = payload
-        payload = changes_on_stored(payload, shown, goal, GOAL_FORM_GROUPS, blanks)
+        sent = without_hidden_blanks(payload, hidden)
+        payload = changes_on_stored(sent, shown, goal, GOAL_FORM_GROUPS)
         _check_still_a_fund(payload, shown, goal)
         before = snapshot(goal, GOAL_AUDIT_FIELDS)
         stored = stored_columns(goal)

@@ -38,30 +38,33 @@ def shown_values(row, groups):
     return {name: _column(row, name) for group in groups for name in group}
 
 
-def blank_links(payload, shown, links):
-    """The names in `links` that were sent blank while the editor cannot see the linked record.
+def hidden_links(row, offered):
+    """The names in `offered` whose linked record the edit form cannot offer this editor.
 
-    Such a blank is no choice: the form shows none for a record it may not show.
-    `links` maps a field to the records its form offers. Read it before load_stored,
-    like shown_values.
+    `offered` maps a field to the records its form offers. Call it right after the
+    request read `row`: a blank in such a field is no choice, whatever changes later.
     """
     return {
-        name for name, offered in links.items()
-        if name in payload and payload[name] is None and shown[name] is not None
-        and not offered.filter(pk=shown[name]).exists()
+        name for name, records in offered.items()
+        if _column(row, name) is not None and not records.filter(pk=_column(row, name)).exists()
     }
 
 
-def changes_on_stored(payload, shown, row, groups, blanks=()):
+def without_hidden_blanks(payload, hidden) -> dict:
+    """The payload without the blanks for `hidden_links`, which the editor could not fill in."""
+    return {name: value for name, value in payload.items() if value is not None or name not in hidden}
+
+
+def changes_on_stored(payload, shown, row, groups):
     """The payload without the values that equal the ones in `shown`, where the stored row has another.
 
     `shown` is the record as the request read it before the locks (see shown_values),
     and a value counts as changed when it differs from that. A key the payload omits
     stays as it is stored. The fields of one group belong together (an amount and its
     date), so a group is taken whole, from the payload when one of them changed there
-    and from the row otherwise. `blanks` (see blank_links) were left alone too.
+    and from the row otherwise.
     """
-    result = {name: value for name, value in payload.items() if name not in blanks}
+    result = dict(payload)
     for group in groups:
         names = [name for name in group if name in result]
         if any(getattr(result[name], "pk", result[name]) != shown[name] for name in names):

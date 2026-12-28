@@ -5,13 +5,21 @@ from datetime import date
 import pytest
 from django.core.exceptions import PermissionDenied
 from django.db import connection
+from django.urls import reverse
 
-from finance import planning_services
+from finance import planning_services, planning_views
 from finance.lifecycle_services import leave_household
 from finance.models import Category, PlannedItem, RecurringSeries
 from finance.planning_services import save_planned_item, set_planned_item_enabled
 from tests.lock_races import race_two_transactions
-from tests.test_sinking_funds import make_household, make_item, make_person
+from tests.test_sinking_funds import (
+    make_account,
+    make_household,
+    make_item,
+    make_person,
+    make_transaction,
+    signed_in,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -158,3 +166,32 @@ def test_rename_leaves_the_stored_dates_as_they_are(change):
     save_planned_item(ann, _shown(earlier, name="Synthetic Renamed"), item=earlier)
     expected = before | change | {"name": "Synthetic Renamed"}
     assert PlannedItem.objects.filter(pk=item.pk).values(*expected).get() == expected
+
+
+@pytest.mark.parametrize("step", ["_form", "save_planned_item"], ids=["before the form", "before the save"])
+def test_rename_keeps_a_hidden_bill_that_becomes_visible_meanwhile(step, monkeypatch):
+    from finance.lifecycle_services import share_account
+    from finance.models import RecurringSeriesMember
+
+    ann, ben, item, _earlier = _item_and_earlier_copy()
+    account = make_account(ben)
+    charge = make_transaction(ben, account, on=date(2026, 12, 1), amount_minor=-4_321)
+    bill = _bill(ann, "gym")
+    RecurringSeriesMember.objects.create(series=bill, transaction=charge)
+    PlannedItem.objects.filter(pk=item.pk).update(replaces_series=bill)
+    go_on = getattr(planning_views, step)
+
+    def share_then_go_on(*args, **kwargs):
+        share_account(ben.user, account.pk, "lent")
+        return go_on(*args, **kwargs)
+
+    monkeypatch.setattr(planning_views, step, share_then_go_on)
+    client = signed_in(ann)
+    if step != "_form":
+        assert "Synthetic gym" not in client.get(reverse("planned-item-edit", args=[item.pk])).content.decode()
+    response = client.post(reverse("planned-item-edit", args=[item.pk]), {
+        "name": "Synthetic Renamed", "kind": "expense", "amount": "1500", "start_date": "2027-03-15",
+        "cadence": "annual", "scope": "household"})
+    assert response.status_code == 302
+    item.refresh_from_db()
+    assert (item.name, item.replaces_series_id) == ("Synthetic Renamed", bill.pk)

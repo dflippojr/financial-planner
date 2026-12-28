@@ -12,14 +12,15 @@ from .cash_flow import cash_flow_report, selected_accounts
 from .households import current_household
 from .audit_services import changed_names, owned_audience, record, snapshot
 from .edit_permission_services import (
-    blank_links,
     changes_on_stored,
     check_can_edit,
+    hidden_links,
     load_stored,
     save_changed_columns,
     shown_values,
     stored_choice,
     stored_columns,
+    without_hidden_blanks,
 )
 from .bill_grouping import eligible_bill_charges, group_bills, stored_charge_ids
 from .lifecycle_services import lock_actor_household
@@ -575,11 +576,17 @@ PLANNED_FORM_GROUPS = (
 PLANNED_CLEARED_WHEN_ABSENT = {"end_date": None, "category": None, "replaces_series": None}
 
 
+def hidden_item_links(principal, item):
+    """The links of the item that its edit form cannot offer this member; see hidden_links."""
+    return hidden_links(item, {"replaces_series": visible_rows(RecurringSeries, principal)})
+
+
 @transaction.atomic
-def save_planned_item(principal, payload, *, item=None):
+def save_planned_item(principal, payload, *, item=None, hidden=None):
     """Create or edit a planned item.
 
     An edit starts from the item as stored and the payload that changes_on_stored leaves.
+    `hidden` is hidden_item_links as the request read the item; without it, as of this call.
     """
     person = _person(principal, check_authenticated=False)
     lock_actor_household(person)
@@ -589,10 +596,10 @@ def save_planned_item(principal, payload, *, item=None):
         before = stored = None
     else:
         shown = shown_values(item, PLANNED_FORM_GROUPS)
-        blanks = blank_links(payload, shown, {"replaces_series": visible_rows(RecurringSeries, person)})
+        payload = without_hidden_blanks(payload, hidden_item_links(person, item) if hidden is None else hidden)
         load_stored(item, PlannedItem.objects.select_for_update(of=("self",)))
         check_can_edit(person, item)
-        payload = changes_on_stored(payload, shown, item, PLANNED_FORM_GROUPS, blanks)
+        payload = changes_on_stored(payload, shown, item, PLANNED_FORM_GROUPS)
         before = snapshot(item, PLANNED_AUDIT_FIELDS)
         stored = stored_columns(item)
     household = current_household(person)
@@ -615,7 +622,9 @@ def save_planned_item(principal, payload, *, item=None):
     if "category" in payload:
         item.category = stored_choice(visible_rows(Category, person), payload["category"], item.category_id)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     if "replaces_series" in payload:
-        item.replaces_series = _replacement_series(person, item, payload["replaces_series"])
+        item.replaces_series = stored_choice(
+            visible_rows(RecurringSeries, person), payload["replaces_series"], item.replaces_series_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        )
     if "enabled" in payload:
         item.enabled = payload["enabled"]
     if stored is None:
@@ -640,15 +649,6 @@ def save_planned_item(principal, payload, *, item=None):
 def _record_enabled(person, item):
     record(person, AuditEvent.Action.RECORD_ENABLED if item.enabled else AuditEvent.Action.RECORD_DISABLED,
            AuditEvent.TargetType.PLANNED_ITEM, item.pk, audience=owned_audience(item), fields=["enabled"])
-
-
-def _replacement_series(person, item, chosen):
-    """Keep a series the editor cannot see; they could not have meant to clear it."""
-    if chosen is not None or item.replaces_series_id is None:
-        return stored_choice(visible_rows(RecurringSeries, person), chosen, item.replaces_series_id)
-    if RecurringSeries.objects.visible_to(person).filter(pk=item.replaces_series_id).exists():
-        return None
-    return item.replaces_series
 
 
 @transaction.atomic

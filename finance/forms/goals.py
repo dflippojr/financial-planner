@@ -100,10 +100,12 @@ class SavingsGoalForm(forms.Form):
         widget=forms.DateInput(attrs={"type": "date"}),
     )
 
-    def __init__(self, *args, principal=None, has_household=False, household_only=False, instance=None, **kwargs):
+    def __init__(self, *args, principal=None, has_household=False, household_only=False, instance=None, hidden=None,
+                 **kwargs):
         super().__init__(*args, **kwargs)
         self.principal = principal
         self.instance = instance
+        self.hidden = hidden  # hidden_goal_links of the instance, None for a new goal.
         self.fields["linked_account"].queryset = visible_rows(Account, principal).order_by("name", "pk")  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
         # Keep the current dependency selectable even if it has since been
         # archived, so saving the form does not silently drop the link.
@@ -176,10 +178,7 @@ class SavingsGoalForm(forms.Form):
         person = require_person(self.principal, check_authenticated=False)
         household = current_household(person) if scope == SavingsGoal.Scope.HOUSEHOLD else None
         account = cleaned.get("linked_account")
-        saved_account_id = instance.linked_account_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
-        if account is None and saved_account_id is not None and not visible_rows(Account, person).filter(
-            pk=saved_account_id
-        ).exists():
+        if account is None and "linked_account" in (self.hidden or ()):
             account = instance.linked_account
         owner_id = instance.owner_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
         try:

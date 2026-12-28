@@ -1239,3 +1239,90 @@ def test_edit_is_refused_when_the_form_no_longer_offers_a_linked_record(record, 
     assert response.status_code == 200
     assert "Select a valid choice" in str(response.context["form"].errors[field])
     assert [(_stored(goal), AuditEvent.objects.count())] == seen
+
+
+def _before_the_form(monkeypatch, change):
+    """Run `change` after the edit page has read the goal and before it builds its form."""
+    build = savings_goal_views._form
+
+    def change_then_build(*args, **kwargs):
+        change()
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(savings_goal_views, "_form", change_then_build)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("moment", [_before_the_form, _before_the_save], ids=["before the form", "before the save"])
+def test_rename_keeps_a_hidden_account_that_is_shared_meanwhile(moment, monkeypatch):
+    from finance.lifecycle_services import share_account
+
+    ann, ben, goal = _household_goal()
+    account = make_account(ben)
+    SavingsGoal.objects.filter(pk=goal.pk).update(linked_account=account)
+    moment(monkeypatch, lambda: share_account(ben.user, account.pk, "lent"))
+    response = signed_in(ann).post(reverse("savings-goal-edit", args=[goal.pk]),
+                                   {"name": "Synthetic Trip 2", "target_amount": "500", "scope": "household"})
+    assert response.status_code == 302
+    goal.refresh_from_db()
+    assert (goal.name, goal.linked_account_id) == ("Synthetic Trip 2", account.pk)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("moment", [_before_the_form, _before_the_save], ids=["before the form", "before the save"])
+@pytest.mark.parametrize("hidden", ["private", "income"])
+def test_rename_keeps_an_item_that_the_form_offers_again_meanwhile(hidden, moment, monkeypatch):
+    from finance.models import AuditEvent, PlannedItem
+
+    ann, _ben, goal = _shared_fund()
+    items = PlannedItem.objects.filter(pk=goal.funds_planned_item_id)
+    items.update(**{"scope": "private", "household": None} if hidden == "private" else {"kind": "income"})
+    moment(monkeypatch, lambda: items.update(scope="household", household=goal.household, kind="expense"))
+    assert _post_fund_edit(ann, goal, name="Synthetic Trip 2", funds_planned_item="").status_code == 302
+    item = goal.funds_planned_item_id
+    goal.refresh_from_db()
+    assert (goal.name, goal.funds_planned_item_id) == ("Synthetic Trip 2", item)
+    assert AuditEvent.objects.latest("pk").changed_fields == ["name"]
+
+
+@pytest.mark.django_db
+def test_rename_keeps_an_item_that_the_form_does_not_offer():
+    from finance.models import PlannedItem
+
+    ann, _ben, goal = _shared_fund()
+    item = goal.funds_planned_item_id
+    PlannedItem.objects.filter(pk=item).update(name="Synthetic Wages", kind="income")
+    client = signed_in(ann)
+    assert "Synthetic Wages" not in client.get(reverse("savings-goal-edit", args=[goal.pk])).content.decode()
+    assert _post_fund_edit(ann, goal, name="Synthetic Trip 2", funds_planned_item="").status_code == 302
+    goal.refresh_from_db()
+    assert (goal.name, goal.funds_planned_item_id) == ("Synthetic Trip 2", item)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("field", ["linked_account", "funds_planned_item"])
+def test_removed_link_is_removed_when_the_record_is_made_private_meanwhile(field, monkeypatch):
+    ann, _ben, goal = _shared_fund()
+    if field == "linked_account":
+        SavingsGoal.objects.filter(pk=goal.pk).update(share_of_account=False, funds_planned_item=None)
+        goal.refresh_from_db()
+    record = getattr(goal, field)
+    change = {"scope": "private", "household": None} | ({"share_mode": ""} if field == "linked_account" else {})
+    _before_the_save(monkeypatch, lambda: type(record).objects.filter(pk=record.pk).update(**change))
+    assert _post_fund_edit(ann, goal, **{field: ""}).status_code == 302
+    goal.refresh_from_db()
+    assert getattr(goal, field) is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("moment", [_before_the_form, _before_the_save], ids=["before the form", "before the save"])
+def test_rename_gives_no_date_from_an_item_that_was_hidden(moment, monkeypatch):
+    from finance.models import PlannedItem
+
+    ann, _ben, goal = _shared_fund(target_date=None)
+    items = PlannedItem.objects.filter(pk=goal.funds_planned_item_id)
+    items.update(scope="private", household=None)
+    moment(monkeypatch, lambda: items.update(scope="household", household=goal.household))
+    assert _post_fund_edit(ann, goal, name="Synthetic Trip 2", funds_planned_item="").status_code == 302
+    goal.refresh_from_db()
+    assert (goal.name, goal.target_date) == ("Synthetic Trip 2", None)

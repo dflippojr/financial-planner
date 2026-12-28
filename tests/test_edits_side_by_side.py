@@ -2,10 +2,13 @@
 
 The expected record follows the rule in docs/requirements.md ("An edit starts from
 the record as stored") and is worked out here from plain values, without the services.
+What the editor could see is taken from before the other member's change, as the request
+reads it. The change comes at two moments: before the form is built, and while the save
+waits for its locks.
 The combinations are complete, so there is nothing random. Synthetic data only.
 """
 
-from datetime import date
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +16,9 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from finance import savings_goal_services
 from finance.budget_services import save_budget
+from finance.forms import SavingsGoalForm
 from finance.models import (
     Account,
     Budget,
@@ -24,8 +29,8 @@ from finance.models import (
     RecurringSeries,
     SavingsGoal,
 )
-from finance.planning_services import save_planned_item
-from finance.savings_goal_services import save_savings_goal
+from finance.planning_services import hidden_item_links, save_planned_item
+from finance.savings_goal_services import hidden_goal_links, save_savings_goal
 from tests.test_sinking_funds import make_account, make_household, make_item, make_person
 
 pytestmark = pytest.mark.django_db
@@ -64,6 +69,7 @@ GOAL_FIELDS = ("name", "target_amount_minor", "target_date", "priority", "time_s
 GOAL_GROUPS = [(name,) for name in GOAL_FIELDS[:7]] + [GOAL_FIELDS[7:9], GOAL_FIELDS[9:]]
 FUND = GOAL_FIELDS[9:]
 NEXT, ENDED = date(2090, 3, 15), date(2020, 6, 1)
+NOON = datetime(2026, 1, 1, 12, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -120,6 +126,16 @@ def _taken(p, item):
 
 MANUAL = {"manual_amount_minor": 9_000, "manual_amount_date": date(2026, 1, 1)}
 PRIVATE = {"scope": "private", "household": None}
+HIDE = PRIVATE | {"share_mode": ""}
+
+
+def _account(pk, **values):
+    Account.objects.filter(pk=pk).update(**values)
+
+
+def _show(p):
+    return {"scope": "household", "household": p.household}
+
 
 GOALS_AS_READ = {
     "plain": lambda p: _no_fund(p),
@@ -130,6 +146,10 @@ GOALS_AS_READ = {
     "fund for an item, with money": lambda p: _fund(p, p.first, p.one, 40_000),
     "fund for an item, without a date": lambda p: (_fund(p, p.first, p.one), _put(p, target_date=None)),
     "fund for a hidden item": lambda p: (_fund(p, p.first, p.one), _item(p.one, **PRIVATE)),
+    "fund for a hidden item, without a date": lambda p: (
+        _fund(p, p.first, p.one), _item(p.one, **PRIVATE), _put(p, target_date=None)),
+    "fund for an item that is income": lambda p: (_fund(p, p.first, p.one), _item(p.one, kind="income")),
+    "plain with a hidden account": lambda p: (_put(p, linked_account_id=p.first), _account(p.first, **HIDE)),
 }
 
 GOAL_CHANGES = {
@@ -149,16 +169,24 @@ GOAL_CHANGES = {
     "first item changed": lambda p: _item(p.one, amount_minor=130_000, start_date=date(2090, 5, 1)),
     "first item taken": lambda p: _taken(p, p.one),
     "second item taken": lambda p: _taken(p, p.two),
-    "first account private": lambda p: Account.objects.filter(pk=p.first).update(**PRIVATE, share_mode=""),
-    "second account private": lambda p: Account.objects.filter(pk=p.second).update(**PRIVATE, share_mode=""),
+    "first account private": lambda p: _account(p.first, **HIDE),
+    "second account private": lambda p: _account(p.second, **HIDE),
+    "first account shared": lambda p: _account(p.first, **_show(p), share_mode="lent"),
+    "first item shared": lambda p: _item(p.one, **_show(p), kind="expense"),
+    "item replaced by a hidden one": lambda p: (
+        SavingsGoal.objects.filter(pk=p.goal.pk, share_of_account=True).update(funds_planned_item_id=p.two),
+        _item(p.two, **PRIVATE)),
+    "account replaced by a hidden one": lambda p: (
+        SavingsGoal.objects.filter(pk=p.goal.pk, share_of_account=False).update(linked_account_id=p.second),
+        _account(p.second, **HIDE)),
     "amount and date": lambda p: _put(p, target_amount_minor=60_000, target_date=date(2090, 8, 1)),
     "date cleared": lambda p: _put(p, target_date=None),
     "manual amount": lambda p: SavingsGoal.objects.filter(pk=p.goal.pk, share_of_account=False).update(
         manual_amount_minor=9_500, manual_amount_date=date(2026, 2, 2)),
     "name, rank and order": lambda p: _put(p, name="Synthetic Other", priority=7, time_sensitive=True,
                                            depends_on_id=p.after),
-    "complete": lambda p: _put(p, completed_at=timezone.now()),
-    "archived": lambda p: _put(p, status="archived", archived_at=timezone.now()),
+    "complete": lambda p: _put(p, completed_at=NOON),
+    "archived": lambda p: _put(p, status="archived", archived_at=NOON),
 }
 
 GOAL_EDITS = {
@@ -203,16 +231,22 @@ def _form_takes(sent):
     )
 
 
-def _expected_goal(p, shown, stored, sent):
-    """The saved goal by the documented rule, or REFUSED."""
+def _offered(p):
+    """The ids of the accounts and planned items that the form offers now: all of them are Ben's."""
+    return {"linked_account_id": set(Account.objects.filter(scope="household").values_list("pk", flat=True)),
+            "funds_planned_item_id": set(PlannedItem.objects.filter(scope="household", kind="expense")
+                                         .values_list("pk", flat=True))}
+
+
+def _expected_goal(p, shown, stored, sent, hidden):
+    """The saved goal by the documented rule, or REFUSED. `hidden` are the links not offered at the read."""
     accounts = {row["pk"]: row for row in Account.objects.values("pk", "scope")}
     items = {row["pk"]: row for row in PlannedItem.objects.values("pk", "scope", "kind", "amount_minor", "start_date")}
     money = sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
     taken = set(SavingsGoal.objects.exclude(pk=p.goal.pk).values_list("funds_planned_item_id", flat=True))
     expects_item = sent["funds_planned_item_id"] is not None
-    # A blank link to a record that the editor cannot see is no choice: it stays as stored.
-    unseen = [name for name, rows in (("linked_account_id", accounts), ("funds_planned_item_id", items))
-              if sent[name] is None and shown[name] is not None and rows[shown[name]]["scope"] == "private"]
+    # A blank link that the form could not offer is no choice: it stays as stored.
+    unseen = [name for name in hidden if sent[name] is None]
     if sent["scope"] != shown["scope"]:
         unseen = [name for name in unseen if name != "funds_planned_item_id"]
     sent = sent | {name: shown[name] for name in unseen}
@@ -225,9 +259,6 @@ def _expected_goal(p, shown, stored, sent):
 
     account, item = result["linked_account_id"], result["funds_planned_item_id"]
     kept = stored["linked_account_id"]
-    if account is None and kept is not None and accounts[kept]["scope"] == "private":
-        # An account the editor cannot see is not theirs to remove.
-        account = result["linked_account_id"] = kept
     if account not in (None, kept) and accounts[account]["scope"] == "private":
         return REFUSED
     if money and (not result["share_of_account"] or account != kept or result["scope"] != stored["scope"]):
@@ -255,7 +286,7 @@ def _expected_goal(p, shown, stored, sent):
         if source is None:
             return REFUSED
         result["target_amount_minor"] = source["amount_minor"]
-    if result["target_date"] is None and sent["target_date"] is None:
+    if result["target_date"] is None and sent["target_date"] is None and "funds_planned_item_id" not in unseen:
         if source is not None:
             result["target_date"] = source["start_date"] if source["start_date"] != ENDED else None
         elif expects_item and shown["target_date"] is not None:
@@ -264,53 +295,101 @@ def _expected_goal(p, shown, stored, sent):
     return result
 
 
-def _save_goal(p, earlier, sent):
+def _save_goal(p, earlier, sent, hidden, change):
     objects = {"depends_on_id": ("depends_on", SavingsGoal), "linked_account_id": ("linked_account", Account),
                "funds_planned_item_id": ("funds_planned_item", PlannedItem)}
     payload = {}
     for name, value in sent.items():
         key, model = objects.get(name, (name, None))
         payload[key] = value if model is None or value is None else SimpleNamespace(pk=value)
+    lock = savings_goal_services.lock_actor_household
     try:
-        with transaction.atomic():
-            save_savings_goal(p.ann, payload, goal=earlier)
+        with transaction.atomic(), pytest.MonkeyPatch.context() as patch:
+            # The change is stored while the save waits for the household's locks.
+            patch.setattr(savings_goal_services, "lock_actor_household", lambda person: (change(), lock(person))[1])
+            save_savings_goal(p.ann, payload, goal=earlier, hidden=hidden)
     except (ValidationError, PermissionDenied):
         return False
     return True
 
 
-@pytest.mark.parametrize("as_read", GOALS_AS_READ)
-def test_goal_edit_beside_another_members_change(as_read, planning):
-    p = planning
-    GOALS_AS_READ[as_read](p)
-    shown = _goal_values(p)
-    form = {name: shown[name] for name in GOAL_FIELDS}
-    if as_read == "fund for a hidden item":
-        form["funds_planned_item_id"] = None
+def _form_accepts(p, earlier, sent, hidden):
+    """Whether the edit form takes these values, built and checked now for the copy read earlier."""
+    data = {"name": sent["name"], "target_amount": (sent["target_amount_minor"] or 0) / 100 or "",
+            "manual_amount": "" if sent["manual_amount_minor"] is None else sent["manual_amount_minor"] / 100}
+    data |= {name: sent[name] or "" for name in ("target_date", "priority", "scope", "manual_amount_date")}
+    data |= {name.removesuffix("_id"): sent[name] or "" for name in (*FUND[1:], "depends_on_id")}
+    data |= {name: "on" for name in ("time_sensitive", "share_of_account") if sent[name]}
+    return SavingsGoalForm(data, principal=p.ann, has_household=True, instance=earlier, hidden=hidden).is_valid()
 
-    def case(change, edit):
+
+def _goal_as_read(p, as_read):
+    """The goal's values at the read, its links that the form does not offer, and what the form then sends."""
+    GOALS_AS_READ[as_read](p)
+    shown, offered = _goal_values(p), _offered(p)
+    hidden = {name for name in offered if shown[name] is not None and shown[name] not in offered[name]}
+    return shown, hidden, {name: None if name in hidden else shown[name] for name in GOAL_FIELDS}
+
+
+def _goal_cases(p, shown, hidden, form, edits, before_the_form, stopped):
+    """Label and runner of each case; `stopped` collects the ones that the form refuses."""
+    def case(label, change, edit):
         def run():
             earlier = SavingsGoal.objects.get(pk=p.goal.pk)
-            GOAL_CHANGES[change](p)
-            stored = _goal_values(p)
-            expected = _expected_goal(p, shown, stored, sent)
+            seen = hidden_goal_links(p.ann, earlier)
+            assert {f"{name}_id" for name in seen} == hidden
+            point = transaction.savepoint()
+            change(p)
+            stored, offered = _goal_values(p), _offered(p)
             money = sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
-            saved = _save_goal(p, earlier, sent)
+            expected = _expected_goal(p, shown, stored, sent, hidden)
+            if before_the_form and not _form_accepts(p, earlier, sent, seen):
+                stopped.append(label)
+                gone = any(sent[name] not in offered[name] | {None} for name in offered)
+                taken = SavingsGoal.objects.exclude(pk=p.goal.pk).filter(
+                    funds_planned_item_id=sent["funds_planned_item_id"] or 0).exists()
+                # The form refuses more than the save: a link it no longer offers, or a check of the older copy.
+                return expected, expected if gone or taken or edit not in ("nothing", "name") else "form refused"
+            if not before_the_form:
+                transaction.savepoint_rollback(point)
+            saved = _save_goal(p, earlier, sent, seen, (lambda: None) if before_the_form else (lambda: change(p)))
             got = _goal_values(p)
-            assert money == sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
-            if not saved:
-                assert got == stored, (change, edit)
-                got = REFUSED
-            return expected, got
+            if saved:
+                assert money == sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
+            elif before_the_form:
+                assert got == stored, label
+            return expected, got if saved else REFUSED
 
         sent = form | GOAL_EDITS[edit](p, shown)
         return run if _form_takes(sent) else None
 
-    cases = [(f"{change} / {edit}", case(change, edit)) for change in GOAL_CHANGES for edit in GOAL_EDITS]
-    wrong, saved, refused = _compare([(label, run) for label, run in cases if run is not None])
+    cases = [(label := f"{change} / {edit}", case(label, GOAL_CHANGES[change], edit))
+             for change in GOAL_CHANGES for edit in edits]
+    return [(label, run) for label, run in cases if run is not None]
+
+
+@pytest.mark.parametrize("as_read", GOALS_AS_READ)
+def test_goal_edit_beside_a_change_during_the_save(as_read, planning):
+    shown, hidden, form = _goal_as_read(planning, as_read)
+    wrong, saved, refused = _compare(_goal_cases(planning, shown, hidden, form, GOAL_EDITS, False, []))
     print(f"goal, {as_read}: {saved} saved, {refused} refused, {len(wrong)} differ")
     assert not wrong, wrong[:5]
     assert saved and refused
+
+
+FORM_EDITS = ("nothing", "name", "blank date", "account", "no account", "share off", "item", "no item",
+              "no item, blank date")
+
+
+@pytest.mark.parametrize("as_read", GOALS_AS_READ)
+def test_goal_edit_beside_a_change_before_the_form(as_read, planning):
+    shown, hidden, form = _goal_as_read(planning, as_read)
+    stopped = []
+    wrong, saved, refused = _compare(_goal_cases(planning, shown, hidden, form, FORM_EDITS, True, stopped))
+    print(f"goal, before the form, {as_read}: {saved + refused} cases, {len(stopped)} stopped by the form, "
+          f"{len(wrong)} differ")
+    assert not wrong, wrong[:5]
+    assert saved + refused > len(stopped)
 
 
 # -- planned items --
@@ -334,6 +413,10 @@ def test_planned_item_edit_beside_another_members_change(hidden, planning):
     p = planning
     dining, travel = p.household.categories.order_by("pk").values_list("pk", flat=True)[:2]
     mine, mine_too, theirs = _bill(p.ann, "gym"), _bill(p.ann, "phone"), _bill(p.ben, "water")
+
+    def bill_owner(pk, person):
+        RecurringSeries.objects.filter(pk=pk).update(person=person)
+
     PlannedItem.objects.filter(pk=p.one).update(
         owner=p.ann, end_date=date(2091, 1, 1), cadence="monthly", category_id=dining,
         replaces_series_id=theirs if hidden else mine)
@@ -343,8 +426,10 @@ def test_planned_item_edit_beside_another_members_change(hidden, planning):
         "cadence": {"cadence": "annual"}, "category": {"category_id": travel}, "no category": {"category_id": None},
         "my bill": {"replaces_series_id": mine_too}, "their bill": {"replaces_series_id": theirs},
         "no bill": {"replaces_series_id": None}, "disabled": {"enabled": False},
+        "my bill hidden": lambda: bill_owner(mine, p.ben), "their bill visible": lambda: bill_owner(theirs, p.ann),
     }
-    edits = {key: value for key, value in changes.items() if key not in ("their bill", "disabled")} | {
+    edits = {key: value for key, value in changes.items() if key != "their bill" and "bill " not in key
+             and key != "disabled"} | {
         "amount and start": {"amount_minor": 6, "start_date": date(2090, 5, 5)}, "private": {"scope": "private"}}
 
     def values():
@@ -356,18 +441,20 @@ def test_planned_item_edit_beside_another_members_change(hidden, planning):
     def case(change, edit):
         def run():
             earlier = PlannedItem.objects.get(pk=p.one)
-            PlannedItem.objects.filter(pk=p.one).update(**changes[change])
+            seen = hidden_item_links(p.ann, earlier)
+            if callable(changes[change]):
+                changes[change]()
+            else:
+                PlannedItem.objects.filter(pk=p.one).update(**changes[change])
             stored, sent = values(), form | edits[edit]
-            # A bill of another member is not shown, so a blank there is no choice.
+            # A bill that was not shown at the read: a blank there is no choice, whoever sees it now.
             choice = sent | ({"replaces_series_id": theirs} if hidden and sent["replaces_series_id"] is None else {})
             expected = _groups_over_stored(shown, stored, choice, ITEM_GROUPS)
-            if expected["replaces_series_id"] is None and stored["replaces_series_id"] == theirs:
-                expected["replaces_series_id"] = theirs
             expected["household_id"] = p.household.pk if expected["scope"] == "household" else None
             linked = {"category_id": Category, "replaces_series_id": RecurringSeries}
             payload = {name.removesuffix("_id"): linked[name].objects.get(pk=value) if name in linked and value
                        else value for name, value in sent.items()}
-            save_planned_item(p.ann, payload, item=earlier)
+            save_planned_item(p.ann, payload, item=earlier, hidden=seen)
             return expected, values()
         return run
 
