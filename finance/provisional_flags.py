@@ -57,7 +57,7 @@ def settle_provisional_rows(account, cutover):
 
     A link saved with a later cut-over, or in balances mode, will never send
     those days, so the file's row is the only copy. check_cutover has already
-    refused a later cut-over past any SimpleFIN row.
+    refused a later cut-over past any row this link supplied.
     """
     rows = Transaction.objects.filter(account=account, status=Transaction.Status.ACTIVE, provisional_day__isnull=False)
     if cutover is not None:

@@ -60,7 +60,7 @@ def _seed():
         "transaction edit": (
             f"/transactions/{transaction.pk}/edit/",
             "Correct transaction",
-            "main form[method=post]:not([action])",
+            "main form[method=post][data-unsaved-section=Correction]",
         ),
         "account balances": (f"/accounts/{account.pk}/balances/", "Record balance", "main table"),
     }

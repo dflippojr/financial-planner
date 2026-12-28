@@ -525,6 +525,7 @@ OBJECT_ROUTES = {
             ),
         },
     ),
+    "transaction-unlink-refund": ObjectRoute(_manual, post_only=True, body_reason=_PATH_ONLY),
     "planned-item-edit": ObjectRoute(
         lambda s: {"item_id": s.planned.pk},
         body={
@@ -576,6 +577,9 @@ OBJECT_ROUTES = {
         body_reason=_VALUES,
     ),
     "savings-goal-fund-undo": ObjectRoute(
+        lambda s: {"goal_id": s.fund.pk, "entry_id": s.fund_entry.pk}, post_only=True, body_reason=_PATH_ONLY
+    ),
+    "savings-goal-fund-free-payment": ObjectRoute(
         lambda s: {"goal_id": s.fund.pk, "entry_id": s.fund_entry.pk}, post_only=True, body_reason=_PATH_ONLY
     ),
     "fund-shortfall": ObjectRoute(

@@ -4,6 +4,14 @@
 {% block content %}
 <h1 class="mb-4 text-2xl font-bold">Correct transaction</h1>
 {% include "finance/_messages.html" %}
+{% if unlink_first %}
+<div role="alert" class="alert alert-error mb-6 max-w-2xl flex flex-wrap" data-unlink-first>
+  <span class="min-w-0 break-words">{{ unlink_first }}</span>
+  {% for refund in refunds_to_unlink %}
+  <a class="btn btn-sm min-h-11 h-auto max-w-full whitespace-normal break-words" href="{% url 'transaction-edit' refund.pk %}#linked-refund">{% if refund.pk == transaction.pk %}Go to Unlink{% else %}Open refund {{ refund.transaction_date }} · {{ refund.description }} · {{ refund.amount_display|amount_text }}{% endif %}</a>
+  {% endfor %}
+</div>
+{% endif %}
 <p class="mb-4 opacity-80">{{ transaction.account.name }} · {{ transaction.import_batch.get_source_display }} · {{ transaction.currency }}</p>
 {% if transaction.provisional_day %}
 <div role="status" class="alert {% if transaction.needs_gap_confirmation or provisional_overtaken %}alert-warning{% else %}alert-info{% endif %} mb-6 max-w-2xl flex flex-wrap">
@@ -57,7 +65,7 @@
 {% endif %}
 <p class="mb-8 max-w-lg text-sm"><a class="btn btn-link min-h-11" href="{% url 'category-list' %}">Manage categories</a></p>
 {% endif %}
-<form method="post" class="mb-8 max-w-lg" data-unsaved-section="Correction"{% if form.is_bound %} data-unsaved{% endif %}>
+<form method="post" action="{% url 'transaction-edit' transaction.pk %}" class="mb-8 max-w-lg" data-unsaved-section="Correction"{% if form.is_bound %} data-unsaved{% endif %}>
   {% csrf_token %}
   {% include "finance/_form_fields.html" %}
   <div class="flex flex-wrap gap-2">
@@ -139,7 +147,15 @@
 <script src="{% static 'js/transaction-split.js' %}"></script>
 {% endif %}
 {% if refund_link %}
-<div role="status" class="alert alert-info mb-8">This refund is linked to a purchase on {{ refund_link.original.transaction_date }} and inherits that category.</div>
+<section class="mb-8 max-w-lg" id="linked-refund" aria-labelledby="linked-refund-heading">
+  <h2 id="linked-refund-heading" class="mb-3 text-xl font-semibold">Linked refund</h2>
+  <div role="status" class="alert alert-info mb-3">This refund is linked to a purchase on {{ refund_link.original.transaction_date }} and inherits that category.</div>
+  <p class="mb-3 text-sm opacity-80">If the link is wrong, unlink it. The transaction then counts as if it had never been linked, for everyone who can see it. If it still has the purchase's category, it gets its own one back, if it had one. Other refunds of that purchase stay linked.</p>
+  <form method="post" action="{% url 'transaction-unlink-refund' transaction.pk %}">
+    {% csrf_token %}
+    <button type="submit" class="btn btn-outline">Unlink refund</button>
+  </form>
+</section>
 {% elif refund_link_stands %}
 <div role="status" class="alert alert-info mb-8">{{ refund_link_stands }}</div>
 {% elif can_link_refund %}

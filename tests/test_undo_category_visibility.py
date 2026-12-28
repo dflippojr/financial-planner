@@ -340,14 +340,15 @@ def test_transfer_unmark_keeps_a_category_the_actor_can_no_longer_see():
     assert pair.status == TransferPair.Status.UNDONE
 
 
-def test_same_household_transfer_unmark_still_restores_the_category():
+def test_same_household_transfer_unmark_keeps_the_newer_category():
     owner, _other, household, out_leg, pair = _transfer_setup()
+    before_categories = _category_history(out_leg)
 
     undo_transfer_pair(owner, pair.pk)
 
     out_leg.refresh_from_db()
-    assert out_leg.category_id == groceries(household).pk
-    assert _category_history(out_leg)[-1][1:] == ("Dining", "Groceries")
+    assert out_leg.category_id == dining(household).pk
+    assert _category_history(out_leg) == before_categories
 
 
 def test_rule_reversal_to_uncategorized_never_names_a_category_the_actor_cannot_see():
@@ -377,7 +378,7 @@ def test_rule_reversal_to_uncategorized_never_names_a_category_the_actor_cannot_
     assert not any(NEW_NAME in str(row) for row in _history(txn))
 
 
-def test_transfer_unmark_to_uncategorized_never_names_a_category_the_actor_cannot_see():
+def test_transfer_unmark_of_a_newer_category_never_names_one_the_actor_cannot_see():
     owner, other = make_person("owner"), make_person("other")
     household = make_household(owner, other)
     checking = make_account(owner)
@@ -394,14 +395,15 @@ def test_transfer_unmark_to_uncategorized_never_names_a_category_the_actor_canno
         reasons=["synthetic"],
     )
     confirm_transfer_pair(owner, pair.pk)
-    assign_category(owner, out_leg.pk, dining(household).pk)
+    newer = dining(household)
+    assign_category(owner, out_leg.pk, newer.pk)
     leave_household(owner)
     rename_category(other, dining(household).pk, NEW_NAME)
 
     undo_transfer_pair(owner, pair.pk)
 
     out_leg.refresh_from_db()
-    assert out_leg.category_id is None
+    assert out_leg.category_id == newer.pk
     assert not any(NEW_NAME in str(row) for row in _history(out_leg))
 
 

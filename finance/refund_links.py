@@ -4,6 +4,7 @@ A link lasts only while its original counts (#570): archiving the original
 deletes it, and marking the original as a transfer leg drops it for the
 viewers who see both legs until the pair is unmarked. Marking the original as an
 untracked transfer deletes it too; undoing a bulk mark restores it (#797).
+A member undoes a link in refund_unlink.
 """
 
 import re
@@ -128,11 +129,16 @@ def transaction_is_linked_refund(txn):
 def apply_inherited_category(person, refund, category, record_history=record_text_history, *, boundary=None):
     """Make a linked refund follow its original's category, through the actor's category boundary.
 
-    A category the actor cannot see is refused: the refund keeps its own. Returns
-    whether the refund now holds `category`.
+    A category the actor cannot see is refused: the refund keeps its own. One that
+    was given to the refund itself and is replaced here goes to the link, for the
+    unlink to put back (#1091). Returns whether the refund now holds `category`.
     """
     boundary = boundary or CategoryBoundary(person)
-    return boundary.write(refund, category, Transaction.CategorySource.INHERITED, record_history)
+    own = None if refund.category_source == Transaction.CategorySource.INHERITED else _own_category(refund)
+    written = boundary.write(refund, category, Transaction.CategorySource.INHERITED, record_history)
+    if written and own is not None:
+        RefundLink.objects.filter(refund=refund).update(**own)
+    return written
 
 
 def locked_refund_links(original_ids):
@@ -451,7 +457,10 @@ def dropped_refund_links(original_ids):
     links = list(
         RefundLink.objects.filter(original_id__in=original_ids)
         .order_by("pk")
-        .values("pk", "refund_id", "original_part_id", "original_id")
+        .values(
+            "pk", "refund_id", "original_part_id", "original_id",
+            "category_id_before_link", "category_source_before_link",
+        )
     )
     drops = {}
     for link_id, person_id, pair_id in (
@@ -582,7 +591,12 @@ def restore_dropped_refund_links(original, saved_links, refunds_by_id, locked_dr
             - set(item.get("marked_pair_ids", []))
         ):
             continue
-        link = RefundLink.objects.create(refund=refund, original=original, original_part_id=part_id)
+        # A link saved before #1091 has no earlier category: unknown, as on the link itself.
+        link = RefundLink.objects.create(
+            refund=refund, original=original, original_part_id=part_id,
+            category_id_before_link=item.get("category_id_before_link"),
+            category_source_before_link=item.get("category_source_before_link"),
+        )
         DeletedRefundLink.objects.filter(refund=refund).delete()
         record_text_history(refund, actor, TransactionCorrectionHistory.Field.REFUND_LINK, "unlinked", "linked")
         _restore_drops(link, item.get("drops", []), locked_drop_rows, actor)
@@ -592,11 +606,12 @@ def restore_dropped_refund_links(original, saved_links, refunds_by_id, locked_dr
     return restored
 
 
-def restore_refund_categories(original, actor, record_history=record_text_history):
+def restore_refund_categories(original, actor, record_history=record_text_history, *, copies_only=False):
     """Keep linked refunds in their original's category, as assign_category does.
 
     A refund linked to a part of a split original follows that part, since a
-    split original's own category is empty. A refund already there is untouched.
+    split original's own category is empty. A refund already there is untouched,
+    and with `copies_only` so is one that was given its own category since.
     """
     refunds = (
         refunds_following_originals(
@@ -612,6 +627,8 @@ def restore_refund_categories(original, actor, record_history=record_text_histor
     whole_category = None if original.category_id is None else Category.objects.get(pk=original.category_id)
     boundary = CategoryBoundary(actor)
     for refund in refunds:
+        if copies_only and refund.category_source != Transaction.CategorySource.INHERITED:
+            continue
         part = parts.get(refund.pk)
         new_category = whole_category if part is None else part.category
         if refund.category != new_category:
@@ -665,6 +682,17 @@ def refund_rows_touching(transaction_ids):
 def account_ids_in_refunds_touching_transactions(transaction_ids):
     """Account pks for every side of refund links that include any of these transactions."""
     return refund_counterpart_account_ids(transaction_ids)
+
+
+def _own_category(refund):
+    """The category a refund has of its own, as its link stores it for the unlink.
+
+    A copy that an ended link left behind (an archived purchase, a transfer
+    mark) is not the refund's own, so it is stored as none.
+    """
+    if refund.category_source == Transaction.CategorySource.INHERITED:
+        return {"category_id_before_link": None, "category_source_before_link": Transaction.CategorySource.UNSET}
+    return {"category_id_before_link": refund.category_id, "category_source_before_link": refund.category_source}
 
 
 @refund_dependency_transaction
@@ -721,7 +749,9 @@ def link_refund(principal, refund_id, original_id, original_part_id=None):
         inherited = original_part.category
     elif original_part_id is not None:
         raise ValidationError(SPLIT_PART_MISMATCH)
-    link = RefundLink.objects.create(refund=refund, original=original, original_part=original_part)
+    link = RefundLink.objects.create(
+        refund=refund, original=original, original_part=original_part, **_own_category(refund)
+    )
     DeletedRefundLink.objects.filter(refund=refund).delete()
     record_text_history(
         refund,

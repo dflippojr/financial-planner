@@ -261,7 +261,7 @@ def _plan_goals(principal, scope):
     )
     if scope:
         goals = goals.filter(scope=scope)
-    return list(goals.select_related("depends_on", "funds_planned_item"))
+    return list(goals.select_related("owner", "depends_on", "funds_planned_item"))
 
 
 def _goal_row(goal, progress, *, funded_index, months):

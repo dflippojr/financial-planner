@@ -317,6 +317,7 @@ urlpatterns = [
         name="transaction-untracked-transfer",
     ),
     path("transactions/<int:transaction_id>/refund/", transaction_views.transaction_link_refund, name="transaction-link-refund"),
+    path("transactions/<int:transaction_id>/refund/unlink/", transaction_views.transaction_unlink_refund, name="transaction-unlink-refund"),
     path("categories/", RedirectView.as_view(pattern_name="category-list", permanent=True, query_string=True)),
     path(
         "categories/rules/",
@@ -383,6 +384,11 @@ urlpatterns = [
         "planning/goals/<int:goal_id>/fund/entries/<int:entry_id>/undo/",
         fund_views.fund_undo,
         name="savings-goal-fund-undo",
+    ),
+    path(
+        "planning/goals/<int:goal_id>/fund/entries/<int:entry_id>/free-payment/",
+        fund_views.fund_free_payment,
+        name="savings-goal-fund-free-payment",
     ),
     path("planning/goals/<int:goal_id>/edit/", savings_goal_views.savings_goal_edit, name="savings-goal-edit"),
     path("planning/goals/<int:goal_id>/complete/", savings_goal_views.savings_goal_complete, name="savings-goal-complete"),

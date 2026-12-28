@@ -205,6 +205,10 @@ def test_populated_database_migrates_to_head(start):
         assert not new_apps.get_model("finance", "TransactionCorrectionHistory").objects.filter(
             refund_original_id__isnull=False
         ).exists()
+        # 0110 (#1091) stores a refund's category from before its link, and guesses nothing for old links.
+        links = new_apps.get_model("finance", "RefundLink")
+        assert links.objects.exists()
+        assert not links.objects.exclude(category_id_before_link=None, category_source_before_link=None).exists()
         assert {key: _total(target) for key, target in MOVED_MONEY.items()} == moved
         assert not new_apps.get_model("finance", "RecurringSeries").objects.filter(
             display_name=DELETED_SERIES_NAME
@@ -289,6 +293,8 @@ def test_populated_database_migrates_to_head(start):
             "Synthetic Casey": ([], []),
         }
 
+        # 0111 (#1111): its table is newer than the start, so its rows join here, go back past it and come forward.
+        fund_entries = builder.add_fund_entries(new_apps)
         # 0103 goes back and forward again on the same rows and changes nothing more.
         settled, settled_money = _counts(), _money(money_queries)
         # 0105's table is new and empty, and going back drops only that one.
@@ -298,5 +304,9 @@ def test_populated_database_migrates_to_head(start):
             MigrationExecutor(connection).migrate(step)
             assert (_counts(), _money(money_queries)) == (step_counts, settled_money)
         assert Series.objects.get(display_name="Synthetic coded").merchant_key == "synthetic coded"
+        assert len(fund_entries) == 5 and builder.fund_entry_facts(new_apps) == fund_entries
+        # The app put nothing back before 0111, so it marks no stored entry as the app's.
+        assert not new_apps.get_model("finance", "FundEntry").objects.filter(by_app=True).exists()
+        print(f"fund entries through 0111: {len(fund_entries)} kept, 0 marked as the app's")
     finally:
         MigrationExecutor(connection).migrate(head)

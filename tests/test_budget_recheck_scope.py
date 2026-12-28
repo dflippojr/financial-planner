@@ -17,6 +17,7 @@ from finance.bulk_edit_services import (
 from finance.category_services import assign_category
 from finance.models import Account, Alert, Budget, CategoryRule, Membership, Transaction, TransferPair
 from finance.refund_links import link_refund
+from finance.refund_unlink import unlink_refund
 from finance.rule_services import apply_rule, reverse_application, save_category_rule
 from finance.splits import assign_split_part_category, split_transaction, unsplit_transaction
 from finance.transfer_pairing import refresh_transfer_pairs
@@ -210,6 +211,13 @@ def _mark_drops_refund(w):
     return "Shopping", lambda: mark_untracked_transfer(w.owner, purchase.pk)
 
 
+def _unlink(w):
+    # The refund no longer reduces its purchase's category, so that category's spending rises (#1071).
+    purchase = _refund_leaves(w, w.category("Shopping"))
+    refund = purchase.refunds.get().refund
+    return "Shopping", lambda: unlink_refund(w.owner, refund.pk)
+
+
 def _rule(w, **fields):
     return save_category_rule(
         w.owner, owner_kind="household", description_contains="synthetic purchase", account_id=None,
@@ -264,6 +272,7 @@ def _edit_frees_transfer_partner(w):
 CASES = [
     _assign, _clear, _assign_moves_refund, _assign_moves_refund_from_hidden_category, _split_apply, _split_part,
     _unsplit, _bulk_category, _bulk_category_undo, _bulk_unmark, _bulk_mark_undo, _unmark, _mark_drops_refund,
+    _unlink,
     _rule_apply, _rule_reverse, _rule_mark, _rule_mark_reverse, _edit_frees_transfer_partner,
 ]
 

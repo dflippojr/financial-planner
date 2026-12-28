@@ -76,16 +76,6 @@ class CategoryBoundary:
         return True
 
 
-def category_visible_to(person, category):
-    """Whether this person can see the category: None (uncategorized) always counts as visible."""
-    return CategoryBoundary(person).visible(category)
-
-
-def visible_history_label(person, category):
-    """The history label this person may read: a category they cannot see reads as uncategorized."""
-    return CategoryBoundary(person).label(category)
-
-
 def record_text_history(transaction, actor, field_name, previous, new, *, refund_original_id=None):
     if previous == new:
         return

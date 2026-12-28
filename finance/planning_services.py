@@ -477,7 +477,7 @@ def visible_savings_goal_dates(principal, *, today, scope=""):
     # As in the Savings plan, a household view ignores a private balance behind a goal.
     household_only = scope == SavingsGoal.Scope.HOUSEHOLD
     rows = []
-    for goal in goals.select_related("funds_planned_item").order_by("name", "pk"):
+    for goal in goals.select_related("owner", "funds_planned_item").order_by("name", "pk"):
         progress = goal_progress(principal, goal, today=today, household_only=household_only)
         if progress.due_date is None:
             continue

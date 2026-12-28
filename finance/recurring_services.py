@@ -722,64 +722,6 @@ def _detect_for_merchant(key, group, detected):
             used.update(item.pk for item in chain)
 
 
-def _goes_on(earlier, later, beside, cadence):
-    """Whether `earlier` and `later` are one bill that ran beside the charges of `beside`, another bill.
-
-    They must join at the very same amount and without a break in the
-    cadence: an amount only near it can be the other bill's new price. The
-    two charges of the part that ran beside `beside`, next to the join, must
-    lie within its time. One charge is not enough: a bill can be charged
-    twice in the month its price changes.
-    """
-    tolerance = timedelta(days=cadence_tolerance_days(cadence))
-    start, end = beside[0].transaction_date - tolerance, beside[-1].transaction_date + tolerance
-    shared = earlier[-2:] if beside[-1].transaction_date < later[0].transaction_date else later[:2]
-    if len(shared) < 2 or not all(start <= item.transaction_date <= end for item in shared):
-        return False
-    if earlier[-1].amount_minor != later[0].amount_minor:
-        return False
-    if not _in_confirmed_amount_band(shared[0].amount_minor, shared[1].amount_minor):
-        return False
-    joined = earlier + later
-    slops = _step_slops([item.transaction_date for item in joined], cadence)
-    return all(slop <= tolerance.days for slop, _skipped in slops) and _chain_passes_rolling_band(joined)
-
-
-def _untangle(chains):
-    """Give a chain's charges after a price step to the bill that they continue (#1104).
-
-    A chain may go on at another price, because a bill's price rises and
-    falls (#124). With several bills of one merchant the longest chain can
-    run from one that ended into one that goes on, and the charges that the
-    second already had beside the first are left as a chain of their own. That
-    chain shows the mistake: the charges after the step continue it at its own
-    price. The same holds backwards, for a bill that starts beside another.
-    A bill alone never leaves such a chain, so its price may still change.
-    """
-    chains = list(chains)
-    moved = True
-    while moved:
-        moved = False
-        for (index, (cadence, chain)), (other, (other_cadence, bill)) in permutations(enumerate(chains), 2):
-            if cadence != other_cadence:
-                continue
-            for cut in range(2, len(chain) - 1):
-                before, after = chain[:cut], chain[cut:]
-                if _in_confirmed_amount_band(before[-1].amount_minor, after[0].amount_minor):
-                    continue
-                if bill[-1].transaction_date < after[0].transaction_date and _goes_on(bill, after, before, cadence):
-                    chains[index], chains[other] = (cadence, before), (cadence, bill + after)
-                elif before[-1].transaction_date < bill[0].transaction_date and _goes_on(before, bill, after, cadence):
-                    chains[index], chains[other] = (cadence, after), (cadence, before + bill)
-                else:
-                    continue
-                moved = True
-                break
-            if moved:
-                break
-    return chains
-
-
 def _chain_order(chain):
     """Detection's order: longest first."""
     return -len(chain.transaction_ids), chain.merchant_key, chain.cadence
@@ -803,16 +745,7 @@ def detect_recurring_series_with_skips(transactions):
         if len(group) > MAX_CHARGES_PER_MERCHANT:
             skipped.append(key)
             continue
-        found = []
-        _detect_for_merchant(key, group, found)
-        if len(found) > 1:
-            by_pk = {item.pk: item for item in group}
-            chains = [(series.cadence, [by_pk[pk] for pk in series.transaction_ids]) for series in found]
-            found = [
-                series if chain is was else _detected_series(key, *chain)
-                for series, was, chain in zip(found, chains, _untangle(chains), strict=True)
-            ]
-        detected.extend(found)
+        _detect_for_merchant(key, group, detected)
     return _drop_overlaps(detected), sorted(skipped)
 
 
@@ -1193,7 +1126,8 @@ def _overlapping_owner(series_list, item):
 
     Shared transactions mean the same subscription, even after corrected
     amounts or new occurrences change its fingerprint and amount band, so it
-    must never become a second, overlapping series.
+    must never become a second, overlapping series. The exception, two chains
+    that ran side by side, is split before (_keep_side_by_side_apart).
     """
     detected_ids = set(item.transaction_ids)
     best, best_overlap = None, 0
@@ -1213,12 +1147,85 @@ def _confirmed_target(person, item, confirmed, kept_ids):
     return target
 
 
+def _ran_side_by_side(rows, others):
+    """Whether the times of two groups of charges, each oldest first, overlap."""
+    if not rows or not others:
+        return False
+    return rows[0].transaction_date <= others[-1].transaction_date and others[0].transaction_date <= rows[-1].transaction_date
+
+
+def _split_side_by_side(owner, items, rows_by_pk):
+    """For each chain that `owner` refuses: the chain of the charges it holds, and the chains found in the rest."""
+    members = _member_transaction_ids(owner)
+    rows = {item: [rows_by_pk[pk] for pk in item.transaction_ids] for item in items}
+    held = {item: [row for row in rows[item] if row.pk in members] for item in items}
+    own_price = {
+        item: _in_confirmed_amount_band(owner.typical_amount_minor, item.typical_amount_minor) for item in items
+    }
+    kept, refused = [], {}
+    for item in sorted(items, key=lambda item: (own_price[item], _charge_order(held[item][-1])), reverse=True):
+        if all(
+            _ran_side_by_side(held[item], held[other]) or not _ran_side_by_side(rows[item], rows[other])
+            for other in kept
+        ):
+            kept.append(item)
+            continue
+        rest = []
+        _detect_for_merchant(item.merchant_key, [row for row in rows[item] if row.pk not in members], rest)
+        refused[item] = _detected_series(item.merchant_key, item.cadence, held[item]), rest
+    return refused
+
+
+def _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerprints, rows_by_pk):
+    """Let no stored bill take two chains that ran side by side (#1104).
+
+    For a month detection can mix two bills in both of its chains. A bill
+    stored cleanly then shares charges with each, and with both in it the
+    bill would look like a merge and stay mixed. It keeps the chain at its own
+    price, or else the one with the latest charge it holds. Of the other chain
+    it keeps the charges it holds, and the rest is judged on its own.
+
+    A bill takes both when it held both side by side already, or has a charge
+    that a member added by hand, as every merge leaves one.
+
+    The rest can share charges with another bill that also takes a chain, so
+    all chains are judged again until no bill refuses one. A bill refuses only
+    a chain that it holds a charge of, and those charges are settled then.
+    So every round leaves fewer charges to judge, and the rounds end.
+    """
+    owners = confirmed + open_rows
+    chains = [(item, False) for item in detected]  # Each with whether it is settled.
+    while True:
+        chains_of = defaultdict(list)
+        for item, settled in chains:
+            if not settled and item.fingerprint not in dismissed_fingerprints:
+                owner = _preferred_owner(confirmed, owners, item)
+                if owner is not None:
+                    chains_of[owner].append(item)
+        shared = [owner for owner, items in chains_of.items() if len(items) > 1]
+        edited = _ids_with_manual_charges(shared) if shared else set()
+        refused = {}
+        for owner in shared:
+            if owner.pk not in edited:
+                refused |= _split_side_by_side(owner, chains_of[owner], rows_by_pk)
+        if not refused:
+            return sorted((item for item, _settled in chains), key=_chain_order)
+        judged, chains = chains, []
+        for item, settled in judged:
+            if item in refused:
+                own, rest = refused[item]
+                chains += [(own, True), *((part, False) for part in rest)]
+            else:
+                chains.append((item, settled))
+
+
 def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_fingerprints, kept_ids):
     """Attach every overlapping chain for a series before pruning detected members.
 
     Refresh detects $100 and $130 as two clusters. After a merge both still
     overlap the surviving series; applying either cluster with deletion would
-    drop the other amount's detected members and undo the merge.
+    drop the other amount's detected members and undo the merge. Chains that
+    must not share a bill were split before, by _keep_side_by_side_apart.
     """
     pending = defaultdict(list)
     unmatched = []
@@ -1351,6 +1358,144 @@ def _follow_replaced_charges(rows):
             series._member_transaction_ids = None
             _assign_fingerprint(series, held.filter(series=series).values_list("transaction_id", flat=True))
             series.save(update_fields=("fingerprint", "updated_at"))
+
+
+def _confirmed_charges(person):
+    """For each charge of a confirmed bill: the member's own bill that holds it, and the day it was cancelled.
+
+    A household bill that another member cancelled counts as cancelled too,
+    also when this member never confirmed it; the bill is None then. A charge
+    that a sync has replaced is named by the row that replaced it.
+    """
+    held = {}
+    own = RecurringSeries.objects.filter(person=person, status=RecurringSeries.Status.CONFIRMED)
+    others = RecurringSeries.objects.shared_with(person).filter(cancelled_at__isnull=False)  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other shared_with call in the baseline
+    for bills in (own, others):
+        for pk, replacement, series_id, cancelled_at in RecurringSeriesMember.objects.filter(
+            series__in=bills
+        ).values_list("transaction_id", "transaction__retired_by_id", "series_id", "series__cancelled_at"):
+            bill, cancelled_on = held.get(replacement or pk, (series_id if bills is own else None, None))
+            held[replacement or pk] = (bill, cancelled_on or (cancelled_at and timezone.localdate(cancelled_at)))
+    return held
+
+
+def _goes_on(earlier, later, beside, cadence, held):
+    """Whether `earlier` and `later` are one bill that ran beside the charges of `beside`, another bill.
+
+    They must join at the very same amount and without a break in the
+    cadence: an amount only near it can be the other bill's new price. The
+    two charges of the part that ran beside `beside`, next to the join, must
+    lie within its time. One charge is not enough: a bill can be charged
+    twice in the month its price changes.
+
+    `held` is from _confirmed_charges. The first later charge decides for a
+    cancelled bill: dated after the cancel, it is more likely the other
+    bill's, and none of them moves, unless the cancelled bill already holds
+    it. Dated before, the bill goes on, also with the charges after the cancel,
+    as when they arrive one by one. As for "resumed?" the charge's date counts,
+    not when it arrived, since a sync replaces every row. A bill goes on over a
+    skipped period only when this member confirmed it or another one cancelled
+    it, so both members' lists treat that bill alike.
+    """
+    known = {held[item.pk] for item in earlier if item.pk in held}
+    if held.get(later[0].pk) not in known and any(
+        cancelled_on and later[0].transaction_date > cancelled_on for _bill, cancelled_on in known
+    ):
+        return False
+    tolerance = timedelta(days=cadence_tolerance_days(cadence))
+    start, end = beside[0].transaction_date - tolerance, beside[-1].transaction_date + tolerance
+    shared = earlier[-2:] if beside[-1].transaction_date < later[0].transaction_date else later[:2]
+    if len(shared) < 2 or not all(start <= item.transaction_date <= end for item in shared):
+        return False
+    if earlier[-1].amount_minor != later[0].amount_minor:
+        return False
+    if not _in_confirmed_amount_band(shared[0].amount_minor, shared[1].amount_minor):
+        return False
+    joined = earlier + later
+    slops = _step_slops([item.transaction_date for item in joined], cadence)
+    if slops[len(earlier) - 1][1] and not known:
+        return False
+    return all(slop <= tolerance.days for slop, _skipped in slops) and _chain_passes_rolling_band(joined)
+
+
+def _untangle(chains, held):
+    """Give a chain's charges after a price step to the bill that they continue (#1104).
+
+    A chain may go on at another price, because a bill's price rises and
+    falls (#124). With several bills of one merchant the longest chain can
+    run from one that ended into one that goes on, and the charges that the
+    second already had beside the first are left as a chain of their own. That
+    chain shows the mistake: the charges after the step continue it at its own
+    price. The same holds backwards, for a bill that starts beside another.
+    A bill alone never leaves such a chain, so its price may still change.
+    A confirmed bill that holds both sides of the step already stays as it is.
+    """
+    chains = list(chains)
+    moved = True
+    while moved:
+        moved = False
+        for (index, (cadence, chain)), (other, (other_cadence, bill)) in permutations(enumerate(chains), 2):
+            if cadence != other_cadence:
+                continue
+            for cut in range(2, len(chain) - 1):
+                before, after = chain[:cut], chain[cut:]
+                if _in_confirmed_amount_band(before[-1].amount_minor, after[0].amount_minor):
+                    continue
+                bill_before, bill_after = (held.get(item.pk, (None,))[0] for item in (before[-1], after[0]))
+                if bill_before is not None and bill_before == bill_after:
+                    continue
+                if bill[-1].transaction_date < after[0].transaction_date and _goes_on(
+                    bill, after, before, cadence, held
+                ):
+                    chains[index], chains[other] = (cadence, before), (cadence, bill + after)
+                elif before[-1].transaction_date < bill[0].transaction_date and _goes_on(
+                    before, bill, after, cadence, held
+                ):
+                    chains[index], chains[other] = (cadence, after), (cadence, before + bill)
+                else:
+                    continue
+                moved = True
+                break
+            if moved:
+                break
+    return chains
+
+
+def _with_left_over(chain, cadence, left_over):
+    """A chain that lost a part, with the charges at its ends that the part had taken the place of."""
+    for item in left_over:
+        longer = sorted([*chain, item], key=_charge_order)
+        beside = {longer[0]: longer[1], longer[-1]: longer[-2]}.get(item)
+        if beside is None or beside.amount_minor != item.amount_minor:
+            continue
+        slops = _step_slops([row.transaction_date for row in longer], cadence)
+        if all(slop <= cadence_tolerance_days(cadence) for slop, _skipped in slops):
+            chain = longer
+    return chain
+
+
+def _untangle_detected(detected, held, rows_by_pk):
+    """Apply _untangle to the detected chains of each merchant that has more than one."""
+    by_merchant = defaultdict(list)
+    for item in detected:
+        by_merchant[item.merchant_key].append(item)
+    result = []
+    for key, found in by_merchant.items():
+        if len(found) > 1:
+            chains = [(item.cadence, [rows_by_pk[pk] for pk in item.transaction_ids]) for item in found]
+            untangled = _untangle(chains, held)
+            if untangled != chains:
+                used = _used_transaction_ids(found)
+                left_over = [
+                    row for row in rows_by_pk.values() if row.pk not in used and merchant_key(row.description) == key
+                ]
+                for index, (was, (cadence, chain)) in enumerate(zip(chains, untangled, strict=True)):
+                    if chain is not was[1]:
+                        chain = _with_left_over(chain, cadence, left_over)
+                        left_over = [row for row in left_over if row not in chain]
+                        found[index] = _detected_series(key, cadence, chain)
+        result.extend(found)
+    return result
 
 
 def _dismissed_holders(person):
@@ -1713,8 +1858,10 @@ def _write_detected(person, candidates, detected, skipped, signature, stored, *,
     kept_ids = {series.pk for series in existing if series.status == RecurringSeries.Status.DISMISSED}
     open_by_fingerprint = {series.fingerprint: series for series in open_rows}
     rows_by_pk = {row.pk: row for row in candidates}
+    detected = _untangle_detected(detected, _confirmed_charges(person), rows_by_pk)
     # The parts of a cut chain are shorter than it was, so sort again.
     detected = sorted(_cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk), key=_chain_order)
+    detected = _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerprints, rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
         open_rows,

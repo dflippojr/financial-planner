@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APIS = {"exclusion_exists_for", "refund_exclusion_exists_for", "excluded_transfer_ids",
-        "with_transfer_state", "editing_exclusion_exists_for", "mark_refusal"}
+        "with_transfer_state", "editing_exclusion_exists_for", "mark_refusal", "marked_pair_leg"}
 STATES = {"_excluded", "_edit_excluded", "is_excluded_transfer", "is_excluded_transfer_for_editing"}
 
 
@@ -108,8 +108,14 @@ CALLERS = {
         'call:excluded_transfer_ids=1'),
     'finance/forms/refunds_and_splits.py:refund_candidates': ('ELIGIBILITY',
         'call:editing_exclusion_exists_for=1'),
-    'finance/funds.py:candidate_transactions': ('COUNTING',
+    'finance/funds.py:countable_outflows': ('COUNTING',
         'call:exclusion_exists_for=1|kw:_excluded=2'),
+    'finance/funds.py:_half_of_transfer': ('COUNTING',
+        'call:marked_pair_leg=1'),
+    'finance/funds.py:funds_with_transfers': ('COUNTING',
+        'call:marked_pair_leg=1'),
+    'finance/funds.py:paid_by_transfer': ('COUNTING',
+        'call:marked_pair_leg=2'),
     'finance/ledger_counting.py:_totals_base': ('COUNTING',
         'call:exclusion_exists_for=2'),
     'finance/ledger_counting.py:editing_exclusion_exists_for': ('ELIGIBILITY',
@@ -117,7 +123,7 @@ CALLERS = {
     'finance/ledger_counting.py:excluded_transfer_ids': ('COUNTING',
         'call:exclusion_exists_for=1'),
     'finance/ledger_counting.py:exclusion_exists_for': ('COUNTING',
-        'call:refund_exclusion_exists_for=1'),
+        'call:marked_pair_leg=1|call:refund_exclusion_exists_for=1'),
     'finance/ledger_counting.py:with_transfer_state': ('COUNTING + ELIGIBILITY',
         'attr:_edit_excluded=1|attr:_excluded=1|call:editing_exclusion_exists_for=1|call:exclusion_exists_for=1|kw:_edit_excluded=1|kw:_excluded=1|literal:_edit_excluded=2|literal:_excluded=2'),
     'finance/models/ledger.py:Transaction.category_display': ('COUNTING',
@@ -140,6 +146,8 @@ CALLERS = {
         'call:editing_exclusion_exists_for=1|call:exclusion_exists_for=1|kw:_edit_excluded=3|kw:_excluded=1'),
     'finance/rule_services.py:_offer_text': ('ELIGIBILITY',
         'attr:is_excluded_transfer_for_editing=1'),
+    'finance/splits.py:earlier_split_label': ('ELIGIBILITY',
+        'attr:is_excluded_transfer_for_editing=1|call:with_transfer_state=1'),
     'finance/splits.py:split_transaction': ('ELIGIBILITY',
         'attr:is_excluded_transfer_for_editing=1|call:with_transfer_state=1'),
     'finance/transaction_export.py:iter_transaction_csv': ('COUNTING',

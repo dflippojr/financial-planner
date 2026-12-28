@@ -39,7 +39,9 @@ from finance.models import (
     TransactionCorrectionHistory,
 )
 from finance.pass_isolation import database_unavailable
-from finance.provisional_rows import GAP, classify_after_cutover
+from finance.provisional_rows import GAP, SYNCED, classify_after_cutover
+from finance.replaced_file_rows import CoverageHole, HandRows, ReplacedRows, UndoLoss, loss_after_undo
+from finance.simplefin_earlier_ids import rows_a_file_repeats
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
 
@@ -70,11 +72,16 @@ def _fingerprint_for(account, row):
 
 
 def _active_fingerprint_counts(account):
-    fingerprints = Transaction.objects.filter(
+    """(how many active rows have each fingerprint, whether SimpleFIN supplied any of them)."""
+    rows = Transaction.objects.filter(
         account=account,
         status=Transaction.Status.ACTIVE,
-    ).values_list("fingerprint", flat=True)
-    return Counter(fingerprints)
+    ).values_list("fingerprint", "import_batch__source")
+    fingerprints, synced = Counter(), False
+    for fingerprint, source in rows:
+        fingerprints[fingerprint] += 1
+        synced = synced or source == ImportBatch.Source.SIMPLEFIN
+    return fingerprints, synced
 
 
 @dataclass(frozen=True)
@@ -118,7 +125,10 @@ def classify_overlap(account, preview: Preview) -> Preview:
     new when the account has no matching active rows, and only extras beyond
     the stored count are new on a reimport. Matching is limited to this
     account so a private ledger cannot hide overlap on a household account,
-    and archived (undone) rows do not count.
+    and archived (undone) rows do not count. Rows an earlier SimpleFIN id of a
+    relinked account supplied before the cut-over match by day and amount
+    instead, as SimpleFIN rows after it do (#837), and so does every SimpleFIN
+    row of an account that has no such link any more (#1116).
 
     On or after the cut-over, compared by the day SimpleFIN dates a row (a
     card row's posted date), rows match the rows earlier files stored by day
@@ -126,7 +136,7 @@ def classify_overlap(account, preview: Preview) -> Preview:
     since SimpleFIN's descriptions differ from the bank's; the new ones import
     as provisional, or as gap rows (#923).
     """
-    remaining = _active_fingerprint_counts(account)
+    remaining, synced = _active_fingerprint_counts(account)
     window = simplefin_window(account)
     # A valid row always has a date, so its cut-over date is a date.
     after = [
@@ -134,6 +144,10 @@ def classify_overlap(account, preview: Preview) -> Preview:
         if row.is_valid and window is not None and cast(date, row.cutover_date) >= window.cutover
     ]
     labels = {}
+    earlier = Counter()
+    if synced:
+        fingerprints, earlier = rows_a_file_repeats(account, window.link if window is not None else None)
+        remaining.subtract(fingerprints)
     if window is not None and after:
         fingerprints = {row.row_number: _fingerprint_for(account, row) for row in after}
         labels = classify_after_cutover(account, window.link, after, fingerprints)
@@ -143,8 +157,8 @@ def classify_overlap(account, preview: Preview) -> Preview:
             classified.append(row.classified("invalid"))
             continue
         label = labels.get(row.row_number)
-        if label == "duplicate":
-            classified.append(row.classified("duplicate"))
+        if label in ("duplicate", SYNCED):
+            classified.append(replace(row.classified("duplicate"), synced=label == SYNCED))
             continue
         if label is not None:
             classified.append(replace(row.classified("new"), provisional=label))
@@ -153,6 +167,9 @@ def classify_overlap(account, preview: Preview) -> Preview:
         if remaining[digest] > 0:
             remaining[digest] -= 1
             classified.append(row.classified("duplicate"))
+        elif earlier[(row.cutover_date, row.amount_minor)] > 0:
+            earlier[(row.cutover_date, row.amount_minor)] -= 1
+            classified.append(replace(row.classified("duplicate"), synced=True))
         else:
             classified.append(row.classified("new"))
     return Preview(tuple(classified), simplefin_window=window)
@@ -233,6 +250,16 @@ def commit_csv_import(
     skipped_duplicates = Counter(
         _fingerprint_for(account, row) for row in preview.rows if row.overlap_status == "duplicate"
     )
+    # Those of them no file stored: only this tells an undo of the SimpleFIN import what this file held (#1116).
+    simplefin_duplicates = defaultdict(list)
+    for row in preview.rows:
+        # A valid row always has both dates.
+        if row.synced and row.transaction_date and row.cutover_date:
+            simplefin_duplicates[_fingerprint_for(account, row)].append({
+                "day": row.transaction_date.isoformat(),
+                "posted": row.cutover_date.isoformat(),
+                "amount": row.amount_minor,
+            })
     source_file_sha256 = hashlib.sha256(content).hexdigest()
     # The batch is always written, even with no new rows: it records that the
     # member imported this date range, which Import due and Missing import read.
@@ -246,6 +273,7 @@ def commit_csv_import(
         saved_csv_mapping=saved_csv_mapping,
         # Never set for a new import (#923): rows after the cut-over are provisional instead.
         skipped_duplicates=dict(skipped_duplicates),
+        simplefin_duplicates=dict(simplefin_duplicates),
     )
     if saved_csv_mapping is not None:
         lock_saved_mapping(saved_csv_mapping)
@@ -506,20 +534,15 @@ class FollowUpsIncomplete(Exception):
 
 
 @dataclass(frozen=True)
-class CoverageHole:
-    """Removed rows that an active batch still marks as covered but could not take (#796)."""
-
-    batch: ImportBatch
-    days: tuple[date, ...]
-    row_count: int
-
-
-@dataclass(frozen=True)
 class ImportUndoResult:
     batch: ImportBatch
     # Rows moved to another active batch that also holds them, instead of being archived.
     rehomed_count: int = 0
     holes: tuple[CoverageHole, ...] = ()
+    # File rows the undone SimpleFIN import had replaced, which now count nowhere.
+    replaced: tuple[ReplacedRows, ...] = ()
+    # The stored rows a member has to add by hand, because importing the file again would not do.
+    by_hand: tuple[HandRows, ...] = ()
 
 
 def undo_import_batch(principal, account_id, batch_id) -> ImportUndoResult:
@@ -528,7 +551,9 @@ def undo_import_batch(principal, account_id, batch_id) -> ImportUndoResult:
     A row that another active file import on the account skipped as a duplicate
     stays active and moves to that batch (#796); see _rehome_rows_other_batches_skipped.
     `holes` names each remaining batch that still covers an archived row's day
-    but could not take the row; see _coverage_holes. Manual entries are one-row
+    but could not take the row; see _coverage_holes. `replaced` names the file
+    rows a SimpleFIN import had retired (#923), which stay archived; see
+    replaced_file_rows. Manual entries are one-row
     batches too, but they are removed only through delete_manual_transaction,
     which also records the deletion in history.
     """
@@ -683,23 +708,26 @@ def _coverage_holes(batch, others, removed_ids):
     # current date when the date was never corrected. A row moved out of a
     # batch's range afterwards is still that batch's row.
     imported = imported_values(removed_ids)
+    rows = list(Transaction.objects.filter(pk__in=removed_ids).values_list(
+        "pk", "fingerprint", "transaction_date", "amount_minor"
+    ))
     removed = sorted(
         (
             (pk, fingerprint, imported.day(pk, day))
-            for pk, fingerprint, day in Transaction.objects.filter(pk__in=removed_ids).values_list(
-                "pk", "fingerprint", "transaction_date"
-            )
+            for pk, fingerprint, day, _amount in rows
         ),
         key=lambda row: (row[2], row[0]),
     )
+    zero = {pk for pk, _fingerprint, _day, amount in rows if amount == imported.amount(pk, amount) == 0}
+    places = {pk: (imported.day(pk, day), imported.amount(pk, amount)) for pk, _fingerprint, day, amount in rows}
     fingerprints = {fingerprint for _pk, fingerprint, _day in removed}
     active = _active_counts_by_batch(batch.account_id, fingerprints) if recorded else {}
     holes = []
     for other in sorted(unknown + recorded, key=lambda found: found.pk):
-        days = []
+        uncovered = []
         if other.skipped_duplicates is None:
-            days = [
-                day for _pk, _fingerprint, day in removed
+            uncovered = [
+                (pk, day) for pk, _fingerprint, day in removed
                 if other.date_range_start <= day <= other.date_range_end
             ]
         else:
@@ -708,12 +736,17 @@ def _coverage_holes(batch, others, removed_ids):
                 - sum(count for batch_id, count in active[fingerprint].items() if batch_id != other.pk)
                 for fingerprint in fingerprints & set(other.skipped_duplicates)
             }
-            for _pk, fingerprint, day in removed:
+            for pk, fingerprint, day in removed:
                 if short.get(fingerprint, 0) > 0:
                     short[fingerprint] -= 1
-                    days.append(day)
-        if days:
-            holes.append(CoverageHole(other, tuple(sorted(set(days))), len(days)))
+                    uncovered.append((pk, day))
+        if uncovered:
+            days = tuple(sorted({day for _pk, day in uncovered}))
+            row_ids = tuple(pk for pk, _day in uncovered)
+            holes.append(CoverageHole(
+                other, days, len(uncovered), row_ids, tuple(pk for pk in row_ids if pk in zero),
+                tuple(places[pk] for pk in row_ids),
+            ))
     return tuple(holes)
 
 
@@ -791,4 +824,11 @@ def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResul
                audience={"account": account},
                metadata={"batch_id": batch.pk, "row_count": len(removed_ids), "rehomed_count": len(rehomed_ids),
                          "format": batch.source})
-    return ImportUndoResult(batch, len(rehomed_ids), _coverage_holes(batch, others, removed_ids))
+    def find_holes(row_ids):
+        return _coverage_holes(batch, others, row_ids)
+
+    if batch.source == ImportBatch.Source.SIMPLEFIN:
+        loss = loss_after_undo(batch, removed_ids, find_holes)
+    else:
+        loss = UndoLoss(holes=find_holes(removed_ids))
+    return ImportUndoResult(batch, len(rehomed_ids), loss.holes, loss.rows, loss.by_hand)

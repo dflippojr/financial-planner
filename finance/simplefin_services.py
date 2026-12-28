@@ -42,6 +42,13 @@ from finance.simplefin_client import CLAIM_DEADLINE_SECONDS, claim_access_url, f
 from finance.imported_values import imported_days
 from finance.provisional_flags import settle_provisional_rows, settle_unlinked_accounts
 from finance.provisional_rows import retire_matched_provisional_rows
+from finance.simplefin_earlier_ids import (
+    EarlierIdOverlaps,
+    earlier_id_counts,
+    overlap_with_earlier_ids,
+    sent_key,
+    simplefin_rows,
+)
 from finance.simplefin_file_days import file_owned_through, latest_file_day
 from finance.simplefin_health import read_record, schedule_health_push, stored_read
 from finance.simplefin_errors import (
@@ -352,13 +359,19 @@ def _create_linked_account(person, *, name, account_type, sharing):
     return create_account(person, name=name, account_type=account_type)
 
 
-def check_cutover(account, cutover: date, mode: str, *, owned_from: date | None = None) -> None:
+def check_cutover(
+    account, simplefin_account_id: str, cutover: date, mode: str, *, owned_from: date | None = None
+) -> None:
     """Refuse a cut-over that would let a file import and a sync both supply a day (#671).
 
-    A file import refuses rows on or after the cut-over, and a sync skips rows
-    before it. So the cut-over must fall after every active file-imported row,
-    and no later than the earliest active SimpleFIN row, or one transaction
-    could be stored once from each source.
+    A sync skips rows before the cut-over. So the cut-over must fall after
+    every active file-imported row, and no later than the earliest active row
+    `simplefin_account_id` supplied, or one transaction could be stored once
+    from each source.
+
+    Rows an earlier SimpleFIN id left on the account bound it neither way
+    (#837). On or after the cut-over the sync matches them, and before it a
+    file import does (classify_overlap).
 
     `owned_from` is the cut-over the link already has. File rows from it
     through the days file imports own (#743) are the gap a file filled while
@@ -380,7 +393,7 @@ def check_cutover(account, cutover: date, mode: str, *, owned_from: date | None 
             "already cover the days up to then, so SimpleFIN would count those transactions twice. "
             "Undo those imports first to start SimpleFIN earlier."
         )
-    synced = imported_days(active.filter(import_batch__source=ImportBatch.Source.SIMPLEFIN))
+    synced = imported_days(simplefin_rows(account).filter(import_batch__simplefin_account_id=simplefin_account_id))
     earliest_synced = synced[0] if synced is not None else None
     if earliest_synced is not None and cutover > earliest_synced:
         raise SimpleFinError(
@@ -407,7 +420,7 @@ def _save_link(connection, simplefin_account_id, account, cutover, mode):
     if not unchanged:
         # The same account keeps its gap rows owned (#743); a newly chosen account has none.
         owned_from = existing[1] if existing is not None and existing[0] == account.pk else None
-        check_cutover(account, cutover, mode, owned_from=owned_from)
+        check_cutover(account, simplefin_account_id, cutover, mode, owned_from=owned_from)
     link, _created = AccountLink.objects.update_or_create(
         connection=connection,
         simplefin_account_id=simplefin_account_id,
@@ -456,8 +469,24 @@ def _create_and_link(person, connection, choice, simplefin_account_id):
     return _save_link(connection, simplefin_account_id, account, cutover, _mode_for_account_type(account_type))
 
 
+def _refuse_overlaps(links):
+    found = {}
+    for link in links:
+        overlap = overlap_with_earlier_ids(link.account, link.simplefin_account_id, link.cutover_date)
+        if overlap is not None:
+            found[link.simplefin_account_id] = overlap
+    if found:
+        raise EarlierIdOverlaps(found)
+
+
 @transaction.atomic
-def save_account_links(principal, connection_id, choices: list[dict]) -> list[AccountLink]:
+def save_account_links(principal, connection_id, choices: list[dict], *, ask_overlaps=False) -> list[AccountLink]:
+    """Apply the member's choice for each SimpleFIN account.
+
+    With `ask_overlaps`, a new or moved link that would read days again whose
+    rows an earlier SimpleFIN id supplied raises EarlierIdOverlaps and saves
+    nothing (#837). Every other refusal comes first.
+    """
     person = require_person(principal)
     lock_actor_household(person)
     connection = (
@@ -488,6 +517,11 @@ def save_account_links(principal, connection_id, choices: list[dict]) -> list[Ac
             created.append(_create_and_link(person, connection, choice, simplefin_account_id))
             continue
         raise SimpleFinError("Choose how to use each SimpleFIN account.")
+    if ask_overlaps:
+        _refuse_overlaps(link for link in created if (
+            link.mode == AccountLink.Mode.TRANSACTIONS
+            and link_state.get(link.simplefin_account_id) != (link.account_id, link.cutover_date)
+        ))
     settle_unlinked_accounts(account_id for account_id, _cutover in link_state.values())
     after = _link_state(connection)
     changed = []
@@ -687,6 +721,10 @@ def _new_transaction(account, link, item, source_id, *, row_number, conversion=N
 def _import_transactions(person, account, link, remote, batches, conversion=None) -> int:
     """Import new posted rows, each into the batch whose range covers its date.
 
+    A row an earlier SimpleFIN id of the account already supplied is skipped
+    on every sync (#837): it is not stored under this id, so only the match
+    tells it apart from a new one.
+
     Each new row then retires one matching provisional file row (#923).
     """
     existing_ids = set(
@@ -703,6 +741,7 @@ def _import_transactions(person, account, link, remote, batches, conversion=None
     # them, and it first takes the household or connection lock this sync holds
     # (lifecycle_services.lock_ledger_writer).
     owned_through = file_owned_through(account, link.cutover_date)
+    earlier = None
     created = []
     next_row = {}
     for item in remote.get("transactions") or []:
@@ -717,6 +756,13 @@ def _import_transactions(person, account, link, remote, batches, conversion=None
                                owned_through=owned_through)
         if txn is None:
             continue
+        existing_ids.add(source_id)
+        if earlier is None:
+            earlier = earlier_id_counts(account, link.simplefin_account_id)
+        key = sent_key(txn.fingerprint, txn.transaction_date, txn.original_fields)
+        if earlier[key] > 0:
+            earlier[key] -= 1
+            continue
         batch = _batch_covering(batches, txn.transaction_date)
         if batch.pk not in next_row:
             last = batch.transactions.aggregate(Max("source_row_number"))["source_row_number__max"] or 0
@@ -725,7 +771,6 @@ def _import_transactions(person, account, link, remote, batches, conversion=None
         txn.source_row_number = next_row[batch.pk]
         next_row[batch.pk] += 1
         created.append(txn)
-        existing_ids.add(source_id)
     if created:
         Transaction.objects.bulk_create(created)
         retire_matched_provisional_rows(person, account, created)

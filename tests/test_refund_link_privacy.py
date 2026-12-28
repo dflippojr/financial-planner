@@ -237,7 +237,7 @@ def test_remaining_member_pair_unmark_leaves_former_member_refund_alone():
     undo_transfer_pair(bob, pair.pk)
 
     purchase.refresh_from_db()
-    assert purchase.category_id is None
+    assert purchase.category_id == groceries.pk
     _assert_untouched(alice, refund, groceries, history, spending)
 
 

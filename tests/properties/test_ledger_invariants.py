@@ -617,6 +617,69 @@ def test_a_blank_cutover_after_a_csv_import_counts_each_transaction_once(case):
         assert ledger.totals(owner, [account]) == ledger.expected_totals([row.amount_minor for row in world])
 
 
+# An account that comes back under a new SimpleFIN id (#837).
+
+@dataclass(frozen=True)
+class RelinkCase:
+    world: tuple
+    # Which transactions the old id sent before the bank reconnected.
+    old: frozenset
+    # The new link's cut-over, or None for a blank date.
+    cutover: date | None
+    # The order each sync of the new id lists its transactions in.
+    orders: tuple
+
+
+@st.composite
+def relink_cases(draw):
+    """Few days, amounts and one description, so equal purchases of one day are common."""
+    start = draw(st.dates(date(2025, 3, 1), date(2026, 8, 1)))
+    near = st.integers(0, 5).map(lambda offset: shifted(start, offset))
+    world = draw(rows(min_size=1, max_size=8, day_strategy=near, amount_strategy=st.sampled_from((-500, -1200, 500))))
+    indexes = range(len(world))
+    old = draw(st.frozensets(st.sampled_from(indexes), min_size=1))
+    orders = draw(st.lists(st.permutations(indexes), min_size=1, max_size=3))
+    return RelinkCase(tuple(world), old, draw(st.one_of(st.none(), near)), tuple(map(tuple, orders)))
+
+
+@given(relink_cases())
+def test_a_new_simplefin_id_counts_each_transaction_once(case):
+    def feed(prefix, indexes):
+        return [simplefin_item(f"{prefix}-{index}", replace(case.world[index], payee="SYN FEED")) for index in indexes]
+
+    def sync(remote_id, items):
+        payload = simplefin_accounts_payload([(remote_id, items)])
+        with patch("finance.simplefin_services.fetch_accounts", return_value=payload):
+            sync_connection(owner, connection.pk, ignore_rate_limit=True)
+
+    def link(remote_id, cutover, action="link"):
+        save_account_links(owner, connection.pk, [{
+            "simplefin_account_id": f"CON-1:{remote_id}", "action": action, "account_id": account.pk,
+            "cutover_date": cutover,
+        }])
+
+    def held():
+        return Counter(ledger.active_rows([account]).values_list("transaction_date", "amount_minor"))
+
+    with ledger.isolated():
+        owner, account = _new_member_with_account(HUNTINGTON)
+        connection = ledger.claim_simplefin(owner)
+        link("sf-old", min(row.day for row in case.world))
+        sync("sf-old", feed("OLD", sorted(case.old)))
+        link("sf-old", None, action="ignore")
+        link("sf-new", case.cutover)
+        for order in case.orders:
+            sync("sf-new", feed("NEW", order))
+
+        starts = case.cutover or shifted(max(case.world[index].day for index in case.old), 1)
+        assert held() == Counter(
+            (row.day, row.amount_minor) for index, row in enumerate(case.world) if index in case.old or row.day >= starts
+        )
+        # A file of every row, described the bank's way, adds only what neither id supplied.
+        ledger.import_rows(owner, account, HUNTINGTON, list(case.world))
+        assert held() == Counter((row.day, row.amount_minor) for row in case.world)
+
+
 @st.composite
 def cutover_edit_cases(draw):
     """CSV imports, syncs, cut-over saves and undos in any order, including before the first link (#671, #923).

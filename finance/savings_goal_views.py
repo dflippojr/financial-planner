@@ -95,7 +95,7 @@ def savings_goal_list(request):
         return redirect("savings-goals")
     today = timezone.localdate()
     goals = SavingsGoal.objects.visible_to(request.user).select_related(
-        "depends_on", "funds_planned_item", "linked_account"
+        "owner", "depends_on", "funds_planned_item", "linked_account"
     ).order_by(F("priority").asc(nulls_last=True), F("target_date").asc(nulls_last=True), "name", "pk")
     cards = [goal_progress(request.user, goal, today=today) for goal in goals]
     fund_positions = visible_fund_accounts(request.user, today=today)
