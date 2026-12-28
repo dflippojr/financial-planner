@@ -32,7 +32,7 @@
       {% else %}{% for day, description, amount, direction in entry.choices %}<span class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}{% if day > today %} (Add transaction takes it from that day on; write it down){% endif %}</span>{% endfor %}{% endif %}</li>
     {% endfor %}
   </ul>
-  <p>If SimpleFIN or a file import has brought one of them since this undo, do not add it. If one comes after you added it, delete the one you added.</p>
+  <p>If SimpleFIN or a file import has brought one of them since this undo, do not add it. If one comes after you added it, delete the one you added. SimpleFIN may describe it differently, so compare the day and amount.</p>
 </section>
 {% endif %}
 {% endif %}

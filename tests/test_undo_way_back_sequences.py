@@ -51,7 +51,8 @@ CARD_HEADER = "Transaction Date,Posted Date,Card No.,Description,Category,Debit,
 NAMED = re.compile(r"(\d+) (?:removed )?rows? dated ([-0-9, and]+?(?: more days?)?) (?:(?:is|are) still marked as covered by|from) "
                    r"the (?:Huntington Bank|Capital One) import for (\S+) to ([-0-9]+)")
 LATER = ("If SimpleFIN or a file import has brought one of them since this undo, do not add it. "
-         "If one comes after you added it, delete the one you added.")
+         "If one comes after you added it, delete the one you added. "
+         "SimpleFIN may describe it differently, so compare the day and amount.")
 BACK = {
     "sync, or import first": r"The next SimpleFIN sync brings (?:it|them) back\. To unlink the account or disconnect before that, import that file again first",
     "sync only": r"The next SimpleFIN sync brings (?:it|them) back\. Wait for it before you unlink",

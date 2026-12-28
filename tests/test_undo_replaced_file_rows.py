@@ -343,7 +343,7 @@ def test_a_row_near_the_edge_that_a_sync_brought_is_not_added_by_hand(bank, monk
     _file, response, text, morning = undone_in_the_evening(bank, monkeypatch, 85, cash=True)
     assert BY_HAND in text and RETURNS not in text
     assert ("If SimpleFIN or a file import has brought one of them since this undo, do not add it. "
-            "If one comes after you added it, delete the one you added.") in _text(response)
+            "If one comes after you added it, delete the one you added. SimpleFIN may describe it differently, so compare the day and amount.") in _text(response)
     before = bank.totals()
     morning(1)
     bank.sync()
