@@ -89,15 +89,24 @@ def test_two_bills_that_change_together(together):
 
 
 @pytest.mark.parametrize("together", [True, False], ids=["at once", "one by one"])
-def test_the_price_of_a_cancelled_bill_returns_while_the_other_stops(together):
-    """The other known difference: the first charge from after the cancel, alone, can only be the cancelled bill's."""
-    card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
+@pytest.mark.parametrize(
+    ("cancelled", "other", "day", "back_at_once"),
+    [(40, 90, 5, False), (60, 40, 5, True), (40, 90, 4, True), (60, 40, 6, False)],
+    ids=["cheaper", "dearer", "cheaper, due a day earlier", "dearer, due a day later"],
+)
+def test_the_price_of_a_cancelled_bill_returns_while_the_other_stops(cancelled, other, day, back_at_once, together):
+    """The other known difference: the first charge from after the cancel, alone, can only be the cancelled bill's.
+
+    In one import nobody can tell whether the other bill changed its price. The due days and the prices decide, as on main.
+    """
+    pool = [(month, cancelled, day) for month in range(6)]
+    card = Card(gym=at(other, *range(4)), pool=pool[:4])
     card.cancel("pool", 3)
 
-    for batch in [at(40, 4, 5)] if together else [at(40, 4), at(40, 5)]:
+    for batch in [pool[4:]] if together else [pool[4:5], pool[5:]]:
         card.add(*batch)
 
-    if together:
-        assert (card.bills(), card.resumed()) == ({"gym": [90] * 4 + [40] * 2, "pool": [40] * 4}, [])
+    if together and not back_at_once:
+        assert (card.bills(), card.resumed()) == ({"gym": [other] * 4 + [cancelled] * 2, "pool": [cancelled] * 4}, [])
     else:
-        assert (card.bills(), card.resumed()) == ({"gym": [90] * 4, "pool": [40] * 6}, ["pool"])
+        assert (card.bills(), card.resumed()) == ({"gym": [other] * 4, "pool": [cancelled] * 6}, ["pool"])

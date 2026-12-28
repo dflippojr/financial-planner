@@ -255,6 +255,24 @@ def test_a_new_bill_at_the_old_price_of_a_rising_one_goes_on_as_that_bill(togeth
     assert card.bills() == {"a": [60] * 7} and dollars_of(entry) == [90] * 3
 
 
+@pytest.mark.parametrize(("old", "new"), [(60, 90), (90, 60)], ids=["rises", "falls"])
+def test_a_bill_goes_on_at_its_new_price_when_that_arrives_before_the_new_bill(old, new):
+    """The same as above, but each charge at the new price is stored alone, a day before the other one. As on main."""
+    card = Card(a=at(old, *range(4)))
+    for month in (4, 5):
+        card.add((month, new, 4))
+        card.add((month, old))
+
+    entry = card.priced(old)
+    assert card.bills() == {"a": [old] * 4 + [new] * 2}
+    assert (entry.status, dollars_of(entry)) == ("possible", [old, old])
+
+    confirm_recurring_series(card.me, entry.pk)
+    card.add((6, new, 4))
+    card.add((6, old))
+    assert card.bills() == {"a": [old] * 4 + [new] * 3} and dollars_of(entry) == [old] * 3
+
+
 def test_a_running_bill_gets_its_charges_rather_than_a_cancelled_one():
     """90.00 was cancelled and stopped, and 40.00 goes on."""
     card = Card(gym=at(90, *range(4)), pool=at(40, *range(4)))
@@ -480,6 +498,26 @@ def test_subscribing_again_later_is_a_suggestion_of_its_own(pause, other):
     card.add((first + 1, 40))
 
     assert page(card, first + 1) == ({"confirmed": running, "suggestions": [[40, 40]], "cancelled": [[40] * 4]}, False)
+
+
+@pytest.mark.parametrize(("cancelled", "running"), [(60, 40), (40, 60)], ids=["the dearer one", "the cheaper one"])
+def test_subscribing_again_later_can_go_on_in_a_running_bill(cancelled, running):
+    """Each new charge is stored alone, a day before the running bill's, which reads as that bill's new price (a limit)."""
+    card = Card(pool=[(month, cancelled, 4) for month in range(4)], gym=at(running, *range(4)))
+    card.cancel("pool", 3)
+    card.add(*at(running, 4, 5))
+    for month in (6, 7):
+        card.add((month, cancelled, 4))
+        card.add((month, running))
+
+    bills = {"pool": [cancelled] * 4, "gym": [running] * 6 + [cancelled] * 2}
+    entry = RecurringSeries.objects.get(person=card.me, status=RecurringSeries.Status.POSSIBLE)
+    assert (card.bills(), card.resumed(), dollars_of(entry)) == (bills, [], [running] * 2)
+
+    confirm_recurring_series(card.me, entry.pk)
+    card.add((8, cancelled, 4))
+    card.add((8, running))
+    assert card.bills() == bills | {"gym": [running] * 6 + [cancelled] * 3} and dollars_of(entry) == [running] * 3
 
 
 def side_by_side(new_price):
