@@ -702,6 +702,7 @@ def _coverage_holes(batch, others, removed_ids):
         key=lambda row: (row[2], row[0]),
     )
     zero = {pk for pk, _fingerprint, _day, amount in rows if amount == imported.amount(pk, amount) == 0}
+    places = {pk: (imported.day(pk, day), imported.amount(pk, amount)) for pk, _fingerprint, day, amount in rows}
     fingerprints = {fingerprint for _pk, fingerprint, _day in removed}
     active = _active_counts_by_batch(batch.account_id, fingerprints) if recorded else {}
     holes = []
@@ -725,7 +726,10 @@ def _coverage_holes(batch, others, removed_ids):
         if uncovered:
             days = tuple(sorted({day for _pk, day in uncovered}))
             row_ids = tuple(pk for pk, _day in uncovered)
-            holes.append(CoverageHole(other, days, len(uncovered), row_ids, tuple(pk for pk in row_ids if pk in zero)))
+            holes.append(CoverageHole(
+                other, days, len(uncovered), row_ids, tuple(pk for pk in row_ids if pk in zero),
+                tuple(places[pk] for pk in row_ids),
+            ))
     return tuple(holes)
 
 

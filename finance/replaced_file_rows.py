@@ -74,6 +74,8 @@ class CoverageHole:
     row_ids: tuple[int, ...] = ()
     # Those of `row_ids` that were imported as 0.00 and never corrected to another amount.
     zero_ids: tuple[int, ...] = ()
+    # Each row's (day, amount) as SimpleFIN sent it.
+    places: tuple[tuple[date, int], ...] = ()
     # Only for an undone SimpleFIN import; undoing a file always says to import the named file again.
     way: WayBack | None = None
 
@@ -423,7 +425,10 @@ class _Reimport:
 
 
 def _next_sync_reach(account_ids):
-    """A function (SimpleFIN batch, day) -> whether the next sync would send that day's rows of the batch again, also when it is late.
+    """A function (SimpleFIN batch, day, amount) -> whether the next sync, also a late one, would bring back the batch's rows there.
+
+    A synced row replaces a file row of its day and amount. While one still
+    waits there for another purchase, the sync would only swap the two.
 
     Only the account id the batch came from is known to hold them: a bank that
     came back under a new id (#837) need not send what the earlier one did. A
@@ -441,9 +446,18 @@ def _next_sync_reach(account_ids):
         after_files = owned + timedelta(days=1) if owned is not None else oldest
         first_day[account_id, link.simplefin_account_id] = max(oldest, link.cutover_date, after_files)
 
-    def reaches(batch, day):
+    rows = Transaction.objects.filter(
+        account_id__in=account_ids, status=Transaction.Status.ACTIVE, provisional_day__isnull=False
+    )
+    imported = imported_values(rows)
+    waiting = {
+        (account_id, day, imported.amount(pk, amount))
+        for pk, account_id, day, amount in rows.values_list("pk", "account_id", "provisional_day", "amount_minor")
+    }
+
+    def reaches(batch, day, amount):
         first = first_day.get((batch.account_id, batch.simplefin_account_id))
-        return first is not None and day >= first
+        return first is not None and day >= first and (batch.account_id, day, amount) not in waiting
 
     return reaches
 
@@ -475,7 +489,7 @@ def _loss(batch, found, holes, ledger, reaches, reimport) -> UndoLoss:
             held = ledger.held[account_id, row.fingerprint]
             holder = max(held, key=lambda pk: (held[pk], pk))
             wanted[holder][posted, amount] += 1
-            grouped[holder, reaches(batch, posted)].append((row.day, not amount and nth >= len(raised[bucket])))
+            grouped[holder, reaches(batch, posted, amount)].append((row.day, not amount and nth >= len(raised[bucket])))
     safe = reimport.is_safe(batch, wanted)
 
     def way(next_sync):
@@ -488,11 +502,11 @@ def _loss(batch, found, holes, ledger, reaches, reimport) -> UndoLoss:
         )
         for (holder, next_sync), group in sorted(grouped.items())
     )
-    holes = tuple(replace(hole, way=way(all(reaches(batch, day) for day in hole.days))) for hole in holes)
+    holes = tuple(replace(hole, way=way(all(reaches(batch, *place) for place in hole.places))) for hole in holes)
     by_hand = {}
     for bucket, missing in found:
         _account_id, posted, amount = bucket
-        if way(reaches(batch, posted)) is not WayBack.BY_HAND:
+        if way(reaches(batch, posted, amount)) is not WayBack.BY_HAND:
             continue
         by_hand.update({(pk,): HandRows(1, (pk,)) for pk in raised[bucket]})
         if amount:

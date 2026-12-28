@@ -177,7 +177,11 @@ def test_equal_purchases_name_only_the_missing_one(bank):
     text = _text(bank.undo())
     assert bank.totals() == (1, -1000)
     assert f"{named(1, 5)} for {ago(5)} to {ago(5)} no longer counts" in text
-    assert f"{RETURNS} it back" in text
+    # The next sync's row would only replace the file row that still counts.
+    assert RETURNS not in text and f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
+    bank.import_file((ago(5), *GROCER), (ago(5), *GROCER))
+    bank.sync()
+    assert bank.totals() == (2, -2000)
 
 
 def test_another_purchase_of_the_same_day_and_amount_does_not_hide_a_missing_one(bank):
@@ -336,6 +340,30 @@ def test_a_promised_sync_may_come_a_week_late(bank, monkeypatch, age, later):
         assert f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
         bank.import_file(*file)
     assert bank.totals() == (2, -3000)
+
+
+@pytest.mark.parametrize("file_first", [True, False], ids=["replaced", "skipped"])
+def test_no_sync_is_promised_while_it_would_replace_another_file_row(bank, file_first):
+    """Two purchases of one day and amount, of which SimpleFIN has sent one: the next sync's row replaces the other's file row."""
+    file = ((ago(5), *GROCER), (ago(5), *GROCER))
+    bank.linked()
+    if file_first:
+        bank.import_file(*file)
+    # In the file's own words, so that a file that skipped it is known to hold it (#796).
+    bank.sends(OLD, txn("a", ago(5), description="GROCER - Purchase"))
+    bank.sync()
+    if not file_first:
+        bank.import_file(*file)
+    assert bank.totals() == (2, -2000)
+
+    text = _text(bank.undo())
+
+    assert bank.totals() == (1, -1000)
+    assert RETURNS not in text and f"{AGAIN} to restore it, before you unlink the account or disconnect." in text
+    bank.import_file(*file)
+    assert bank.totals() == (2, -2000)
+    bank.sync()
+    assert bank.totals() == (2, -2000)
 
 
 def test_a_row_near_the_edge_that_a_sync_brought_is_not_added_by_hand(bank, monkeypatch):
