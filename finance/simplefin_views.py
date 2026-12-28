@@ -24,7 +24,7 @@ from .simplefin_budget import (
     interactive_requests_left,
     requests_used,
 )
-from .simplefin_earlier_ids import EarlierIdOverlaps
+from .simplefin_earlier_ids import EarlierIdOverlaps, unread_days
 from .simplefin_errors import SimpleFinAlreadyClaimed, SimpleFinError, SimpleFinRateLimited
 from .simplefin_flow import BRIDGE_URL, FlowError, cancel_flow, check_flow, start_flow
 from .simplefin_file_days import file_owned_days
@@ -179,6 +179,28 @@ def _say_start_days(request, before, after):
         messages.info(request, " ".join(said))
 
 
+def _say_unread_days(request, before, after, blank):
+    """For each account newly linked with a blank date, say which days may lack a purchase and how to bring it in (#1118).
+
+    Reading the last synced day again instead could count a purchase twice:
+    a row the bank describes differently under its new id matches nothing.
+    """
+    for remote_id, (account_id, name, start) in after.items():
+        if remote_id not in blank or before.get(remote_id, [None])[0] == account_id:
+            continue
+        days = unread_days(account_id, remote_id, start)
+        if days is None:
+            continue
+        first, last = (day.isoformat() for day in days)
+        when, which = (f"on {first}", "that day") if first == last else (f"from {first} to {last}", "those days")
+        messages.warning(
+            request,
+            f"{name}: a purchase that posted {when} after the last sync of the earlier link can be missing. To bring it "
+            f"in, import the bank's file for {which}: what SimpleFIN or a file already supplied is left out as a duplicate, "
+            "but a purchase you added by hand in other words is not.",
+        )
+
+
 def _sync_saved_links(request, connection):
     """Sync the links just saved. None when the sync failed, so the page shows why."""
     try:
@@ -204,7 +226,9 @@ def _handle_link(request, connection, remotes, load_error):
         return redirect("simplefin-connections")
     before = _start_days(connection)
     try:
-        _save_links(request, connection, _choices_from_post(request, remotes))
+        choices = _choices_from_post(request, remotes)
+        blank = {choice["simplefin_account_id"] for choice in choices if choice["cutover_date"] is None}
+        _save_links(request, connection, choices)
     except SimpleFinError as exc:
         messages.error(request, str(exc))
         return None
@@ -215,7 +239,9 @@ def _handle_link(request, connection, remotes, load_error):
         return None
     response = _sync_saved_links(request, connection)
     # Read after the sync: a capped first sync moves the start (#640).
-    _say_start_days(request, before, _start_days(connection))
+    after = _start_days(connection)
+    _say_start_days(request, before, after)
+    _say_unread_days(request, before, after, blank)
     return response
 
 

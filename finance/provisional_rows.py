@@ -61,6 +61,9 @@ from finance.models import (
 )
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES, row_day
 
+# A row that stands for one SimpleFIN sent; "duplicate" is one an earlier file stored.
+SYNCED = "synced"
+
 # How far before the cut-over an older file row's transaction date may fall
 # while it still posted on or after it: longer than any statement cycle.
 _POSTING_SLACK = timedelta(days=62)
@@ -159,11 +162,11 @@ def _gap_days(account, link, days) -> set[date]:
 
 
 def classify_after_cutover(account, link, rows, fingerprints):
-    """{row number: "duplicate" | PROVISIONAL | GAP} for valid preview rows compared on or after the cut-over.
+    """{row number: "duplicate" | SYNCED | PROVISIONAL | GAP} for valid preview rows compared on or after the cut-over.
 
     `fingerprints` maps each row number to the fingerprint the row would be
     stored with. A row is a duplicate of a stored file row with its day and
-    fingerprint, or else of a SimpleFIN row with its day and amount; each
+    fingerprint, or else of a SimpleFIN row with its day and amount (SYNCED); each
     stored row stands for one row of the file. The rest are new and
     provisional, or gap rows on a gap day.
 
@@ -189,7 +192,7 @@ def classify_after_cutover(account, link, rows, fingerprints):
         bucket = (row.cutover_date, row.amount_minor)
         if synced[bucket] > 0:
             synced[bucket] -= 1
-            result[row.row_number] = "duplicate"
+            result[row.row_number] = SYNCED
         else:
             result[row.row_number] = GAP if row.cutover_date in gaps else PROVISIONAL
     return result

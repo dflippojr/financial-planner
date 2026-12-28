@@ -10,8 +10,8 @@ purchases it drew are the only thing it knows about the right ledger:
   alone; a row added by hand must be right by name as well;
 - the text before the undo names the same rows and the same way back as after it;
 - a purchase a file had stored is named by its day, and counts again, by name,
-  once the text was followed; the only exceptions are the two documented gaps,
-  a purchase the file had skipped and one with a look-alike of its day and amount;
+  once the text was followed, also when the file had skipped it; the only
+  exception is the documented gap, one with a look-alike of its day and amount;
 - a purchase of 0.00 that only adding by hand would bring back is said to need no
   entry instead, nothing of 0.00 is listed, and the undo did not change the total
   when it says so of every row;
@@ -37,7 +37,7 @@ import pytest
 from django.urls import reverse
 from django.utils import timezone
 
-from finance.models import AccountLink, ImportBatch, SimpleFinConnection, Transaction
+from finance.models import AccountLink, ImportBatch, SimpleFinConnection
 from finance.simplefin_services import disconnect_connection
 from finance.transaction_services import correct_transaction
 from tests.properties import harness as ledger
@@ -326,18 +326,13 @@ class Member:
         named = []
         for name in gone:
             [purchase, *_] = [p for p in self.purchases if p.name == name]
-            stored = Transaction.objects.filter(
-                account=self.bank.account, description__startswith=name, import_batch__status="active",
-                import_batch__source__in=("huntington", "capital_one")).count()
             # Cash entered by hand is compared by the day in the file, which a card row's posted day follows.
-            alike = {p.name for p in self.purchases if p.amount == purchase.amount and (
+            alike = {(p.name, p.cash) for p in self.purchases if p.amount == purchase.amount and (
                 p.posted == purchase.posted or (p.cash and p.made == purchase.made))}
             if not any(name.encode() in content for content in self.active_files()):
                 self.seen["not named: only SimpleFIN ever had it"] += 1
             elif len(alike) > 1:
                 self.seen["has a look-alike of its day and amount"] += 1
-            elif stored < self.true[name]:
-                self.seen["a file had skipped it"] += 1
             else:
                 assert str(purchase.made) in said, f"{name} is gone without a word\n" + "\n".join(self.log)
                 self.seen["named, by its day"] += 1
@@ -454,9 +449,8 @@ def test_following_the_page_restores_what_it_names_and_counts_nothing_twice(bank
             elif member.linked():
                 step = member.draw.choices(["sync", "file", "undo", "undo file", "unlink", "correct"], [5, 4, 3, 1, 1.5, 1])[0]
             else:
-                # A file imported unasked without a link repeats what SimpleFIN still supplies, whatever this page says.
-                file = "wait" if member.bank.rows().filter(import_batch__source="simplefin").exists() else "file"
-                step = member.draw.choices(["undo", "undo file", "link", file, "correct"], [6, 1, 3, 2, 1])[0]
+                # A file imported without a link leaves out what SimpleFIN supplied (#1116).
+                step = member.draw.choices(["undo", "undo file", "link", "file", "correct"], [6, 1, 3, 2, 1])[0]
             member.log.append(f"{member.clock} {step}")
             if step == "sync":
                 member.sync()
