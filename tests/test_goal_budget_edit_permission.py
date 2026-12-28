@@ -16,7 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.exceptions import PermissionDenied
 from django.utils import timezone
 
 from finance import audit_services, budget_services, savings_goal_services
@@ -147,7 +147,7 @@ BUDGET_ACTIONS = {
 }
 
 
-def assert_edit_outcome(world, action, took_effect, allowed, audit_record, refused_with=PermissionDenied):
+def assert_edit_outcome(world, action, took_effect, allowed, audit_record):
     row = world.row
     before = row_state(row)
     if allowed:
@@ -155,7 +155,7 @@ def assert_edit_outcome(world, action, took_effect, allowed, audit_record, refus
         row.refresh_from_db()
         assert took_effect(row)
         return
-    with pytest.raises(refused_with):
+    with pytest.raises(PermissionDenied):
         action(world.person.user, row)
     audit_record.assert_not_called()
     assert row_state(row) == before
@@ -169,12 +169,7 @@ def assert_edit_outcome(world, action, took_effect, allowed, audit_record, refus
 def test_goal_edit_permission(actor, scope, allowed, action_name, audit_record):
     world = make_world(actor, scope, make_goal)
     action, took_effect = GOAL_ACTIONS[action_name]
-    # Saving a household goal asks for the actor's household before the edit
-    # check, so someone with none is refused by that validation instead.
-    without_a_household = actor in (OWNER_WHO_LEFT, FORMER_MEMBER, NON_MEMBER)
-    validation_first = action_name == "save" and scope == HOUSEHOLD and without_a_household
-    refused_with = ValidationError if validation_first else PermissionDenied
-    assert_edit_outcome(world, action, took_effect, allowed, audit_record, refused_with=refused_with)
+    assert_edit_outcome(world, action, took_effect, allowed, audit_record)
 
 
 @pytest.mark.django_db

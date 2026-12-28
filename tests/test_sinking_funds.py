@@ -1298,9 +1298,13 @@ def test_a_stale_goal_edit_cannot_end_a_fund_that_gained_money_meanwhile():
                               "linked_account": account, "target_amount_minor": 50_000}, goal=goal)
     assign_to_fund(owner, SavingsGoal.objects.get(pk=goal.pk), 40_000, today=TODAY)
     # The stale edit form still shows an ordinary goal.
-    with pytest.raises(ValidationError, match=re.escape(FUND_OFF_ERROR)):
-        save_savings_goal(owner, {"scope": "private", "name": "Synthetic Plain", "share_of_account": False,
-                                  "target_amount_minor": 50_000}, goal=stale)
+    # What it leaves alone stays as stored, and what it changes is saved.
+    save_savings_goal(owner, {"scope": "private", "name": "Synthetic Plain", "share_of_account": False,
+                              "linked_account": None, "target_amount_minor": 60_000}, goal=stale)
+    goal.refresh_from_db()
+    assert goal.target_amount_minor == 60_000
+    assert goal.share_of_account and goal.linked_account_id == account.pk
+    assert assigned_minor(goal) == 40_000
     # An edit that leaves the fund fields out keeps them as saved.
     stale = SavingsGoal.objects.get(pk=goal.pk)
     stale.share_of_account = False

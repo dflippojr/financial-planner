@@ -14,7 +14,7 @@ from .forms import PlannedItemForm
 from .models import PlannedItem, SavingsGoal
 from .post_only import post_only
 from .savings_goal_services import goal_progress
-from .planning_services import save_planned_item, set_planned_item_enabled
+from .planning_services import hidden_item_links, save_planned_item, set_planned_item_enabled
 
 
 def _attach_funding_cards(user, items):
@@ -94,6 +94,7 @@ def planned_item_list(request):
 def planned_item_edit(request, item_id):
     person = _person(request)
     item = _visible_item(request.user, item_id)
+    hidden = hidden_item_links(request.user, item)  # What the form cannot show, as of this read.
     extra = _prefill_from_query(request.GET) if request.method == "GET" else None
     form = _form(
         request,
@@ -103,7 +104,7 @@ def planned_item_edit(request, item_id):
         extra_initial=extra,
     )
     if request.method == "POST" and form.is_valid():
-        service_or_404(lambda: save_planned_item(request.user, form.save_payload(), item=item), also=(ValidationError,))
+        service_or_404(lambda: save_planned_item(request.user, form.save_payload(), item=item, hidden=hidden), also=(ValidationError,))
         return redirect("planned-items")
     return render(
         request,

@@ -831,7 +831,7 @@
   "file": "finance/planning_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"visible_to\" for class \"BaseManager[RecurringSeries]\"",
-  "count": 2
+  "count": 1
  },
  {
   "file": "finance/planning_services.py",
@@ -1101,12 +1101,6 @@
   "file": "finance/savings_goal_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"visible_to\" for class \"BaseManager[Account]\"",
-  "count": 3
- },
- {
-  "file": "finance/savings_goal_services.py",
-  "rule": "reportAttributeAccessIssue",
-  "message": "Cannot access attribute \"visible_to\" for class \"BaseManager[SavingsGoal]\"",
   "count": 1
  },
  {
