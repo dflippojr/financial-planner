@@ -43,16 +43,13 @@ from finance.transaction_services import correct_transaction
 from tests.properties import harness as ledger
 from tests.test_simplefin import connect_owner, make_account, signed_in
 from tests.test_simplefin_relink import NEW, OLD, _text, huntington, txn
-from tests.test_undo_replaced_file_rows import SHOWN_ONCE, Undo, capped_bridge, local
+from tests.test_undo_replaced_file_rows import LATER, SHOWN_ONCE, Undo, capped_bridge, local
 
 FIRST, LAST = (int(part) for part in os.environ.get("UNDO_WAY_BACK_SEEDS", "0:40").split(":"))
 AMOUNTS = ("-10.00", "-20.00", "5.00", "0.00")
 CARD_HEADER = "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n"
 NAMED = re.compile(r"(\d+) (?:removed )?rows? dated ([-0-9, and]+?(?: more days?)?) (?:(?:is|are) still marked as covered by|from) "
                    r"the (?:Huntington Bank|Capital One) import for (\S+) to ([-0-9]+)")
-LATER = ("If SimpleFIN or a file import has brought one of them since this undo, do not add it. "
-         "If one comes after you added it, delete the one you added. "
-         "SimpleFIN may describe it differently, so compare the day and amount.")
 BACK = {
     "sync, or import first": r"The next SimpleFIN sync brings (?:it|them) back\. To unlink the account or disconnect before that, import that file again first",
     "sync only": r"The next SimpleFIN sync brings (?:it|them) back\. Wait for it before you unlink",

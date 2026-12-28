@@ -26,6 +26,9 @@ from tests.test_simplefin_relink import NEW, OLD, Bank, _text, txn
 SF = ImportBatch.Source.SIMPLEFIN
 RETURNS = "The next SimpleFIN sync brings"
 AGAIN = "Import that file again"
+LATER = ("SimpleFIN or a file import may still bring one of them, perhaps with another description. Compare the day and "
+         "amount in Activity: do not add a row if Activity already shows that purchase as often as you made it, and "
+         "delete the one you added if it shows it once too often.")
 SHOWN_ONCE = "The way back is shown only once, and no longer after you upload a file here. Write down what is still to do."
 
 
@@ -366,12 +369,43 @@ def test_no_sync_is_promised_while_it_would_replace_another_file_row(bank, file_
     assert bank.totals() == (2, -2000)
 
 
+@pytest.mark.parametrize("sync_first", [True, False])
+def test_the_note_about_later_rows_holds_for_two_equal_purchases(bank, sync_first):
+    """A synced row may replace the file row of the other purchase, so the member has to count and not only to look."""
+    file = ((ago(5), *GROCER), (ago(5), *GROCER), (ago(4), *SHOP))
+    bank.linked()
+    bank.import_file(*file)
+    sent = [txn("a", ago(5)), txn("b", ago(4), "-20.00")]
+    bank.sends(OLD, *sent)
+    bank.sync()
+    # An entry equal to SHOP makes importing the file unsafe.
+    add_by_hand(bank, [(ago(4), "Cash", "20.00", "out")])
+
+    def shown():
+        return bank.rows().filter(transaction_date=ago(5), amount_minor=-1000).count()
+
+    response = bank.undo()
+    assert shown() == 1
+    assert BY_HAND in _text(response) and LATER in _text(response)
+    [grocer] = listed(response)
+    if sync_first:
+        bank.sync()
+        assert shown() == 1  # A row came, and still one purchase is missing.
+        add_by_hand(bank, [grocer])
+    else:
+        add_by_hand(bank, [grocer])
+        bank.sync()
+    assert shown() == 2  # As often as it was made: nothing to add or delete.
+    bank.sends(OLD, *sent, txn("c", ago(5)))
+    bank.sync()
+    assert shown() == 3  # Once too often: now the entry goes.
+
+
 def test_a_row_near_the_edge_that_a_sync_brought_is_not_added_by_hand(bank, monkeypatch):
     """The page cannot promise the sync, but the sync may still come in time, before the member adds the row."""
     _file, response, text, morning = undone_in_the_evening(bank, monkeypatch, 85, cash=True)
     assert BY_HAND in text and RETURNS not in text
-    assert ("If SimpleFIN or a file import has brought one of them since this undo, do not add it. "
-            "If one comes after you added it, delete the one you added. SimpleFIN may describe it differently, so compare the day and amount.") in _text(response)
+    assert LATER in _text(response)
     before = bank.totals()
     morning(1)
     bank.sync()
@@ -711,7 +745,7 @@ def test_a_missing_row_of_zero_needs_no_entry(bank, monkeypatch, later, said, by
         assert ("by hand" in text) == bool(by_hand)
     assert named(len(later), 4) in after
     assert len(listed(response)) == by_hand
-    for part in ("Rows to add by hand", "data-add-by-hand", "If SimpleFIN or a file import has brought"):
+    for part in ("Rows to add by hand", "data-add-by-hand", "SimpleFIN or a file import may still bring"):
         assert (part in response.content.decode()) == bool(by_hand)
     add_by_hand(bank, listed(response))
     assert bank.totals() == (1 + by_hand, total)
