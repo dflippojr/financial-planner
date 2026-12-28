@@ -1101,13 +1101,7 @@
   "file": "finance/savings_goal_services.py",
   "rule": "reportAttributeAccessIssue",
   "message": "Cannot access attribute \"visible_to\" for class \"BaseManager[Account]\"",
-  "count": 3
- },
- {
-  "file": "finance/savings_goal_services.py",
-  "rule": "reportAttributeAccessIssue",
-  "message": "Cannot access attribute \"visible_to\" for class \"BaseManager[SavingsGoal]\"",
-  "count": 1
+  "count": 2
  },
  {
   "file": "finance/savings_goal_views.py",

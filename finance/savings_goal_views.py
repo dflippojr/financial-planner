@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404
 from django.db.models import F
@@ -45,12 +46,18 @@ def _save_or_form_error(request, form, goal=None):
     A denial still maps to an empty 404, as service_or_404 does.
     """
     try:
-        save_savings_goal(request.user, form.save_payload(), goal=goal)
+        saved = save_savings_goal(request.user, form.save_payload(), goal=goal)
     except ValidationError as exc:
         form.add_error(None, exc)
         return False
     except PermissionDenied as exc:
         raise Http404 from exc
+    if goal is not None:
+        # The page may not show the stored status yet.
+        if saved.status == SavingsGoal.Status.ARCHIVED:
+            messages.info(request, "Goal saved. It is still archived.")
+        elif saved.completed_at is not None:
+            messages.info(request, "Goal saved. It is still complete.")
     return True
 
 

@@ -5,15 +5,18 @@ from unittest.mock import patch
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied
+from django.db import connection
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 
+from finance import budget_services, budget_views
 from finance.budget_services import (
     amount_for,
     month_budget_cards,
     reset_budget_rollover,
     save_budget,
+    set_budget_archived,
     set_budget_rollover,
 )
 from finance.cash_flow import spending_by_category_report
@@ -32,6 +35,7 @@ from finance.models import (
     Person,
     Transaction,
 )
+from tests.lock_races import race_two_transactions
 
 
 PASSWORD = "Synthetic-passphrase-42!"
@@ -662,3 +666,82 @@ def test_budgets_phone_cards_show_left_carried_and_overall_in_the_shared_money_f
     assert "of $500.00</span>" in phone
     assert "$480.00 left" in phone
     assert re.search(r"\d USD", phone) is None
+
+
+def _budget_and_earlier_copy():
+    ann, ben = make_person("ann"), make_person("ben")
+    household = make_household(ann, ben)
+    data = {"scope": "household", "category": household.categories.get(name="Dining"),
+            "amount_minor": 10_000, "effective_month": date(2026, 12, 1)}
+    budget = save_budget(ann, data)
+    return ann, ben, budget, Budget.objects.get(pk=budget.pk), {**data, "amount_minor": 12_000}
+
+
+@pytest.mark.django_db
+def test_amount_edit_starts_from_the_stored_status():
+    ann, ben, budget, earlier, data = _budget_and_earlier_copy()
+    set_budget_archived(ben, budget, True)
+    save_budget(ann, data, budget=earlier)
+    budget.refresh_from_db()
+    assert budget.status == Budget.Status.ARCHIVED and budget.archived_at is not None
+    assert amount_for(budget, date(2026, 12, 1)) == 12_000
+
+
+@pytest.mark.django_db
+def test_amount_edit_starts_from_the_stored_rollover():
+    ann, ben, budget, earlier, data = _budget_and_earlier_copy()
+    set_budget_rollover(ben, budget, True, month=date(2026, 12, 1))
+    save_budget(ann, data, budget=earlier)
+    budget.refresh_from_db()
+    assert budget.rollover_enabled and budget.rollover_started_month == date(2026, 12, 1)
+
+
+@pytest.mark.django_db
+def test_amount_edit_starts_from_the_stored_budget():
+    ann, ben, budget, earlier, data = _budget_and_earlier_copy()
+    save_budget(ann, {**data, "scope": "private", "amount_minor": 10_000}, budget=budget)
+    with pytest.raises(PermissionDenied):
+        save_budget(ben, data, budget=earlier)
+    budget.refresh_from_db()
+    assert (budget.scope, budget.household_id) == ("private", None)
+    assert amount_for(budget, date(2026, 12, 1)) == 10_000
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_waiting_amount_edit_starts_from_the_stored_budget():
+    """The second save waits for the first one's locks, then starts from the stored budget."""
+    if connection.vendor != "postgresql":
+        pytest.skip("row locks need PostgreSQL")
+    ann, ben, budget, earlier, data = _budget_and_earlier_copy()
+    errors = race_two_transactions(
+        lambda: save_budget(ann, {**data, "scope": "private", "amount_minor": 10_000}, budget=budget),
+        lambda: save_budget(ben, data, budget=earlier),
+        budget_services, "changes_on_stored",
+    )
+    assert errors["first"] is None
+    assert isinstance(errors["competing"], PermissionDenied), errors
+    stored = Budget.objects.get(pk=budget.pk)
+    assert (stored.scope, stored.household_id) == ("private", None)
+    assert amount_for(stored, date(2026, 12, 1)) == 10_000
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("month", [date(2026, 12, 1), date(2027, 1, 1)], ids=["its first month", "a later month"])
+@pytest.mark.parametrize(("typed", "expected"), [("100.00", 20_000), ("120.00", 12_000)], ids=["unchanged", "changed"])
+def test_edit_page_writes_an_amount_that_differs(month, typed, expected, monkeypatch):
+    """The page reads 100.00, and 200.00 is stored before it saves."""
+    ann, ben, budget, _earlier, data = _budget_and_earlier_copy()
+    save = budget_views.save_budget
+
+    def change_then_save(*args, **kwargs):
+        save_budget(ben, {**data, "amount_minor": 20_000, "effective_month": month},
+                    budget=Budget.objects.get(pk=budget.pk))
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(budget_views, "save_budget", change_then_save)
+    response = signed_in(ann).post(
+        f"{reverse('budget-edit', args=[budget.pk])}?month={month:%Y-%m}",
+        {"amount": typed, "effective_month": f"{month:%Y-%m}"},
+    )
+    assert response.status_code == 302
+    assert amount_for(budget, month) == expected

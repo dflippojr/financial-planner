@@ -3,6 +3,7 @@ from decimal import Decimal
 from urllib.parse import urlencode
 
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db.models import prefetch_related_objects
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -120,6 +121,7 @@ def budget_list(request):
 def budget_edit(request, budget_id):
     person = _person(request)
     budget = _visible_budget(request.user, budget_id)
+    prefetch_related_objects([budget], "amounts")  # The save compares with the amounts as read here.
     month = parse_month(request.GET.get("month") or request.POST.get("month"))
     form = _form(
         request,

@@ -21,6 +21,7 @@ from .common import AMOUNT_RANGE_ERROR, MAX_SIGNED_BIGINT, MIN_SIGNED_BIGINT
 from ..access import require_person
 from ..households import current_household
 from ..savings_goal_services import (
+    FUND_MANUAL_ERROR,
     TARGET_REQUIRED_ERROR,
     validate_fund,
     validate_planned_item_link,
@@ -168,7 +169,7 @@ class SavingsGoalForm(forms.Form):
         if scope is None:
             return
         if share and cleaned.get("manual_amount") is not None:
-            self.add_error("manual_amount", "A fund's amount comes from what you assign to it; leave this blank.")
+            self.add_error("manual_amount", FUND_MANUAL_ERROR)
         instance = self.instance if self.instance is not None else SavingsGoal()
         if not share and not instance.share_of_account and item is None:
             return

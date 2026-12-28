@@ -477,6 +477,7 @@ Savings goals:
 - A goal has a name, target amount, target date, an optional linked account, and private or household visibility.
 - **Progress** is informational. It is the linked account's latest balance (#67/#69 balance snapshots) or a manually entered current amount, compared against the target. It shows the monthly amount needed to reach the target by the target date.
 - Goals do not change the projection in v1.
+- **A save starts from the record as stored.** Saving a goal, a planned item or a budget amount reads the stored record again under its locks (the household's memberships, then the row) and writes the values that differ from the record as the request read it. Values that belong together are saved together, on purpose: when one of them differs, all of them are written (a manual amount and its date; a goal's share, account and planned item; a planned item's start, end and cadence). After an edit of a complete or archived goal the page names that status.
 
 ## Wishlist import and funding plan (2026-10-09, #295)
 

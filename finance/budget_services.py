@@ -23,8 +23,16 @@ from .cash_flow import (
 )
 from .households import current_household
 from .ledger_counting import spending_by_category_by_window
-from .edit_permission_services import check_can_edit
+from .edit_permission_services import (
+    changes_on_stored,
+    check_can_edit,
+    load_stored,
+    save_changed_columns,
+    shown_values,
+    stored_columns,
+)
 from .input_limits import BUDGET_MONTH_FLOOR, BUDGET_FUTURE_MONTHS, MAX_CARRY_MONTHS
+from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, Budget, BudgetAmount, BudgetRolloverReset, Category
 from .months import add_months, month_end, month_start
 
@@ -563,17 +571,37 @@ def _ensure_unique_active(person, *, scope, household, category, budget=None):
 
 
 def save_budget(principal, payload, *, budget=None):
+    """Create a budget, or set its amount from a month on.
+
+    An edit starts from the budget as stored. It writes the amount when it differs
+    from the one the caller's copy holds, or when the month has no amount of its own yet.
+    """
+    try:
+        with transaction.atomic():
+            return _save_budget(principal, payload, budget)
+    except IntegrityError as exc:
+        raise ValidationError(DUPLICATE_BUDGET) from exc
+
+
+def _save_budget(principal, payload, budget):
     person = _person(principal, check_authenticated=False)
+    stored = shown_amount = None
     if budget is not None:
+        shown_amount = amount_for(budget, payload["effective_month"])
+        shown = shown_values(budget, (("scope",),))
+        lock_actor_household(person)
+        load_stored(budget, Budget.objects.select_for_update(of=("self",)))
+        payload = changes_on_stored(payload, shown, budget, (("scope",),))
+        stored = stored_columns(budget)
         check_can_edit(person, budget)
-        if budget.scope != payload["scope"] and budget.owner_id != person.pk:
+        if budget.scope != payload.get("scope", budget.scope) and budget.owner_id != person.pk:
             raise PermissionDenied(DENIED)
         incoming_category = payload.get("category")
         incoming_id = None if incoming_category is None else incoming_category.pk
         if budget.category_id != incoming_id:
             raise ValidationError("A budget's category cannot be changed. Archive it and add a new one.")
     household = current_household(person)
-    scope = payload["scope"]
+    scope = payload["scope"] if budget is None else payload.get("scope", budget.scope)
     if scope == Budget.Scope.HOUSEHOLD:
         if household is None:
             raise ValidationError("Join a household before adding a household budget.")
@@ -599,41 +627,36 @@ def save_budget(principal, payload, *, budget=None):
         category=category,
         budget=budget,
     )
-    is_new = budget.pk is None
+    is_new = stored is None
     was_household = not is_new and budget.scope == Budget.Scope.HOUSEHOLD
-    changed = [] if is_new else (["scope"] if budget.scope != scope else [])
+    changed = ["scope"] if not is_new and budget.scope != scope else []
     budget.scope = scope
     budget.household = assigned_household
-    if budget.pk is None:
+    if stored is None:
         budget.category = category
         if payload.get("rollover_enabled"):
             budget.rollover_enabled = True
             budget.rollover_started_month = effective_month
             budget.rollover_enabled_at = timezone.now()
-    try:
-        with transaction.atomic():
-            budget.save()
-            if not is_new and BudgetAmount.objects.filter(
-                budget=budget, effective_month=effective_month, amount_minor=amount_minor
-            ).count() == 0:
-                changed.append("amount")
-            amount, _created = BudgetAmount.objects.update_or_create(
-                budget=budget,
-                effective_month=effective_month,
-                defaults={"amount_minor": amount_minor, "currency": "USD"},
-            )
-            amount.amount_minor = amount_minor
-            amount.currency = "USD"
-            amount.save()
-            if is_new or changed:
-                record(person, AuditEvent.Action.RECORD_CREATED if is_new else AuditEvent.Action.RECORD_EDITED,
-                       AuditEvent.TargetType.BUDGET, budget.pk, audience=owned_audience(budget), fields=changed)
-            if was_household and budget.scope != Budget.Scope.HOUSEHOLD:
-                from .chat.services import delete_conversations_without_access
+        budget.save()
+    else:
+        save_changed_columns(budget, stored)
+    own_amount = BudgetAmount.objects.filter(budget=budget, effective_month=effective_month).first()
+    if own_amount is None or amount_minor != shown_amount:
+        if not is_new and (own_amount is None or own_amount.amount_minor != amount_minor):
+            changed.append("amount")
+        BudgetAmount.objects.update_or_create(
+            budget=budget,
+            effective_month=effective_month,
+            defaults={"amount_minor": amount_minor, "currency": "USD"},
+        )
+    if is_new or changed:
+        record(person, AuditEvent.Action.RECORD_CREATED if is_new else AuditEvent.Action.RECORD_EDITED,
+               AuditEvent.TargetType.BUDGET, budget.pk, audience=owned_audience(budget), fields=changed)
+    if was_household and budget.scope != Budget.Scope.HOUSEHOLD:
+        from .chat.services import delete_conversations_without_access
 
-                delete_conversations_without_access(budget_ids=(budget.pk,))
-    except IntegrityError as exc:
-        raise ValidationError(DUPLICATE_BUDGET) from exc
+        delete_conversations_without_access(budget_ids=(budget.pk,))
     return budget
 
 

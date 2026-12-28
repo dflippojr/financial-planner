@@ -3,10 +3,13 @@ from datetime import date
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import connection
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 
+from finance import savings_goal_views
+from finance.lifecycle_services import leave_household
 from finance.models import Account, BalanceSnapshot, Household, Membership, Person, SavingsGoal
 from finance.savings_goal_services import (
     goal_progress,
@@ -677,3 +680,269 @@ def test_completed_past_due_goal_card_is_unchanged():
 
     assert "Complete" in html
     assert "remaining" not in html
+
+
+# -- a save starts from the goal as it is stored --
+
+
+def _household_goal(**kwargs):
+    ann, ben = make_person("ann"), make_person("ben")
+    household = make_household(ann, ben)
+    goal = make_goal(ben, name="Synthetic Trip", scope=SavingsGoal.Scope.HOUSEHOLD, household=household, **kwargs)
+    return ann, ben, goal
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", [set_savings_goal_completed, set_savings_goal_archived])
+def test_edit_starts_from_the_stored_status(change):
+    ann, ben, goal = _household_goal()
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    change(ben, goal, True)
+    closed = SavingsGoal.objects.get(pk=goal.pk)
+    save_savings_goal(ann, {"scope": "household", "name": "Synthetic Trip 2"}, goal=earlier)
+    goal.refresh_from_db()
+    assert goal.name == "Synthetic Trip 2"
+    assert (goal.status, goal.archived_at, goal.completed_at) == (
+        closed.status, closed.archived_at, closed.completed_at
+    )
+    assert goal.completed_at is not None or goal.status == SavingsGoal.Status.ARCHIVED
+
+
+@pytest.mark.django_db
+def test_edit_starts_from_the_stored_goal():
+    ann, ben, goal = _household_goal()
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    save_savings_goal(ben, {"scope": "private"}, goal=goal)
+    with pytest.raises(PermissionDenied):
+        save_savings_goal(ann, {"scope": "household", "name": "Synthetic Trip 2"}, goal=earlier)
+    goal.refresh_from_db()
+    assert (goal.scope, goal.household_id, goal.name) == ("private", None, "Synthetic Trip")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", [set_savings_goal_completed, set_savings_goal_archived])
+def test_status_change_starts_from_the_stored_goal(change):
+    ann, ben, goal = _household_goal()
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    save_savings_goal(ben, {"scope": "private"}, goal=goal)
+    with pytest.raises(PermissionDenied):
+        change(ann, earlier, True)
+    goal.refresh_from_db()
+    assert goal.completed_at is None and goal.status == SavingsGoal.Status.ACTIVE
+
+
+@pytest.mark.django_db
+def test_edit_writes_only_what_it_changed():
+    ann, ben, goal = _household_goal()
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    shown = {"scope": "household", "name": goal.name, "target_amount_minor": goal.target_amount_minor,
+             "target_date": goal.target_date, "manual_amount_minor": None, "manual_amount_date": None}
+    save_savings_goal(ben, {**shown, "target_amount_minor": 250_000, "manual_amount_minor": 9_000,
+                            "manual_amount_date": date(2026, 2, 1)}, goal=goal)
+    save_savings_goal(ann, {**shown, "name": "Synthetic Trip 2"}, goal=earlier)
+    goal.refresh_from_db()
+    assert (goal.name, goal.target_amount_minor) == ("Synthetic Trip 2", 250_000)
+    assert (goal.manual_amount_minor, goal.manual_amount_date) == (9_000, date(2026, 2, 1))
+
+
+@pytest.mark.django_db
+def test_edit_of_a_goal_that_no_longer_exists_saves_nothing():
+    _ann, ben, goal = _household_goal()
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    goal.delete()
+    with pytest.raises(PermissionDenied):
+        save_savings_goal(ben, {"scope": "household", "name": "Synthetic Trip 2"}, goal=earlier)
+    assert not SavingsGoal.objects.exists()
+
+
+def _before_the_save(monkeypatch, change):
+    """Run `change` after the edit page has read the goal and before it saves."""
+    save = savings_goal_views.save_savings_goal
+
+    def change_then_save(*args, **kwargs):
+        change()
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(savings_goal_views, "save_savings_goal", change_then_save)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("change", "word"), [
+    (set_savings_goal_completed, "complete"), (set_savings_goal_archived, "archived"),
+])
+def test_goals_page_names_the_stored_status_after_an_edit(change, word, monkeypatch):
+    ann, ben, goal = _household_goal()
+    _before_the_save(monkeypatch, lambda: change(ben, SavingsGoal.objects.get(pk=goal.pk), True))
+    response = signed_in(ann).post(
+        reverse("savings-goal-edit", args=[goal.pk]),
+        {"name": "Synthetic Trip 2", "target_amount": "500", "scope": "household"},
+        follow=True,
+    )
+    assert f"Goal saved. It is still {word}." in response.content.decode()
+    goal.refresh_from_db()
+    assert goal.name == "Synthetic Trip 2"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stored", ["household", "private", "deleted"])
+def test_edit_checks_the_editor_first(stored, monkeypatch):
+    ann, ben, goal = _household_goal()
+
+    def change():
+        leave_household(ann.user)
+        if stored == "private":
+            save_savings_goal(ben, {"scope": "private"}, goal=SavingsGoal.objects.get(pk=goal.pk))
+        elif stored == "deleted":
+            SavingsGoal.objects.filter(pk=goal.pk).delete()
+
+    _before_the_save(monkeypatch, change)
+    response = signed_in(ann).post(
+        reverse("savings-goal-edit", args=[goal.pk]),
+        {"name": "Synthetic Trip 2", "target_amount": "500", "scope": "household"},
+    )
+    assert response.status_code == 404
+    assert not SavingsGoal.objects.filter(name="Synthetic Trip 2").exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_waiting_edit_starts_from_the_stored_goal():
+    """The second save waits for the first one's locks, then starts from the stored goal."""
+    from finance import savings_goal_services
+    from tests.lock_races import race_two_transactions
+
+    if connection.vendor != "postgresql":
+        pytest.skip("row locks need PostgreSQL")
+    ann, ben, goal = _household_goal()
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    errors = race_two_transactions(
+        lambda: save_savings_goal(ben, {"scope": "private"}, goal=goal),
+        lambda: save_savings_goal(ann, {"scope": "household", "name": "Synthetic Trip 2"}, goal=earlier),
+        savings_goal_services, "_apply_payload",
+    )
+    assert errors["first"] is None
+    assert isinstance(errors["competing"], PermissionDenied), errors
+    stored = SavingsGoal.objects.get(pk=goal.pk)
+    assert (stored.scope, stored.household_id, stored.name) == ("private", None, "Synthetic Trip")
+
+
+@pytest.mark.django_db
+def test_status_changes_lock_the_household_before_the_goal():
+    from django.test.utils import CaptureQueriesContext
+
+    if connection.vendor != "postgresql":
+        pytest.skip("SQLite emits no FOR UPDATE")
+    ann, _ben, goal = _household_goal()
+    for change in (set_savings_goal_completed, set_savings_goal_archived):
+        for value in (True, False):
+            with CaptureQueriesContext(connection) as queries:
+                change(ann, goal, value)
+            locked = [q["sql"] for q in queries if "FOR UPDATE" in q["sql"]]
+            assert len(locked) == 2
+            assert 'FROM "finance_membership"' in locked[0] and 'FROM "finance_savingsgoal"' in locked[1]
+
+
+def _form_values(goal, person, **changes):
+    """What the edit page posts for this copy of the goal, with some values changed."""
+    account = goal.linked_account
+    if account is not None and not Account.objects.visible_to(person).filter(pk=account.pk).exists():
+        account = None
+    names = ("scope", "name", "target_amount_minor", "target_date", "priority", "depends_on", "time_sensitive",
+             "manual_amount_minor", "manual_amount_date", "share_of_account", "funds_planned_item")
+    return {name: getattr(goal, name) for name in names} | {"linked_account": account} | changes
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("new", [True, False], ids=["new goal", "edit"])
+def test_save_reads_the_goal_to_buy_after_as_stored(new):
+    ann, _ben, goal = _household_goal()
+    first = make_goal(ann, name="Synthetic First", scope="household", household=goal.household)
+    earlier = SavingsGoal.objects.get(pk=first.pk)
+    save_savings_goal(ann, {"scope": "private"}, goal=first)
+    payload = {"scope": "household", "name": "Synthetic Next", "target_amount_minor": 5_000, "depends_on": earlier}
+    with pytest.raises(ValidationError):
+        save_savings_goal(ann, payload, goal=None if new else goal)
+    assert not SavingsGoal.objects.filter(depends_on=first).exists()
+
+
+@pytest.mark.django_db
+def test_save_reads_the_linked_account_as_stored():
+    from finance.lifecycle_services import unshare_account
+
+    ann, ben, goal = _household_goal()
+    joint = make_account(ann, scope="household", household=goal.household)
+    earlier = Account.objects.get(pk=joint.pk)
+    unshare_account(ben, joint.pk)
+    with pytest.raises(ValidationError):
+        save_savings_goal(ann, _form_values(goal, ann, linked_account=earlier, share_of_account=True), goal=goal)
+    goal.refresh_from_db()
+    assert (goal.linked_account_id, goal.share_of_account) == (None, False)
+
+
+@pytest.mark.django_db
+def test_save_reads_the_funded_planned_item_as_stored():
+    from finance.models import PlannedItem
+    from tests.test_sinking_funds import make_item
+
+    ann, _ben, goal = _household_goal()
+    joint = make_account(ann, scope="household", household=goal.household)
+    item = make_item(ann, household=goal.household)
+    earlier = PlannedItem.objects.get(pk=item.pk)
+    PlannedItem.objects.filter(pk=item.pk).update(scope="private", household=None)
+    with pytest.raises(ValidationError):
+        save_savings_goal(ann, _form_values(goal, ann, linked_account=joint, share_of_account=True,
+                                            funds_planned_item=earlier), goal=goal)
+    goal.refresh_from_db()
+    assert goal.funds_planned_item_id is None
+
+
+@pytest.mark.django_db
+def test_rename_leaves_the_stored_account_as_it_is():
+    ann, ben, goal = _household_goal()
+    account = make_account(ben)
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    values = _form_values(earlier, ann, name="Synthetic Trip 2")
+    save_savings_goal(ben, _form_values(goal, ben, linked_account=account), goal=goal)
+    save_savings_goal(ann, values, goal=earlier)
+    goal.refresh_from_db()
+    assert (goal.name, goal.linked_account_id) == ("Synthetic Trip 2", account.pk)
+
+
+@pytest.mark.django_db
+def test_rename_leaves_the_stored_fund_as_it_is():
+    ann, ben, goal = _household_goal()
+    joint = make_account(ben, scope="household", household=goal.household)
+    goal.linked_account = make_account(ben, name="Synthetic Other Savings")
+    goal.save()
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    values = _form_values(earlier, ann, name="Synthetic Trip 2")
+    save_savings_goal(ben, _form_values(goal, ben, linked_account=joint, share_of_account=True), goal=goal)
+    save_savings_goal(ann, values, goal=earlier)
+    goal.refresh_from_db()
+    assert (goal.name, goal.linked_account_id, goal.share_of_account) == ("Synthetic Trip 2", joint.pk, True)
+
+
+@pytest.mark.django_db
+def test_manual_amount_for_a_stored_fund_is_answered_with_a_reason():
+    ann, ben, goal = _household_goal()
+    joint = make_account(ben, scope="household", household=goal.household)
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    values = _form_values(earlier, ann, manual_amount_minor=9_000, manual_amount_date=date(2026, 2, 1))
+    save_savings_goal(ben, _form_values(goal, ben, linked_account=joint, share_of_account=True), goal=goal)
+    with pytest.raises(ValidationError, match="A fund's amount comes from what you assign to it"):
+        save_savings_goal(ann, values, goal=earlier)
+    goal.refresh_from_db()
+    assert goal.share_of_account and goal.manual_amount_minor is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", [
+    {"manual_amount_date": date(2026, 2, 1)}, {"manual_amount_minor": 9_500},
+], ids=["date", "amount"])
+def test_rename_leaves_the_stored_manual_amount_and_date_as_they_are(change):
+    ann, ben, goal = _household_goal(manual_amount_minor=9_000, manual_amount_date=date(2026, 1, 1))
+    earlier = SavingsGoal.objects.get(pk=goal.pk)
+    save_savings_goal(ben, _form_values(goal, ben, **change), goal=goal)
+    save_savings_goal(ann, _form_values(earlier, ann, name="Synthetic Trip 2"), goal=earlier)
+    expected = {"name": "Synthetic Trip 2", "manual_amount_minor": 9_000,
+                "manual_amount_date": date(2026, 1, 1)} | change
+    assert SavingsGoal.objects.filter(pk=goal.pk).values(*expected).get() == expected

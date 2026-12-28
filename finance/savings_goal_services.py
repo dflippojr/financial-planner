@@ -10,7 +10,17 @@ from .access import visible_rows
 from .cash_flow import format_minor
 from .households import current_household
 from .audit_services import changed_names, owned_audience, record, snapshot
-from .edit_permission_services import check_can_edit
+from .edit_permission_services import (
+    blank_links,
+    changes_on_stored,
+    check_can_edit,
+    load_stored,
+    save_changed_columns,
+    shown_values,
+    stored_choice,
+    stored_columns,
+)
+from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, BalanceSnapshot, PlannedItem, SavingsGoal
 from .balance_history import source_rank_expression
 from .net_worth import signed_balance_minor
@@ -184,15 +194,14 @@ def _chain_reaches(start, goal_pk):
 
 
 def validate_dependency(person, goal, dependency, *, scope, household):
-    """Reject a dependency the editor cannot see, in another scope, or that loops.
+    """Reject a dependency the editor cannot see, in another scope, or that loops; returns it as stored.
 
     A dependency stays within the goal's own scope so a household goal can never
     point at a private goal the other members cannot see.
     """
+    dependency = stored_choice(visible_rows(SavingsGoal, person), dependency, None)
     if dependency is None:
-        return
-    if not SavingsGoal.objects.visible_to(person).filter(pk=dependency.pk).exists():
-        raise PermissionDenied(DENIED)
+        return None
     if goal.pk is not None and dependency.pk == goal.pk:
         raise ValidationError("A goal cannot depend on itself.")
     if scope == SavingsGoal.Scope.HOUSEHOLD:
@@ -203,6 +212,7 @@ def validate_dependency(person, goal, dependency, *, scope, household):
         raise ValidationError(DEPENDENCY_SCOPE_ERROR)
     if goal.pk is not None and _chain_reaches(dependency, goal.pk):
         raise ValidationError(DEPENDENCY_CYCLE_ERROR)
+    return dependency
 
 
 def _check_dependents_keep_scope(goal, scope):
@@ -217,6 +227,7 @@ FUND_SCOPE_ERROR = (
 )
 FUND_MOVE_ERROR = "Release this fund's assigned money before moving it to another account or scope."
 FUND_OFF_ERROR = "Release this fund's assigned money before it stops holding a share of the account."
+FUND_MANUAL_ERROR = "A fund's amount comes from what you assign to it; leave this blank."
 PLANNED_ITEM_SHARE_ERROR = "Only a goal that holds a share of an account can fund a planned item."
 PLANNED_ITEM_KIND_ERROR = "Choose a planned expense to fund."
 PLANNED_ITEM_SCOPE_ERROR = "A goal can only fund a planned item in the same scope (private or household)."
@@ -231,11 +242,10 @@ def _planned_item_in_scope(person, item, *, scope, household):
 
 
 def validate_planned_item_link(person, goal, item, *, scope, household, share):
-    """Reject a planned item the editor cannot see, of another scope, or already funded."""
+    """Reject a planned item the editor cannot see, of another scope, or already funded; returns it as stored."""
+    item = stored_choice(visible_rows(PlannedItem, person), item, None)
     if item is None:
-        return
-    if not visible_rows(PlannedItem, person).filter(pk=item.pk).exists():
-        raise PermissionDenied(DENIED)
+        return None
     if not share:
         raise ValidationError(PLANNED_ITEM_SHARE_ERROR)
     if item.kind != PlannedItem.Kind.EXPENSE:
@@ -247,6 +257,7 @@ def validate_planned_item_link(person, goal, item, *, scope, household, share):
         taken = taken.exclude(pk=goal.pk)
     if taken.exists():
         raise ValidationError(PLANNED_ITEM_TAKEN_ERROR)
+    return item
 
 
 def validate_fund(goal, *, share, account, scope, household, owner_id):
@@ -330,8 +341,9 @@ def _apply_planned_item(goal, payload, *, today):
 
 
 def _linked_account(person, goal, linked_account):
-    if linked_account is not None and not Account.objects.visible_to(person).filter(pk=linked_account.pk).exists():
-        raise PermissionDenied(DENIED)
+    if linked_account is not None and linked_account.pk == goal.linked_account_id:
+        return goal.linked_account
+    linked_account = stored_choice(visible_rows(Account, person), linked_account, None)
     if linked_account is None and goal.linked_account_id is not None:
         # The edit form cannot offer an account the editor cannot see (for
         # example the owner's private account), so a blank choice there means
@@ -341,84 +353,110 @@ def _linked_account(person, goal, linked_account):
     return linked_account
 
 
+# The goal fields a form carries; each group is saved together (see changes_on_stored).
+GOAL_FORM_GROUPS = (
+    ("scope",), ("name",), ("target_amount_minor",), ("target_date",), ("priority",), ("depends_on",),
+    ("time_sensitive",), ("manual_amount_minor", "manual_amount_date"),
+    ("share_of_account", "linked_account", "funds_planned_item"),
+)
+
+
+def _goal_blanks(person, payload, shown):
+    """The links the edit page could not show this member. A move to another scope chooses its item anew."""
+    links = {"linked_account": visible_rows(Account, person)}
+    if payload.get("scope", shown["scope"]) == shown["scope"]:
+        links["funds_planned_item"] = visible_rows(PlannedItem, person)
+    return blank_links(payload, shown, links)
+
+
+def _goal_payload_on_stored(payload, shown, goal, blanks):
+    """The payload over the stored goal (see changes_on_stored), with the fund fields as validate_fund needs them."""
+    from .funds import assigned_minor
+
+    groups = GOAL_FORM_GROUPS
+    if goal.share_of_account and not payload.get("share_of_account", True) and assigned_minor(goal):
+        # Kept as sent, so validate_fund refuses it and the member sees the fund first.
+        groups = groups[:-1]
+    return changes_on_stored(payload, shown, goal, groups, blanks)
+
+
+@transaction.atomic
 def save_savings_goal(principal, payload, *, goal=None):
-    """Create or edit a goal. Optional payload keys that are absent are left unchanged."""
+    """Create or edit a goal. Optional payload keys that are absent are left unchanged.
+
+    A save starts from the goal and its linked records as stored, and an edit
+    writes only the values that changes_on_stored counts as changed.
+    """
     person = _person(principal, check_authenticated=False)
-    scope = payload["scope"]
-    assigned_household = _goal_household(person, scope)
+    lock_actor_household(person)
     if goal is None:
         goal = SavingsGoal(owner=person)
-        before = None
+        before = stored = None
     else:
+        shown = shown_values(goal, GOAL_FORM_GROUPS)
+        blanks = _goal_blanks(person, payload, shown)
+        load_stored(goal, SavingsGoal.objects.select_for_update(of=("self",)))
         check_can_edit(person, goal)
-        if goal.scope != scope and goal.owner_id != person.pk:
+        payload = _goal_payload_on_stored(payload, shown, goal, blanks)
+        before = snapshot(goal, GOAL_AUDIT_FIELDS)
+        stored = stored_columns(goal)
+    scope = payload["scope"] if stored is None else payload.get("scope", goal.scope)
+    assigned_household = _goal_household(person, scope)
+    if stored is not None:
+        if goal.scope != scope and goal.owner_id != person.pk:  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
             raise PermissionDenied(DENIED)
         _check_dependents_keep_scope(goal, scope)
-        before = snapshot(goal, GOAL_AUDIT_FIELDS)
-    was_household = goal.pk is not None and goal.scope == SavingsGoal.Scope.HOUSEHOLD
+    was_household = stored is not None and goal.scope == SavingsGoal.Scope.HOUSEHOLD
     dependency = payload["depends_on"] if "depends_on" in payload else goal.depends_on
-    validate_dependency(person, goal, dependency, scope=scope, household=assigned_household)
-    with transaction.atomic():
-        saved = goal
-        if goal.pk is not None:
-            # Decide from the goal as saved, locked the way assignments lock it
-            # (household memberships, then the goal): the caller's copy may
-            # predate another request that made it a fund and gave it money.
-            from .lifecycle_services import lock_actor_household
-
-            lock_actor_household(person)
-            saved = SavingsGoal.objects.select_for_update(of=("self",)).get(pk=goal.pk)
-            _take_fund_fields(goal, saved)
-        share = bool(payload["share_of_account"]) if "share_of_account" in payload else saved.share_of_account
-        item = payload["funds_planned_item"] if "funds_planned_item" in payload else goal.funds_planned_item
-        if share or saved.share_of_account:
-            account = (
-                _linked_account(person, goal, payload["linked_account"])
-                if "linked_account" in payload
-                else goal.linked_account
-            )
-            if goal.pk is not None:
-                _lock_fund_accounts(saved, account)
-            validate_fund(
-                saved, share=share, account=account, scope=scope, household=assigned_household,
-                owner_id=goal.owner_id if goal.owner_id is not None else person.pk,  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
-            )
-        if share and item is not None and (
-            "funds_planned_item" in payload or goal.scope != scope
-        ):
-            validate_planned_item_link(person, goal, item, scope=scope, household=assigned_household, share=share)
-        if goal.pk is None and payload.get("target_amount_minor") is None and (not share or item is None):
-            raise ValidationError(TARGET_REQUIRED_ERROR)
-        _apply_payload(person, goal, payload)
-        _apply_planned_item(goal, payload, today=timezone.localdate())
-        goal.scope = scope
-        goal.household = assigned_household
-        goal.name = payload["name"] if "name" in payload else goal.name
-        goal.currency = "USD"
-        goal.depends_on = dependency
+    dependency = validate_dependency(person, goal, dependency, scope=scope, household=assigned_household)
+    share = bool(payload["share_of_account"]) if "share_of_account" in payload else goal.share_of_account
+    item = payload["funds_planned_item"] if "funds_planned_item" in payload else goal.funds_planned_item
+    if share and payload.get("manual_amount_minor") is not None:
+        raise ValidationError(FUND_MANUAL_ERROR)
+    if share or goal.share_of_account:
+        account = (
+            _linked_account(person, goal, payload["linked_account"])
+            if "linked_account" in payload
+            else goal.linked_account
+        )
+        if stored is not None:
+            _lock_fund_accounts(goal, account)
+        validate_fund(
+            goal, share=share, account=account, scope=scope, household=assigned_household,
+            owner_id=goal.owner_id,  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        )
+    if share and item is not None and (
+        "funds_planned_item" in payload or goal.scope != scope
+    ):
+        item = validate_planned_item_link(
+            person, goal, item, scope=scope, household=assigned_household, share=share
+        )
+        if "funds_planned_item" in payload:
+            payload = {**payload, "funds_planned_item": item}
+    if stored is None and payload.get("target_amount_minor") is None and (not share or item is None):
+        raise ValidationError(TARGET_REQUIRED_ERROR)
+    _apply_payload(person, goal, payload)
+    _apply_planned_item(goal, payload, today=timezone.localdate())
+    goal.scope = scope
+    goal.household = assigned_household
+    goal.name = payload["name"] if "name" in payload else goal.name
+    goal.currency = "USD"
+    goal.depends_on = dependency
+    if stored is None:
         goal.save()
-        if before is None:
-            record(person, AuditEvent.Action.RECORD_CREATED, AuditEvent.TargetType.GOAL, goal.pk,
-                   audience=owned_audience(goal))
-        else:
-            changed = changed_names(before, snapshot(goal, GOAL_AUDIT_FIELDS))
-            if changed:
-                record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.GOAL, goal.pk,
-                       audience=owned_audience(goal), fields=changed)
-        if was_household and goal.scope != SavingsGoal.Scope.HOUSEHOLD:
-            from .chat.services import delete_conversations_without_access
+        record(person, AuditEvent.Action.RECORD_CREATED, AuditEvent.TargetType.GOAL, goal.pk,
+               audience=owned_audience(goal))
+        return goal
+    save_changed_columns(goal, stored)
+    changed = changed_names(before, snapshot(goal, GOAL_AUDIT_FIELDS))
+    if changed:
+        record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.GOAL, goal.pk,
+               audience=owned_audience(goal), fields=changed)
+    if was_household and goal.scope != SavingsGoal.Scope.HOUSEHOLD:
+        from .chat.services import delete_conversations_without_access
 
-            delete_conversations_without_access(goal_ids=(goal.pk,))
+        delete_conversations_without_access(goal_ids=(goal.pk,))
     return goal
-
-
-def _take_fund_fields(goal, saved):
-    """Give the caller's copy of a goal the fund fields as saved, so a stale copy never overwrites them."""
-    names = ["share_of_account", "funds_planned_item_id", "planned_item_linked_on"]
-    if saved.share_of_account:
-        names.append("linked_account_id")
-    for name in names:
-        setattr(goal, name, getattr(saved, name))
 
 
 def _lock_fund_accounts(saved, account):
@@ -431,20 +469,25 @@ def _lock_fund_accounts(saved, account):
     lock_accounts(ids, pks_only=True)
 
 
+@transaction.atomic
 def set_savings_goal_completed(principal, goal, completed):
     person = _person(principal, check_authenticated=False)
+    lock_actor_household(person)
+    load_stored(goal, SavingsGoal.objects.select_for_update(of=("self",)))
     check_can_edit(person, goal)
     was_completed = goal.completed_at is not None
     goal.completed_at = timezone.now() if completed else None
-    with transaction.atomic():
-        goal.save(update_fields=["completed_at", "updated_at"])
-        if was_completed != bool(completed):
-            record(person, AuditEvent.Action.RECORD_COMPLETED if completed else AuditEvent.Action.RECORD_RESTORED,
-                   AuditEvent.TargetType.GOAL, goal.pk, audience=owned_audience(goal), fields=("status",))
+    goal.save(update_fields=["completed_at", "updated_at"])
+    if was_completed != bool(completed):
+        record(person, AuditEvent.Action.RECORD_COMPLETED if completed else AuditEvent.Action.RECORD_RESTORED,
+               AuditEvent.TargetType.GOAL, goal.pk, audience=owned_audience(goal), fields=("status",))
 
 
+@transaction.atomic
 def set_savings_goal_archived(principal, goal, archived):
     person = _person(principal, check_authenticated=False)
+    lock_actor_household(person)
+    load_stored(goal, SavingsGoal.objects.select_for_update(of=("self",)))
     check_can_edit(person, goal)
     was_archived = goal.status == SavingsGoal.Status.ARCHIVED
     if archived:
@@ -453,8 +496,7 @@ def set_savings_goal_archived(principal, goal, archived):
     else:
         goal.status = SavingsGoal.Status.ACTIVE
         goal.archived_at = None
-    with transaction.atomic():
-        goal.save(update_fields=["status", "archived_at", "updated_at"])
-        if was_archived != bool(archived):
-            record(person, AuditEvent.Action.RECORD_ARCHIVED if archived else AuditEvent.Action.RECORD_RESTORED,
-                   AuditEvent.TargetType.GOAL, goal.pk, audience=owned_audience(goal), fields=("status",))
+    goal.save(update_fields=["status", "archived_at", "updated_at"])
+    if was_archived != bool(archived):
+        record(person, AuditEvent.Action.RECORD_ARCHIVED if archived else AuditEvent.Action.RECORD_RESTORED,
+               AuditEvent.TargetType.GOAL, goal.pk, audience=owned_audience(goal), fields=("status",))
