@@ -459,8 +459,8 @@ def test_a_linked_account_with_hand_entries_waits_for_the_sync(bank, monkeypatch
     assert bank.totals() == (3, -3500)
 
 
-def test_two_purchases_of_one_day_and_amount_are_both_shown_when_one_is_missing(bank):
-    """A new id sent the second one; SimpleFIN's words do not say which file row its other row stands for."""
+def two_imports_for_one_day(bank):
+    """Two purchases of one day and amount, the second supplied under a new SimpleFIN id; returns the older import."""
     bank.linked()
     bank.import_file((ago(5), "-10.00", "GROCER"), (ago(5), "-10.00", "BAKERY"))
     grocer = txn("a", ago(5), description="Sf grocer")
@@ -473,6 +473,12 @@ def test_two_purchases_of_one_day_and_amount_are_both_shown_when_one_is_missing(
     bank.link(NEW, ago(30), overlap="again")
     assert bank.totals() == (2, -2000)
     bank.disconnect()
+    return old
+
+
+def test_two_purchases_of_one_day_and_amount_are_both_shown_when_one_is_missing(bank):
+    """A new id sent the second one; SimpleFIN's words do not say which file row its other row stands for."""
+    old = two_imports_for_one_day(bank)
 
     response = bank.undo(old)
 
@@ -537,6 +543,28 @@ def test_a_row_added_by_hand_does_not_hide_another_card_row_of_its_day_and_amoun
     assert [description for _day, description, _amount, _direction in listed(response)] == ["BAKERY"]
     add_by_hand(bank, listed(response))
     assert bank.totals() == (3, -2300)
+
+
+def test_a_hand_entry_in_simplefins_words_stands_for_one_of_the_file_rows(bank):
+    """Added as Activity showed it before the undo; a later sync brings both purchases, and is undone too."""
+    bank.linked()
+    bank.import_file((ago(5), "-10.00", "GROCER"), (ago(5), "-10.00", "BAKERY"))
+    grocer, bakery = (txn(id_, ago(5), description=words) for id_, words in (("a", "Sf grocer"), ("b", "Sf bakery")))
+    bank.sends(OLD, grocer)
+    bank.sync()
+    bank.undo()
+    add_by_hand(bank, [(ago(5), "Sf grocer", "10.00", "out")])
+    bank.sends(OLD, grocer, bakery)
+    bank.sync()
+    assert bank.totals() == (3, -3000)
+    again = bank.rows().get(description="Sf bakery").import_batch
+    bank.disconnect()
+
+    response = bank.undo(again)
+
+    assert [entry["count"] for entry in response.context["add_by_hand"]] == [1]
+    assert "1 of these, whichever Activity no longer shows" in _text(response)
+    assert bank.totals() == (1, -1000)
 
 
 def test_the_list_is_shown_once_and_keeps_only_row_ids(bank, monkeypatch):

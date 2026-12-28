@@ -121,7 +121,7 @@ class _Ledger:
     counted: Counter = field(default_factory=Counter)
     # (account id, day, amount) -> SimpleFIN batch id -> [(row id, fingerprint)]
     synced: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
-    # (account id, fingerprint) -> hand entries that repeat an archived row word for word, as the page lists them
+    # (account id, fingerprint) -> hand entries that repeat a row of an active file word for word, as the page lists them
     by_hand: Counter = field(default_factory=Counter)
     # (account id, day, amount) -> the other hand entries
     by_hand_otherwise: Counter = field(default_factory=Counter)
@@ -184,13 +184,17 @@ def _read_ledger(account_ids, undone_ids) -> _Ledger | None:
         ledger.held[account_id, fingerprint][batch_id] += 1
         ledger.counted[account_id, fingerprint] += 1
     entries = _hand_entries(account_ids)
-    # The page lists replaced rows and removed SimpleFIN rows; all of them are archived.
-    archived = set(Transaction.objects.filter(
-        account_id__in=account_ids, status=Transaction.Status.ARCHIVED,
-        fingerprint__in={fingerprint for entry in entries for _account, _day, _amount, fingerprint in entry},
+    typed = {fingerprint for entry in entries for _account, _day, _amount, fingerprint in entry}
+    # What the active files stored or skipped. An entry in SimpleFIN's words says nothing about which file row it is.
+    in_files = set(Transaction.objects.filter(
+        import_batch__in=ledger.batches, fingerprint__in=typed
     ).values_list("account_id", "fingerprint"))
+    in_files |= {
+        (batch.account_id, fingerprint)
+        for batch in ledger.batches.values() for fingerprint in batch.skipped_duplicates or {}
+    }
     for entry in entries:
-        repeats = {(account_id, fingerprint) for account_id, _day, _amount, fingerprint in entry} & archived
+        repeats = {(account_id, fingerprint) for account_id, _day, _amount, fingerprint in entry} & in_files
         ledger.by_hand.update(repeats)
         if not repeats:
             ledger.by_hand_otherwise.update({(account_id, day, amount) for account_id, day, amount, _words in entry})
