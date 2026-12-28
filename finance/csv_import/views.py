@@ -348,7 +348,8 @@ NO_DESCRIPTION = "(no description)"
 def _rows_to_add(account, by_hand):
     """What to type for each row to add by hand: [{count, choices: [(day, description, amount, "in" or "out")]}].
 
-    The session holds only row ids. The day and amount are the ones the source gave, before any correction.
+    The session holds only row ids. The day and amount are the ones the source gave, before any correction,
+    except for a row of 0.00 a member corrected: only its corrected amount can be entered.
     SimpleFIN may send a description of spaces only, which Add transaction does not take.
     """
     ids = [pk for _count, row_ids in by_hand for pk in row_ids]
@@ -359,7 +360,7 @@ def _rows_to_add(account, by_hand):
     for pk, day, amount, description in Transaction.objects.filter(account=account, pk__in=ids).values_list(
         "pk", "transaction_date", "amount_minor", "description"
     ):
-        amount = imported.amount(pk, amount)
+        amount = imported.amount(pk, amount) or amount
         words = description if description.strip() else NO_DESCRIPTION
         rows[pk] = (imported.day(pk, day), words, f"{Decimal(abs(amount)) / 100:.2f}", "in" if amount > 0 else "out")
     entries = [

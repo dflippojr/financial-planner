@@ -701,7 +701,7 @@ def _coverage_holes(batch, others, removed_ids):
         ),
         key=lambda row: (row[2], row[0]),
     )
-    zero = {pk for pk, _fingerprint, _day, amount in rows if imported.amount(pk, amount) == 0}
+    zero = {pk for pk, _fingerprint, _day, amount in rows if amount == imported.amount(pk, amount) == 0}
     fingerprints = {fingerprint for _pk, fingerprint, _day in removed}
     active = _active_counts_by_batch(batch.account_id, fingerprints) if recorded else {}
     holes = []

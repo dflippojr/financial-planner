@@ -13,7 +13,8 @@ purchases it drew are the only thing it knows about the right ledger:
   once the text was followed; the only exceptions are the two documented gaps,
   a purchase the file had skipped and one with a look-alike of its day and amount;
 - a purchase of 0.00 that only adding by hand would bring back is said to need no
-  entry instead, and nothing of 0.00 is listed;
+  entry instead, nothing of 0.00 is listed, and the undo did not change the total
+  when it says so of every row;
 - Add transaction takes every row the page lists, exactly as listed.
 
 UNDO_WAY_BACK_SEEDS="0:400" runs other seeds. Synthetic data only.
@@ -231,7 +232,7 @@ class Member:
         if not batches:
             return
         batch = self.draw.choice(batches)
-        before = self.counts()
+        before, (_rows, total) = self.counts(), self.bank.totals()
         [announced] = [warnings for found, warnings in self.bank.page().context["undoable_imports"] if found.pk == batch.pk]
         response = self.bank.undo(batch)
         self.log.append(f"{self.clock} undo {source} {batch.date_range_start}..{batch.date_range_end}")
@@ -248,6 +249,10 @@ class Member:
         named = self.check_nothing_unsaid(before - after, warnings)
         if not warnings:
             return
+        rows = [int(NAMED.search(text)[1]) for text in warnings]
+        if [self.no_entry(text) for text in warnings] == rows and sum(rows) == (before - after).total():
+            assert self.bank.totals()[1] == total, "\n".join(self.log)
+            self.seen["needs no entry: the total did not change"] += 1
         if self.draw.random() < 0.2:
             self.seen["ignored"] += 1
             return

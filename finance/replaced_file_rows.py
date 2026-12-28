@@ -21,8 +21,8 @@ and no row that still counts under another description. With a link, an import
 compares with SimpleFIN's rows by day and amount and that holds. Without one it
 compares descriptions, which differ, so a purchase SimpleFIN still supplies
 would count twice (Reimport). Then the rows are listed to be added by hand,
-except those imported as 0.00: they change no total, and Add transaction takes
-0.01 and more.
+except those of 0.00: they change no total, and Add transaction takes 0.01 and
+more. A row imported as 0.00 that a member corrected did count, so it is listed.
 The date range of the import form does not help: it is recorded, but never
 limits which rows are stored.
 
@@ -68,7 +68,7 @@ class CoverageHole:
     days: tuple[date, ...]
     row_count: int
     row_ids: tuple[int, ...] = ()
-    # Those of `row_ids` that were imported as 0.00.
+    # Those of `row_ids` that were imported as 0.00 and never corrected to another amount.
     zero_ids: tuple[int, ...] = ()
     # Only for an undone SimpleFIN import; undoing a file always says to import the named file again.
     way: WayBack | None = None
@@ -86,7 +86,7 @@ class ReplacedRows:
     # The days the file gave them, which its date range covers; a card row posts later.
     days: tuple[date, ...]
     row_count: int
-    # How many of them were imported as 0.00.
+    # How many of them were imported as 0.00 and never corrected to another amount.
     zero_count: int
     way: WayBack
 
@@ -132,6 +132,8 @@ class _Ledger:
     counted: Counter = field(default_factory=Counter)
     # (account id, day, amount) -> SimpleFIN batch id -> [(row id, fingerprint)]
     synced: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
+    # Ids of the SimpleFIN rows imported as 0.00 that a correction gave another amount
+    raised: set = field(default_factory=set)
     # (account id, fingerprint) -> hand entries that repeat a row of an active file word for word, as the page lists them
     by_hand: Counter = field(default_factory=Counter)
     # (account id, day, amount) -> the other hand entries
@@ -227,6 +229,8 @@ def _read_synced(ledger, account_ids, undone_ids):
         bucket = (account_id, imported.day(pk, day), imported.amount(pk, amount))
         if bucket in ledger.retired:
             ledger.synced[bucket][batch_id].append((pk, fingerprint))
+            if amount and not bucket[2]:
+                ledger.raised.add(pk)
 
 
 def _missing(ledger, bucket, undone_batch_id) -> list[_Missing]:
@@ -451,13 +455,15 @@ def _loss(batch, found, holes, ledger, reaches, reimport) -> UndoLoss:
     """
     wanted = defaultdict(Counter)
     grouped = defaultdict(list)
+    raised = {}
     for bucket, missing in found:
         account_id, posted, amount = bucket
-        for row in missing:
+        raised[bucket] = [pk for pk, _fingerprint in ledger.synced[bucket][batch.pk] if pk in ledger.raised][:len(missing)]
+        for nth, row in enumerate(missing):
             held = ledger.held[account_id, row.fingerprint]
             holder = max(held, key=lambda pk: (held[pk], pk))
             wanted[holder][posted, amount] += 1
-            grouped[holder, reaches(batch, posted)].append((row.day, amount == 0))
+            grouped[holder, reaches(batch, posted)].append((row.day, not amount and nth >= len(raised[bucket])))
     safe = reimport.is_safe(batch, wanted)
 
     def way(next_sync):
@@ -472,8 +478,12 @@ def _loss(batch, found, holes, ledger, reaches, reimport) -> UndoLoss:
     )
     holes = tuple(replace(hole, way=way(all(reaches(batch, day) for day in hole.days))) for hole in holes)
     by_hand = {}
-    for (_account_id, posted, amount), missing in found:
-        if amount and way(reaches(batch, posted)) is WayBack.BY_HAND:
+    for bucket, missing in found:
+        _account_id, posted, amount = bucket
+        if way(reaches(batch, posted)) is not WayBack.BY_HAND:
+            continue
+        by_hand.update({(pk,): HandRows(1, (pk,)) for pk in raised[bucket]})
+        if amount:
             for row_ids, count in Counter(row.candidates for row in missing).items():
                 by_hand[row_ids] = HandRows(count, row_ids)
     for hole in holes:

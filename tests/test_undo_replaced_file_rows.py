@@ -607,6 +607,31 @@ def test_a_missing_row_of_zero_needs_no_entry(bank, monkeypatch, later, said, by
     assert bank.totals() == (1 + by_hand, total)
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["replaced", "only-simplefin-had-it"])
+def test_a_row_of_zero_corrected_since_is_listed_with_the_amount_it_counted(bank, monkeypatch, recorded):
+    """Undoing its import does change the totals, by an amount Add transaction takes."""
+    newer = file_between_two_syncs(bank, monkeypatch, (ago(4), *FEE), (ago(3), "0.00", "FEE"))
+    if not recorded:
+        Transaction.objects.filter(import_batch__source="huntington").update(retired_by=None)
+        ImportBatch.objects.filter(source="huntington").update(skipped_duplicates=None)
+    fee = bank.rows().get(transaction_date=ago(4))
+    correct_transaction(bank.owner, fee, {
+        "transaction_date": fee.transaction_date, "description": fee.description, "amount": Decimal("-5.00")})
+    assert bank.totals() == (3, -1500)
+    bank.disconnect()
+
+    before = _text(bank.page())
+    response = bank.undo(newer)
+
+    said = f"{BY_HAND} 1 of those rows was imported as 0.00, so it changes no total and needs no entry. Add the other row"
+    assert said in _text(response)
+    assert (said in before) == recorded
+    [(day, _description, amount, direction)] = listed(response)
+    assert (day, amount, direction) == (ago(4), "5.00", "out")
+    add_by_hand(bank, listed(response))
+    assert bank.totals() == (2, -1500)
+
+
 def test_a_choice_between_rows_of_zero_needs_no_entry(bank):
     old = two_imports_for_one_day(bank, "0.00")
     bank.disconnect()
