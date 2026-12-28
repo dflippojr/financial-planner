@@ -21,6 +21,7 @@ from .common import AMOUNT_RANGE_ERROR, MAX_SIGNED_BIGINT, MIN_SIGNED_BIGINT
 from ..access import require_person
 from ..households import current_household
 from ..savings_goal_services import (
+    FUND_MANUAL_ERROR,
     TARGET_REQUIRED_ERROR,
     validate_fund,
     validate_planned_item_link,
@@ -99,10 +100,12 @@ class SavingsGoalForm(forms.Form):
         widget=forms.DateInput(attrs={"type": "date"}),
     )
 
-    def __init__(self, *args, principal=None, has_household=False, household_only=False, instance=None, **kwargs):
+    def __init__(self, *args, principal=None, has_household=False, household_only=False, instance=None, hidden=None,
+                 **kwargs):
         super().__init__(*args, **kwargs)
         self.principal = principal
         self.instance = instance
+        self.hidden = hidden  # hidden_goal_links of the instance, None for a new goal.
         self.fields["linked_account"].queryset = visible_rows(Account, principal).order_by("name", "pk")  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
         # Keep the current dependency selectable even if it has since been
         # archived, so saving the form does not silently drop the link.
@@ -168,17 +171,14 @@ class SavingsGoalForm(forms.Form):
         if scope is None:
             return
         if share and cleaned.get("manual_amount") is not None:
-            self.add_error("manual_amount", "A fund's amount comes from what you assign to it; leave this blank.")
+            self.add_error("manual_amount", FUND_MANUAL_ERROR)
         instance = self.instance if self.instance is not None else SavingsGoal()
         if not share and not instance.share_of_account and item is None:
             return
         person = require_person(self.principal, check_authenticated=False)
         household = current_household(person) if scope == SavingsGoal.Scope.HOUSEHOLD else None
         account = cleaned.get("linked_account")
-        saved_account_id = instance.linked_account_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
-        if account is None and saved_account_id is not None and not visible_rows(Account, person).filter(
-            pk=saved_account_id
-        ).exists():
+        if account is None and "linked_account" in (self.hidden or ()):
             account = instance.linked_account
         owner_id = instance.owner_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
         try:

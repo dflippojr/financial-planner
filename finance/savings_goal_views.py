@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404
 from django.db.models import F
@@ -18,6 +19,7 @@ from .models import PlannedItem, SavingsGoal
 from .post_only import post_only
 from .savings_goal_services import (
     goal_progress,
+    hidden_goal_links,
     save_savings_goal,
     set_savings_goal_archived,
     set_savings_goal_completed,
@@ -45,16 +47,22 @@ def _save_or_form_error(request, form, goal=None):
     A denial still maps to an empty 404, as service_or_404 does.
     """
     try:
-        save_savings_goal(request.user, form.save_payload(), goal=goal)
+        saved = save_savings_goal(request.user, form.save_payload(), goal=goal, hidden=form.hidden)
     except ValidationError as exc:
         form.add_error(None, exc)
         return False
     except PermissionDenied as exc:
         raise Http404 from exc
+    if goal is not None:
+        # The page may not show the stored status yet.
+        if saved.status == SavingsGoal.Status.ARCHIVED:
+            messages.info(request, "Goal saved. It is still archived.")
+        elif saved.completed_at is not None:
+            messages.info(request, "Goal saved. It is still complete.")
     return True
 
 
-def _form(request, person, data=None, instance=None, initial=None):
+def _form(request, person, data=None, instance=None, initial=None, hidden=None):
     household = current_household(person)
     if instance is not None and data is None:
         initial = {
@@ -81,6 +89,7 @@ def _form(request, person, data=None, instance=None, initial=None):
         has_household=household is not None,
         household_only=instance is not None and instance.owner_id != person.pk,
         instance=instance,
+        hidden=hidden,
         initial=initial,
     )
 
@@ -118,11 +127,13 @@ def savings_goal_list(request):
 def savings_goal_edit(request, goal_id):
     person = _person(request)
     goal = _visible_goal(request.user, goal_id)
+    hidden = hidden_goal_links(request.user, goal)  # What the form cannot show, as of this read.
     form = _form(
         request,
         person,
         request.POST if request.method == "POST" else None,
         instance=goal,
+        hidden=hidden,
     )
     if request.method == "POST" and form.is_valid() and _save_or_form_error(request, form, goal=goal):
         return redirect("savings-goals")

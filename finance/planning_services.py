@@ -7,14 +7,28 @@ from django.db.models import Exists, OuterRef, Q
 
 from .access import DENIED
 from .access import require_person as _person
+from .access import visible_rows
 from .cash_flow import cash_flow_report, selected_accounts
 from .households import current_household
 from .audit_services import changed_names, owned_audience, record, snapshot
+from .edit_permission_services import (
+    changes_on_stored,
+    check_can_edit,
+    hidden_links,
+    load_stored,
+    save_changed_columns,
+    shown_values,
+    stored_choice,
+    stored_columns,
+    without_hidden_blanks,
+)
 from .bill_grouping import eligible_bill_charges, group_bills, stored_charge_ids
+from .lifecycle_services import lock_actor_household
 from .models import (
     MONTH_STEPS,
     Account,
     AuditEvent,
+    Category,
     Membership,
     PlannedItem,
     RecurringSeries,
@@ -553,87 +567,99 @@ PLANNED_AUDIT_FIELDS = {
 }
 
 
-def save_planned_item(principal, payload, *, item=None):
+# The item fields a form carries; each group is saved together (see changes_on_stored).
+PLANNED_FORM_GROUPS = (
+    ("scope",), ("name",), ("kind",), ("amount_minor",), ("start_date", "end_date", "cadence"),
+    ("category",), ("replaces_series",),
+)
+# A payload without one of these keys counts as one that sends it blank.
+PLANNED_CLEARED_WHEN_ABSENT = {"end_date": None, "category": None, "replaces_series": None}
+
+
+def hidden_item_links(principal, item):
+    """The links of the item that its edit form cannot offer this member; see hidden_links."""
+    return hidden_links(item, {"replaces_series": visible_rows(RecurringSeries, principal)})
+
+
+@transaction.atomic
+def save_planned_item(principal, payload, *, item=None, hidden=None):
+    """Create or edit a planned item.
+
+    An edit starts from the item as stored and the payload that changes_on_stored leaves.
+    `hidden` is hidden_item_links as the request read the item; without it, as of this call.
+    """
     person = _person(principal, check_authenticated=False)
+    lock_actor_household(person)
+    payload = PLANNED_CLEARED_WHEN_ABSENT | payload
+    if item is None:
+        item = PlannedItem(owner=person)
+        before = stored = None
+    else:
+        shown = shown_values(item, PLANNED_FORM_GROUPS)
+        payload = without_hidden_blanks(payload, hidden_item_links(person, item) if hidden is None else hidden)
+        load_stored(item, PlannedItem.objects.select_for_update(of=("self",)))
+        check_can_edit(person, item)
+        payload = changes_on_stored(payload, shown, item, PLANNED_FORM_GROUPS)
+        before = snapshot(item, PLANNED_AUDIT_FIELDS)
+        stored = stored_columns(item)
     household = current_household(person)
-    scope = payload["scope"]
+    scope = payload["scope"] if stored is None else payload.get("scope", item.scope)
     if scope == PlannedItem.Scope.HOUSEHOLD:
         if household is None:
             raise ValidationError("Join a household before adding a household planned item.")
         assigned_household = household
     else:
         assigned_household = None
-    if item is None:
-        item = PlannedItem(owner=person)
-        before = None
-    elif item.owner_id != person.pk and item.scope != PlannedItem.Scope.HOUSEHOLD:
+    if stored is not None and item.owner_id != person.pk and scope != PlannedItem.Scope.HOUSEHOLD:
         raise PermissionDenied(DENIED)
-    elif item.scope == PlannedItem.Scope.HOUSEHOLD and (
-        household is None or item.household_id != household.pk
-    ):
-        raise PermissionDenied(DENIED)
-    if item.pk is not None and item.owner_id != person.pk and scope != PlannedItem.Scope.HOUSEHOLD:
-        raise PermissionDenied(DENIED)
-    if item.pk is not None:
-        before = snapshot(item, PLANNED_AUDIT_FIELDS)
-    was_household = item.pk is not None and item.scope == PlannedItem.Scope.HOUSEHOLD
+    was_household = stored is not None and item.scope == PlannedItem.Scope.HOUSEHOLD
     item.scope = scope
     item.household = assigned_household
-    item.name = payload["name"]
-    item.kind = payload["kind"]
-    item.amount_minor = payload["amount_minor"]
     item.currency = "USD"
-    item.start_date = payload["start_date"]
-    item.end_date = payload.get("end_date")
-    item.cadence = payload["cadence"]
-    item.category = payload.get("category")
-    item.replaces_series = _replacement_series(person, item, payload.get("replaces_series"))
+    for name in ("name", "kind", "amount_minor", "start_date", "end_date", "cadence"):
+        if stored is None or name in payload:
+            setattr(item, name, payload[name])
+    if "category" in payload:
+        item.category = stored_choice(visible_rows(Category, person), payload["category"], item.category_id)  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+    if "replaces_series" in payload:
+        item.replaces_series = stored_choice(
+            visible_rows(RecurringSeries, person), payload["replaces_series"], item.replaces_series_id  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
+        )
     if "enabled" in payload:
         item.enabled = payload["enabled"]
-    with transaction.atomic():
+    if stored is None:
         item.save()
-        if before is None:
-            record(person, AuditEvent.Action.RECORD_CREATED, AuditEvent.TargetType.PLANNED_ITEM, item.pk,
-                   audience=owned_audience(item))
-        else:
-            changed = changed_names(before, snapshot(item, PLANNED_AUDIT_FIELDS))
-            if changed == ["enabled"]:
-                action = AuditEvent.Action.RECORD_ENABLED if item.enabled else AuditEvent.Action.RECORD_DISABLED
-            else:
-                action = AuditEvent.Action.RECORD_EDITED
-            if changed:
-                record(person, action, AuditEvent.TargetType.PLANNED_ITEM, item.pk,
-                       audience=owned_audience(item), fields=changed)
-        if was_household and item.scope != PlannedItem.Scope.HOUSEHOLD:
-            from .chat.services import delete_conversations_without_access
+        record(person, AuditEvent.Action.RECORD_CREATED, AuditEvent.TargetType.PLANNED_ITEM, item.pk,
+               audience=owned_audience(item))
+        return item
+    save_changed_columns(item, stored)
+    changed = changed_names(before, snapshot(item, PLANNED_AUDIT_FIELDS))
+    if changed == ["enabled"]:
+        _record_enabled(person, item)
+    elif changed:
+        record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.PLANNED_ITEM, item.pk,
+               audience=owned_audience(item), fields=changed)
+    if was_household and item.scope != PlannedItem.Scope.HOUSEHOLD:
+        from .chat.services import delete_conversations_without_access
 
-            delete_conversations_without_access(planned_item_ids=(item.pk,))
+        delete_conversations_without_access(planned_item_ids=(item.pk,))
     return item
 
 
-def _replacement_series(person, item, chosen):
-    """Keep a series the editor cannot see; they could not have meant to clear it."""
-    if chosen is not None or item.replaces_series_id is None:
-        return chosen
-    if RecurringSeries.objects.visible_to(person).filter(pk=item.replaces_series_id).exists():
-        return None
-    return item.replaces_series
+def _record_enabled(person, item):
+    record(person, AuditEvent.Action.RECORD_ENABLED if item.enabled else AuditEvent.Action.RECORD_DISABLED,
+           AuditEvent.TargetType.PLANNED_ITEM, item.pk, audience=owned_audience(item), fields=["enabled"])
 
 
+@transaction.atomic
 def set_planned_item_enabled(principal, item, enabled):
-    save_planned_item(
-        principal,
-        {
-            "scope": item.scope,
-            "name": item.name,
-            "kind": item.kind,
-            "amount_minor": item.amount_minor,
-            "start_date": item.start_date,
-            "end_date": item.end_date,
-            "cadence": item.cadence,
-            "category": item.category,
-            "replaces_series": item.replaces_series,
-            "enabled": enabled,
-        },
-        item=item,
-    )
+    """Switch the stored item on or off, and write nothing else of it."""
+    person = _person(principal, check_authenticated=False)
+    lock_actor_household(person)
+    load_stored(item, PlannedItem.objects.select_for_update(of=("self",)))
+    check_can_edit(person, item)
+    if item.enabled == enabled:
+        return
+    item.enabled = enabled
+    item.save(update_fields=("enabled", "updated_at"))
+    _record_enabled(person, item)
