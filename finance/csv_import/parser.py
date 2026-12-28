@@ -2,7 +2,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from finance.date_bounds import activity_date_error
@@ -77,23 +77,26 @@ PROVISIONAL_LABELS = {
     PROVISIONAL: "Provisional: replaced when SimpleFIN sends the matching transaction",
     GAP: "Gap: SimpleFIN covered this day but sent no transaction for it; provisional, and needs your confirmation",
 }
+SYNCED_LABEL = "SimpleFIN already supplied a transaction of this day and amount"
 
 
 @dataclass(frozen=True)
 class PreviewRow:
     row_number: int
-    transaction_date: object | None
+    transaction_date: date | None
     description: str
     amount_minor: int | None
     currency: str
     errors: tuple[str, ...]
     source_transaction_id: str = ""
     overlap_status: str | None = None
-    posted_date: object | None = None
+    posted_date: date | None = None
     # A new row on or after a transactions-mode SimpleFIN cut-over (#923):
     # "provisional", "gap" (provisional on a day SimpleFIN covered without a
     # row), or "" for any other row.
     provisional: str = ""
+    # A duplicate that matches a SimpleFIN row by day and amount, not a row an earlier file stored (#1116).
+    synced: bool = False
 
     @property
     def is_valid(self):
@@ -109,6 +112,10 @@ class PreviewRow:
 
     def with_error(self, error):
         return replace(self, errors=(*self.errors, error))
+
+    @property
+    def synced_label(self):
+        return SYNCED_LABEL if self.synced else ""
 
     @property
     def provisional_label(self):
@@ -144,6 +151,10 @@ class Preview:
     @property
     def duplicate_count(self):
         return sum(row.overlap_status == "duplicate" for row in self.rows)
+
+    @property
+    def synced_count(self):
+        return sum(row.synced for row in self.rows)
 
     @property
     def provisional_count(self):

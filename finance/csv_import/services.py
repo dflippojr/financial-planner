@@ -39,9 +39,9 @@ from finance.models import (
     TransactionCorrectionHistory,
 )
 from finance.pass_isolation import database_unavailable
-from finance.provisional_rows import GAP, classify_after_cutover
+from finance.provisional_rows import GAP, SYNCED, classify_after_cutover
 from finance.replaced_file_rows import CoverageHole, HandRows, ReplacedRows, UndoLoss, loss_after_undo
-from finance.simplefin_earlier_ids import earlier_rows_before_cutover
+from finance.simplefin_earlier_ids import rows_a_file_repeats
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
 
@@ -72,11 +72,16 @@ def _fingerprint_for(account, row):
 
 
 def _active_fingerprint_counts(account):
-    fingerprints = Transaction.objects.filter(
+    """(how many active rows have each fingerprint, whether SimpleFIN supplied any of them)."""
+    rows = Transaction.objects.filter(
         account=account,
         status=Transaction.Status.ACTIVE,
-    ).values_list("fingerprint", flat=True)
-    return Counter(fingerprints)
+    ).values_list("fingerprint", "import_batch__source")
+    fingerprints, synced = Counter(), False
+    for fingerprint, source in rows:
+        fingerprints[fingerprint] += 1
+        synced = synced or source == ImportBatch.Source.SIMPLEFIN
+    return fingerprints, synced
 
 
 @dataclass(frozen=True)
@@ -122,7 +127,8 @@ def classify_overlap(account, preview: Preview) -> Preview:
     account so a private ledger cannot hide overlap on a household account,
     and archived (undone) rows do not count. Rows an earlier SimpleFIN id of a
     relinked account supplied before the cut-over match by day and amount
-    instead, as SimpleFIN rows after it do (#837).
+    instead, as SimpleFIN rows after it do (#837), and so does every SimpleFIN
+    row of an account that has no such link any more (#1116).
 
     On or after the cut-over, compared by the day SimpleFIN dates a row (a
     card row's posted date), rows match the rows earlier files stored by day
@@ -130,7 +136,7 @@ def classify_overlap(account, preview: Preview) -> Preview:
     since SimpleFIN's descriptions differ from the bank's; the new ones import
     as provisional, or as gap rows (#923).
     """
-    remaining = _active_fingerprint_counts(account)
+    remaining, synced = _active_fingerprint_counts(account)
     window = simplefin_window(account)
     # A valid row always has a date, so its cut-over date is a date.
     after = [
@@ -139,8 +145,8 @@ def classify_overlap(account, preview: Preview) -> Preview:
     ]
     labels = {}
     earlier = Counter()
-    if window is not None:
-        fingerprints, earlier = earlier_rows_before_cutover(account, window.link)
+    if synced:
+        fingerprints, earlier = rows_a_file_repeats(account, window.link if window is not None else None)
         remaining.subtract(fingerprints)
     if window is not None and after:
         fingerprints = {row.row_number: _fingerprint_for(account, row) for row in after}
@@ -151,8 +157,8 @@ def classify_overlap(account, preview: Preview) -> Preview:
             classified.append(row.classified("invalid"))
             continue
         label = labels.get(row.row_number)
-        if label == "duplicate":
-            classified.append(row.classified("duplicate"))
+        if label in ("duplicate", SYNCED):
+            classified.append(replace(row.classified("duplicate"), synced=label == SYNCED))
             continue
         if label is not None:
             classified.append(replace(row.classified("new"), provisional=label))
@@ -163,7 +169,7 @@ def classify_overlap(account, preview: Preview) -> Preview:
             classified.append(row.classified("duplicate"))
         elif earlier[(row.cutover_date, row.amount_minor)] > 0:
             earlier[(row.cutover_date, row.amount_minor)] -= 1
-            classified.append(row.classified("duplicate"))
+            classified.append(replace(row.classified("duplicate"), synced=True))
         else:
             classified.append(row.classified("new"))
     return Preview(tuple(classified), simplefin_window=window)
@@ -244,6 +250,16 @@ def commit_csv_import(
     skipped_duplicates = Counter(
         _fingerprint_for(account, row) for row in preview.rows if row.overlap_status == "duplicate"
     )
+    # Those of them no file stored: only this tells an undo of the SimpleFIN import what this file held (#1116).
+    simplefin_duplicates = defaultdict(list)
+    for row in preview.rows:
+        # A valid row always has both dates.
+        if row.synced and row.transaction_date and row.cutover_date:
+            simplefin_duplicates[_fingerprint_for(account, row)].append({
+                "day": row.transaction_date.isoformat(),
+                "posted": row.cutover_date.isoformat(),
+                "amount": row.amount_minor,
+            })
     source_file_sha256 = hashlib.sha256(content).hexdigest()
     # The batch is always written, even with no new rows: it records that the
     # member imported this date range, which Import due and Missing import read.
@@ -257,6 +273,7 @@ def commit_csv_import(
         saved_csv_mapping=saved_csv_mapping,
         # Never set for a new import (#923): rows after the cut-over are provisional instead.
         skipped_duplicates=dict(skipped_duplicates),
+        simplefin_duplicates=dict(simplefin_duplicates),
     )
     if saved_csv_mapping is not None:
         lock_saved_mapping(saved_csv_mapping)
