@@ -18,6 +18,20 @@
 {% for warning in import_result.hole_warnings %}
 <div role="alert" class="alert alert-warning mb-4">{{ warning }}</div>
 {% endfor %}
+{% if add_by_hand %}
+<section class="mb-6 max-w-2xl" aria-labelledby="add-by-hand">
+  <h2 id="add-by-hand" class="mb-2 text-xl font-semibold">Rows to add by hand</h2>
+  <p class="mb-2">Enter each one on <a class="link" href="{% url 'transaction-add' %}" target="_blank" rel="noopener noreferrer">Add transaction</a>, which opens in a new tab. Keep this page open until you are done, because the list is shown only once.</p>
+  <ul class="mb-2 list-disc space-y-1 pl-6" data-add-by-hand>
+    {% for entry in add_by_hand %}
+    <li>{% if entry.choices|length > entry.count %}{{ entry.count }} of these, whichever Activity no longer shows (SimpleFIN may describe a purchase differently):
+      <ul class="list-disc pl-6">{% for day, description, amount, direction in entry.choices %}<li class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}</li>{% endfor %}</ul>
+      {% else %}{% for day, description, amount, direction in entry.choices %}<span class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}</span>{% endfor %}{% endif %}</li>
+    {% endfor %}
+  </ul>
+  <p>If SimpleFIN sends one of them later, delete the one you added.</p>
+</section>
+{% endif %}
 {% endif %}
 <p class="mb-4"><a class="link" href="{% url 'csv-mapping-list' %}">Saved CSV mappings</a></p>
 {% if mapping_saved %}

@@ -40,7 +40,7 @@ from finance.models import (
 )
 from finance.pass_isolation import database_unavailable
 from finance.provisional_rows import GAP, classify_after_cutover
-from finance.replaced_file_rows import ReplacedRows, UndoLoss, losses_of_undoing
+from finance.replaced_file_rows import CoverageHole, HandRows, ReplacedRows, UndoLoss, loss_after_undo
 from finance.simplefin_earlier_ids import earlier_rows_before_cutover
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES
 from finance.simplefin_health import last_synced_days, link_is_failing
@@ -517,15 +517,6 @@ class FollowUpsIncomplete(Exception):
 
 
 @dataclass(frozen=True)
-class CoverageHole:
-    """Removed rows that an active batch still marks as covered but could not take (#796)."""
-
-    batch: ImportBatch
-    days: tuple[date, ...]
-    row_count: int
-
-
-@dataclass(frozen=True)
 class ImportUndoResult:
     batch: ImportBatch
     # Rows moved to another active batch that also holds them, instead of being archived.
@@ -533,6 +524,8 @@ class ImportUndoResult:
     holes: tuple[CoverageHole, ...] = ()
     # File rows the undone SimpleFIN import had replaced, which now count nowhere.
     replaced: tuple[ReplacedRows, ...] = ()
+    # The stored rows a member has to add by hand, because importing the file again would not do.
+    by_hand: tuple[HandRows, ...] = ()
 
 
 def undo_import_batch(principal, account_id, batch_id) -> ImportUndoResult:
@@ -711,10 +704,10 @@ def _coverage_holes(batch, others, removed_ids):
     active = _active_counts_by_batch(batch.account_id, fingerprints) if recorded else {}
     holes = []
     for other in sorted(unknown + recorded, key=lambda found: found.pk):
-        days = []
+        uncovered = []
         if other.skipped_duplicates is None:
-            days = [
-                day for _pk, _fingerprint, day in removed
+            uncovered = [
+                (pk, day) for pk, _fingerprint, day in removed
                 if other.date_range_start <= day <= other.date_range_end
             ]
         else:
@@ -723,12 +716,13 @@ def _coverage_holes(batch, others, removed_ids):
                 - sum(count for batch_id, count in active[fingerprint].items() if batch_id != other.pk)
                 for fingerprint in fingerprints & set(other.skipped_duplicates)
             }
-            for _pk, fingerprint, day in removed:
+            for pk, fingerprint, day in removed:
                 if short.get(fingerprint, 0) > 0:
                     short[fingerprint] -= 1
-                    days.append(day)
-        if days:
-            holes.append(CoverageHole(other, tuple(sorted(set(days))), len(days)))
+                    uncovered.append((pk, day))
+        if uncovered:
+            days = tuple(sorted({day for _pk, day in uncovered}))
+            holes.append(CoverageHole(other, days, len(uncovered), tuple(pk for pk, _day in uncovered)))
     return tuple(holes)
 
 
@@ -806,7 +800,11 @@ def archive_batch(principal, account_id, batch_id, *, manual) -> ImportUndoResul
                audience={"account": account},
                metadata={"batch_id": batch.pk, "row_count": len(removed_ids), "rehomed_count": len(rehomed_ids),
                          "format": batch.source})
-    loss = losses_of_undoing([batch], undone_ids=removed_ids).get(batch.pk, UndoLoss())
-    # A row is named once: a missing file row says more than the hole its replacement leaves.
-    unexplained = [pk for pk in removed_ids if pk not in loss.replaced_by]
-    return ImportUndoResult(batch, len(rehomed_ids), _coverage_holes(batch, others, unexplained), loss.rows)
+    def find_holes(row_ids):
+        return _coverage_holes(batch, others, row_ids)
+
+    if batch.source == ImportBatch.Source.SIMPLEFIN:
+        loss = loss_after_undo(batch, removed_ids, find_holes)
+    else:
+        loss = UndoLoss(holes=find_holes(removed_ids))
+    return ImportUndoResult(batch, len(rehomed_ids), loss.holes, loss.rows, loss.by_hand)
