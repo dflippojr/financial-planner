@@ -92,6 +92,13 @@
     {% endif %}
   </span>
 </div>
+{% elif preview.synced_count %}
+<div role="status" class="alert alert-info mb-4">
+  <span>
+    No SimpleFIN link supplies this account's transactions now. Rows with the day (a card row by the day it posted) and the amount of a
+    transaction an earlier link supplied are left out as duplicates, because the bank describes them differently.
+  </span>
+</div>
 {% endif %}
 {% endwith %}
 <p class="mb-4">
@@ -121,7 +128,7 @@
         <td>{{ row.description }}</td>
         <td class="text-right">{% if row.amount_display %}{% include "finance/_amount.html" with value=row.amount_display tone="" %}{% else %}—{% endif %}</td>
         <td>{{ row.currency }}</td>
-        <td>{{ row.overlap_status|default:"—" }}{% if row.provisional %}<div class="text-sm {% if row.provisional == 'gap' %}text-warning{% else %}opacity-80{% endif %}">{{ row.provisional_label }}</div>{% endif %}</td>
+        <td>{{ row.overlap_status|default:"—" }}{% if row.provisional %}<div class="text-sm {% if row.provisional == 'gap' %}text-warning{% else %}opacity-80{% endif %}">{{ row.provisional_label }}</div>{% endif %}{% if row.synced %}<div class="text-sm opacity-80">{{ row.synced_label }}</div>{% endif %}</td>
         <td>{% for error in row.errors %}<div class="text-error">{{ error }}</div>{% empty %}Valid{% endfor %}</td>
       </tr>
     {% endfor %}

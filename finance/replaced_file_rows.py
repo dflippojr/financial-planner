@@ -8,21 +8,23 @@ instead (#796: no undo leaves a gap unsaid), before and after the undo.
 
 `retired_by` alone cannot tell which rows those are. After an undo and another
 sync, the new SimpleFIN row retires nothing, because the file's row is archived
-already, and a second undo would go unnoticed. So a purchase is missing when an
-active file import holds more copies of a row than still count, and the undone
-import supplied that day and amount. A file row that still counts stands for
-its own fingerprint only, as does a hand entry typed as the page listed it;
-any other hand entry and a SimpleFIN row stand for their day and amount, as in
-provisional_rows.classify_after_cutover. So a different purchase of the same
-day and amount stands in for a missing one here, as it does there.
+already, and a second undo would go unnoticed. Nor was a row ever stored that a
+file import left out because SimpleFIN had sent its day and amount; the import
+keeps its day and amount (`simplefin_duplicates`, #1116). So a purchase is
+missing when an active file import holds more copies of a row than still count,
+and the undone import supplied that day and amount. A file row that still counts
+stands for its own fingerprint only, as does a hand entry typed as the page
+listed it; any other hand entry and a SimpleFIN row stand for their day and
+amount, as in provisional_rows.classify_after_cutover. So a different purchase of
+the same day and amount stands in for a missing one here, as it does there.
 
 Importing the file again is a way back only while it stores the missing rows
-and no row that still counts under another description. With a link, an import
-compares with SimpleFIN's rows by day and amount and that holds. Without one it
-compares descriptions, which differ, so a purchase SimpleFIN still supplies
-would count twice (Reimport). Then the rows are listed to be added by hand,
-except those of 0.00: they change no total, and Add transaction takes 0.01 and
-more. A row imported as 0.00 that a member corrected did count, so it is listed.
+and no row that still counts under another description. An import compares with
+SimpleFIN's rows by day and amount and that holds, with a link and without one
+(#1116). It does not for a row entered by hand, nor for a link's own rows before
+its cut-over (_Reimport). Then the rows are listed to be added by hand, except
+those of 0.00: they change no total, and Add transaction takes 0.01 and more. A
+row imported as 0.00 that a member corrected did count, so it is listed.
 The date range of the import form does not help: it is recorded, but never
 limits which rows are stored.
 
@@ -134,7 +136,8 @@ class _Missing:
 class _Ledger:
     """What the accounts hold: retired rows, what still counts, and what each file import holds."""
 
-    # (account id, posted day, amount) -> fingerprint -> [(the day its file gave, retired_by id, row id)]
+    # (account id, posted day, amount) -> fingerprint -> [(the day its file gave, retired_by id, row id)];
+    # a copy that a file left out has no stored row, so neither id
     retired: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
     # (account id, fingerprint) -> file batch id -> copies it holds: stored, retired or skipped as duplicates
     held: dict = field(default_factory=lambda: defaultdict(Counter))
@@ -174,7 +177,7 @@ def _hand_entries(account_ids) -> list[set]:
 
 
 def _read_ledger(account_ids, undone_ids) -> _Ledger | None:
-    """The accounts' rows, or None when no SimpleFIN row ever replaced a file row there."""
+    """The accounts' rows, or None when no SimpleFIN row ever replaced or stood for a file row there."""
     ledger = _Ledger()
     retired = Transaction.objects.filter(
         account_id__in=account_ids, status=Transaction.Status.ARCHIVED, retired_by__isnull=False
@@ -183,20 +186,35 @@ def _read_ledger(account_ids, undone_ids) -> _Ledger | None:
         "pk", "account_id", "import_batch_id", "provisional_day", "transaction_date", "amount_minor", "fingerprint",
         "retired_by_id",
     ))
-    if not rows:
-        return None
     ledger.batches = ImportBatch.objects.filter(
         account_id__in=account_ids, status=ImportBatch.Status.ACTIVE, archived_at__isnull=True,
         source__in=FILE_IMPORT_SOURCES,
     ).in_bulk()
+    if not rows and not any(batch.simplefin_duplicates for batch in ledger.batches.values()):
+        return None
     imported = imported_values(retired)
     fingerprints = set()
+    # (bucket, fingerprint) -> batch id -> copies of the row the batch holds there and did not keep
+    replaced = defaultdict(Counter)
     for pk, account_id, batch_id, posted, day, amount, fingerprint, retired_by in rows:
         bucket = (account_id, posted, imported.amount(pk, amount))
         ledger.retired[bucket][fingerprint].append((imported.day(pk, day), retired_by, pk))
+        replaced[bucket, fingerprint][batch_id] += 1
         fingerprints.add(fingerprint)
         if batch_id in ledger.batches:
             ledger.held[account_id, fingerprint][batch_id] += 1
+    left_out = {}
+    for batch in ledger.batches.values():
+        for fingerprint, copies in (batch.simplefin_duplicates or {}).items():
+            fingerprints.add(fingerprint)
+            for copy in copies:
+                bucket = (batch.account_id, date.fromisoformat(copy["posted"]), copy["amount"])
+                replaced[bucket, fingerprint][batch.pk] += 1
+                left_out[bucket, fingerprint] = date.fromisoformat(copy["day"])
+    for (bucket, fingerprint), day in left_out.items():
+        # Another file may have stored the same purchase, so only the copies beyond its rows are added.
+        stored = ledger.retired[bucket][fingerprint]
+        stored += [(day, None, None)] * (max(replaced[bucket, fingerprint].values()) - len(stored))
     for batch in ledger.batches.values():
         for fingerprint in fingerprints & set(batch.skipped_duplicates or {}):
             ledger.held[batch.account_id, fingerprint][batch.pk] += batch.skipped_duplicates[fingerprint]
@@ -249,8 +267,9 @@ def _missing(ledger, bucket, undone_batch_id) -> list[_Missing]:
     An import can take away no more purchases than it supplied. A SimpleFIN row
     or a hand entry that carries the file's own description stands for that
     row, any other one for whichever is left. The rows the undone import retired itself come first.
+    A row that no file stored is told by the SimpleFIN row that goes.
     """
-    account_id, _posted, amount = bucket
+    account_id, posted, amount = bucket
     undone = {pk for pk, _fingerprint in ledger.synced[bucket][undone_batch_id]}
     standing = Counter(
         fingerprint for batch_id, rows in ledger.synced[bucket].items() if batch_id != undone_batch_id
@@ -268,8 +287,19 @@ def _missing(ledger, bucket, undone_batch_id) -> list[_Missing]:
             for nth, (day, retired_by, pk) in enumerate(ordered[:max(0, need - same_words)])
         ]
     file_days = {day for _later, _nth, _fingerprint, day, _pk in short}
+    unstored = any(row[4] is None for row in short)
+    if unstored:
+        # It may have been added by hand as SimpleFIN sent it, which for a card is the day it posted.
+        file_days.add(posted)
     others = standing.total() + sum(ledger.by_hand_otherwise[account_id, day, amount] for day in file_days)
     count = max(0, min(len(undone), len(short) - others))
+    if unstored:
+        named = {row[2] for row in short}
+        sent = sorted(ledger.synced[bucket][undone_batch_id], key=lambda row: row[1] not in named)
+        return [
+            _Missing(fingerprint, day, pk, (pk,))
+            for (_later, _nth, fingerprint, day, _pk), (pk, _words) in zip(sorted(short)[:count], sent, strict=False)
+        ]
     unsure = count < len(short) and len({row[2] for row in short}) > 1
     return [
         _Missing(fingerprint, day, pk, tuple(sorted(row[4] for row in short)) if unsure else (pk,))
@@ -282,10 +312,10 @@ class _Reimport:
 
     It follows classify_overlap over what the file is known to hold: the rows
     its import stored and the fingerprints it skipped. A SimpleFIN row the
-    import would compare by day and amount is safe. The others are `loose`:
-    every one without a link, and with a link its own rows before the cut-over,
-    which check_cutover refuses but an old link may still have. A purchase that
-    a loose row or a hand entry stands for would be stored a second time.
+    import would compare by day and amount is safe. The others are `loose`: a
+    link's own rows before its cut-over, which check_cutover refuses but an old
+    link may still have. A purchase that a loose row or a hand entry stands for
+    would be stored a second time.
     What is not known counts as unsafe.
 
     `undone_ids` are the archived rows of an import just undone. They are read
@@ -297,7 +327,11 @@ class _Reimport:
         self.places = defaultdict(lambda: defaultdict(set))
         for (account_id, posted, amount), by_fingerprint in retired.items():
             for fingerprint, copies in by_fingerprint.items():
-                self.places[account_id, fingerprint][posted, amount].update(day for day, _by, _pk in copies)
+                # A row no file stored may have been added by hand as SimpleFIN sent it.
+                days = self.places[account_id, fingerprint][posted, amount]
+                days.update(day for day, _by, _pk in copies)
+                if any(pk is None for _day, _by, pk in copies):
+                    days.add(posted)
         self.held = defaultdict(Counter)
         for batch_id, fingerprint, copies in (
             Transaction.objects.filter(import_batch__in=file_batches).values_list("import_batch_id", "fingerprint")
@@ -350,7 +384,7 @@ class _Reimport:
             self.places[account_id, fingerprint][day, amount].add(day)
             self.sent[batch_id].add((day, fingerprint))
             link = self.links.get(account_id)
-            if link is None or (simplefin_id == link[0] and day < link[1]):
+            if link is not None and simplefin_id == link[0] and day < link[1]:
                 keys = [("loose",), ("loose", fingerprint), ("loose", day, amount), ("loose", day, amount, fingerprint)]
             else:
                 keys = [("compared", day, amount)]

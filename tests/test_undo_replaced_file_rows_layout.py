@@ -3,12 +3,14 @@
 fetch_accounts is a synthetic feed, so nothing leaves the test.
 """
 
+import os
 from datetime import timedelta
 
 import pytest
 from django.utils import timezone
 from playwright.sync_api import expect
 
+from finance.manual_entry_services import add_manual_transaction
 from finance.models import Account, Person
 from finance.simplefin_services import save_account_links, sync_connection
 from tests.a11y import assert_accessible
@@ -60,7 +62,7 @@ def test_both_import_pages_name_the_days_and_the_result_repeats_them(page_sessio
 
 @pytest.mark.parametrize("viewport", VIEWPORTS)
 def test_the_rows_to_add_by_hand_are_listed_and_lead_to_the_form(page_session, monkeypatch, viewport):  # noqa: F811 - pytest fixture
-    """Another SimpleFIN import still supplies a row of the file, and the account is unlinked."""
+    """A hand entry has the day and amount of another row of the file, and the account is unlinked."""
     person = Person.objects.get(user__username="synthetic_alex")
     account = Account.objects.create(name="Synthetic Undo Checking", account_type=Account.Type.CHECKING, owner=person)
     first, second = (timezone.localdate() - timedelta(days=back) for back in (6, 5))
@@ -73,6 +75,7 @@ def test_the_rows_to_add_by_hand_are_listed_and_lead_to_the_form(page_session, m
                        profile="huntington")
     sync_connection(person, connection.pk, ignore_rate_limit=True)
     account.import_batches.filter(source="simplefin").update(date_range_end=first)
+    add_manual_transaction(person, account.pk, transaction_date=first, amount_minor=-1000, description="Cash")
     both_days = account_payload(transactions=[txn("a", first), txn("b", second, "-1234.50")])
     monkeypatch.setattr("finance.simplefin_services.fetch_accounts", lambda *args, **kwargs: both_days)
     sync_connection(person, connection.pk, ignore_rate_limit=True)
@@ -93,5 +96,40 @@ def test_the_rows_to_add_by_hand_are_listed_and_lead_to_the_form(page_session, m
             rows.get_by_role("link", name="Add transaction").click()
         expect(opened.value.get_by_role("heading", name="Add transaction")).to_be_visible()
         expect(rows).to_be_visible()
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("viewport", VIEWPORTS)
+def test_the_preview_after_unlinking_says_which_rows_are_left_out_and_why(page_session, monkeypatch, viewport):  # noqa: F811 - pytest fixture
+    person = Person.objects.get(user__username="synthetic_alex")
+    account = Account.objects.create(name="Synthetic Undo Checking", account_type=Account.Type.CHECKING, owner=person)
+    day = timezone.localdate() - timedelta(days=5)
+    connection = connect_owner(person, monkeypatch, account_payload(transactions=[txn("a", day)]))
+    save_account_links(person, connection.pk, [{
+        "simplefin_account_id": "CON-1:sf-checking", "action": "link", "account_id": account.pk, "cutover_date": day,
+    }])
+    sync_connection(person, connection.pk, ignore_rate_limit=True)
+    account.simplefin_link.delete()
+
+    context, page = page_session(VIEWPORTS[viewport], "light", "/imports/")
+    try:
+        page.locator("[name=account_id]").select_option(str(account.pk))
+        page.locator("[name=import_profile]").select_option("huntington")
+        page.locator("[name=csv_file]").set_input_files({
+            "name": "activity.csv", "mimeType": "text/csv",
+            "buffer": huntington((day, "-10.00", "GROCER"), (day, "-20.00", "SYNTHETIC BAKERY")),
+        })
+        page.locator("form", has=page.locator("[name=csv_file]")).locator("button[type=submit]").first.click()
+        page.get_by_role("button", name="Preview rows").click()
+        expect(page.get_by_text("No SimpleFIN link supplies this account's transactions now.")).to_be_visible()
+        left_out = page.get_by_role("row").filter(has_text="GROCER")
+        expect(left_out).to_contain_text("SimpleFIN already supplied a transaction of this day and amount")
+        expect(page.get_by_role("row").filter(has_text="BAKERY")).not_to_contain_text("SimpleFIN")
+        if CSS.exists():
+            assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+        assert_accessible(page.content())
+        if os.environ.get("SHOT"):
+            page.screenshot(path=f"{os.environ['SHOT']}/preview-{viewport}.png", full_page=True)
     finally:
         context.close()

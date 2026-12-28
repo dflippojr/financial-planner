@@ -333,6 +333,13 @@ class ImportBatch(ArchivableModel):
     skipped_duplicates = models.JSONField(
         default=dict, null=True, blank=True, validators=(validate_json_object,)
     )
+    # Those of them that matched a SimpleFIN row by day and amount (#1116):
+    # fingerprint to a list of {"day", "posted", "amount"}, one for each row. No
+    # file stored them, so undoing the SimpleFIN import names them from here.
+    # Null means unknown: the batch was committed before migration 0112.
+    simplefin_duplicates = models.JSONField(
+        default=dict, null=True, blank=True, validators=(validate_json_object,)
+    )
     imported_at = models.DateTimeField(auto_now_add=True)
     # When the follow-up after a file import or manual entry finished (#954):
     # transfer matching, rules, suggestions and alerts. Set in the follow-up's

@@ -8,6 +8,7 @@ Connections page; only SimpleFIN's answer is replaced. Synthetic data only.
 """
 
 import re
+from html import unescape
 from collections import Counter
 from datetime import date, timedelta
 from decimal import Decimal
@@ -412,6 +413,70 @@ def test_the_start_day_is_said_when_the_sync_waits_or_fails(bank, monkeypatch):
     page = bank.link(OLD, march(1))
     assert "SimpleFIN could not be reached." in _text(page)
     assert "transactions dated 2026-03-01 or later" in _text(page)
+
+
+# A purchase of the last synced day that the earlier id never sent (#1118).
+
+MAY_BE_MISSING = "can be missing"
+
+
+def _late_purchase(bank):
+    """The old id sends one of two equal purchases of 9 March; the bank then comes back under a new id with both."""
+    bank.sends(OLD, txn("x1", march(8), "-20.00"), txn("x2", march(9)))
+    bank.link(OLD, march(1))
+    bank.reconnects(txn("y1", march(8), "-20.00"), txn("y2", march(9)), txn("y3", march(9)), txn("y4", march(12), "-3.00"))
+
+
+def test_a_blank_start_date_says_that_the_last_synced_day_can_be_incomplete(bank):
+    _late_purchase(bank)
+
+    text = unescape(_text(bank.link(NEW)))
+
+    assert bank.cutover() == march(10)
+    assert bank.totals() == (3, -3300)
+    assert ("Synthetic Checking: a purchase that posted on 2026-03-09 after the last sync of the earlier link can be missing. "
+            "To bring it in, import the bank's file for that day: what SimpleFIN or a file already supplied is left out as a "
+            "duplicate, but a purchase you added by hand in other words is not.") in text
+    # What the page asks for brings the missing one only.
+    bank.import_file((march(8), "-20.00", "SHOP"), (march(9), "-10.00", "GROCER"), (march(9), "-10.00", "GROCER"))
+    assert bank.totals() == (4, -4300)
+    assert bank.sync() == 0
+    assert bank.totals() == (4, -4300)
+
+
+def test_a_typed_start_date_says_nothing_about_the_last_synced_day(bank):
+    _late_purchase(bank)
+    assert MAY_BE_MISSING not in _text(bank.link(NEW, march(10)))
+    assert bank.cutover() == march(10)
+    assert bank.totals() == (3, -3300)
+
+
+def test_the_days_up_to_a_later_start_are_named_too(bank):
+    """A row entered by hand after the last sync moves the start past days nothing supplied."""
+    _late_purchase(bank)
+    assert bank.client.post(reverse("transaction-add"), {
+        "account": bank.account.pk, "transaction_date": "2026-03-11", "direction": "out", "amount": "1.00",
+        "description": "Cash", "category": "", "note": "",
+    }).status_code == 302
+    text = _text(bank.link(NEW))
+    assert bank.cutover() == march(12)
+    assert "a purchase that posted from 2026-03-09 to 2026-03-11 after the last sync of the earlier link can be missing" in text
+
+
+def test_a_file_past_the_last_synced_day_leaves_nothing_to_say(bank):
+    _late_purchase(bank)
+    bank.import_file((march(8), "-20.00", "SHOP"), (march(9), "-10.00", "GROCER"), (march(9), "-10.00", "GROCER"),
+                     (march(12), "-3.00", "KIOSK"))
+    assert bank.totals() == (4, -4300)
+    assert MAY_BE_MISSING not in _text(bank.link(NEW))
+    assert bank.totals() == (4, -4300)
+
+
+def test_a_first_link_and_a_saved_one_say_nothing_about_an_earlier_link(bank):
+    bank.sends(OLD, txn("x1", march(9)))
+    bank.import_file((march(2), "-1.00", "KIOSK"))
+    assert MAY_BE_MISSING not in _text(bank.link(OLD))
+    assert MAY_BE_MISSING not in _text(bank.link(OLD))
 
 
 # The refusals of #671 still hold for the rows of the link being saved, and for file rows.
