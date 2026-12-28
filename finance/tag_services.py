@@ -2,7 +2,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models.functions import Lower
 
-from .access import DENIED
+from .access import DENIED, visible_rows
 from .audit_services import record
 from .households import current_household
 from .lifecycle_services import lock_actor_household
@@ -104,8 +104,20 @@ def archive_tag(principal, tag_id):
     return tag
 
 
+def _offered_tags(principal):
+    """The tags that the note and tags form offers this member; others on a row stay as they are."""
+    return visible_rows(Tag, principal).active()
+
+
+def note_page_values(principal, txn):
+    """What the note and tags form of the transaction's page shows this member."""
+    tags = _offered_tags(principal).filter(pk__in=txn.tags.values("pk"))
+    return {"note": txn.note, "tags": list(tags.values_list("pk", flat=True))}
+
+
 @transaction.atomic
-def set_transaction_note_and_tags(principal, transaction_id, *, note, tag_ids, new_tag_name=""):
+def set_transaction_note_and_tags(principal, transaction_id, *, note, tag_ids, new_tag_name="", page=None):
+    """Save the note and tags. `page` is the OpenedPage the edit came from; it stops the save to ask."""
     person = person_for(principal)
     visible = (
         Transaction.objects.visible_to(person)
@@ -125,6 +137,8 @@ def set_transaction_note_and_tags(principal, transaction_id, *, note, tag_ids, n
     )
     if txn is None:
         raise PermissionDenied(DENIED)
+    if page is not None:
+        page.check(note_page_values(person, txn))
     cleaned_note = note or ""
     if len(cleaned_note) > 2000:
         raise ValidationError(NOTE_TOO_LONG)
@@ -146,11 +160,11 @@ def set_transaction_note_and_tags(principal, transaction_id, *, note, tag_ids, n
         if {tag.pk for tag in active} != set(requested):
             raise PermissionDenied(DENIED)
         selected.extend(active)
-    kept_archived = list(txn.tags.filter(is_archived=True))
+    kept = list(txn.tags.exclude(pk__in=_offered_tags(person).values("pk")))
     previous_tag_ids = set(txn.tags.values_list("pk", flat=True))
     txn.note = cleaned_note
     txn.save(update_fields=("note", "updated_at"))
-    by_id = {tag.pk: tag for tag in kept_archived + selected}
+    by_id = {tag.pk: tag for tag in kept + selected}
     txn.tags.set(list(by_id.values()))
     if previous_tag_ids != set(by_id):
         # Tag membership only; ordinary note edits deliberately have no event (#98).

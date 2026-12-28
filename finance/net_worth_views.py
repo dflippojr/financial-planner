@@ -28,8 +28,15 @@ from .models import Account, BalanceSnapshot
 from .net_worth import net_worth_chart_data, net_worth_preset_links, net_worth_report, signed_balance_minor
 from .performance import account_performance
 from .loan_asset_pairing import PairingError, set_loan_secured_asset
+from .opened_pages import new_page, save_or_ask
 from .post_only import post_only
-from .snapshot_services import SnapshotError, delete_manual_snapshot, record_manual_snapshot, update_manual_snapshot
+from .snapshot_services import (
+    SnapshotError,
+    balance_page_values,
+    delete_manual_snapshot,
+    record_manual_snapshot,
+    update_manual_snapshot,
+)
 
 
 def _service_or_form_error(form, action):
@@ -103,15 +110,7 @@ def _panel_accounts(report, sort):
 
 
 def _manual_form(account, data=None, snapshot=None):
-    initial = None
-    if snapshot is not None:
-        initial = {
-            "snapshot_date": snapshot.snapshot_date,
-            "amount": Decimal(snapshot.amount_minor) / Decimal(100),
-            "note": snapshot.note,
-        }
-        if snapshot.net_contribution_minor is not None:
-            initial["net_contribution"] = Decimal(snapshot.net_contribution_minor) / Decimal(100)
+    initial = balance_page_values(snapshot) if snapshot is not None else None
     return ManualBalanceForm(data, account=account, initial=initial)
 
 
@@ -259,30 +258,37 @@ def _visible_manual_snapshot(user, account_id, snapshot_id):
 @never_cache
 def account_snapshot_edit(request, account_id, snapshot_id):
     account, snapshot = _visible_manual_snapshot(request.user, account_id, snapshot_id)
-    form = _manual_form(account, request.POST if request.method == "POST" else None, snapshot)
-    if request.method == "POST" and form.is_valid():
-        saved = _service_or_form_error(
-            form,
-            lambda: update_manual_snapshot(
-                request.user,
-                account.pk,
-                snapshot.pk,
-                snapshot_date=form.cleaned_data["snapshot_date"],
-                amount_minor=form.amount_minor(),
-                note=form.cleaned_data["note"],
-                net_contribution_minor=form.net_contribution_minor(),
-            ),
+    values = balance_page_values(snapshot)
+    if request.method == "POST":
+        saved, page = save_or_ask(
+            "recorded balance", values, request.POST,
+            build=lambda data: _manual_form(account, data, snapshot),
+            save=lambda form, page: _service_or_form_error(
+                form,
+                lambda: update_manual_snapshot(
+                    request.user,
+                    account.pk,
+                    snapshot.pk,
+                    snapshot_date=form.cleaned_data["snapshot_date"],
+                    amount_minor=form.amount_minor(),
+                    note=form.cleaned_data["note"],
+                    net_contribution_minor=form.net_contribution_minor(),
+                    page=page,
+                ),
+            ) is not None,
         )
-        if saved is not None:
+        if saved:
             messages.success(
                 request,
                 "Updated estimate." if account.is_physical_asset() else "Updated balance.",
             )
             return redirect("account-balances", account.pk)
+    else:
+        page = new_page("recorded balance", values, _manual_form(account, snapshot=snapshot))
     return render(
         request,
         "finance/account_snapshot_edit.html",
-        {"account": account, "snapshot": snapshot, "form": form},
+        {"account": account, "snapshot": snapshot, "form": page.form, "page": page},
     )
 
 

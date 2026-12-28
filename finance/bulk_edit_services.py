@@ -5,7 +5,7 @@ from datetime import timedelta
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
 
-from .access import DENIED
+from .access import DENIED, visible_rows
 from .category_services import apply_manual_category, assignable_categories
 from .ledger_counting import editing_exclusion_exists_for
 from .ledger_edits import CategoryBoundary, category_ids_of, record_text_history
@@ -322,6 +322,34 @@ def _apply_category(person, txn, category, refunds, boundary):
         apply_inherited_category(person, refund, category, boundary=boundary)
 
 
+def _record_tags(txn, person, previous, new):
+    """The history line of a tag change, with the tags that the member who made it can see.
+
+    So every name in it belongs to that member's household, which is who reads it
+    (TransactionCorrectionHistory.visible_to).
+    """
+    seen = set(
+        visible_rows(Tag, person).filter(pk__in={tag.pk for tag in (*previous, *new)}).values_list("pk", flat=True)
+    )
+    record_text_history(
+        txn,
+        person,
+        TransactionCorrectionHistory.Field.TAGS,
+        _tag_label(tag for tag in previous if tag.pk in seen),
+        _tag_label(tag for tag in new if tag.pk in seen),
+    )
+
+
+def _tags_to_restore(person, txn, previous_tag_ids):
+    """The tags that undo puts back; one that the member can't see must still be on the transaction."""
+    restored = list(Tag.objects.filter(pk__in=previous_tag_ids))
+    allowed = set(visible_rows(Tag, person).filter(pk__in=previous_tag_ids).values_list("pk", flat=True))
+    allowed.update(txn.tags.values_list("pk", flat=True))
+    if {tag.pk for tag in restored} != set(previous_tag_ids) or not allowed.issuperset(previous_tag_ids):
+        raise PermissionDenied(DENIED)
+    return restored
+
+
 def apply_tags(person, txn, tags, *, add):
     previous = list(txn.tags.all())
     have = {tag.pk: tag for tag in previous}
@@ -334,13 +362,7 @@ def apply_tags(person, txn, tags, *, add):
         next_tags = [tag for tag in previous if tag.pk not in drop]
     txn.tags.set(next_tags)
     txn.save(update_fields=("updated_at",))
-    record_text_history(
-        txn,
-        person,
-        TransactionCorrectionHistory.Field.TAGS,
-        _tag_label(previous),
-        _tag_label(next_tags),
-    )
+    _record_tags(txn, person, previous, next_tags)
 
 
 def apply_note(person, txn, note_line):
@@ -577,18 +599,10 @@ def undo_bulk_edit(principal, undo_id):
                         apply_inherited_category(person, refund, txn.category, boundary=boundary)
                 elif action in (ACTION_ADD_TAGS, ACTION_REMOVE_TAGS):
                     previous = list(txn.tags.all())
-                    restored = list(Tag.objects.visible_to(person).filter(pk__in=item["previous_tag_ids"]))
-                    if {tag.pk for tag in restored} != set(item["previous_tag_ids"]):
-                        raise PermissionDenied(DENIED)
+                    restored = _tags_to_restore(person, txn, item["previous_tag_ids"])
                     txn.tags.set(restored)
                     txn.save(update_fields=("updated_at",))
-                    record_text_history(
-                        txn,
-                        person,
-                        TransactionCorrectionHistory.Field.TAGS,
-                        _tag_label(previous),
-                        _tag_label(restored),
-                    )
+                    _record_tags(txn, person, previous, restored)
                 elif action == ACTION_APPEND_NOTE:
                     previous = txn.note or ""
                     txn.note = item["previous_note"]

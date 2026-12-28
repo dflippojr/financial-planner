@@ -19,8 +19,9 @@ from .access import service_or_404
 from .access import visible_rows
 from .alert_services import schedule_after_category_change
 from .auto_notes import name_recurring_sources
+from .opened_pages import new_page, save_or_ask
 from .post_only import post_only
-from .transaction_services import REFUND_AMOUNT_ERROR, correct_transaction
+from .transaction_services import REFUND_AMOUNT_ERROR, correct_transaction, correction_page_values
 from .forms import (
     ReceiptUploadForm,
     RefundLinkForm,
@@ -44,6 +45,7 @@ from .models import (
     RefundLink,
     RefundLinkDrop,
     SavedTransactionFilter,
+    Tag,
     Transaction,
     TransactionCorrectionHistory,
     TransactionSplit,
@@ -53,6 +55,7 @@ from .cash_flow import (
     selected_accounts,
 )
 from .tag_services import (
+    note_page_values,
     set_transaction_note_and_tags,
 )
 from .transaction_filters import (
@@ -255,53 +258,66 @@ def visible_active_transaction(principal, transaction_id):
 
 
 
+def _save_correction(request, account_id, transaction_id, form, page):
+    """Correct the transaction under its locks; True when saved, or the refusal on the form."""
+    with database_transaction.atomic():
+        # Same lock order as the lifecycle services: the household's
+        # memberships, then the account, then the transaction. The
+        # membership lock is what stops a concurrent removal from
+        # committing between the visibility check and the save.
+        # History rows are inserted after the transaction lock, in
+        # this same database transaction.
+        person = get_object_or_404(Person, user=request.user)
+        lock_actor_household(person)
+        account = lock_account(account_id, queryset=visible_rows(Account, request.user))
+        if account is None:
+            raise Http404
+        locked = get_object_or_404(
+            Transaction.objects.select_for_update(),
+            pk=transaction_id,
+            account=account,
+            status=Transaction.Status.ACTIVE,
+        )
+        page.check(correction_page_values(locked))
+        previous_key = transfer_matching_key(locked)
+        budget_changed = (
+            locked.transaction_date != form.cleaned_data["transaction_date"]
+            or locked.amount_minor != int(form.cleaned_data["amount"] * 100)
+        )
+        try:
+            correct_transaction(person, locked, form.cleaned_data)
+        except ValidationError as exc:
+            form.add_error("amount", first_message(exc, "The amount could not be saved."))
+            return False
+    service_or_404(lambda: refresh_transfer_pairs(
+        request.user, transaction_ids=[transaction_id], previous_keys=[previous_key]
+    ))
+    if budget_changed:
+        # Evaluate after both writes release their locks, using the
+        # refreshed transfer exclusions rather than the old pairs.
+        schedule_after_category_change([transaction_id])
+    return True
+
+
 @require_http_methods(["GET", "POST"])
 @never_cache
 def transaction_edit(request, transaction_id):
     financial_transaction = visible_active_transaction(request.user, transaction_id)
-    if request.method == "POST":
-        form = TransactionCorrectionForm(request.POST)
-        if form.is_valid():
-            with database_transaction.atomic():
-                # Same lock order as the lifecycle services: the household's
-                # memberships, then the account, then the transaction. The
-                # membership lock is what stops a concurrent removal from
-                # committing between the visibility check and the save.
-                # History rows are inserted after the transaction lock, in
-                # this same database transaction.
-                person = get_object_or_404(Person, user=request.user)
-                lock_actor_household(person)
-                account = lock_account(financial_transaction.account_id, queryset=visible_rows(Account, request.user))
-                if account is None:
-                    raise Http404
-                financial_transaction = get_object_or_404(
-                    Transaction.objects.select_for_update(),
-                    pk=financial_transaction.pk,
-                    account=account,
-                    status=Transaction.Status.ACTIVE,
-                )
-                previous_key = transfer_matching_key(financial_transaction)
-                budget_changed = (
-                    financial_transaction.transaction_date != form.cleaned_data["transaction_date"]
-                    or financial_transaction.amount_minor != int(form.cleaned_data["amount"] * 100)
-                )
-                try:
-                    correct_transaction(person, financial_transaction, form.cleaned_data)
-                except ValidationError as exc:
-                    refusal = first_message(exc, "The amount could not be saved.")
-                    form.add_error("amount", refusal)
-                    return render_transaction_edit(request, financial_transaction, form=form, refusal=refusal)
-            service_or_404(lambda: refresh_transfer_pairs(
-                request.user, transaction_ids=[financial_transaction.pk], previous_keys=[previous_key]
-            ))
-            if budget_changed:
-                # Evaluate after both writes release their locks, using the
-                # refreshed transfer exclusions rather than the old pairs.
-                schedule_after_category_change([financial_transaction.pk])
-            return redirect("transaction-list")
-    else:
-        form = TransactionCorrectionForm.for_transaction(financial_transaction)
-    return render_transaction_edit(request, financial_transaction, form=form)
+    if request.method != "POST":
+        return render_transaction_edit(request, financial_transaction)
+    saved, page = save_or_ask(
+        "transaction correction", correction_page_values(financial_transaction), request.POST,
+        build=TransactionCorrectionForm,
+        save=lambda form, page: _save_correction(
+            request, financial_transaction.account_id, transaction_id, form, page
+        ),
+    )
+    if saved:
+        return redirect("transaction-list")
+    refusal = str(next(iter(page.form.errors.get("amount", [])), ""))
+    return render_transaction_edit(
+        request, visible_active_transaction(request.user, transaction_id), page=page, refusal=refusal
+    )
 
 
 
@@ -321,16 +337,23 @@ def _refunds_to_unlink(principal, financial_transaction):
 
 
 def render_transaction_edit(
-    request, financial_transaction, *, form=None, refund_form=None, split_form=None, note_form=None, receipt_form=None,
+    request, financial_transaction, *, page=None, refund_form=None, split_form=None, note_page=None, receipt_form=None,
     refusal="",
 ):
     if getattr(financial_transaction, "_edit_excluded", None) is None:
         # A locked reload after a failed POST drops the queryset annotation.
         with_transfer_state(request.user, financial_transaction)
-    if form is None:
-        form = TransactionCorrectionForm.for_transaction(financial_transaction)
-    if note_form is None:
-        note_form = TransactionNoteTagsForm.for_transaction(financial_transaction, request.user)
+    if page is None:
+        page = new_page(
+            "transaction correction", correction_page_values(financial_transaction),
+            TransactionCorrectionForm.for_transaction(financial_transaction),
+        )
+    if note_page is None:
+        note_values = note_page_values(request.user, financial_transaction)
+        note_page = new_page(
+            "transaction note", note_values,
+            TransactionNoteTagsForm(principal=request.user, initial=note_values),
+        )
     if receipt_form is None:
         receipt_form = ReceiptUploadForm()
     refund_link = (
@@ -387,12 +410,14 @@ def render_transaction_edit(
         request,
         "finance/transaction_edit.html",
         {
-            "form": form,
+            "form": page.form,
+            "page": page,
             "unlink_first": refusal if refusal in UNLINK_FIRST else "",
             "refunds_to_unlink": (
                 _refunds_to_unlink(request.user, financial_transaction) if refusal in UNLINK_FIRST else []
             ),
-            "note_form": note_form,
+            "note_form": note_page.form,
+            "note_page": note_page,
             "category_form": TransactionCategoryForm(
                 principal=request.user,
                 initial={"category": financial_transaction.category_id},
@@ -428,27 +453,51 @@ def render_transaction_edit(
 
 
 
+def _new_tag_on_row(form, page, principal):
+    """The tag named under Create tag when the row already has it, as from a form sent twice."""
+    name = form.cleaned_data.get("new_tag") or ""
+    if not name:
+        return None
+    rows = visible_rows(Tag, principal).filter(pk__in=page.values["tags"])
+    return next((tag for tag in rows if tag.name.lower() == name.lower()), None)
+
+
 @post_only("transaction-edit", "transaction_id")
 @never_cache
 def transaction_note_tags(request, transaction_id):
     financial_transaction = visible_active_transaction(request.user, transaction_id)
-    form = TransactionNoteTagsForm(request.POST, principal=request.user)
-    if form.is_valid():
+
+    def with_new_tag(form, page):
+        tag = _new_tag_on_row(form, page, request.user)
+        ticked = form.cleaned_data.get("tags")
+        return {} if tag is None or ticked is None else {"tags": {*ticked, tag}}
+
+    def save(form, page):
+        tag = _new_tag_on_row(form, page, request.user)
+        tags = {*(form.cleaned_data.get("tags") or []), *([tag] if tag is not None else [])}
         try:
             service_or_404(
                 lambda: set_transaction_note_and_tags(
                     request.user,
                     transaction_id,
                     note=form.cleaned_data.get("note") or "",
-                    tag_ids=[tag.pk for tag in form.cleaned_data.get("tags") or []],
-                    new_tag_name=form.cleaned_data.get("new_tag") or "",
+                    tag_ids=[tag.pk for tag in tags],
+                    new_tag_name="" if tag is not None else form.cleaned_data.get("new_tag") or "",
+                    page=page,
                 )
             )
         except ValidationError as exc:
             form.add_error(None, first_message(exc, "The note and tags could not be saved."))
-            return render_transaction_edit(request, financial_transaction, note_form=form)
+            return False
+        return True
+
+    saved, page = save_or_ask(
+        "transaction note", note_page_values(request.user, financial_transaction), request.POST,
+        build=lambda data: TransactionNoteTagsForm(data, principal=request.user), save=save, fill=with_new_tag,
+    )
+    if saved:
         return redirect("transaction-edit", transaction_id=transaction_id)
-    return render_transaction_edit(request, financial_transaction, note_form=form)
+    return render_transaction_edit(request, visible_active_transaction(request.user, transaction_id), note_page=page)
 
 
 

@@ -1,5 +1,3 @@
-from decimal import Decimal
-
 from django.core.exceptions import ValidationError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -12,9 +10,16 @@ from .access import visible_rows
 from .households import current_household
 from .forms import PlannedItemForm
 from .models import PlannedItem, SavingsGoal
+from .opened_pages import new_page, save_or_ask
 from .post_only import post_only
 from .savings_goal_services import goal_progress
-from .planning_services import hidden_item_links, save_planned_item, set_planned_item_enabled
+from .planning_services import (
+    PLANNED_PAGE_GROUPS,
+    hidden_item_links,
+    item_page_values,
+    save_planned_item,
+    set_planned_item_enabled,
+)
 
 
 def _attach_funding_cards(user, items):
@@ -48,17 +53,7 @@ def _form(request, person, data=None, instance=None, extra_initial=None):
     household = current_household(person)
     initial = None
     if instance is not None and data is None:
-        initial = {
-            "name": instance.name,
-            "kind": instance.kind,
-            "amount": Decimal(instance.amount_minor) / Decimal(100),
-            "start_date": instance.start_date,
-            "end_date": instance.end_date,
-            "cadence": instance.cadence,
-            "scope": instance.scope,
-            "category": instance.category,
-            "replaces_series": instance.replaces_series,
-        }
+        initial = item_page_values(request.user, instance)
     if extra_initial:
         initial = {**(initial or {}), **extra_initial}
     return PlannedItemForm(
@@ -94,23 +89,31 @@ def planned_item_list(request):
 def planned_item_edit(request, item_id):
     person = _person(request)
     item = _visible_item(request.user, item_id)
-    hidden = hidden_item_links(request.user, item)  # What the form cannot show, as of this read.
-    extra = _prefill_from_query(request.GET) if request.method == "GET" else None
-    form = _form(
-        request,
-        person,
-        request.POST if request.method == "POST" else None,
-        instance=item,
-        extra_initial=extra,
-    )
-    if request.method == "POST" and form.is_valid():
-        service_or_404(lambda: save_planned_item(request.user, form.save_payload(), item=item, hidden=hidden), also=(ValidationError,))
-        return redirect("planned-items")
-    return render(
-        request,
-        "finance/planned_item_edit.html",
-        {"item": item, "form": form},
-    )
+    values = item_page_values(request.user, item)
+    if request.method == "POST":
+        hidden = set()
+
+        def build(data):
+            nonlocal hidden
+            hidden = hidden_item_links(request.user, item)  # What the form cannot show, as of this read.
+            return _form(request, person, data, instance=item)
+
+        def save(form, page):
+            service_or_404(
+                lambda: save_planned_item(request.user, form.save_payload(), item=item, hidden=hidden, page=page),
+                also=(ValidationError,),
+            )
+            return True
+
+        saved, page = save_or_ask(
+            "planned item", values, request.POST, build=build, save=save, groups=PLANNED_PAGE_GROUPS
+        )
+        if saved:
+            return redirect("planned-items")
+    else:
+        form = _form(request, person, instance=item, extra_initial=_prefill_from_query(request.GET))
+        page = new_page("planned item", values, form)
+    return render(request, "finance/planned_item_edit.html", {"item": item, "form": page.form, "page": page})
 
 
 @post_only("planned-items")

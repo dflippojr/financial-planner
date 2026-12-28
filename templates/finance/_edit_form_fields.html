@@ -1,0 +1,29 @@
+{% comment %}The fields of an edit form with the mark of what it showed, and the questions of finance/opened_pages.py.{% endcomment %}
+<input type="hidden" name="opened" value="{{ page.marks }}">
+{% if page.questions %}<input type="hidden" name="asked" value="{{ page.asked }}">{% endif %}
+{% if page.kept %}<input type="hidden" name="kept" value="{{ page.kept }}">{% endif %}
+{% if page.form.non_field_errors %}
+<div role="alert" class="alert alert-error mb-3">{{ page.form.non_field_errors.0 }}</div>
+{% endif %}
+{% for field, question in page.rows %}
+{% include "finance/_form_field.html" %}
+{% if question %}
+<fieldset id="changed-{{ question.key }}" class="mb-6 rounded-box border border-warning p-4">
+  <legend class="px-1 font-semibold">{% for line in question.lines %}{{ line.label }}{% if not forloop.last %}, {% endif %}{% endfor %}</legend>
+  <p>{{ page.words.changed }}</p>
+  {% for line in question.lines %}
+  {% if line.gone %}<p class="mt-1">{{ page.words.gone }}</p>{% endif %}
+  <p class="mt-1 whitespace-pre-line break-words">{% if question.lines|length > 1 %}{{ line.label }}. {% endif %}{{ page.words.newer_value }} <strong>{{ line.newer }}</strong></p>
+  {% endfor %}
+  {% if question.unanswered %}<p class="errorlist text-error mt-1 text-sm" role="alert">{{ page.words.unanswered }}</p>{% endif %}
+  <label class="label mt-2 flex min-h-11 w-full items-center gap-3 whitespace-normal">
+    <input type="radio" class="radio" name="choice-{{ question.key }}" value="keep" required>
+    <span class="label-text">{{ question.keep }}</span>
+  </label>
+  <label class="label flex min-h-11 w-full items-center gap-3 whitespace-normal">
+    <input type="radio" class="radio" name="choice-{{ question.key }}" value="replace" required>
+    <span class="label-text">{{ question.replace }}</span>
+  </label>
+</fieldset>
+{% endif %}
+{% endfor %}

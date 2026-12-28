@@ -512,7 +512,8 @@ def _ai_planned_items(person):
     return query
 
 
-def _planned_values(item):
+def _planned_values(item, seen):
+    """The item as the member's page shows it: a category that is not in `seen` is blank, and stays stored."""
     return {
         "name": item.name,
         "kind": item.kind,
@@ -520,9 +521,15 @@ def _planned_values(item):
         "start_date": item.start_date.isoformat(),
         "end_date": _iso(item.end_date),
         "cadence": item.cadence,
-        "category_id": item.category_id,
+        "category_id": item.category_id if item.category_id in seen else None,
         "scope": item.scope,
     }
+
+
+def _seen_categories(person, item, row=None):
+    """The item's category as a set if the member can see it, or could when the card `row` was made."""
+    seen = set(rows_by_pk(visible_rows(Category, person), [item.category_id]))
+    return seen | {row["before"]["category_id"]} if row is not None else seen
 
 
 def _planned_form(person, values, item):
@@ -580,7 +587,7 @@ def _planned_row(person, raw):
     row = {"action": action, "id": None, "values": {"name": _text(raw.get("name"))[:150]}, "before": None}
     if action not in ("create", "edit", "end"):
         return {**row, "action": "create", "error": ACTION_UNKNOWN}
-    item = None
+    item, seen = None, set()
     if action == "create":
         values = {"name": "", "kind": "", "amount_minor": None, "start_date": None, "end_date": None,
                   "cadence": "", "category_id": None, "scope": PlannedItem.Scope.PRIVATE}
@@ -588,7 +595,8 @@ def _planned_row(person, raw):
         item = _ai_planned_items(person).filter(pk=target).first() if target is not None else None
         if item is None:
             return {**row, "error": ITEM_UNAVAILABLE}
-        values = _planned_values(item)
+        seen = _seen_categories(person, item)
+        values = _planned_values(item, seen)
     if action == "end":
         values["end_date"] = _field(raw, "end_date") or timezone.localdate().isoformat()
         error = None
@@ -600,7 +608,7 @@ def _planned_row(person, raw):
             cleaned = form.cleaned_data
             values.update(name=cleaned["name"], start_date=cleaned["start_date"].isoformat(),
                           end_date=_iso(cleaned.get("end_date")))
-            if item is not None and values == _planned_values(item):
+            if item is not None and values == _planned_values(item, seen):
                 error = NOTHING_CHANGES
         else:
             error = _form_problem(form)
@@ -608,7 +616,7 @@ def _planned_row(person, raw):
         "action": action,
         "id": item.pk if item is not None else None,
         "values": values,
-        "before": _planned_values(item) if item is not None else None,
+        "before": _planned_values(item, seen) if item is not None else None,
         "error": error,
     }
 
@@ -1123,7 +1131,7 @@ def _apply_planned_row(person, _payload, row):
         item = _visible_planned(person).select_for_update().filter(pk=row["id"]).first()
         if item is None:
             raise PermissionDenied(DENIED)
-        if _planned_values(item) != row["before"]:
+        if _planned_values(item, _seen_categories(person, item, row)) != row["before"]:
             raise _Stale(NO_LONGER_APPLIES)
     form = _planned_form(person, row["values"], item)
     if not form.is_valid():
@@ -1131,7 +1139,9 @@ def _apply_planned_row(person, _payload, row):
     values = form.save_payload()
     # Keep what the card does not show: the replaced series and the enabled switch.
     values["replaces_series"] = item.replaces_series if item is not None else None
-    saved = save_planned_item(person, values, item=item)
+    # A category that the card names and the member cleared goes, also when they can't see it any more.
+    cleared = item is not None and row["before"]["category_id"] is not None and values["category"] is None
+    saved = save_planned_item(person, values, item=item, hidden=set() if cleared else None)
     status = {"create": ITEM_CREATED, "end": ITEM_ENDED}.get(row["action"], ITEM_UPDATED)
     return {"status": status, "id": saved.pk}
 
@@ -1213,8 +1223,11 @@ def rows_by_pk(query, ids):
 
 def category_names(person, ids):
     """A lookup from category id to the name the member may see, read in one query."""
-    found = rows_by_pk(visible_rows(Category, person), ids)
-    return lambda pk: found[pk].name if pk in found else "an unavailable category"
+    return _names_in(rows_by_pk(visible_rows(Category, person), ids))
+
+
+def _names_in(categories):
+    return lambda pk: categories[pk].name if pk in categories else "an unavailable category"
 
 
 def _category_name(person, category_id):
@@ -1424,11 +1437,12 @@ def _named_ids(items, key):
 
 def _planned_describer(person, _payload, items):
     planned = rows_by_pk(_visible_planned(person), [item.get("id") for item in items])
-    show = partial(_planned_text, category_names(person, _named_ids(items, "category_id")))
-    return partial(_describe_planned, planned, show)
+    ids = [*_named_ids(items, "category_id"), *(row.category_id for row in planned.values())]
+    categories = rows_by_pk(visible_rows(Category, person), ids)
+    return partial(_describe_planned, planned, set(categories), partial(_planned_text, _names_in(categories)))
 
 
-def _describe_planned(planned, show, item):
+def _describe_planned(planned, seen, show, item):
     values = item.get("values") or {}
     name = _text(values.get("name"))[:150] or "Unnamed item"
     action = item.get("action")
@@ -1454,8 +1468,9 @@ def _describe_planned(planned, show, item):
             return {"title": f"{verb}: {name}", "unavailable": True}
         return {"title": f"{verb} a planned item", "unavailable": True,
                 "summary": "This planned item is no longer available."}
+    seen = seen | {(item.get("before") or {}).get("category_id")}
     return _describe_edit(
-        f"{verb}: {current.name}", item, values, _planned_values(current),
+        f"{verb}: {current.name}", item, values, _planned_values(current, seen),
         _PLANNED_LABELS, show, reverse("planned-item-edit", args=[current.pk]),
     )
 

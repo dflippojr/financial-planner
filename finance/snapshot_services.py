@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError, transaction
 
@@ -110,10 +112,26 @@ def record_manual_snapshot(principal, account_id, *, snapshot_date, amount_minor
     return created
 
 
+def balance_page_values(snapshot):
+    """What the edit page of a manual balance shows."""
+    contribution = snapshot.net_contribution_minor
+    return {
+        "snapshot_date": snapshot.snapshot_date,
+        "amount": Decimal(snapshot.amount_minor) / 100,
+        "net_contribution": Decimal(contribution) / 100 if contribution is not None else None,
+        "note": snapshot.note,
+    }
+
+
 @transaction.atomic
-def update_manual_snapshot(principal, account_id, snapshot_id, *, snapshot_date, amount_minor, note="", net_contribution_minor=None):
+def update_manual_snapshot(
+    principal, account_id, snapshot_id, *, snapshot_date, amount_minor, note="", net_contribution_minor=None, page=None
+):
+    """Edit a manual balance. `page` is the OpenedPage the edit came from; it stops the save to ask."""
     account = lock_editable_account(principal, account_id)
     snapshot = _lock_manual_snapshot(account, snapshot_id)
+    if page is not None:
+        page.check(balance_page_values(snapshot))
     person = require_person(principal)
     updated = _apply_manual_fields(
         person,

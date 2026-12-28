@@ -4,6 +4,8 @@
 {% block content %}
 <h1 class="mb-4 text-2xl font-bold">Correct transaction</h1>
 {% include "finance/_messages.html" %}
+{% include "finance/_changed_alert.html" %}
+{% include "finance/_changed_alert.html" with page=note_page %}
 {% if unlink_first %}
 <div role="alert" class="alert alert-error mb-6 max-w-2xl flex flex-wrap" data-unlink-first>
   <span class="min-w-0 break-words">{{ unlink_first }}</span>
@@ -65,9 +67,9 @@
 {% endif %}
 <p class="mb-8 max-w-lg text-sm"><a class="btn btn-link min-h-11" href="{% url 'category-list' %}">Manage categories</a></p>
 {% endif %}
-<form method="post" action="{% url 'transaction-edit' transaction.pk %}" class="mb-8 max-w-lg" data-unsaved-section="Correction"{% if form.is_bound %} data-unsaved{% endif %}>
+<form method="post" action="{% url 'transaction-edit' transaction.pk %}" class="mb-8 max-w-lg" autocomplete="off" data-unsaved-section="Correction"{% if form.is_bound %} data-unsaved{% endif %}>
   {% csrf_token %}
-  {% include "finance/_form_fields.html" %}
+  {% include "finance/_edit_form_fields.html" %}
   <div class="flex flex-wrap gap-2">
     <button type="submit" class="btn btn-primary">Save correction</button>
     <a class="btn btn-ghost" href="{% url 'transaction-list' %}">Cancel</a>
@@ -107,10 +109,10 @@
   </form>
   {% endif %}
 </section>
-<form method="post" action="{% url 'transaction-note-tags' transaction.pk %}" class="mb-8 max-w-lg" data-unsaved-section="Note and tags"{% if note_form.is_bound %} data-unsaved{% endif %}>
+<form method="post" action="{% url 'transaction-note-tags' transaction.pk %}" class="mb-8 max-w-lg" autocomplete="off" data-unsaved-section="Note and tags"{% if note_page.form.is_bound %} data-unsaved{% endif %}>
   <h2 class="mb-3 text-xl font-semibold">Note and tags</h2>
   {% csrf_token %}
-  {% include "finance/_form_fields.html" with form=note_form %}
+  {% include "finance/_edit_form_fields.html" with page=note_page %}
   <button type="submit" class="btn btn-primary">Save note and tags</button>
 </form>
 {% if transaction.untracked_transfer %}

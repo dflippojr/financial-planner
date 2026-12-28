@@ -14,10 +14,14 @@ from .access import service_or_404
 from .access import visible_rows
 from .households import current_household
 from .forms import SavingsGoalForm
+from .funds import next_occurrence
 from .fund_services import monthly_set_asides, visible_fund_accounts
 from .models import PlannedItem, SavingsGoal
+from .opened_pages import new_page, save_or_ask
 from .post_only import post_only
 from .savings_goal_services import (
+    GOAL_PAGE_GROUPS,
+    goal_page_values,
     goal_progress,
     hidden_goal_links,
     save_savings_goal,
@@ -41,13 +45,13 @@ def _fund_prefill(request):
     return {"name": item.name, "scope": item.scope, "share_of_account": True, "funds_planned_item": item.pk}
 
 
-def _save_or_form_error(request, form, goal=None):
+def _save_or_form_error(request, form, goal=None, page=None):
     """Save the goal; True on success, or put the service's ValidationError on the form.
 
     A denial still maps to an empty 404, as service_or_404 does.
     """
     try:
-        saved = save_savings_goal(request.user, form.save_payload(), goal=goal, hidden=form.hidden)
+        saved = save_savings_goal(request.user, form.save_payload(), goal=goal, hidden=form.hidden, page=page)
     except ValidationError as exc:
         form.add_error(None, exc)
         return False
@@ -65,24 +69,7 @@ def _save_or_form_error(request, form, goal=None):
 def _form(request, person, data=None, instance=None, initial=None, hidden=None):
     household = current_household(person)
     if instance is not None and data is None:
-        initial = {
-            "name": instance.name,
-            "target_amount": Decimal(instance.target_amount_minor) / Decimal(100),
-            "target_date": instance.target_date,
-            "priority": instance.priority,
-            "depends_on": instance.depends_on_id,
-            "time_sensitive": instance.time_sensitive,
-            "scope": instance.scope,
-            "linked_account": instance.linked_account,
-            "manual_amount": (
-                Decimal(instance.manual_amount_minor) / Decimal(100)
-                if instance.manual_amount_minor is not None
-                else None
-            ),
-            "manual_amount_date": instance.manual_amount_date,
-            "share_of_account": instance.share_of_account,
-            "funds_planned_item": instance.funds_planned_item_id,
-        }
+        initial = goal_page_values(request.user, instance)
     return SavingsGoalForm(
         data,
         principal=request.user,
@@ -122,26 +109,41 @@ def savings_goal_list(request):
     )
 
 
+def _blanks_from_item(form, page):
+    """The target and date that a save takes from the planned item, so a form sent twice counts as saved."""
+    item = form.cleaned_data.get("funds_planned_item")
+    if item is None or not form.cleaned_data.get("share_of_account"):
+        return {}
+    filled = {}
+    if "target_amount" in form.cleaned_data and form.cleaned_data["target_amount"] is None:
+        filled["target_amount"] = Decimal(item.amount_minor) / 100
+    blank_date = "target_date" in form.cleaned_data and form.cleaned_data["target_date"] is None
+    if blank_date and "target_date" not in page.kept_blanks:
+        filled["target_date"] = next_occurrence(item, timezone.localdate())
+    return filled
+
+
 @require_http_methods(["GET", "POST"])
 @never_cache
 def savings_goal_edit(request, goal_id):
     person = _person(request)
     goal = _visible_goal(request.user, goal_id)
-    hidden = hidden_goal_links(request.user, goal)  # What the form cannot show, as of this read.
-    form = _form(
-        request,
-        person,
-        request.POST if request.method == "POST" else None,
-        instance=goal,
-        hidden=hidden,
-    )
-    if request.method == "POST" and form.is_valid() and _save_or_form_error(request, form, goal=goal):
-        return redirect("savings-goals")
-    return render(
-        request,
-        "finance/savings_goal_edit.html",
-        {"goal": goal, "form": form},
-    )
+
+    def build(data=None):
+        hidden = hidden_goal_links(request.user, goal)  # What the form cannot show, as of this read.
+        return _form(request, person, data, instance=goal, hidden=hidden)
+
+    values = goal_page_values(request.user, goal)
+    if request.method == "POST":
+        saved, page = save_or_ask(
+            "savings goal", values, request.POST, build=build, groups=GOAL_PAGE_GROUPS, fill=_blanks_from_item,
+            save=lambda form, page: _save_or_form_error(request, form, goal=goal, page=page),
+        )
+        if saved:
+            return redirect("savings-goals")
+    else:
+        page = new_page("savings goal", values, build())
+    return render(request, "finance/savings_goal_edit.html", {"goal": goal, "form": page.form, "page": page})
 
 
 @post_only("savings-goals")
