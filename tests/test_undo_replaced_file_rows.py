@@ -482,6 +482,56 @@ def test_two_purchases_of_one_day_and_amount_are_both_shown_when_one_is_missing(
     assert bank.totals() == (1, -1000)
 
 
+def test_the_way_back_is_the_same_before_and_after_the_undo(bank):
+    """The import also sent a row in the file's own words, which the file skipped; another import still counts."""
+    bank.linked()
+    bank.sends(OLD, txn("k", ago(9), "-3.00", "Kiosk"))
+    bank.sync()
+    ImportBatch.objects.filter(pk=bank.synced().pk).update(date_range_end=ago(8))
+    same_words = txn("b", ago(4), "-20.00", "SHOP - Purchase")
+    bank.sends(OLD, same_words)
+    bank.sync()
+    assert bank.import_file(*FILE).duplicate_count == 1
+    bank.sends(OLD, same_words, txn("a", ago(5)))
+    bank.sync()
+    assert bank.totals() == (3, -3300)
+    newer = bank.rows().get(amount_minor=-2000).import_batch
+    bank.disconnect()
+
+    [before] = [found for batch, found in bank.page().context["undoable_imports"] if batch.pk == newer.pk]
+    after = bank.undo(newer).context["import_result"]["hole_warnings"]
+
+    assert {BY_HAND in text for text in before + after} == {False}
+    assert all(f"{AGAIN} to restore it." in text for text in before + after)
+    bank.import_file(*FILE)
+    assert bank.totals() == (3, -3300)
+
+
+def test_a_row_added_by_hand_does_not_hide_another_card_row_of_its_day_and_amount(bank):
+    bank.account = make_account(bank.owner, name="Synthetic Card", account_type="credit_card")
+    bank.linked()
+    ledger.import_file(bank.owner, bank.account, (
+        "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n"
+        f"{ago(7)},{ago(6)},0000,GROCER,Merchandise,10.00,\n"
+        f"{ago(7)},{ago(4)},0000,BAKERY,Merchandise,10.00,\n"
+        f"{ago(3)},{ago(3)},0000,KIOSK,Merchandise,3.00,\n"
+    ).encode(), profile="capital_one")
+    sent = [txn("a", ago(6)), txn("b", ago(4)), txn("c", ago(3), "-3.00")]
+    for count, last in ((1, 6), (2, 4), (3, 3)):
+        bank.sends(OLD, *sent[:count])
+        bank.sync()
+        bank.batches().filter(date_range_end=ago(0)).update(date_range_end=ago(last))
+    first, second = (bank.rows().get(transaction_date=ago(day)).import_batch for day in (6, 4))
+    bank.disconnect()
+
+    add_by_hand(bank, listed(bank.undo(first)))
+    response = bank.undo(second)
+
+    assert [description for _day, description, _amount, _direction in listed(response)] == ["BAKERY"]
+    add_by_hand(bank, listed(response))
+    assert bank.totals() == (3, -2300)
+
+
 def test_the_list_is_shown_once_and_keeps_only_row_ids(bank, monkeypatch):
     newer = file_between_two_syncs(bank, monkeypatch)
     bank.disconnect()

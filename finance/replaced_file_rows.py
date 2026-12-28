@@ -11,8 +11,8 @@ sync, the new SimpleFIN row retires nothing, because the file's row is archived
 already, and a second undo would go unnoticed. So a purchase is missing when an
 active file import holds more copies of a row than still count, and the undone
 import supplied that day and amount. A file row that still counts stands for
-its own fingerprint only, and a SimpleFIN row or a hand entry for its day and
-amount, as in provisional_rows.classify_after_cutover. So a different purchase
+its own fingerprint only, as does a hand entry typed as the page listed it;
+any other hand entry and a SimpleFIN row stand for their day and amount, as in provisional_rows.classify_after_cutover. So a different purchase
 of the same day and amount stands in for a missing one here, as it does there.
 
 Importing the file again is a way back only while it stores the missing rows
@@ -37,6 +37,7 @@ from enum import Enum, auto
 from django.db.models import Count, Min, Q
 from django.utils import timezone
 
+from finance.csv_import.fingerprint import file_import_fingerprint_description, transaction_fingerprint
 from finance.imported_values import imported_values
 from finance.models import AccountLink, ImportBatch, Transaction
 from finance.simplefin_file_days import FILE_IMPORT_SOURCES, file_owned_through
@@ -120,21 +121,33 @@ class _Ledger:
     counted: Counter = field(default_factory=Counter)
     # (account id, day, amount) -> SimpleFIN batch id -> [(row id, fingerprint)]
     synced: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
-    # (account id, day, amount) -> hand entries that count
+    # (account id, fingerprint) -> hand entries that repeat a retired row word for word
     by_hand: Counter = field(default_factory=Counter)
+    # (account id, day, amount) -> the other hand entries
+    by_hand_otherwise: Counter = field(default_factory=Counter)
     batches: dict = field(default_factory=dict)
 
 
-def _hand_entries(account_ids) -> Counter:
-    """The accounts' hand entries by (account id, day, amount), as entered and as corrected since."""
+def _hand_entries(account_ids) -> list[set]:
+    """Each hand entry of the accounts that counts, as {(account id, day, amount, fingerprint)}: as entered and as corrected since.
+
+    The fingerprint is the one a file row with these values has; the stored one never matches a file (#503).
+    """
     rows = Transaction.objects.filter(
         account_id__in=account_ids, status=Transaction.Status.ACTIVE, import_batch__source=ImportBatch.Source.MANUAL
     )
     entered = imported_values(rows)
-    counts = Counter()
-    for pk, account_id, day, amount in rows.values_list("pk", "account_id", "transaction_date", "amount_minor"):
-        counts.update({(account_id, day, amount), (account_id, entered.day(pk, day), entered.amount(pk, amount))})
-    return counts
+    return [
+        {
+            (account_id, day, amount, transaction_fingerprint(
+                account_id, day, amount, file_import_fingerprint_description(description)
+            ))
+            for day, amount in {(day, amount), (entered.day(pk, day), entered.amount(pk, amount))}
+        }
+        for pk, account_id, day, amount, description in rows.values_list(
+            "pk", "account_id", "transaction_date", "amount_minor", "description"
+        )
+    ]
 
 
 def _read_ledger(account_ids, undone_ids) -> _Ledger | None:
@@ -170,7 +183,12 @@ def _read_ledger(account_ids, undone_ids) -> _Ledger | None:
     ).values_list("account_id", "import_batch_id", "fingerprint"):
         ledger.held[account_id, fingerprint][batch_id] += 1
         ledger.counted[account_id, fingerprint] += 1
-    ledger.by_hand = _hand_entries(account_ids)
+    replaced = {(bucket[0], fingerprint) for bucket, copies in ledger.retired.items() for fingerprint in copies}
+    for entry in _hand_entries(account_ids):
+        repeats = {(account_id, fingerprint) for account_id, _day, _amount, fingerprint in entry} & replaced
+        ledger.by_hand.update(repeats)
+        if not repeats:
+            ledger.by_hand_otherwise.update({(account_id, day, amount) for account_id, day, amount, _words in entry})
     _read_synced(ledger, account_ids, undone_ids)
     return ledger
 
@@ -195,8 +213,8 @@ def _missing(ledger, bucket, undone_batch_id) -> list[_Missing]:
     """The purchases in one bucket that count nowhere without the rows of one SimpleFIN import.
 
     An import can take away no more purchases than it supplied. A SimpleFIN row
-    that carries the file's own description stands for that row, any other one
-    for whichever is left. The rows the undone import retired itself come first.
+    or a hand entry that carries the file's own description stands for that
+    row, any other one for whichever is left. The rows the undone import retired itself come first.
     """
     account_id, _posted, amount = bucket
     undone = {pk for pk, _fingerprint in ledger.synced[bucket][undone_batch_id]}
@@ -206,7 +224,8 @@ def _missing(ledger, bucket, undone_batch_id) -> list[_Missing]:
     )
     short = []
     for fingerprint, copies in ledger.retired[bucket].items():
-        need = max(ledger.held[account_id, fingerprint].values(), default=0) - ledger.counted[account_id, fingerprint]
+        need = max(ledger.held[account_id, fingerprint].values(), default=0)
+        need -= ledger.counted[account_id, fingerprint] + ledger.by_hand[account_id, fingerprint]
         same_words = min(max(0, need), standing[fingerprint])
         standing[fingerprint] -= same_words
         ordered = sorted(copies, key=lambda copy: copy[1] not in undone)
@@ -215,7 +234,7 @@ def _missing(ledger, bucket, undone_batch_id) -> list[_Missing]:
             for nth, (day, retired_by, pk) in enumerate(ordered[:max(0, need - same_words)])
         ]
     file_days = {day for _later, _nth, _fingerprint, day, _pk in short}
-    others = standing.total() + sum(ledger.by_hand[account_id, day, amount] for day in file_days)
+    others = standing.total() + sum(ledger.by_hand_otherwise[account_id, day, amount] for day in file_days)
     count = max(0, min(len(undone), len(short) - others))
     unsure = count < len(short) and len({row[2] for row in short}) > 1
     return [
@@ -234,6 +253,9 @@ class _Reimport:
     which check_cutover refuses but an old link may still have. A purchase that
     a loose row or a hand entry stands for would be stored a second time.
     What is not known counts as unsafe.
+
+    `undone_ids` are the archived rows of an import just undone. They are read
+    like its active rows before the undo, so the answer is the same both times.
     """
 
     def __init__(self, account_ids, file_batches, retired, undone_ids=()):
@@ -255,29 +277,44 @@ class _Reimport:
             Transaction.objects.filter(account_id__in=account_ids, retired_by__isnull=False).order_by()
             .values_list("account_id").annotate(first=Min("import_batch_id"))
         )
-        active = Transaction.objects.filter(account_id__in=account_ids, status=Transaction.Status.ACTIVE)
+        rows = Transaction.objects.filter(account_id__in=account_ids)
         self.counted = Counter({
             (account_id, fingerprint): copies
-            for account_id, fingerprint, copies in active.filter(import_batch__source__in=FILE_IMPORT_SOURCES)
+            for account_id, fingerprint, copies in rows.filter(
+                status=Transaction.Status.ACTIVE, import_batch__source__in=FILE_IMPORT_SOURCES
+            )
             .values_list("account_id", "fingerprint").annotate(copies=Count("pk")).order_by()
         })
-        self.by_hand = _hand_entries(account_ids)
+        self.by_hand = {
+            (account_id, day, amount)
+            for entry in _hand_entries(account_ids) for account_id, day, amount, _fingerprint in entry
+        }
         self.links = {
             account_id: (simplefin_id, cutover)
             for account_id, simplefin_id, cutover in AccountLink.objects.filter(
                 account_id__in=account_ids, mode=AccountLink.Mode.TRANSACTIONS
             ).values_list("account_id", "simplefin_account_id", "cutover_date")
         }
-        # What stands on each account, and the part each SimpleFIN import supplies.
+        self._read_simplefin(rows.filter(
+            Q(status=Transaction.Status.ACTIVE) | Q(pk__in=undone_ids),
+            import_batch__source=ImportBatch.Source.SIMPLEFIN,
+        ))
+
+    def _read_simplefin(self, rows):
+        """What stands on each account, and the part each SimpleFIN import supplies."""
         self.standing = defaultdict(Counter)
         self.supplied = defaultdict(Counter)
-        rows = active.filter(import_batch__source=ImportBatch.Source.SIMPLEFIN).exclude(pk__in=undone_ids)
+        # SimpleFIN batch id -> {(day, fingerprint)}
+        self.sent = defaultdict(set)
         imported = imported_values(rows)
         for pk, account_id, batch_id, simplefin_id, fingerprint, day, amount in rows.values_list(
             "pk", "account_id", "import_batch_id", "import_batch__simplefin_account_id", "fingerprint",
             "transaction_date", "amount_minor",
         ):
             day, amount = imported.day(pk, day), imported.amount(pk, amount)
+            # A file row it stood for in the file's own words was skipped, so only this row tells its day.
+            self.places[account_id, fingerprint][day, amount].add(day)
+            self.sent[batch_id].add((day, fingerprint))
             link = self.links.get(account_id)
             if link is None or (simplefin_id == link[0] and day < link[1]):
                 keys = [("loose",), ("loose", fingerprint), ("loose", day, amount), ("loose", day, amount, fingerprint)]
@@ -286,18 +323,18 @@ class _Reimport:
             self.standing[account_id].update(keys)
             self.supplied[batch_id].update(keys)
 
-    def know_places(self, account_id, row_ids):
-        """Take the days and amounts of removed SimpleFIN rows whose fingerprints a file skipped."""
-        imported = imported_values(row_ids)
-        for pk, fingerprint, day, amount in Transaction.objects.filter(pk__in=row_ids).values_list(
-            "pk", "fingerprint", "transaction_date", "amount_minor"
-        ):
-            day = imported.day(pk, day)
-            self.places[account_id, fingerprint][day, imported.amount(pk, amount)].add(day)
-
     def is_safe(self, undone_batch, wanted) -> bool:
-        """Whether every file in `wanted`, {file batch id: Counter of missing rows by (posted day, amount)}, is safe."""
+        """Whether importing any file the undo leaves short is safe.
+
+        `wanted` is {file batch id: Counter of its missing rows by (posted day, amount)}.
+        A file that skipped a row of the undone import, or may have, is asked as well:
+        the undo may name it too (#796), and one answer has to hold for all of them.
+        """
         account_id = undone_batch.account_id
+        concerned = set(wanted) | {
+            batch.pk for batch in self.batches.values()
+            if batch.account_id == account_id and self._may_have_skipped(batch, self.sent[undone_batch.pk])
+        }
         standing, supplied = self.standing[account_id], self.supplied[undone_batch.pk]
 
         def stands(*key):
@@ -305,27 +342,41 @@ class _Reimport:
 
         # What a row of the file with no known day and amount might repeat.
         unseen = stands("loose") > 0 or any(entry[0] == account_id for entry in self.by_hand)
-        for batch_id, missing in wanted.items():
-            batch = self.batches[batch_id]
-            if unseen and (batch.skipped_duplicates is None or batch_id < self.first_recorded.get(account_id, batch_id)):
+        return all(
+            self._file_is_safe(account_id, batch_id, wanted.get(batch_id, {}), stands, unseen)
+            for batch_id in concerned
+        )
+
+    @staticmethod
+    def _may_have_skipped(batch, sent) -> bool:
+        """Whether the file held one of the rows `sent`; before skips were recorded, any row on its days may be one."""
+        if batch.skipped_duplicates is None:
+            return any(batch.date_range_start <= day <= batch.date_range_end for day, _fingerprint in sent)
+        return any(fingerprint in batch.skipped_duplicates for _day, fingerprint in sent)
+
+    def _file_is_safe(self, account_id, batch_id, missing, stands, unseen) -> bool:
+        unrecorded = self.batches[batch_id].skipped_duplicates is None
+        if unseen and (unrecorded or batch_id < self.first_recorded.get(account_id, batch_id)):
+            return False
+        brings = Counter()
+        for fingerprint, copies in self.held[batch_id].items():
+            new = copies - self.counted[account_id, fingerprint] - stands("loose", fingerprint)
+            if new <= 0:
+                continue
+            places = self.places.get((account_id, fingerprint), {})
+            if self._may_repeat(account_id, fingerprint, places, stands) or (unseen and not places):
                 return False
-            brings = Counter()
-            for fingerprint, copies in self.held[batch_id].items():
-                new = copies - self.counted[account_id, fingerprint] - stands("loose", fingerprint)
-                if new <= 0:
-                    continue
-                places = self.places.get((account_id, fingerprint))
-                if places is None and unseen:
-                    return False
-                for (posted, amount), days in (places or {}).items():
-                    if stands("loose", posted, amount) > stands("loose", posted, amount, fingerprint):
-                        return False
-                    if any(self.by_hand[account_id, day, amount] for day in days):
-                        return False
-                    brings[posted, amount] += new
-            if any(brings[place] - stands("compared", *place) < copies for place, copies in missing.items()):
-                return False
-        return True
+            for place in places:
+                brings[place] += new
+        return all(brings[place] - stands("compared", *place) >= copies for place, copies in missing.items())
+
+    def _may_repeat(self, account_id, fingerprint, places, stands) -> bool:
+        """Whether a loose row under another description, or a hand entry, may stand for a row the import would store."""
+        return any(
+            stands("loose", *place) > stands("loose", *place, fingerprint)
+            or any((account_id, day, place[1]) in self.by_hand for day in days)
+            for place, days in places.items()
+        )
 
     def way(self, account_id, *, safe, next_sync) -> WayBack:
         if next_sync:
@@ -387,7 +438,7 @@ def _loss(batch, found, holes, ledger, reaches, reimport) -> UndoLoss:
             holder = max(held, key=lambda pk: (held[pk], pk))
             wanted[holder][posted, amount] += 1
             grouped[holder, reaches(batch, posted)].append(row.day)
-    safe = reimport.is_safe(batch, {**{hole.batch.pk: Counter() for hole in holes}, **wanted})
+    safe = reimport.is_safe(batch, wanted)
 
     def way(next_sync):
         return reimport.way(batch.account_id, safe=safe, next_sync=next_sync)
@@ -448,5 +499,4 @@ def loss_after_undo(batch, removed_ids, find_holes: Callable[[list[int]], tuple[
         return UndoLoss()
     files = {**{hole.batch.pk: hole.batch for hole in holes}, **ledger.batches}
     reimport = _Reimport({batch.account_id}, files, ledger.retired, removed_ids)
-    reimport.know_places(batch.account_id, {pk for hole in holes for pk in hole.row_ids})
     return _loss(batch, found, holes, ledger, _next_sync_reach({batch.account_id}), reimport)

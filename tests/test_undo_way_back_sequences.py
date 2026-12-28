@@ -8,8 +8,10 @@ purchases it drew are the only thing it knows about the right ledger:
 - no purchase ever counts more often than it was made. Purchases of one day and
   amount are counted together, since files and SimpleFIN are compared by these
   alone; a row added by hand must be right by name as well;
-- every row the text names is back once the text was followed;
-- a purchase goes missing without a word only in the two documented gaps.
+- the text before the undo names the same rows and the same way back as after it;
+- a purchase a file had stored is named by its day, and counts again, by name,
+  once the text was followed; the only exceptions are the two documented gaps,
+  a purchase the file had skipped and one with a look-alike of its day and amount.
 
 UNDO_WAY_BACK_SEEDS="0:400" runs other seeds. Synthetic data only.
 """
@@ -19,6 +21,7 @@ import random
 import re
 from collections import Counter
 from datetime import timedelta
+from decimal import Decimal
 from html import unescape
 
 import pytest
@@ -27,6 +30,7 @@ from django.utils import timezone
 
 from finance.models import AccountLink, ImportBatch, SimpleFinConnection, Transaction
 from finance.simplefin_services import disconnect_connection
+from finance.transaction_services import correct_transaction
 from tests.properties import harness as ledger
 from tests.test_simplefin import connect_owner, make_account
 from tests.test_simplefin_relink import NEW, OLD, _text, huntington, txn
@@ -37,6 +41,7 @@ AMOUNTS = ("-10.00", "-20.00", "5.00")
 CARD_HEADER = "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n"
 NAMED = re.compile(r"(\d+) (?:removed )?rows? dated ([-0-9, and]+?(?: more days?)?) (?:(?:is|are) still marked as covered by|from) "
                    r"the (?:Huntington Bank|Capital One) import for (\S+) to ([-0-9]+)")
+DELETE_AGAIN = "If SimpleFIN or a file import brings one of them later, delete the one you added."
 BACK = {
     "sync, or import first": r"The next SimpleFIN sync brings (?:it|them) back\. To unlink the account or disconnect before that, import that file again first",
     "sync only": r"The next SimpleFIN sync brings (?:it|them) back\. Wait for it before you unlink",
@@ -78,13 +83,12 @@ class Member:
                 posted, amount = other.posted, other.amount
             made = posted - timedelta(days=self.draw.randint(0, 2) if self.card else 0)
             self.purchases.append(Purchase(number, posted, made, amount, f"SHOP{number}",
-                                           self.draw.random() < 0.15))
+                                           self.draw.random() < 0.25))
             self.purchases[-1].late = self.draw.random() < 0.25
             self.purchases[-1].cash = self.draw.random() < 0.08
         self.sf_id = OLD
         self.true = Counter(purchase.name for purchase in self.purchases)
         self.files = {}
-        self.ignored = Counter()
         self.log = []
         self.seen = Counter()
 
@@ -136,7 +140,8 @@ class Member:
     def import_file(self, content=None):
         if content is None:
             first = self.clock - timedelta(days=self.draw.choice([2, 4, 200]))
-            rows = [p for p in self.posted() if p.posted >= first]
+            # An export is cut by the day it shows, which for a card is not the posted day.
+            rows = [p for p in self.posted() if p.made >= first]
             if not rows:
                 return
             if self.card:
@@ -156,6 +161,15 @@ class Member:
             account=self.bank.account, status="active", source__in=("huntington", "capital_one")
         ).values_list("date_range_start", "date_range_end")
         return [self.files[str(start), str(end)] for start, end in ranges]
+
+    def correct(self):
+        """Change the amount of a row, which no import or sync may take for another purchase (#1031)."""
+        rows = list(self.bank.rows().exclude(import_batch__source="manual").order_by("pk"))
+        if rows:
+            row = self.draw.choice(rows)
+            correct_transaction(self.bank.owner, row, {
+                "transaction_date": row.transaction_date, "description": row.description,
+                "amount": Decimal(row.amount_minor - 1) / 100})
 
     def enter_cash(self):
         for purchase in self.purchases:
@@ -185,20 +199,21 @@ class Member:
             counts[places[name]] += count
         return counts
 
-    def delete_what_simplefin_sent_too(self):
-        """If SimpleFIN sends one of them later, delete the one you added."""
+    def delete_what_came_later(self, step):
+        """Do what the list of rows to add by hand says about later copies."""
         for row in self.bank.rows().filter(import_batch__source="manual"):
             name = re.search(r"SHOP\d+", row.description.upper()).group()
             if sum(name in text.upper() for text in self.bank.rows().values_list("description", flat=True)) > self.true[name]:
                 self.bank.client.post(reverse("transaction-delete", args=[row.pk]))
-                self.seen["hand entry deleted after SimpleFIN sent it"] += 1
+                self.seen["hand entry deleted after " + ("a file import" if step == "file" else "SimpleFIN") + " brought it"] += 1
 
     # Undo, read, follow.
 
     def undo(self, source):
         batches = list(self.bank.batches().exclude(source="manual").filter(
             transactions__status="active").distinct()) if source == "simplefin" else list(
-            ImportBatch.objects.filter(account=self.bank.account, status="active", source__in=("huntington", "capital_one")))
+            ImportBatch.objects.filter(
+                account=self.bank.account, status="active", source__in=("huntington", "capital_one")).order_by("pk"))
         if not batches:
             return
         batch = self.draw.choice(batches)
@@ -209,52 +224,59 @@ class Member:
         after = self.counts()
         if source != "simplefin":
             assert "Rows to add by hand" not in _text(response) and not announced
-            self.ignored += before - after
             return
         warnings = [unescape(re.sub(r"\s+", " ", text).strip()) for text in re.findall(
             r'<div role="alert" class="alert alert-warning mb-4">(.*?)</div>', response.content.decode(), re.S)]
         replaced = [text for text in warnings if "had replaced" in text]
-        assert [NAMED.search(text).groups() for text in announced] == [NAMED.search(text).groups() for text in replaced]
+        assert [self.read(text) for text in announced] == [self.read(text) for text in replaced], (
+            f"announced {announced}\nthen said {replaced}\n" + "\n".join(self.log))
         self.log += [f"    says: {text}" for text in warnings]
-        self.check_nothing_unsaid(before - after, warnings)
+        named = self.check_nothing_unsaid(before - after, warnings)
         if not warnings:
-            self.ignored += before - after
-        elif self.draw.random() < 0.2:
+            return
+        if self.draw.random() < 0.2:
             self.seen["ignored"] += 1
-            self.ignored += before - after
-        else:
-            self.follow(warnings, response, after)
-            self.ignored = self.true - self.counts()
+            return
+        self.follow(warnings, response, after)
+        shown = self.counts()
+        lost = [name for name in named if shown[name] < before[name]]
+        assert not lost, f"{lost} named, but not back\n" + "\n".join(self.log)
+
+    @staticmethod
+    def read(text):
+        """(the rows and the file a warning names, its way back)."""
+        [way] = [way for way, pattern in BACK.items() if re.search(pattern, text)]
+        return NAMED.search(text).groups(), way
 
     def check_nothing_unsaid(self, gone, warnings):
-        named = sum(int(NAMED.search(text)[1]) for text in warnings if "had replaced" in text)
-        silent = gone.total() - named
-        if silent <= 0:
-            return
+        """The purchases the undo took away that the text has to name, after checking that it names their days."""
+        said = " ".join(NAMED.search(text)[2] for text in warnings)
+        named = []
         for name in gone:
             [purchase, *_] = [p for p in self.purchases if p.name == name]
             stored = Transaction.objects.filter(
                 account=self.bank.account, description__startswith=name, import_batch__status="active",
                 import_batch__source__in=("huntington", "capital_one")).count()
-            # A hand entry is compared by the day in the file, which a card row's posted day follows.
-            twins = {p.name for p in self.purchases if p.amount == purchase.amount and (
+            # Cash entered by hand is compared by the day in the file, which a card row's posted day follows.
+            alike = {p.name for p in self.purchases if p.amount == purchase.amount and (
                 p.posted == purchase.posted or (p.cash and p.made == purchase.made))}
-            in_a_file = any(name.encode() in content for content in self.active_files())
-            if not in_a_file:
-                self.seen["silent: only SimpleFIN ever had it"] += 1
+            if not any(name.encode() in content for content in self.active_files()):
+                self.seen["not named: only SimpleFIN ever had it"] += 1
+            elif len(alike) > 1:
+                self.seen["has a look-alike of its day and amount"] += 1
             elif stored < self.true[name]:
-                self.seen["silent: a file skipped it, documented"] += 1
-            elif len(twins) > 1:
-                self.seen["silent: another of that day and amount, documented"] += 1
-            elif not warnings:
-                raise AssertionError(f"{name} is gone without a word\n" + "\n".join(self.log))
+                self.seen["a file had skipped it"] += 1
+            else:
+                assert str(purchase.made) in said, f"{name} is gone without a word\n" + "\n".join(self.log)
+                self.seen["named, by its day"] += 1
+                named.append(name)
+        return named
 
     def follow(self, warnings, response, after):
         """Do what every warning on the page says, in any order."""
         steps = []
         for text in warnings:
-            [way] = [way for way, pattern in BACK.items() if re.search(pattern, text)]
-            count, _days, start, end = NAMED.search(text).groups()
+            (count, _days, start, end), way = self.read(text)
             steps.append((way, int(count), self.files[start, end]))
         self.draw.shuffle(steps)
         ways = {way for way, _count, _file in steps}
@@ -289,6 +311,7 @@ class Member:
         assert back == named if exact else back >= named, f"{named} named, {back} back\n" + "\n".join(self.log)
 
     def add_by_hand(self, listed, after):
+        assert DELETE_AGAIN in listed
         entries = re.split(r"<li>", listed)[1:]
         assert entries
         for entry in entries:
@@ -338,10 +361,11 @@ def test_following_the_page_restores_what_it_names_and_counts_nothing_twice(bank
             if member.linked() and days_ago in rhythm:
                 step = rhythm.pop(days_ago)
             elif member.linked():
-                step = member.draw.choices(["sync", "file", "undo", "undo file", "unlink"], [5, 4, 3, 1, 1.5])[0]
+                step = member.draw.choices(["sync", "file", "undo", "undo file", "unlink", "correct"], [5, 4, 3, 1, 1.5, 1])[0]
             else:
-                # A file imported unasked without a link repeats what SimpleFIN supplied, as before this page said anything.
-                step = member.draw.choices(["undo", "undo file", "link", "wait"], [6, 1, 3, 1])[0]
+                # A file imported unasked without a link repeats what SimpleFIN still supplies, whatever this page says.
+                file = "wait" if member.bank.rows().filter(import_batch__source="simplefin").exists() else "file"
+                step = member.draw.choices(["undo", "undo file", "link", file, "correct"], [6, 1, 3, 2, 1])[0]
             member.log.append(f"{member.clock} {step}")
             if step == "sync":
                 member.sync()
@@ -355,7 +379,9 @@ def test_following_the_page_restores_what_it_names_and_counts_nothing_twice(bank
                 member.unlink()
             elif step == "link":
                 member.link()
-            member.delete_what_simplefin_sent_too()
+            elif step == "correct":
+                member.correct()
+            member.delete_what_came_later(step)
             member.counts()
     for what, count in sorted(member.seen.items()):
         record_property(what, count)

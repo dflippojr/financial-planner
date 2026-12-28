@@ -29,7 +29,7 @@
       {% else %}{% for day, description, amount, direction in entry.choices %}<span class="break-words">{{ day|date:"Y-m-d" }}, {{ description }}, {{ amount }} {{ direction }}</span>{% endfor %}{% endif %}</li>
     {% endfor %}
   </ul>
-  <p>If SimpleFIN sends one of them later, delete the one you added.</p>
+  <p>If SimpleFIN or a file import brings one of them later, delete the one you added.</p>
 </section>
 {% endif %}
 {% endif %}
