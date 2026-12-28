@@ -19,7 +19,7 @@ from .base import (
     validate_reason_list,
     validate_saved_filter_query,
 )
-from .people import Person, person_for
+from .people import Membership, Person, person_for
 from .categories import Category, Tag
 from .accounts import Account, ImportBatch
 
@@ -334,10 +334,22 @@ class TransactionCorrectionHistory(models.Model):
             pair_with_hidden_leg = TransferPair.objects.filter(
                 Q(leg_a_id=models.OuterRef("transaction_id")) | Q(leg_b_id=models.OuterRef("transaction_id"))
             ).exclude(leg_a_id__in=visible_transactions, leg_b_id__in=visible_transactions)
+            # A tag line names tags of the household its writer was in then, so
+            # it is listed only for that household.
+            written_in_readers_household = Membership.objects.filter(
+                Q(ended_at__isnull=True) | Q(ended_at__gte=models.OuterRef("recorded_at")),
+                person=models.OuterRef("actor"),
+                joined_at__lte=models.OuterRef("recorded_at"),
+                household__in=Membership.objects.filter(
+                    person=person_for(principal), ended_at__isnull=True
+                ).values("household"),
+            )
             return self.filter(
                 Q(only_for__isnull=True) | Q(only_for=person_for(principal)),
                 transaction_id__in=visible_transactions,
-            ).exclude(Q(field_name=self.model.Field.EXCLUSION) & models.Exists(pair_with_hidden_leg))
+            ).exclude(
+                Q(field_name=self.model.Field.EXCLUSION) & models.Exists(pair_with_hidden_leg)
+            ).exclude(Q(field_name=self.model.Field.TAGS) & ~models.Exists(written_in_readers_household))
 
     objects = QuerySet.as_manager()
 

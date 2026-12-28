@@ -440,19 +440,6 @@ class TransactionNoteTagsForm(forms.Form):
         super().__init__(*args, **kwargs)
         self.fields["tags"].queryset = visible_rows(Tag, principal).active().order_by("name", "pk")  # pyright: ignore[reportAttributeAccessIssue] - a ModelChoiceField, typed as Field
 
-    @classmethod
-    def for_transaction(cls, transaction, principal, *args, **kwargs):
-        return cls(
-            *args,
-            principal=principal,
-            initial={
-                "note": transaction.note,
-                "tags": list(transaction.tags.active().values_list("pk", flat=True)),
-            },
-            **kwargs,
-        )
-
-
 
 class BulkTransactionEditForm(forms.Form):
     ACTION_CATEGORY = "set_category"

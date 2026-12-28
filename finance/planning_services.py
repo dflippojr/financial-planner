@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -578,15 +579,40 @@ PLANNED_CLEARED_WHEN_ABSENT = {"end_date": None, "category": None, "replaces_ser
 
 def hidden_item_links(principal, item):
     """The links of the item that its edit form cannot offer this member; see hidden_links."""
-    return hidden_links(item, {"replaces_series": visible_rows(RecurringSeries, principal)})
+    return hidden_links(item, {
+        "category": visible_rows(Category, principal),
+        "replaces_series": visible_rows(RecurringSeries, principal),
+    })
+
+
+# Fields of the edit page that share one question, as they are saved together.
+PLANNED_PAGE_GROUPS = (("start_date", "end_date", "cadence"),)
+
+
+def item_page_values(principal, item):
+    """What the edit page shows this member; a link the form can't offer is blank, as no link is."""
+    blank = hidden_item_links(principal, item)
+    return {
+        "name": item.name,
+        "kind": item.kind,
+        "amount": Decimal(item.amount_minor) / 100,
+        "start_date": item.start_date,
+        "end_date": item.end_date,
+        "cadence": item.cadence,
+        "scope": item.scope,
+        "category": None if "category" in blank else item.category_id,
+        "replaces_series": None if "replaces_series" in blank else item.replaces_series_id,
+    }
 
 
 @transaction.atomic
-def save_planned_item(principal, payload, *, item=None, hidden=None):
+def save_planned_item(principal, payload, *, item=None, hidden=None, page=None):
     """Create or edit a planned item.
 
     An edit starts from the item as stored and the payload that changes_on_stored leaves.
     `hidden` is hidden_item_links as the request read the item; without it, as of this call.
+    `page` is the OpenedPage the edit came from: it stops the save when the member
+    must be asked about a newer value.
     """
     person = _person(principal, check_authenticated=False)
     lock_actor_household(person)
@@ -594,13 +620,20 @@ def save_planned_item(principal, payload, *, item=None, hidden=None):
     if item is None:
         item = PlannedItem(owner=person)
         before = stored = None
+        unseen = set()
     else:
         shown = shown_values(item, PLANNED_FORM_GROUPS)
-        payload = without_hidden_blanks(payload, hidden_item_links(person, item) if hidden is None else hidden)
+        hidden = hidden_item_links(person, item) if hidden is None else hidden
+        if payload.get("scope", item.scope) != item.scope:
+            hidden = hidden - {"category"}  # A move to another scope chooses its category anew.
+        payload = without_hidden_blanks(payload, hidden)
         load_stored(item, PlannedItem.objects.select_for_update(of=("self",)))
         check_can_edit(person, item)
+        if page is not None:
+            page.check(item_page_values(person, item))
         payload = changes_on_stored(payload, shown, item, PLANNED_FORM_GROUPS)
         before = snapshot(item, PLANNED_AUDIT_FIELDS)
+        unseen = hidden_item_links(person, item)
         stored = stored_columns(item)
     household = current_household(person)
     scope = payload["scope"] if stored is None else payload.get("scope", item.scope)
@@ -633,7 +666,7 @@ def save_planned_item(principal, payload, *, item=None, hidden=None):
                audience=owned_audience(item))
         return item
     save_changed_columns(item, stored)
-    changed = changed_names(before, snapshot(item, PLANNED_AUDIT_FIELDS))
+    changed = changed_names(before, snapshot(item, PLANNED_AUDIT_FIELDS), unseen)
     if changed == ["enabled"]:
         _record_enabled(person, item)
     elif changed:

@@ -1,0 +1,15 @@
+{% if page.refused %}
+<div role="alert" class="alert alert-warning mb-6 max-w-lg" data-changed>
+  <div class="min-w-0">
+    <p class="font-semibold">{{ page.words.title }}</p>
+    {% if page.questions %}
+    <p class="mt-1">{{ page.words.hint }}</p>
+    <ul class="flex flex-wrap gap-x-4">
+      {% for question in page.questions %}
+      <li><a class="link inline-flex min-h-11 items-center" href="#changed-{{ question.key }}">{% for line in question.lines %}{{ line.label }}{% if not forloop.last %}, {% endif %}{% endfor %}</a></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+</div>
+{% endif %}

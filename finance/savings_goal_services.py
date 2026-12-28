@@ -1,3 +1,4 @@
+from decimal import Decimal
 from types import SimpleNamespace
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -389,6 +390,33 @@ def hidden_goal_links(principal, goal):
     })
 
 
+# Fields of the edit page that share one question, as they are saved together.
+GOAL_PAGE_GROUPS = (
+    ("manual_amount", "manual_amount_date"), ("share_of_account", "linked_account", "funds_planned_item"),
+)
+
+
+def goal_page_values(principal, goal):
+    """What the edit page shows this member; a link the form can't offer is blank, as no link is."""
+    blank = hidden_goal_links(principal, goal)
+    dependency = visible_rows(SavingsGoal, principal).filter(pk=goal.depends_on_id).first()
+    manual = goal.manual_amount_minor
+    return {
+        "name": goal.name,
+        "target_amount": Decimal(goal.target_amount_minor) / 100,
+        "target_date": goal.target_date,
+        "priority": goal.priority,
+        "depends_on": dependency.pk if dependency is not None else None,
+        "time_sensitive": goal.time_sensitive,
+        "scope": goal.scope,
+        "linked_account": None if "linked_account" in blank else goal.linked_account_id,
+        "share_of_account": goal.share_of_account,
+        "funds_planned_item": None if "funds_planned_item" in blank else goal.funds_planned_item_id,
+        "manual_amount": Decimal(manual) / 100 if manual is not None else None,
+        "manual_amount_date": goal.manual_amount_date,
+    }
+
+
 def _check_still_a_fund(payload, shown, goal):
     """Refuse another account or item from an editor who saw a fund that is none now, or the other way round.
 
@@ -404,12 +432,14 @@ def _check_still_a_fund(payload, shown, goal):
 
 
 @transaction.atomic
-def save_savings_goal(principal, payload, *, goal=None, hidden=None):
+def save_savings_goal(principal, payload, *, goal=None, hidden=None, page=None):
     """Create or edit a goal. Optional payload keys that are absent are left unchanged.
 
     An edit starts from the goal as stored and the payload that changes_on_stored
     leaves; _fill_blanks and the rules for a fund then apply to the result. `hidden`
     is hidden_goal_links as the request read the goal; without it, as of this call.
+    `page` is the OpenedPage the edit came from: it stops the save when the member
+    must be asked about a newer value.
     """
     person = _person(principal, check_authenticated=False)
     lock_actor_household(person)
@@ -417,6 +447,7 @@ def save_savings_goal(principal, payload, *, goal=None, hidden=None):
     if goal is None:
         goal = SavingsGoal(owner=person)
         before = stored = None
+        unseen = set()
         payload = {"target_amount_minor": None} | payload
         sent = payload
     else:
@@ -426,11 +457,17 @@ def save_savings_goal(principal, payload, *, goal=None, hidden=None):
             hidden = hidden - {"funds_planned_item"}  # A move to another scope chooses its item anew.
         load_stored(goal, SavingsGoal.objects.select_for_update(of=("self",)))
         check_can_edit(person, goal)
+        if page is not None:
+            page.check(goal_page_values(person, goal))
+            if "target_date" in page.kept_blanks:
+                # The member chose to keep the blank date, so the planned item doesn't fill it.
+                payload = {name: value for name, value in payload.items() if name != "target_date"}
         shown_date = shown["target_date"]
         sent = without_hidden_blanks(payload, hidden)
         payload = changes_on_stored(sent, shown, goal, GOAL_FORM_GROUPS)
         _check_still_a_fund(payload, shown, goal)
         before = snapshot(goal, GOAL_AUDIT_FIELDS)
+        unseen = {"planned_item"} if "funds_planned_item" in hidden_goal_links(person, goal) else set()
         stored = stored_columns(goal)
     scope = payload["scope"] if stored is None else payload.get("scope", goal.scope)
     assigned_household = _goal_household(person, scope)
@@ -482,7 +519,7 @@ def save_savings_goal(principal, payload, *, goal=None, hidden=None):
                audience=owned_audience(goal))
         return goal
     save_changed_columns(goal, stored)
-    changed = changed_names(before, snapshot(goal, GOAL_AUDIT_FIELDS))
+    changed = changed_names(before, snapshot(goal, GOAL_AUDIT_FIELDS), unseen)
     if changed:
         record(person, AuditEvent.Action.RECORD_EDITED, AuditEvent.TargetType.GOAL, goal.pk,
                audience=owned_audience(goal), fields=changed)

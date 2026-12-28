@@ -157,8 +157,12 @@ def snapshot(obj, fields):
     return {name: getattr(obj, attr) for name, attr in fields.items()}
 
 
-def changed_names(before, after):
-    return sorted(name for name, value in after.items() if before.get(name) != value)
+def changed_names(before, after, unseen=()):
+    """The changed names; a link in `unseen`, which the editor could not see, is left out when it was only dropped."""
+    return sorted(
+        name for name, value in after.items()
+        if before.get(name) != value and not (name in unseen and value is None)
+    )
 
 
 @dataclass(frozen=True)

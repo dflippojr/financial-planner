@@ -4,6 +4,8 @@ The transaction edit view locks the rows and then calls correct_transaction.
 The form only validates input; it never writes.
 """
 
+from decimal import Decimal
+
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
@@ -52,6 +54,15 @@ def _correction_history_rows(transaction, actor, recorded_at, new_date, new_desc
             )
         )
     return rows
+
+
+def correction_page_values(transaction):
+    """What the correction form of the transaction's page shows."""
+    return {
+        "transaction_date": transaction.transaction_date,
+        "description": transaction.description,
+        "amount": Decimal(transaction.amount_minor) / 100,
+    }
 
 
 def correct_transaction(actor, transaction, cleaned_data):
