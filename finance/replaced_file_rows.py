@@ -48,6 +48,10 @@ from finance.simplefin_health import link_is_failing
 
 # Bridge serves at most this many days, counted back from the request (#640).
 BRIDGE_WINDOW_DAYS = 90
+# The next sync is tomorrow morning's at best, and a computer that is off or a
+# bank that is down makes it later. The window moves on meanwhile, so a sync is
+# promised only for rows Bridge still sends when it comes this many days later.
+SYNC_DELAY_DAYS = 7
 
 
 class WayBack(Enum):
@@ -419,14 +423,14 @@ class _Reimport:
 
 
 def _next_sync_reach(account_ids):
-    """A function (SimpleFIN batch, day) -> whether the next sync would send that day's rows of the batch again.
+    """A function (SimpleFIN batch, day) -> whether the next sync would send that day's rows of the batch again, also when it is late.
 
     Only the account id the batch came from is known to hold them: a bank that
     came back under a new id (#837) need not send what the earlier one did. A
     batch from before ids were stored counts as another id, as it does there.
     """
     first_day = {}
-    oldest = timezone.localdate() - timedelta(days=BRIDGE_WINDOW_DAYS - 1)
+    oldest = timezone.localdate() - timedelta(days=BRIDGE_WINDOW_DAYS - 1 - SYNC_DELAY_DAYS)
     for link in AccountLink.objects.select_related("connection").filter(
         account_id__in=account_ids, mode=AccountLink.Mode.TRANSACTIONS
     ):

@@ -393,7 +393,7 @@ def _hole_warning(hole):
 
 
 def _store_result(request, account_id, *, new_count=0, duplicate_count=0, invalid_count=0, undone=False,
-                  rehomed_count=0, hole_warnings=(), by_hand=()):
+                  rehomed_count=0, hole_warnings=(), by_hand=(), way_back_once=False):
     request.session[RESULT_SESSION_KEY] = {
         "account_id": account_id,
         "new_count": new_count,
@@ -403,6 +403,7 @@ def _store_result(request, account_id, *, new_count=0, duplicate_count=0, invali
         "rehomed_count": rehomed_count,
         "hole_warnings": list(hole_warnings),
         "by_hand": [[rows.count, list(rows.row_ids)] for rows in by_hand],
+        "way_back_once": way_back_once,
     }
 
 
@@ -742,5 +743,7 @@ def csv_undo_import(request, account_id, batch_id):
         return redirect("csv-import-preview", account_id=account.pk)
     _store_result(request, account.pk, undone=True, rehomed_count=result.rehomed_count,
                   hole_warnings=[_replaced_warning(rows) for rows in result.replaced]
-                  + [_hole_warning(hole) for hole in result.holes], by_hand=result.by_hand)
+                  + [_hole_warning(hole) for hole in result.holes], by_hand=result.by_hand,
+                  # The list of rows to add by hand says so itself, and undoing a file says nothing new.
+                  way_back_once=any(rows.way not in (None, WayBack.BY_HAND) for rows in (*result.replaced, *result.holes)))
     return redirect("csv-import-preview", account_id=account.pk)
