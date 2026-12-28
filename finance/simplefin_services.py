@@ -20,6 +20,7 @@ from finance.csv_import.parser import parse_posted_date
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
 from finance.date_bounds import activity_date_error
 from finance.encryption import check_encryption_key, decrypt_access_url, encrypt_access_url
+from finance.households import current_household
 from finance.audit_services import append_event
 from finance.audit_operations import execution, operation, outcome, member_operation
 from finance.lifecycle_services import create_account, lock_actor_household
@@ -1021,24 +1022,33 @@ def sync_connection(principal, connection_id, *, ignore_rate_limit=False, schedu
     _refresh_calculated(person, result.pop("_synced_account_ids"))
     # The daily pass that follows a scheduled sync refreshes every active member once. Only a
     # caller that says scheduled=True has that pass; ignore_rate_limit alone does not promise it.
-    if not (scheduled and person.user.is_active):
-        _refresh_recurring(person)
+    _refresh_recurring(person, daily_pass_follows=bool(scheduled))
     return result
 
 
-def _refresh_recurring(person):
-    """Bring the member's recurring series in line with the synced charges (#958).
+def _refresh_recurring(person, *, daily_pass_follows):
+    """Bring the recurring series of everyone in the member's household in line with the synced charges (#958, #1084).
 
-    Runs after the sync's commit, so detection holds none of its locks. The
-    sync stays saved if this fails: the next page view or daily pass sees that
-    the charges changed and refreshes then.
+    A sync can replace every charge that the members' copies of a bill share,
+    and a copy not yet refreshed then shares none with the refreshed ones, so
+    an answer to those misses it. The syncing member comes first. Runs after
+    the sync's commit, so detection holds none of its locks. One member's
+    failure stops neither the sync nor the others: their next page view or
+    daily pass sees that the charges changed and refreshes.
     """
+    from finance.alert_services import current_household_members
     from finance.recurring_services import refresh_recurring_series
 
-    try:
-        refresh_recurring_series(person, only_if_changed=True)
-    except Exception as exc:  # The sync's result must stand, whatever went wrong here.
-        logger.error("Recurring refresh after a SimpleFIN sync failed (%s).", type(exc).__name__)
+    others = [member for member in current_household_members(current_household(person)) if member.pk != person.pk]
+    for member in (person, *others):
+        if daily_pass_follows and member.user.is_active:
+            continue
+        try:
+            refresh_recurring_series(member, only_if_changed=True)
+        except Exception as exc:  # The sync's result must stand, whatever went wrong here.
+            logger.error(
+                "Recurring refresh for member %s after a SimpleFIN sync failed (%s).", member.pk, type(exc).__name__
+            )
 
 
 def _start_epoch(cutover_dates):
