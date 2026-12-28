@@ -249,8 +249,8 @@ class Member:
         named = self.check_nothing_unsaid(before - after, warnings)
         if not warnings:
             return
-        rows = [int(NAMED.search(text)[1]) for text in warnings]
-        if [self.no_entry(text) for text in warnings] == rows and sum(rows) == (before - after).total():
+        if (not self.rows_named(warnings, self.no_entry)
+                and self.rows_named(warnings, lambda _text: 0) == (before - after).total()):
             assert self.bank.totals()[1] == total, "\n".join(self.log)
             self.seen["needs no entry: the total did not change"] += 1
         if self.draw.random() < 0.2:
@@ -281,6 +281,14 @@ class Member:
         count = int(said[2]) if said[2] else rows
         assert ("by hand" in text) == bool(said[3]) == (count < rows), text
         return count
+
+    @staticmethod
+    def rows_named(warnings, without):
+        """How many rows the warnings name, less `without(text)` of each one."""
+        rows = [(text, int(NAMED.search(text)[1]) - without(text)) for text in warnings]
+        # Each file that covers a removed row names it (#796), so those warnings may share their rows.
+        return sum(count for text, count in rows if "had replaced" in text) + max(
+            (count for text, count in rows if "had replaced" not in text), default=0)
 
     def check_nothing_unsaid(self, gone, warnings):
         """The purchases the undo took away that the text has to name, after checking that it names their days."""
@@ -339,14 +347,9 @@ class Member:
             self.unlink()
             self.log.append("    unlinked afterwards")
         back = (self.counts() - after).total()
-        def rows(text):
-            return int(NAMED.search(text)[1]) - self.no_entry(text)
-
-        replaced = sum(rows(text) for text in warnings if "had replaced" in text)
-        # Each file that covers a removed row names it (#796), so those warnings may share their rows.
-        covered = [rows(text) for text in warnings if "had replaced" not in text]
-        named = replaced + max(covered, default=0)
-        exact = ways == {"by hand"} and len(covered) < 2
+        named = self.rows_named(warnings, self.no_entry)
+        shared = sum("had replaced" not in text for text in warnings) > 1
+        exact = ways == {"by hand"} and not shared
         assert back == named if exact else back >= named, f"{named} named, {back} back\n" + "\n".join(self.log)
 
     def add_by_hand(self, listed, after):
