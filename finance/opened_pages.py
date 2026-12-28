@@ -6,6 +6,7 @@ The save compares the marks with the record as stored, under its locks. A field 
 asked about when the stored value is neither what the page showed nor what was sent.
 Then nothing is written, and the form comes back with the question. A field of that page
 gets a new mark only if the page shows its stored value, in the form or in a question.
+A choice that is gone is refused with its message, and the field shows the stored value again.
 
 A member who forges the mark only skips their own question, so it is not signed.
 """
@@ -217,9 +218,30 @@ class OpenedPage:
             if any(name in changed for name in group):
                 self.questions.append(self._question(group, changed))
         self.marks = self._marks_of_what_is_shown()
-        self.form.errors.clear()  # The answers can change every value, so the next send checks them.
         self.refused = True
         return True
+
+    def come_back(self):
+        """Prepare the form of a page that is not saved, so that the next send checks what was typed.
+
+        The answers to the questions can change every value, so the other messages go: the
+        form shows what was typed, and the next send checks it again. A choice that is gone
+        is the exception, as the page can't show it: it would come back as a blank and
+        count as the member's own. It keeps its message, and the field shows the stored value.
+        """
+        form = self.form
+        named = {name for question in self.questions for name in question.names}
+        refused = {name: form.errors[name] for name in form.errors if name not in named and self._gone(name)}
+        if self.questions:
+            form.errors.clear()
+            form.errors.update(refused)
+        for name in refused:
+            field = form.fields[name]
+            if isinstance(field, forms.ModelMultipleChoiceField):
+                offered = {str(pk) for pk in field.queryset.values_list("pk", flat=True)}
+                form.data.setlist(name, [pk for pk in form.data.getlist(name) if pk in offered])  # pyright: ignore[reportAttributeAccessIssue] - the QueryDict copied in _with_kept_values
+            elif name in self.values:
+                form.data[name] = _text(self.values[name])  # pyright: ignore[reportIndexIssue] - the QueryDict copied in _with_kept_values
 
     def _marks_of_what_is_shown(self):
         """A field whose stored value is neither in the form nor in a question keeps its older mark.
@@ -253,10 +275,12 @@ class OpenedPage:
 
     def _gone(self, name):
         """Whether the form had a choice here that it can't offer any more, for whatever reason."""
-        field = self.form.fields[name]
-        if not isinstance(field, forms.ModelChoiceField):
+        field = self.form.fields.get(name)
+        if not isinstance(field, forms.ChoiceField):
             return False
         raw = self.form[name].value()
+        if not raw:
+            return False
         try:
             field.clean(raw)
         except ValidationError:
@@ -298,6 +322,7 @@ def save_or_ask(kind, values, post, *, build, save, groups=(), fill=None):
         form = build(page.data)
         page.read(form, fill)
         if page.ask() or not form.is_valid():
+            page.come_back()
             return False, page
         try:
             return save(form, page), page

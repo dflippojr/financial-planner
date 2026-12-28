@@ -436,13 +436,24 @@ def test_a_goal_that_stops_being_a_fund_meanwhile_asks_the_same_with_and_without
     assert CHANGED in unescape(pages[0][1].decode())
 
 
-@LINKS
+@pytest.mark.parametrize("kind", ["account", "account of a fund", "item private", "item income", "series", "category"])
 def test_a_rename_after_a_link_went_out_of_sight_is_saved_and_keeps_the_link(home, kind):
-    url, has, row, link, hide = _link_case(home, kind)
+    fund = kind == "account of a fund"
+    url, has, row, link, hide = _link_case(home, "account" if fund else kind)
+    if fund:
+        SavingsGoal.objects.filter(pk=row.pk).update(share_of_account=True)
     page = open_form(home.ann_client, url, has)
     hide()
     question = page.again(page.send(name="Synthetic Renamed"))
-    assert question.send(**{_choice(question): "keep"}).status_code == 302
+    answer = question.send(**{_choice(question): "keep"})
+    if fund:  # A fund needs an account of its own scope, so this is refused with the reason, as on a page opened now.
+        assert "A household fund needs a household account" in shown(answer)
+        assert _stored(SavingsGoal, row.pk, "name", "linked_account_id") == (row.name, row.linked_account_id)
+        other = make_account(home.ben, name="Synthetic Other", household=home.household)
+        assert page.again(answer).send(linked_account=other.pk).status_code == 302
+        assert _stored(SavingsGoal, row.pk, "name", "linked_account_id") == ("Synthetic Renamed", other.pk)
+        return
+    assert answer.status_code == 302
     assert _stored(type(row), row.pk, "name", f"{link}_id") == ("Synthetic Renamed", getattr(row, f"{link}_id"))
 
 
@@ -503,6 +514,157 @@ def test_a_tag_that_was_archived_is_asked_about(home):
     assert "Newer value: None" in shown(answer)
     assert page.again(answer).send(**{"choice-tags": "keep"}).status_code == 302
     assert _note_state(Transaction.objects.get(pk=row.pk)) == ("Synthetic note", ["Synthetic Old Tag"])
+
+
+# A pick that can't be chosen any more is refused with its message, and never becomes a blank
+
+
+def _pick_case(home, kind):
+    """(url, a field of the form, the record, the field with the choice, the pick, a change that brings a question)"""
+    if kind == "tag":
+        row = _transaction(home)
+        stored, pick = (Tag.objects.create(household=home.household, name=f"Synthetic {name}") for name in ("Old", "New"))
+        row.tags.add(stored)
+        return (reverse("transaction-edit", args=[row.pk]), "note", row, "tags", pick, {"note": "Synthetic newer note"})
+    if kind in ("category", "series"):
+        made = [
+            Category.objects.create(household=home.household, name=f"Synthetic {name}") if kind == "category"
+            else RecurringSeries.objects.create(
+                person=home.ann, merchant_key=name, display_name=f"Synthetic {name}", cadence="monthly",
+                typical_amount_minor=-4_321, confidence="high", status="confirmed", reasons=[], fingerprint=name * 64,
+            )
+            for name in ("a", "b")
+        ]
+        name = "category" if kind == "category" else "replaces_series"
+        item = make_item(home.ann, amount=10_000, household=home.household)
+        PlannedItem.objects.filter(pk=item.pk).update(**{name: made[0]})
+        return reverse("planned-item-edit", args=[item.pk]), "cadence", item, name, made[1], {"amount": "250"}
+    items = [make_item(home.ben, name=f"Synthetic Item {n}", household=home.household) for n in range(2)]
+    accounts = [home.account, make_account(home.ben, name="Synthetic Other", household=home.household)]
+    goals = [_goal(home, name=f"Synthetic Goal {n}") for n in range(2)]
+    fund = {"share_of_account": True, "funds_planned_item": items[0]} if kind in ("item", "fund account") else {}
+    goal = _goal(home, linked_account=accounts[0], depends_on=goals[0], **fund)
+    name, pick = {"account": ("linked_account", accounts[1]), "fund account": ("linked_account", accounts[1]),
+                  "item": ("funds_planned_item", items[1]), "buy after": ("depends_on", goals[1])}[kind]
+    return reverse("savings-goal-edit", args=[goal.pk]), "target_amount", goal, name, pick, {"priority": "7"}
+
+
+def _take_away(home, pick, how):
+    """The pick goes out of sight for Ann, or is deleted."""
+    if how == "deleted":
+        type(pick).objects.filter(pk=pick.pk).delete()
+        return
+    if isinstance(pick, RecurringSeries):
+        hidden = {"person": home.ben}
+    elif isinstance(pick, (Category, Tag)):
+        hidden = {"household": make_household(make_person("cat"))}
+    else:
+        hidden = {"scope": "private", "household": None}
+        if isinstance(pick, Account):
+            hidden["share_mode"] = ""
+    type(pick).objects.filter(pk=pick.pk).update(**hidden)
+
+
+def _link(row, name):
+    if name == "tags":
+        return sorted(row.tags.values_list("pk", flat=True))
+    return _stored(type(row), row.pk, f"{name}_id")[0]
+
+
+PICKS = pytest.mark.parametrize("kind", ["account", "fund account", "item", "buy after", "category", "series", "tag"])
+
+
+@PICKS
+@pytest.mark.parametrize("asked", [True, False], ids=["another question", "no question"])
+def test_a_pick_that_is_gone_is_refused_and_the_stored_link_stays(home, kind, asked):
+    url, has, row, name, pick, bens = _pick_case(home, kind)
+    stored = _link(row, name)
+    page = open_form(home.ann_client, url, has)
+    sent = [*stored, pick.pk] if name == "tags" else pick.pk
+    pages = []
+    for how in ("hidden", "deleted"):
+        point = transaction.savepoint()
+        _take_away(home, pick, how)
+        if asked:
+            assert open_form(home.ben_client, url, has).send(**bens).status_code == 302
+        first = page.send(**{name: sent})
+        assert "Select a valid choice" in shown(first), "the member is told"
+        assert (CHANGED in shown(first)) == asked
+        back = page.again(first)
+        assert back.value(name) == str(stored[0] if name == "tags" else stored), "the form holds what is stored"
+        last = back.send(**({_choice(back): "keep"} if asked else {}))
+        assert last.status_code == 302
+        assert _link(row, name) == stored, "a refused pick removed the stored link"
+        pages.append(without_form_tokens(first.content))
+        transaction.savepoint_rollback(point)
+    assert pages[0] == pages[1], "hidden and deleted read the same"
+
+
+def test_a_pick_that_is_gone_can_be_picked_anew(home):
+    url, has, row, name, pick, bens = _pick_case(home, "account")
+    third = make_account(home.ben, name="Synthetic Third", household=home.household)
+    for choice in (third.pk, ""):
+        page = open_form(home.ann_client, url, has)
+        _take_away(home, pick, "hidden")
+        open_form(home.ben_client, url, has).send(priority=str(third.pk + 10 if choice else 3))
+        back = page.again(page.send(**{name: pick.pk}))
+        assert back.send(**{_choice(back): "keep", name: choice}).status_code == 302
+        assert _link(row, name) == (choice or None)
+        Account.objects.filter(pk=pick.pk).update(scope="household", household=home.household, share_mode="co_owned")
+
+
+def test_a_pick_that_is_gone_is_named_in_the_question_of_its_group(home):
+    url, has, row, name, pick, _bens = _pick_case(home, "fund account")
+    stored = _link(row, name)
+    page = open_form(home.ann_client, url, has)
+    _take_away(home, pick, "hidden")
+    open_form(home.ben_client, url, has).send(funds_planned_item="")
+    first = page.send(**{name: pick.pk})
+    assert "Linked account. Newer value: Synthetic Joint" in shown(first)
+    assert WORDS.gone in shown(first)
+    back = page.again(first)
+    assert back.send(**{_choice(back): "keep"}).status_code == 302
+    assert _link(row, name) == stored
+
+
+def test_a_scope_that_is_gone_is_refused_and_the_stored_one_stays(home):
+    goal = _goal(home, owner=home.ann, scope="private", household=None)
+    url = reverse("savings-goal-edit", args=[goal.pk])
+    page = open_form(home.ann_client, url, "target_amount")
+    leave_household(home.ann.user)
+    SavingsGoal.objects.filter(pk=goal.pk).update(priority=7)
+    first = page.send(scope="household")
+    assert "Select a valid choice" in shown(first)
+    back = page.again(first)
+    assert back.value("scope") == "private"
+    assert back.send(**{_choice(back): "keep"}).status_code == 302
+
+
+REFUSED = {
+    "goal": (_goal_case, "target_amount", {"name": "", "target_date": "20990-01-01", "priority": "0",
+             "manual_amount": "12.345", "manual_amount_date": "2999-01-01"}),
+    "planned item": (_item_case, "amount", {"name": "", "start_date": "20990-01-01", "end_date": "1999-01-01"}),
+    "correction": (_amount_case, "transaction_date", {"transaction_date": "2999-01-01", "description": ""}),
+    "note": (_tags_case, "note", {"note": "x" * 2001, "new_tag": "y" * 81}),
+    "recorded balance": (_balance_case, "snapshot_date", {"snapshot_date": "2999-01-01", "note": "x" * 201}),
+}
+
+
+@pytest.mark.parametrize(("name", "field"), [(name, field) for name, case in REFUSED.items() for field in case[2]])
+def test_a_refused_value_comes_back_as_typed_and_is_checked_again(home, name, field):
+    """The question clears the other messages, so every typed value has to reach the next check."""
+    case, has, refused = REFUSED[name]
+    url, _has, bens, _anns, _newer, stored, bens_state = case(home)
+    page = open_form(home.ann_client, url, has)
+    open_form(home.ben_client, url, has).send(**bens)
+    first = page.send(**{field: refused[field]})
+    assert CHANGED in shown(first)
+    back = page.again(first)
+    assert back.value(field) == refused[field]
+    second = back.send(**{_choice(back): "keep"})
+    assert second.status_code == 200
+    assert 'class="errorlist' in second.content.decode()
+    assert stored() == bens_state
 
 
 # A page that comes back counts as having shown only what it did show
