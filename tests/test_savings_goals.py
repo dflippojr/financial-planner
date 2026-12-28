@@ -946,3 +946,112 @@ def test_rename_leaves_the_stored_manual_amount_and_date_as_they_are(change):
     expected = {"name": "Synthetic Trip 2", "manual_amount_minor": 9_000,
                 "manual_amount_date": date(2026, 1, 1)} | change
     assert SavingsGoal.objects.filter(pk=goal.pk).values(*expected).get() == expected
+
+
+def _shared_fund(**kwargs):
+    """A household fund with a target of 500.00 for a planned item of 1,200.00, next due on 2090-03-15."""
+    from tests.test_sinking_funds import make_item
+
+    ann, ben, goal = _household_goal(**{"target_amount_minor": 50_000, "target_date": date(2090, 4, 30)} | kwargs)
+    goal.linked_account = make_account(ben, scope="household", household=goal.household)
+    goal.share_of_account = True
+    goal.funds_planned_item = make_item(ben, start=date(2090, 3, 15), household=goal.household)
+    goal.save()
+    return ann, ben, goal
+
+
+def _change_the_fund(ben, goal, change):
+    """Another member's save of the fund, by the name of the change."""
+    from finance.models import PlannedItem
+    from tests.test_sinking_funds import make_item
+
+    if change == "account":
+        payload = {"linked_account": make_account(ben, name="Synthetic Two", scope="household",
+                                                  household=goal.household)}
+    elif change == "share":
+        payload = {"share_of_account": False}
+    elif change == "no item":
+        payload = {"funds_planned_item": None}
+    else:
+        start = date(2020, 6, 1) if change == "ended item" else date(2090, 6, 1)
+        cadence = PlannedItem.Cadence.ONE_TIME if change == "ended item" else PlannedItem.Cadence.ANNUAL
+        other = make_item(ben, name="Synthetic Tax", amount=70_000, start=start, cadence=cadence,
+                          household=goal.household)
+        payload = {"funds_planned_item": other}
+    save_savings_goal(ben, payload, goal=SavingsGoal.objects.get(pk=goal.pk))
+    if change == "private item":
+        PlannedItem.objects.filter(pk=other.pk).update(scope="private", household=None)
+
+
+def _post_fund_edit(ann, goal, **changes):
+    target_date = goal.target_date.isoformat() if goal.target_date else ""
+    data = {"name": goal.name, "target_amount": "500", "target_date": target_date, "scope": "household",
+            "share_of_account": "on" if goal.share_of_account else "", "linked_account": goal.linked_account_id or "",
+            "funds_planned_item": goal.funds_planned_item_id or ""}
+    return signed_in(ann).post(reverse("savings-goal-edit", args=[goal.pk]), data | changes)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("change", "blank", "expected"), [
+    ("account", "target_amount", (120_000, date(2090, 4, 30))),
+    ("account", "target_date", (50_000, date(2090, 3, 15))),
+    ("other item", "target_amount", (70_000, date(2090, 4, 30))),
+    ("other item", "target_date", (50_000, date(2090, 6, 1))),
+])
+def test_blank_takes_the_value_of_the_stored_item(change, blank, expected, monkeypatch):
+    ann, ben, goal = _shared_fund()
+    _before_the_save(monkeypatch, lambda: _change_the_fund(ben, goal, change))
+    assert _post_fund_edit(ann, goal, **{blank: ""}).status_code == 302
+    before = (goal.linked_account_id, goal.funds_planned_item_id)
+    goal.refresh_from_db()
+    assert (goal.target_amount_minor, goal.target_date) == expected
+    kept = (goal.linked_account_id == before[0], goal.funds_planned_item_id == before[1])
+    assert kept == ((False, True) if change == "account" else (True, False))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("change", "blank"), [
+    ("no item", "target_amount"), ("no item", "target_date"),
+    ("share", "target_amount"), ("share", "target_date"),
+    ("private item", "target_amount"), ("private item", "target_date"),
+    ("ended item", "target_date"),
+])
+def test_blank_that_no_stored_item_fills_is_answered_with_a_reason(change, blank, monkeypatch):
+    ann, ben, goal = _shared_fund()
+    _before_the_save(monkeypatch, lambda: _change_the_fund(ben, goal, change))
+    response = _post_fund_edit(ann, goal, name="Synthetic Trip 2", **{blank: ""})
+    assert response.status_code == 200
+    reason = "Enter a target amount, or choose" if blank == "target_amount" else "Enter a target date, or choose"
+    assert reason in response.content.decode()
+    goal.refresh_from_db()
+    assert (goal.name, goal.target_amount_minor, goal.target_date) == ("Synthetic Trip", 50_000, date(2090, 4, 30))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", ["no item", "share"])
+def test_rename_of_a_fund_without_a_date_needs_no_item(change, monkeypatch):
+    ann, ben, goal = _shared_fund(target_date=None)
+    _before_the_save(monkeypatch, lambda: _change_the_fund(ben, goal, change))
+    assert _post_fund_edit(ann, goal, name="Synthetic Trip 2").status_code == 302
+    goal.refresh_from_db()
+    assert (goal.name, goal.target_date, goal.funds_planned_item_id) == ("Synthetic Trip 2", None, None)
+
+
+@pytest.mark.django_db
+def test_blank_date_takes_the_date_of_an_item_linked_meanwhile(monkeypatch):
+    ann, ben, goal = _shared_fund()
+    goal.funds_planned_item = None
+    goal.save()
+    _before_the_save(monkeypatch, lambda: _change_the_fund(ben, goal, "other item"))
+    assert _post_fund_edit(ann, goal, target_date="").status_code == 302
+    goal.refresh_from_db()
+    assert goal.target_date == date(2090, 6, 1)
+
+
+@pytest.mark.django_db
+def test_date_cleared_without_the_item_field_stays_clear():
+    """A payload that carries no item, as an import's, clears the date of a fund."""
+    ann, _ben, goal = _shared_fund()
+    save_savings_goal(ann, {"target_date": None}, goal=goal)
+    goal.refresh_from_db()
+    assert goal.target_date is None

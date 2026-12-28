@@ -233,6 +233,7 @@ PLANNED_ITEM_KIND_ERROR = "Choose a planned expense to fund."
 PLANNED_ITEM_SCOPE_ERROR = "A goal can only fund a planned item in the same scope (private or household)."
 PLANNED_ITEM_TAKEN_ERROR = "Another goal already funds that planned item."
 TARGET_REQUIRED_ERROR = "Enter a target amount, or choose a planned item to take it from."
+DATE_REQUIRED_ERROR = "Enter a target date, or choose a planned item with a next date to take it from."
 
 
 def _planned_item_in_scope(person, item, *, scope, household):
@@ -291,7 +292,7 @@ def validate_fund(goal, *, share, account, scope, household, owner_id):
 
 def _apply_payload(person, goal, payload):
     """Set the fields a payload carries; a key the payload omits stays as it is."""
-    if "target_amount_minor" in payload and payload["target_amount_minor"] is not None:
+    if "target_amount_minor" in payload:
         goal.target_amount_minor = payload["target_amount_minor"]
     if "target_date" in payload:
         goal.target_date = payload["target_date"]
@@ -312,10 +313,40 @@ def _apply_payload(person, goal, payload):
         goal.manual_amount_date = None
 
 
-def _apply_planned_item(goal, payload, *, today):
-    """Link or unlink the funded planned item; a new link fills a blank target and date from it."""
+def _fill_blanks(person, payload, sent, item, *, shown_date, scope, household):
+    """The payload with a blank target and date taken from `item`, the planned item the saved goal will fund.
+
+    `sent` is the payload before changes_on_stored, which leaves the item out when
+    the stored goal keeps its own. That stored item fills the blanks then, if the
+    editor can see it and the link still holds. An edit that expected an item is
+    refused when nothing gives the value. A payload that never carried an item
+    clears the date with a blank one.
+    """
     from .funds import next_occurrence
 
+    blank_target = "target_amount_minor" in payload and payload["target_amount_minor"] is None
+    blank_date = "funds_planned_item" in sent and "target_date" in payload and payload["target_date"] is None
+    if not blank_target and not blank_date:
+        return payload
+    if item is not None and "funds_planned_item" not in payload:
+        item = visible_rows(PlannedItem, person).filter(pk=item.pk, kind=PlannedItem.Kind.EXPENSE).first()
+        if item is not None and not _planned_item_in_scope(person, item, scope=scope, household=household):
+            item = None
+    filled = {}
+    if blank_target:
+        if item is None:
+            raise ValidationError(TARGET_REQUIRED_ERROR)
+        filled["target_amount_minor"] = item.amount_minor
+    if blank_date:
+        filled["target_date"] = next_occurrence(item, timezone.localdate()) if item is not None else None
+        expected = "funds_planned_item" not in payload and sent["funds_planned_item"] is not None
+        if filled["target_date"] is None and expected and shown_date is not None:
+            raise ValidationError(DATE_REQUIRED_ERROR)
+    return {**payload, **filled}
+
+
+def _apply_planned_item(goal, payload, *, today):
+    """Link or unlink the funded planned item."""
     if not goal.share_of_account:
         goal.funds_planned_item = None
         goal.planned_item_linked_on = None
@@ -327,17 +358,9 @@ def _apply_planned_item(goal, payload, *, today):
         goal.funds_planned_item = None
         goal.planned_item_linked_on = None
         return
-    newly_linked = goal.funds_planned_item_id != item.pk
-    if newly_linked:
+    if goal.funds_planned_item_id != item.pk:
         goal.funds_planned_item = item
         goal.planned_item_linked_on = today
-    # A blank target takes the item's amount; a payload that leaves the target
-    # out keeps it, unless this is a new goal that has none yet.
-    blank_target = "target_amount_minor" in payload and payload["target_amount_minor"] is None
-    if blank_target or (goal.pk is None and "target_amount_minor" not in payload):
-        goal.target_amount_minor = item.amount_minor
-    if "target_date" in payload and payload["target_date"] is None:
-        goal.target_date = next_occurrence(item, today)
 
 
 def _linked_account(person, goal, linked_account):
@@ -389,14 +412,19 @@ def save_savings_goal(principal, payload, *, goal=None):
     """
     person = _person(principal, check_authenticated=False)
     lock_actor_household(person)
+    shown_date = None
     if goal is None:
         goal = SavingsGoal(owner=person)
         before = stored = None
+        payload = {"target_amount_minor": None} | payload
+        sent = payload
     else:
         shown = shown_values(goal, GOAL_FORM_GROUPS)
         blanks = _goal_blanks(person, payload, shown)
         load_stored(goal, SavingsGoal.objects.select_for_update(of=("self",)))
         check_can_edit(person, goal)
+        shown_date = shown["target_date"]
+        sent = payload
         payload = _goal_payload_on_stored(payload, shown, goal, blanks)
         before = snapshot(goal, GOAL_AUDIT_FIELDS)
         stored = stored_columns(goal)
@@ -433,8 +461,10 @@ def save_savings_goal(principal, payload, *, goal=None):
         )
         if "funds_planned_item" in payload:
             payload = {**payload, "funds_planned_item": item}
-    if stored is None and payload.get("target_amount_minor") is None and (not share or item is None):
-        raise ValidationError(TARGET_REQUIRED_ERROR)
+    payload = _fill_blanks(
+        person, payload, sent, item if share else None,
+        shown_date=shown_date, scope=scope, household=assigned_household,
+    )
     _apply_payload(person, goal, payload)
     _apply_planned_item(goal, payload, today=timezone.localdate())
     goal.scope = scope
