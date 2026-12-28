@@ -302,10 +302,10 @@ def test_compare(group):
             if pair[1][name] - pair[0][name]:
                 also = " (also before)" if pair[0][name] else ""
                 print(f"    worse: seed {seed}{also} {group(random.Random(seed)).kind}")
-    old, new = (sum(bool(pair[version][RULE]) for pair in found.values()) for version in (0, 1))
-    print(f"  {RULE}: before {old}, now {new} {[seed for seed, pair in found.items() if pair[1][RULE]] or ''}")
+    broken_before, broken_now = (sum(bool(pair[version][RULE]) for pair in found.values()) for version in (0, 1))
+    print(f"  {RULE}: before {broken_before}, now {broken_now} {[seed for seed, pair in found.items() if pair[1][RULE]] or ''}")
     if os.environ.get("SHOW"):
         for seed, (old, new) in found.items():
             if {**old, RULE: 0} != {**new, RULE: 0}:
                 print(f"  seed {seed} {group(random.Random(seed)).kind}", *(f"    before {bill}" for bill in old["stored"]), *(f"    now {bill}" for bill in new["stored"]), sep="\n")
-    assert not new
+    assert not broken_now
