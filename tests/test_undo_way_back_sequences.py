@@ -11,7 +11,10 @@ purchases it drew are the only thing it knows about the right ledger:
 - the text before the undo names the same rows and the same way back as after it;
 - a purchase a file had stored is named by its day, and counts again, by name,
   once the text was followed; the only exceptions are the two documented gaps,
-  a purchase the file had skipped and one with a look-alike of its day and amount.
+  a purchase the file had skipped and one with a look-alike of its day and amount;
+- a purchase of 0.00 that only adding by hand would bring back is said to need no
+  entry instead, and nothing of 0.00 is listed;
+- Add transaction takes every row the page lists, exactly as listed.
 
 UNDO_WAY_BACK_SEEDS="0:400" runs other seeds. Synthetic data only.
 """
@@ -37,7 +40,7 @@ from tests.test_simplefin_relink import NEW, OLD, _text, huntington, txn
 from tests.test_undo_replaced_file_rows import Undo
 
 FIRST, LAST = (int(part) for part in os.environ.get("UNDO_WAY_BACK_SEEDS", "0:40").split(":"))
-AMOUNTS = ("-10.00", "-20.00", "5.00")
+AMOUNTS = ("-10.00", "-20.00", "5.00", "0.00")
 CARD_HEADER = "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n"
 NAMED = re.compile(r"(\d+) (?:removed )?rows? dated ([-0-9, and]+?(?: more days?)?) (?:(?:is|are) still marked as covered by|from) "
                    r"the (?:Huntington Bank|Capital One) import for (\S+) to ([-0-9]+)")
@@ -46,11 +49,16 @@ BACK = {
     "sync, or import first": r"The next SimpleFIN sync brings (?:it|them) back\. To unlink the account or disconnect before that, import that file again first",
     "sync only": r"The next SimpleFIN sync brings (?:it|them) back\. Wait for it before you unlink",
     "import while linked": r"Import that file again to restore (?:it|them), before you unlink",
-    "by hand": r"Do not import that file again, because it can count other rows twice\. Add (?:it|them) by hand",
+    "by hand": r"Do not import that file again, because it can count other rows twice\. (?:Add (?:it|them) by hand|.* imported as 0\.00, so )",
     # The two texts of the first version of this page; a run on that version is the control.
     "sync, or import after": r"The next SimpleFIN sync brings (?:it|them) back\. If you unlink the account or disconnect first, import that file again\.",
     "import": r"Import that file again to restore (?:it|them)\.",
 }
+
+
+NO_ENTRY = re.compile(r"(That row was|Those rows were|(\d+) of those rows (?:was|were)) imported as 0\.00, so "
+                      r"(?:it changes no total and needs no entry|they change no total and need no entry)\."
+                      r"( Add the other (?:row|\d+ rows) by hand instead)?")
 
 
 class Purchase:
@@ -85,7 +93,7 @@ class Member:
             self.purchases.append(Purchase(number, posted, made, amount, f"SHOP{number}",
                                            self.draw.random() < 0.25))
             self.purchases[-1].late = self.draw.random() < 0.25
-            self.purchases[-1].cash = self.draw.random() < 0.08
+            self.purchases[-1].cash = self.draw.random() < 0.08 and amount != "0.00"
         self.sf_id = OLD
         self.true = Counter(purchase.name for purchase in self.purchases)
         self.files = {}
@@ -177,10 +185,16 @@ class Member:
                 self.add(purchase.made, purchase.amount.lstrip("-"), "out" if purchase.amount[0] == "-" else "in", purchase.name)
 
     def add(self, day, amount, direction, description):
+        """Fill in Add transaction, and check its answer and the row it stored."""
+        entries = self.bank.rows().filter(import_batch__source="manual")
+        known = set(entries.values_list("pk", flat=True))
         reply = self.bank.client.post(reverse("transaction-add"), {
             "account": self.bank.account.pk, "transaction_date": str(day), "direction": direction,
             "amount": amount, "description": description, "category": "", "note": ""})
-        assert reply.status_code == 302, _text(reply)
+        assert reply.status_code == 302, f"the form refused {day}, {description}, {amount}: {_text(reply)}"
+        [entry] = entries.exclude(pk__in=known)
+        assert (str(entry.transaction_date), entry.description) == (str(day), description)
+        assert entry.amount_minor == int(Decimal(amount) * 100) * (-1 if direction == "out" else 1)
 
     # What the ledger shows.
 
@@ -240,6 +254,9 @@ class Member:
         self.follow(warnings, response, after)
         shown = self.counts()
         lost = [name for name in named if shown[name] < before[name]]
+        zero = {purchase.name for purchase in self.purchases if purchase.amount == "0.00"}
+        if any(self.no_entry(text) for text in warnings):
+            lost = [name for name in lost if name not in zero]
         assert not lost, f"{lost} named, but not back\n" + "\n".join(self.log)
 
     @staticmethod
@@ -247,6 +264,18 @@ class Member:
         """(the rows and the file a warning names, its way back)."""
         [way] = [way for way, pattern in BACK.items() if re.search(pattern, text)]
         return NAMED.search(text).groups(), way
+
+    @staticmethod
+    def no_entry(text):
+        """How many of the rows a warning names it says need no entry."""
+        said = NO_ENTRY.search(text)
+        if not said:
+            assert "0.00" not in text, text
+            return 0
+        rows = int(NAMED.search(text)[1])
+        count = int(said[2]) if said[2] else rows
+        assert ("by hand" in text) == bool(said[3]) == (count < rows), text
+        return count
 
     def check_nothing_unsaid(self, gone, warnings):
         """The purchases the undo took away that the text has to name, after checking that it names their days."""
@@ -284,10 +313,12 @@ class Member:
         listed = response.content.decode().partition("data-add-by-hand")[2].partition("</section>")[0]
         for way in sorted(ways):
             self.seen[way] += 1
-        if "by hand" in ways:
+        if any("Add " in text and " by hand instead" in text for text in warnings):
             self.add_by_hand(listed, after)
         else:
-            assert not listed
+            assert not listed and not any("by hand" in text for text in warnings)
+        if any(self.no_entry(text) for text in warnings):
+            self.seen["needs no entry" if listed else "needs no entry, and nothing to add"] += 1
         if "sync only" in ways or ("sync, or import first" in ways and not leave) or (
                 "sync, or import after" in ways and not leave):
             self.sync()
@@ -303,9 +334,12 @@ class Member:
             self.unlink()
             self.log.append("    unlinked afterwards")
         back = (self.counts() - after).total()
-        replaced = sum(int(NAMED.search(text)[1]) for text in warnings if "had replaced" in text)
+        def rows(text):
+            return int(NAMED.search(text)[1]) - self.no_entry(text)
+
+        replaced = sum(rows(text) for text in warnings if "had replaced" in text)
         # Each file that covers a removed row names it (#796), so those warnings may share their rows.
-        covered = [int(NAMED.search(text)[1]) for text in warnings if "had replaced" not in text]
+        covered = [rows(text) for text in warnings if "had replaced" not in text]
         named = replaced + max(covered, default=0)
         exact = ways == {"by hand"} and len(covered) < 2
         assert back == named if exact else back >= named, f"{named} named, {back} back\n" + "\n".join(self.log)

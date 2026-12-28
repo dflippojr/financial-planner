@@ -343,25 +343,29 @@ FILE = ((ago(5), *GROCER), (ago(4), *SHOP))
 BY_HAND = "Do not import that file again, because it can count other rows twice."
 
 
-def file_between_two_syncs(bank, monkeypatch):
-    """SimpleFIN sends the grocer; the file holds the grocer, skipped, and the shop, which the next sync replaces."""
+def file_between_two_syncs(bank, monkeypatch, *later):
+    """SimpleFIN sends the grocer; the file holds the grocer, skipped, and `later`, which the next sync replaces.
+
+    `later` holds (day, amount, words) and is the shop when left out.
+    """
+    later = later or ((ago(4), *SHOP),)
     now = timezone.now
 
     def at(days_ago):
         monkeypatch.setattr(timezone, "now", lambda: now() - timedelta(days=days_ago))
 
-    grocer, shop = txn("a", ago(5)), txn("b", ago(4), "-20.00")
+    grocer, rows = txn("a", ago(5)), ((ago(5), *GROCER), *later)
     at(5)
     bank.sends(OLD, grocer)
     bank.link(OLD, ago(30))
     at(4)
-    assert bank.import_file(*FILE).duplicate_count == 1
+    assert bank.import_file(*rows).duplicate_count == 1
     at(2)
-    bank.sends(OLD, grocer, shop)
+    bank.sends(OLD, grocer, *(txn(f"b{number}", day, amount) for number, (day, amount, _words) in enumerate(later)))
     bank.sync()
     monkeypatch.setattr(timezone, "now", now)
-    assert bank.totals() == (2, -3000)
-    return bank.rows().get(amount_minor=-2000).import_batch
+    assert bank.totals()[0] == 1 + len(later)
+    return bank.rows().exclude(transaction_date=ago(5)).first().import_batch
 
 
 def listed(response):
@@ -459,19 +463,19 @@ def test_a_linked_account_with_hand_entries_waits_for_the_sync(bank, monkeypatch
     assert bank.totals() == (3, -3500)
 
 
-def two_imports_for_one_day(bank):
+def two_imports_for_one_day(bank, amount="-10.00"):
     """Two purchases of one day and amount, the second supplied under a new SimpleFIN id; returns the older import."""
     bank.linked()
-    bank.import_file((ago(5), "-10.00", "GROCER"), (ago(5), "-10.00", "BAKERY"))
-    grocer = txn("a", ago(5), description="Sf grocer")
+    bank.import_file((ago(5), amount, "GROCER"), (ago(5), amount, "BAKERY"))
+    grocer = txn("a", ago(5), amount, description="Sf grocer")
     bank.sends(OLD, grocer)
     bank.sync()
     old = bank.synced()
     AccountLink.objects.all().delete()
-    bank.sends(NEW, {**grocer, "id": "c"}, txn("d", ago(5), description="Sf bakery"))
+    bank.sends(NEW, {**grocer, "id": "c"}, txn("d", ago(5), amount, description="Sf bakery"))
     bank.sync()
     bank.link(NEW, ago(30), overlap="again")
-    assert bank.totals() == (2, -2000)
+    assert bank.totals() == (2, 2 * int(Decimal(amount) * 100))
     bank.disconnect()
     return old
 
@@ -565,6 +569,106 @@ def test_a_hand_entry_in_simplefins_words_stands_for_one_of_the_file_rows(bank):
     assert [entry["count"] for entry in response.context["add_by_hand"]] == [1]
     assert "1 of these, whichever Activity no longer shows" in _text(response)
     assert bank.totals() == (1, -1000)
+
+
+# Rows the form does not take as they are: 0.00, a later date, no description.
+
+FEE = ("0.00", "FEE WAIVED")
+ONE_ZERO = "That row was imported as 0.00, so it changes no total and needs no entry."
+
+
+@pytest.mark.parametrize("later, said, by_hand", [
+    ([FEE], ONE_ZERO, 0),
+    ([FEE, ("0.00", "FEE")], "Those rows were imported as 0.00, so they change no total and need no entry.", 0),
+    ([FEE, SHOP], "1 of those rows was imported as 0.00, so it changes no total and needs no entry. "
+                  "Add the other row by hand instead; {it}.", 1),
+    ([FEE, SHOP, ("0.00", "FEE"), ("5.00", "REFUND")],
+     "2 of those rows were imported as 0.00, so they change no total and need no entry. "
+     "Add the other 2 rows by hand instead; {them}.", 2),
+], ids=["only-one", "only-two", "one-and-another", "two-and-others"])
+def test_a_missing_row_of_zero_needs_no_entry(bank, monkeypatch, later, said, by_hand):
+    """Add transaction takes 0.01 and more, so a waived fee of 0.00 is never something to type."""
+    newer = file_between_two_syncs(bank, monkeypatch, *((ago(4), *row) for row in later))
+    _count, total = bank.totals()
+    bank.disconnect()
+
+    before = _text(bank.page())
+    response = bank.undo(newer)
+    after = _text(response)
+
+    for text, place in ((before, "the page after the undo lists {}"), (after, "this page lists {} below")):
+        assert f"{BY_HAND} {said.format(it=place.format('it'), them=place.format('them'))}" in text
+        assert ("by hand" in text) == bool(by_hand)
+    assert named(len(later), 4) in after
+    assert len(listed(response)) == by_hand
+    for part in ("Rows to add by hand", "data-add-by-hand", "delete the one you added"):
+        assert (part in response.content.decode()) == bool(by_hand)
+    add_by_hand(bank, listed(response))
+    assert bank.totals() == (1 + by_hand, total)
+
+
+def test_a_choice_between_rows_of_zero_needs_no_entry(bank):
+    old = two_imports_for_one_day(bank, "0.00")
+    bank.disconnect()
+
+    response = bank.undo(old)
+
+    assert f"{BY_HAND} {ONE_ZERO}" in _text(response)
+    assert "of these" not in _text(response) and not listed(response)
+
+
+def test_a_row_of_zero_that_a_sync_or_the_file_brings_back_is_named_as_before(bank, monkeypatch):
+    newer = file_between_two_syncs(bank, monkeypatch, (ago(4), *FEE))
+
+    text = _text(bank.undo(newer))
+
+    assert f"{RETURNS} it back" in text and "imported as 0.00" not in text
+    bank.sync()
+    assert bank.totals() == (2, -1000)
+    bank.undo(bank.rows().get(amount_minor=0).import_batch)
+    bank.import_file((ago(5), *GROCER), (ago(4), *FEE))
+    assert bank.totals() == (2, -1000)
+
+
+def test_an_import_without_skip_records_names_rows_of_zero_and_without_words_too(bank):
+    """Such a file is named for every removed row on its days (#796), also one only SimpleFIN ever had."""
+    bank.linked()
+    grocer = txn("a", ago(5))
+    bank.sends(OLD, grocer)
+    bank.sync()
+    ImportBatch.objects.filter(pk=bank.synced().pk).update(date_range_end=ago(5))
+    bank.import_file((ago(5), *GROCER), (ago(3), *SHOP))
+    ImportBatch.objects.filter(source="huntington").update(skipped_duplicates=None)
+    bank.sends(OLD, grocer, txn("b", ago(4), "0.00"), txn("c", ago(4), "-7.00", "   "))
+    bank.sync()
+    newer = bank.rows().get(amount_minor=0).import_batch
+    bank.disconnect()
+
+    response = bank.undo(newer)
+
+    assert "2 removed rows" in _text(response)
+    assert f"{BY_HAND} 1 of those rows was imported as 0.00" in _text(response)
+    assert listed(response) == [(ago(4), "(no description)", "7.00", "out")]
+    add_by_hand(bank, listed(response))
+    assert bank.totals() == (3, -3700)
+
+
+def test_a_row_dated_after_today_says_when_it_can_be_added(bank, monkeypatch):
+    """Files and SimpleFIN may be a day or two ahead; Add transaction takes no later date than today."""
+    newer = file_between_two_syncs(bank, monkeypatch, (ago(4), *SHOP), (ago(-1), "-3.00", "KIOSK"))
+    bank.disconnect()
+
+    response = bank.undo(newer)
+
+    text = _text(response)
+    note = "(Add transaction takes it from that day on; write it down)"
+    assert f"{ago(-1)}, KIOSK - Purchase, 3.00 out {note}" in text and text.count(note) == 1
+    shop, kiosk = sorted(listed(response))
+    add_by_hand(bank, [shop])
+    now = timezone.now
+    monkeypatch.setattr(timezone, "now", lambda: now() + timedelta(days=1))
+    add_by_hand(bank, [kiosk])
+    assert bank.totals() == (3, -3300)
 
 
 def test_the_list_is_shown_once_and_keeps_only_row_ids(bank, monkeypatch):
