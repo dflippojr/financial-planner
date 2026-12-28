@@ -39,8 +39,9 @@ def shown_values(row, groups):
 
 
 def blank_links(payload, shown, links):
-    """The names in `links` whose blank only means that the form could not show the record.
+    """The names in `links` that were sent blank while the editor cannot see the linked record.
 
+    Such a blank is no choice: the form shows none for a record it may not show.
     `links` maps a field to the records its form offers. Read it before load_stored,
     like shown_values.
     """

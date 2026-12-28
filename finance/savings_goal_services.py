@@ -228,6 +228,10 @@ FUND_SCOPE_ERROR = (
 FUND_MOVE_ERROR = "Release this fund's assigned money before moving it to another account or scope."
 FUND_OFF_ERROR = "Release this fund's assigned money before it stops holding a share of the account."
 FUND_MANUAL_ERROR = "A fund's amount comes from what you assign to it; leave this blank."
+FUND_STARTED_ERROR = "This goal became a fund in the meantime. Open it again before you change its account."
+FUND_STOPPED_ERROR = (
+    "This goal stopped being a fund in the meantime. Open it again before you change its account or planned item."
+)
 PLANNED_ITEM_SHARE_ERROR = "Only a goal that holds a share of an account can fund a planned item."
 PLANNED_ITEM_KIND_ERROR = "Choose a planned expense to fund."
 PLANNED_ITEM_SCOPE_ERROR = "A goal can only fund a planned item in the same scope (private or household)."
@@ -316,11 +320,11 @@ def _apply_payload(person, goal, payload):
 def _fill_blanks(person, payload, sent, item, *, shown_date, scope, household):
     """The payload with a blank target and date taken from `item`, the planned item the saved goal will fund.
 
-    `sent` is the payload before changes_on_stored, which may leave the item out;
-    the item the goal keeps then fills the blanks only if the editor can see it and
-    it still fits the goal. An item without a next date gives a blank date. Without
-    an item a blank target is refused, and so is a date that the editor cleared
-    while sending an item. A payload without the item's key clears the date.
+    `sent` is the payload before changes_on_stored, which may leave the item out.
+    The item fills the blanks only if the editor can see it and it still fits the
+    goal. An item without a next date gives a blank date. Without an item a blank
+    target is refused, and so is a date that the editor cleared while sending an
+    item. A payload without the item's key clears the date.
     """
     from .funds import next_occurrence
 
@@ -328,7 +332,7 @@ def _fill_blanks(person, payload, sent, item, *, shown_date, scope, household):
     blank_date = "funds_planned_item" in sent and "target_date" in payload and payload["target_date"] is None
     if not blank_target and not blank_date:
         return payload
-    if item is not None and "funds_planned_item" not in payload:
+    if item is not None:
         item = visible_rows(PlannedItem, person).filter(pk=item.pk, kind=PlannedItem.Kind.EXPENSE).first()
         if item is not None and not _planned_item_in_scope(person, item, scope=scope, household=household):
             item = None
@@ -384,22 +388,25 @@ GOAL_FORM_GROUPS = (
 
 
 def _goal_blanks(person, payload, shown):
-    """The links the edit page could not show this member. A move to another scope chooses its item anew."""
+    """The blank links to records this member cannot see now. A move to another scope chooses its item anew."""
     links = {"linked_account": visible_rows(Account, person)}
     if payload.get("scope", shown["scope"]) == shown["scope"]:
         links["funds_planned_item"] = visible_rows(PlannedItem, person)
     return blank_links(payload, shown, links)
 
 
-def _goal_payload_on_stored(payload, shown, goal, blanks):
-    """The payload over the stored goal (see changes_on_stored), with the fund fields as validate_fund needs them."""
-    from .funds import assigned_minor
+def _check_still_a_fund(payload, shown, goal):
+    """Refuse another account or item from an editor who saw a fund that is none now, or the other way round.
 
-    groups = GOAL_FORM_GROUPS
-    if goal.share_of_account and not payload.get("share_of_account", True) and assigned_minor(goal):
-        # Kept as sent, so validate_fund refuses it and the member sees the fund first.
-        groups = groups[:-1]
-    return changes_on_stored(payload, shown, goal, groups, blanks)
+    Taking the share as the editor saw it would end the fund, or start one, without a word.
+    """
+    if goal.share_of_account == shown["share_of_account"]:
+        return
+    if payload.get("share_of_account", shown["share_of_account"]) != shown["share_of_account"]:
+        return
+    links = [name for name in ("linked_account", "funds_planned_item") if name in payload]
+    if any(getattr(payload[name], "pk", None) != shown[name] for name in links):
+        raise ValidationError(FUND_STARTED_ERROR if goal.share_of_account else FUND_STOPPED_ERROR)
 
 
 @transaction.atomic
@@ -424,7 +431,8 @@ def save_savings_goal(principal, payload, *, goal=None):
         check_can_edit(person, goal)
         shown_date = shown["target_date"]
         sent = payload
-        payload = _goal_payload_on_stored(payload, shown, goal, blanks)
+        payload = changes_on_stored(payload, shown, goal, GOAL_FORM_GROUPS, blanks)
+        _check_still_a_fund(payload, shown, goal)
         before = snapshot(goal, GOAL_AUDIT_FIELDS)
         stored = stored_columns(goal)
     scope = payload["scope"] if stored is None else payload.get("scope", goal.scope)
@@ -453,7 +461,7 @@ def save_savings_goal(principal, payload, *, goal=None):
             owner_id=goal.owner_id,  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
         )
     if share and item is not None and (
-        "funds_planned_item" in payload or goal.scope != scope
+        item.pk != goal.funds_planned_item_id or goal.scope != scope  # pyright: ignore[reportAttributeAccessIssue] - runtime FK id attribute
     ):
         item = validate_planned_item_link(
             person, goal, item, scope=scope, household=assigned_household, share=share

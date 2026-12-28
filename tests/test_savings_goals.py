@@ -1099,3 +1099,110 @@ def test_new_fund_for_an_item_without_a_next_date_has_no_date():
     assert response.status_code == 302
     new = SavingsGoal.objects.get(name="Synthetic New")
     assert (new.target_amount_minor, new.target_date) == (70_000, None)
+
+
+def _make_it_a_fund(ben, goal, assigned=0):
+    """Another member's save that makes the goal a fund, and money assigned to it."""
+    from finance.fund_services import assign_to_fund
+    from tests.test_sinking_funds import add_balance
+
+    joint = make_account(ben, scope="household", household=goal.household)
+    add_balance(joint, 500_000, on=timezone.localdate())
+    save_savings_goal(ben, {"share_of_account": True, "linked_account": joint}, goal=SavingsGoal.objects.get(pk=goal.pk))
+    if assigned:
+        assign_to_fund(ben, SavingsGoal.objects.get(pk=goal.pk), assigned)
+
+
+def _stored(goal):
+    """Every stored value of the goal and the money assigned to it."""
+    from finance.funds import assigned_minor
+
+    return SavingsGoal.objects.filter(pk=goal.pk).values().get(), assigned_minor(goal)
+
+
+def _remember_after(monkeypatch, goal, change):
+    """Run `change` before the save, and return a list that then holds what was stored after it."""
+    seen = []
+
+    def change_and_remember():
+        change()
+        seen.append(_stored(goal))
+
+    _before_the_save(monkeypatch, change_and_remember)
+    return seen
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("assigned", [0, 40_000])
+def test_rename_of_a_goal_that_became_a_fund_leaves_the_fund_alone(assigned, monkeypatch):
+    ann, ben, goal = _household_goal(target_amount_minor=50_000)
+    seen = _remember_after(monkeypatch, goal, lambda: _make_it_a_fund(ben, goal, assigned))
+    assert _post_fund_edit(ann, goal, name="Synthetic Trip 2").status_code == 302
+    before, money = seen[0]
+    after = _stored(goal)
+    assert after == (before | {"name": "Synthetic Trip 2", "updated_at": after[0]["updated_at"]}, money)
+    assert after[0]["share_of_account"] and money == assigned
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("assigned", [0, 40_000])
+@pytest.mark.parametrize(("typed", "reason"), [
+    ({"manual_amount": "90", "manual_amount_date": "2026-02-01"}, "comes from what you assign to it"),
+    ({"linked_account": "other"}, "This goal became a fund in the meantime"),
+], ids=["manual amount", "account"])
+def test_edit_that_does_not_fit_a_goal_that_became_a_fund(assigned, typed, reason, monkeypatch):
+    ann, ben, goal = _household_goal(target_amount_minor=50_000)
+    if "linked_account" in typed:
+        typed = {"linked_account": make_account(ann, name="Synthetic Other", scope="household",
+                                                household=goal.household).pk}
+    seen = _remember_after(monkeypatch, goal, lambda: _make_it_a_fund(ben, goal, assigned))
+    response = _post_fund_edit(ann, goal, name="Synthetic Trip 2", **typed)
+    assert reason in str(response.context["form"].errors)
+    assert "Release this fund" not in response.content.decode()
+    assert _stored(goal) == seen[0]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("field", ["linked_account", "funds_planned_item"])
+def test_edit_that_does_not_fit_a_goal_that_is_no_fund_any_more(field, monkeypatch):
+    from tests.test_sinking_funds import make_item
+
+    ann, ben, goal = _shared_fund()
+    other = (make_item(ann, name="Synthetic Tax", household=goal.household) if field == "funds_planned_item"
+             else make_account(ann, name="Synthetic Other", scope="household", household=goal.household))
+    seen = _remember_after(monkeypatch, goal, lambda: _change_the_fund(ben, goal, "share"))
+    response = _post_fund_edit(ann, goal, name="Synthetic Trip 2", **{field: other.pk})
+    assert "This goal stopped being a fund in the meantime" in str(response.context["form"].errors)
+    assert _stored(goal) == seen[0]
+
+
+@pytest.mark.django_db
+def test_ending_a_fund_that_the_editor_saw_with_money_is_refused():
+    from finance.savings_goal_services import FUND_OFF_ERROR
+
+    ann, ben, goal = _household_goal(target_amount_minor=50_000)
+    _make_it_a_fund(ben, goal, 40_000)
+    seen = SavingsGoal.objects.get(pk=goal.pk)
+    before = _stored(goal)
+    with pytest.raises(ValidationError) as refused:
+        save_savings_goal(ann, _form_values(seen, ann, name="Synthetic Trip 2", share_of_account=False), goal=seen)
+    assert refused.value.messages == [FUND_OFF_ERROR]
+    assert _stored(goal) == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", [{"scope": "private", "household": None}, {"kind": "income"}, {"enabled": False}],
+                         ids=["private", "income", "disabled"])
+def test_rename_leaves_an_item_alone_that_changed_meanwhile(change, monkeypatch):
+    from finance.models import PlannedItem
+
+    ann, _ben, goal = _shared_fund()
+    items = PlannedItem.objects.filter(pk=goal.funds_planned_item_id)
+    seen = _remember_after(monkeypatch, goal, lambda: items.update(name="Synthetic Secret", **change))
+    response = _post_fund_edit(ann, goal, name="Synthetic Trip 2")
+    assert response.status_code == 302
+    after = _stored(goal)
+    assert after[0] == seen[0][0] | {"name": "Synthetic Trip 2", "updated_at": after[0]["updated_at"]}
+    if "scope" in change:
+        page = signed_in(ann).get(reverse("savings-goals")).content.decode()
+        assert "Synthetic Trip 2" in page and "Synthetic Secret" not in page
