@@ -1320,6 +1320,66 @@ def test_a_no_is_asked_again_only_for_enough_charges_it_was_not_about(older):
     assert (ASKS in page(person)) is (older == 4)
 
 
+def kept_through_a_spell(person, account):
+    """A monthly bill that the member kept monthly through eight charges every two weeks, up to September 2024."""
+    bill = confirmed(person, account, months(date(2024, 1, 5), 6))
+    arrive(person, account, days(date(2024, 6, 5), 8, 14)[1:], each=True)
+    answer(person, bill, "monthly")
+    return bill
+
+
+def leave_only(person, bill, dates):
+    for row in list(bill.members.select_related("transaction")):
+        if row.transaction.transaction_date not in dates:
+            remove_recurring_member(person, bill.pk, row.transaction_id)
+
+
+def is_said(person):
+    shown = page(person)
+    return "data-cadence-note" in shown or ASKS in shown
+
+
+@pytest.mark.parametrize("old", [0, 1, 2], ids=["none of the old charges", "one old charge", "two old charges"])
+def test_an_old_no_does_not_silence_later_charges_that_do_not_fit(old):
+    """The bill came every month again for fifteen months, and then only quarterly charges are left (#1070, #1100)."""
+    person, account = member()
+    bill = kept_through_a_spell(person, account)
+    assert not is_said(person)
+    arrive(person, account, months(date(2024, 10, 5), 15), each=True)
+    for series in active(person):
+        if series.pk != bill.pk and series.members.count() == 15:
+            merge_recurring_series(person, series.pk, bill.pk)
+    held = sorted(bill.members.values_list("transaction__transaction_date", flat=True))
+    before = [on for on in held if on < date(2024, 10, 1)]
+    assert before and held[-15:] == months(date(2024, 10, 5), 15)
+    assert not is_said(person)  # Every month again.
+
+    leave_only(person, bill, [*before[:old], *months(date(2025, 3, 5), 4, 3)])
+
+    assert is_said(person)
+
+
+def test_after_a_no_a_later_gap_is_said():
+    """The no was about charges that came too soon, not about one that comes months late."""
+    person, account = member()
+    bill = kept_through_a_spell(person, account)
+    late = charge(person, account, [date(2025, 2, 20)])
+    refresh_recurring_series(person)
+    if not bill.members.filter(transaction=late[0]).exists():
+        add_recurring_members(person, bill.pk, [late[0].pk])
+    assert is_said(person)
+
+
+@pytest.mark.parametrize("by", [-2, 2])
+def test_a_no_stays_quiet_when_every_date_moves_by_two_days(by):
+    person, account, bill, _last = asked()
+    answer(person, bill, "monthly")
+    for row in Transaction.objects.filter(account=account):
+        Transaction.objects.filter(pk=row.pk).update(transaction_date=row.transaction_date + timedelta(days=by))
+    refresh_recurring_series(person)
+    assert not is_said(person)
+
+
 def test_a_no_goes_with_the_charges_into_a_confirmed_bill():
     person, account, bill, _last = asked()
     charge(person, account, months(date(2025, 1, 7), 8), description="Synthetic Pool")

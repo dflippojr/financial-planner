@@ -345,6 +345,30 @@ def _held_steps(series):
     return [slop for slop, _skipped in step_slops(dates, series.cadence)]
 
 
+def _fits(earlier, later, cadence):
+    return step_slops([earlier, later], cadence)[0][0] <= cadence_tolerance_days(cadence)
+
+
+def _still_as_answered(series, dates, answered_on):
+    """Whether charges from after the answer go on as those that the member's no was about.
+
+    Not once one of them came at the bill's cadence again, not when every charge from
+    before the answer has left the bill, and not when the latest comes at a pace that
+    the no was not about.
+    """
+    last = answered_on + timedelta(days=cadence_tolerance_days(series.cadence))  # A sync can move a date.
+    after = [on for on in dates if on > last]
+    if not after:
+        return True
+    before = dates[: -len(after)]
+    if not before or any(_fits(one, on, series.cadence) for one, on in pairwise([before[-1], *after])):
+        return False
+    if any(_fits(dates[-2], dates[-1], cadence) for cadence in series.cadence_declined or {}):
+        return True
+    # The first one after the answer can follow an odd charge that the member knew of, sooner than the cadence.
+    return len(after) == 1 and after[0] - before[-1] < timedelta(days=cadence_interval_days(series.cadence))
+
+
 def latest_does_not_fit(series):
     """Whether to say, without an offer, that the bill's latest charge does not come at its cadence.
 
@@ -352,11 +376,18 @@ def latest_does_not_fit(series):
     """
     if series.cadence_declined is None and MANUAL_CREATED_REASON in series.reasons:
         return False
-    since = misfit_since(sorted(member.transaction.transaction_date for member in series.members.all()), series.cadence)
-    known = series.cadence_misfit_from
+    members = list(series.members.all())
+    dates = sorted(member.transaction.transaction_date for member in members)
+    since, known = misfit_since(dates, series.cadence), series.cadence_misfit_from
+    if since is None:
+        return False
     # A sync can move a date by a day or two.
-    tolerance = timedelta(days=cadence_tolerance_days(series.cadence))
-    return since is not None and (known is None or known - since > tolerance)
+    if known is None or known - since > timedelta(days=cadence_tolerance_days(series.cadence)):
+        return True
+    # A bill made by hand has no answer: the member chose its cadence for the charges they put in.
+    by_hand = [member.transaction.transaction_date for member in members if member.source == MANUAL]
+    answered_on = series.cadence_answered_on or max(by_hand, default=None)
+    return answered_on is not None and not _still_as_answered(series, dates, answered_on)
 
 
 def remember_charges(series, charges, *, offer=None):
