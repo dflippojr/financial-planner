@@ -19,7 +19,7 @@ from finance.calculated_balances import (
 from finance.input_limits import MAX_DESCRIPTION_CHARS
 from finance.csv_import.fingerprint import file_import_fingerprint_description, transaction_fingerprint
 from finance.csv_import.parser import Preview, preview_csv
-from finance.csv_import.profiles import CSV_FILE_SOURCES, OFX_MAPPING
+from finance.csv_import.profiles import CSV_FILE_SOURCES, OFX_MAPPING, POSTED_DATE_MAPPINGS
 from finance.access import DENIED, require_person, visible_rows
 from finance.imported_values import imported_values
 from finance.lifecycle_services import (
@@ -39,10 +39,10 @@ from finance.models import (
     TransactionCorrectionHistory,
 )
 from finance.pass_isolation import database_unavailable
-from finance.provisional_rows import GAP, SYNCED, classify_after_cutover
+from finance.provisional_rows import GAP, SYNCED, classify_after_cutover, rows_simplefin_sent
 from finance.replaced_file_rows import CoverageHole, HandRows, ReplacedRows, UndoLoss, loss_after_undo
 from finance.simplefin_earlier_ids import rows_a_file_repeats
-from finance.simplefin_file_days import FILE_IMPORT_SOURCES
+from finance.simplefin_file_days import FILE_IMPORT_SOURCES, row_day
 from finance.simplefin_health import last_synced_days, link_is_failing
 
 MAPPING_CHANGED = "This mapping changed; preview the file again."
@@ -82,6 +82,37 @@ def _active_fingerprint_counts(account):
         fingerprints[fingerprint] += 1
         synced = synced or source == ImportBatch.Source.SIMPLEFIN
     return fingerprints, synced
+
+
+def _stored_on_their_posted_day(account, rows, digests):
+    """The numbers of the `rows` a stored card row of their fingerprint and posted day stands for (#1129).
+
+    A fingerprint holds the transaction date, so two visits of one day that
+    post apart share it. Only a file that holds both has a choice to make; for
+    any other this reads nothing. The rows of one posted day are taken from
+    the end of the file, since a row the last import stored came after those it
+    left out: so the same file again meets the same rows.
+    """
+    dates = defaultdict(set)
+    for row in rows:
+        dates[digests[row.row_number]].add(row.cutover_date)
+    apart = {digests[row.row_number]: row.transaction_date for row in rows if len(dates[digests[row.row_number]]) > 1}
+    if not apart:
+        return set()
+    stored = Counter(
+        (fingerprint, row_day(source, original_fields, apart[fingerprint]))
+        for fingerprint, source, original_fields in Transaction.objects.filter(
+            account=account, status=Transaction.Status.ACTIVE, fingerprint__in=apart,
+            import_batch__source__in=POSTED_DATE_MAPPINGS,
+        ).values_list("fingerprint", "import_batch__source", "original_fields")
+    )
+    met = set()
+    for row in reversed(rows):
+        key = (digests[row.row_number], row.cutover_date)
+        if stored[key] > 0:
+            stored[key] -= 1
+            met.add(row.row_number)
+    return met
 
 
 @dataclass(frozen=True)
@@ -128,13 +159,17 @@ def classify_overlap(account, preview: Preview) -> Preview:
     and archived (undone) rows do not count. Rows an earlier SimpleFIN id of a
     relinked account supplied before the cut-over match by day and amount
     instead, as SimpleFIN rows after it do (#837), and so does every SimpleFIN
-    row of an account that has no such link any more (#1116).
+    row of an account that has no such link any more (#1116). Of file rows with
+    one fingerprint, those a stored row shares the posted day with come first.
 
     On or after the cut-over, compared by the day SimpleFIN dates a row (a
     card row's posted date), rows match the rows earlier files stored by day
     and fingerprint (#999), and the active SimpleFIN rows by day and amount,
     since SimpleFIN's descriptions differ from the bank's; the new ones import
     as provisional, or as gap rows (#923).
+
+    Rows stored by files stand for their rows before SimpleFIN's do. Of several
+    rows left for one of SimpleFIN's, rows_simplefin_sent picks the one (#1129).
     """
     remaining, synced = _active_fingerprint_counts(account)
     window = simplefin_window(account)
@@ -144,13 +179,28 @@ def classify_overlap(account, preview: Preview) -> Preview:
         if row.is_valid and window is not None and cast(date, row.cutover_date) >= window.cutover
     ]
     labels = {}
-    earlier = Counter()
+    earlier = {}
     if synced:
         fingerprints, earlier = rows_a_file_repeats(account, window.link if window is not None else None)
         remaining.subtract(fingerprints)
     if window is not None and after:
         fingerprints = {row.row_number: _fingerprint_for(account, row) for row in after}
         labels = classify_after_cutover(account, window.link, after, fingerprints)
+    before = [row for row in preview.rows if row.is_valid and row.row_number not in labels]
+    digests = {row.row_number: _fingerprint_for(account, row) for row in before}
+    labels |= dict.fromkeys(_stored_on_their_posted_day(account, before, digests), "duplicate")
+    remaining.subtract(digests[row.row_number] for row in before if row.row_number in labels)
+    unmatched = []
+    for row in before:
+        if row.row_number in labels:
+            continue
+        digest = digests[row.row_number]
+        if remaining[digest] > 0:
+            remaining[digest] -= 1
+            labels[row.row_number] = "duplicate"
+        else:
+            unmatched.append(row)
+    labels |= dict.fromkeys(rows_simplefin_sent(unmatched, earlier), SYNCED)
     classified = []
     for row in preview.rows:
         if not row.is_valid:
@@ -159,19 +209,8 @@ def classify_overlap(account, preview: Preview) -> Preview:
         label = labels.get(row.row_number)
         if label in ("duplicate", SYNCED):
             classified.append(replace(row.classified("duplicate"), synced=label == SYNCED))
-            continue
-        if label is not None:
-            classified.append(replace(row.classified("new"), provisional=label))
-            continue
-        digest = _fingerprint_for(account, row)
-        if remaining[digest] > 0:
-            remaining[digest] -= 1
-            classified.append(row.classified("duplicate"))
-        elif earlier[(row.cutover_date, row.amount_minor)] > 0:
-            earlier[(row.cutover_date, row.amount_minor)] -= 1
-            classified.append(replace(row.classified("duplicate"), synced=True))
         else:
-            classified.append(row.classified("new"))
+            classified.append(replace(row.classified("new"), provisional=label or ""))
     return Preview(tuple(classified), simplefin_window=window)
 
 

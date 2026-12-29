@@ -15,8 +15,10 @@ missing when an active file import holds more copies of a row than still count,
 and the undone import supplied that day and amount. A file row that still counts
 stands for its own fingerprint only, as does a hand entry typed as the page
 listed it; any other hand entry and a SimpleFIN row stand for their day and
-amount, as in provisional_rows.classify_after_cutover. So a different purchase of
-the same day and amount stands in for a missing one here, as it does there.
+amount. So a different purchase of the same day and amount stands in for a
+missing one here. An import picks by name which of its rows it leaves out
+(provisional_rows.rows_simplefin_sent, #1129), but never how many, and only
+their number matters here; no description of a row it left out is kept.
 
 Importing the file again is a way back only while it stores the missing rows
 and no row that still counts under another description. An import compares with
