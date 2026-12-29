@@ -14,7 +14,7 @@ than the one asked about; a batch from before ids were stored counts as one.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -114,25 +114,26 @@ class EarlierIdOverlaps(Exception):
         self.overlaps = overlaps
 
 
-def rows_a_file_repeats(account, link) -> tuple[Counter, Counter]:
+def rows_a_file_repeats(account, link) -> tuple[Counter, dict]:
     """The SimpleFIN rows a file import has to match itself: no link sends them again.
 
     With a transactions-mode link, the rows of earlier ids dated before its
     cut-over. Without one (`link` is None), every row an earlier link left (#1116).
 
-    They are counted twice over: by fingerprint, so the import can leave them
-    out of its own fingerprint match, and by the (day, amount) SimpleFIN sent,
-    which is how a file row meets a SimpleFIN row after the cut-over as well,
-    since the bank's file describes a transaction differently.
+    They come twice over: counted by fingerprint, so the import can leave them
+    out of its own fingerprint match, and as (id, description) by the (day,
+    amount) SimpleFIN sent, which is how a file row meets a SimpleFIN row after
+    the cut-over as well (provisional_rows.rows_simplefin_sent), since the
+    bank's file describes a transaction differently.
     """
     rows = simplefin_rows(account) if link is None else earlier_id_rows(account, link.simplefin_account_id)
     imported = imported_values(rows)
-    fingerprints, sent = Counter(), Counter()
-    for pk, fingerprint, current_day, amount in rows.values_list(
-        "pk", "fingerprint", "transaction_date", "amount_minor"
+    fingerprints, sent = Counter(), defaultdict(list)
+    for pk, fingerprint, current_day, amount, description in rows.values_list(
+        "pk", "fingerprint", "transaction_date", "amount_minor", "description"
     ):
         day = imported.day(pk, current_day)
         if link is None or day < link.cutover_date:
             fingerprints[fingerprint] += 1
-            sent[(day, imported.amount(pk, amount))] += 1
+            sent[(day, imported.amount(pk, amount))].append((pk, imported.description(pk, description)))
     return fingerprints, sent

@@ -9,14 +9,15 @@ purchases match one for one (owner decision 1, 2026-12-15).
 
 Matching a file row with a SimpleFIN row compares (day, amount) buckets and
 never descriptions, which differ between a bank's file and SimpleFIN. Only
-which rows of one bucket a sync pairs with each other goes by the name, then
-by the merchant, then by age, so a member's work stays on its purchase when
-the names agree (#1101). The values compared are the ones each row was
-imported with, never a member's correction (#1031), so a corrected row still
-meets its other copy. Matching it with a row an earlier file stored compares
-the fingerprint too, as before the cut-over, so two files that each hold a
-different purchase of the same day and amount keep both (#999). A file row is
-new only for the copies beyond the
+which rows of one bucket go together, in a sync and in an import, goes by the
+name, then by the merchant, then by age or the order of the file. So when the
+names agree, a member's work stays on its purchase (#1101) and a file leaves
+out the one SimpleFIN sent (#1129). The values compared are the ones each row
+was imported with, never a member's correction (#1031), so a corrected row
+still meets its other copy. Matching it with a row an earlier file stored
+compares the fingerprint too, as before the cut-over, so two files that each
+hold a different purchase of the same day and amount keep both (#999). A file
+row is new only for the copies beyond the
 active rows already standing for it. So a file imported after SimpleFIN sent
 its rows, or reimported after its rows retired, adds nothing.
 
@@ -45,6 +46,7 @@ from finance.account_locks import lock_account
 from finance.audit_services import record
 from finance.csv_import.parser import GAP, PROVISIONAL
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
+from finance.input_limits import MAX_DESCRIPTION_CHARS
 from finance.imported_values import carry_corrected_amount, imported_values, latest_imported_days
 from finance.lifecycle_services import lock_actor_household
 from finance.recurring_services import merchant_key, move_dismissed_charges
@@ -78,19 +80,22 @@ def _simplefin_rows(account):
     )
 
 
-def _standing_simplefin_rows(account, cutover: date) -> Counter:
-    """The account's active SimpleFIN rows on or after `cutover`, by the (day, amount) SimpleFIN sent (#1031)."""
+def _standing_simplefin_rows(account, cutover: date) -> dict:
+    """The account's active SimpleFIN rows on or after `cutover`, as SimpleFIN sent them (#1031).
+
+    By (day, amount), each a list of (id, description).
+    """
     rows = _simplefin_rows(account)
     imported = imported_values(rows)
-    counts = Counter()
+    standing = defaultdict(list)
     # A row a member moved to before the cut-over still stands for the day SimpleFIN sent.
-    for pk, current_day, current_amount in rows.filter(
+    for pk, current_day, current_amount, description in rows.filter(
         Q(transaction_date__gte=cutover) | Q(pk__in=imported.days)
-    ).values_list("pk", "transaction_date", "amount_minor"):
+    ).values_list("pk", "transaction_date", "amount_minor", "description"):
         day = imported.day(pk, current_day)
         if day >= cutover:
-            counts[(day, imported.amount(pk, current_amount))] += 1
-    return counts
+            standing[(day, imported.amount(pk, current_amount))].append((pk, imported.description(pk, description)))
+    return standing
 
 
 def _standing_file_rows(account, cutover: date) -> Counter:
@@ -170,8 +175,8 @@ def classify_after_cutover(account, link, rows, fingerprints):
     `fingerprints` maps each row number to the fingerprint the row would be
     stored with. A row is a duplicate of a stored file row with its day and
     fingerprint, or else of a SimpleFIN row with its day and amount (SYNCED); each
-    stored row stands for one row of the file. The rest are new and
-    provisional, or gap rows on a gap day.
+    stored row stands for one row of the file, and rows_simplefin_sent says
+    for which. The rest are new and provisional, or gap rows on a gap day.
 
     Every row is compared with the file rows before any is compared with
     SimpleFIN's, so a SimpleFIN row is never spent on a row that a stored file
@@ -191,14 +196,34 @@ def classify_after_cutover(account, link, rows, fingerprints):
             result[row.row_number] = "duplicate"
         else:
             unmatched.append(row)
+    sent = rows_simplefin_sent(unmatched, synced)
     for row in unmatched:
-        bucket = (row.cutover_date, row.amount_minor)
-        if synced[bucket] > 0:
-            synced[bucket] -= 1
+        if row.row_number in sent:
             result[row.row_number] = SYNCED
         else:
             result[row.row_number] = GAP if row.cutover_date in gaps else PROVISIONAL
     return result
+
+
+def rows_simplefin_sent(rows, synced) -> set[int]:
+    """The numbers of the file `rows` that a SimpleFIN row stands for, so the import leaves them out.
+
+    `synced` holds SimpleFIN's rows as (id, description) by (day, amount).
+    Within each, _pairs_in_bucket decides as it does for a sync, so the file's
+    row with the name SimpleFIN sent is the one left out, not another purchase
+    at its price (#1129). A file's text is cut here as it is when it is stored,
+    and as SimpleFIN's was, so a longer one still compares equal.
+    """
+    filed = defaultdict(list)
+    for row in rows:
+        bucket = (row.cutover_date, row.amount_minor)
+        if bucket in synced:
+            filed[bucket].append((row.row_number, row.description[:MAX_DESCRIPTION_CHARS]))
+    return {
+        row_number
+        for bucket, bucket_rows in filed.items()
+        for row_number, _synced_id in _pairs_in_bucket(bucket_rows, synced[bucket])
+    }
 
 
 def retire_matched_provisional_rows(person, account, synced_rows):
@@ -264,11 +289,12 @@ def _letters_and_merchant(description):
     return (letters, merchant_key(description)) if letters else None
 
 
-def _pairs_in_bucket(provisional, synced):
-    """[(provisional row id, SimpleFIN row id)] for rows of one day and imported amount, as many as there can be.
+def _pairs_in_bucket(filed, synced):
+    """[(file row, SimpleFIN row)] for rows of one day and imported amount, as many as there can be.
 
-    Both sides are (id, imported description), the oldest first. The rows go
-    through these steps, each time in that order (#1101):
+    Both sides are (id or row number, imported description), the oldest or
+    first of the file first. The rows go through these steps, each time in
+    that order (#1101):
 
     1. the same description;
     2. the same letters and digits, and the same merchant key or none on both;
@@ -287,9 +313,9 @@ def _pairs_in_bucket(provisional, synced):
         for synced_id, description in synced:
             if synced_id not in taken:
                 waiting[name_of(description)].append(synced_id)
-        for pk, description in provisional:
-            if pk not in replacement and (name := name_of(description)) and waiting[name]:
-                replacement[pk] = waiting[name].popleft()
+        for row, description in filed:
+            if row not in replacement and (name := name_of(description)) and waiting[name]:
+                replacement[row] = waiting[name].popleft()
     return sorted(replacement.items())
 
 
