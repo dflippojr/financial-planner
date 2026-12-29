@@ -60,8 +60,11 @@ def _wait_until_up(process, port, log):
 
 
 @contextmanager
-def production_server(directory, *, app=None, limits=None, env=None):
-    """Yield (port, log path) of a server started by the production start command."""
+def production_server(directory, *, app=None, limits=None, env=None, open_files=None):
+    """Yield (port, log path) of a server started by the production start command.
+
+    `open_files` is how many files each of its processes may have open, if not as many as the tests may.
+    """
     commands = directory / "bin"
     commands.mkdir()
     _command(commands, "gunicorn", GUNICORN.format(python=sys.executable, root=str(ROOT)))
@@ -75,8 +78,9 @@ def production_server(directory, *, app=None, limits=None, env=None):
         "TEST_BIND": f"127.0.0.1:{port}", "TEST_APP": app or "", "TEST_LIMITS": json.dumps(limits or {}),
     }
     with log.open("w") as output:
-        process = subprocess.Popen(["sh", str(ROOT / "scripts/start-production.sh")], cwd=ROOT, env=environment,
-                                   stdout=output, stderr=subprocess.STDOUT)
+        limit = f"ulimit -S -n {open_files} && " if open_files else ""
+        process = subprocess.Popen(["sh", "-c", f'{limit}exec sh "$0"', str(ROOT / "scripts/start-production.sh")],
+                                   cwd=ROOT, env=environment, stdout=output, stderr=subprocess.STDOUT)
         try:
             _wait_until_up(process, port, log)
             yield port, log

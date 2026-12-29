@@ -37,11 +37,8 @@ BOUNDARY = "synthetic-boundary"
 PIECES = 40
 
 
-@pytest.fixture(scope="module")
-def app(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("app") / "financial-planner-ui-slow-uploads"
-    directory.mkdir()
-    env = {
+def app_environment(directory):
+    return {
         "DJANGO_SETTINGS_MODULE": "financial_planner.ui_settings", "FINANCIAL_PLANNER_UI_DIR": str(directory),
         "FINANCIAL_PLANNER_TEST_SQLITE": "1", "DJANGO_SECRET_KEY": "synthetic-key-for-slow-uploads-0123456789-abcdefghij",
         "FIELD_ENCRYPTION_KEY": settings.FIELD_ENCRYPTION_KEY, "DJANGO_DEBUG": "false",
@@ -50,6 +47,13 @@ def app(tmp_path_factory):
         "CSV_IMPORT_STAGING_DIR": str(directory / "csv-staging"), "OPERATOR_AUDIT_DIR": str(directory / "audit"),
         "AGENT_HARNESS_ALLOWED_ORIGINS": "",
     }
+
+
+@pytest.fixture(scope="module")
+def app(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("app") / "financial-planner-ui-slow-uploads"
+    directory.mkdir()
+    env = app_environment(directory)
     with production_server(directory, limits=SHORT, env=env) as (port, log):
         seeded = subprocess.run([sys.executable, "manage.py", "shell", "-v", "0", "-c", SEED], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=120)

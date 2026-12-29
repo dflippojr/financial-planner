@@ -17,7 +17,7 @@ from django.urls import reverse
 from finance import auth_views, passkey_views
 from finance.models import LoginThrottle, MemberSecurityEvent, RecoveryCode
 from finance.reauth import RECENT_AUTH_SESSION_KEY
-from tests.test_auth_flows import PASSWORD
+from tests.test_auth_flows import PASSWORD, SYNTHETIC_SETUP_CODE, _setup_form
 from tests.test_client_throttle import (
     THROTTLE_SETTINGS,
     _client_at,
@@ -28,6 +28,7 @@ from tests.test_client_throttle import (
     _prepare_login,
     _recover,
 )
+from tests.test_google_auth import _google_settings
 from tests.test_passkeys import PASSKEY_SETTINGS, _json
 
 pytestmark = [
@@ -37,6 +38,7 @@ pytestmark = [
 
 ADDRESS = "100.64.0.11"
 TOGETHER = 10
+WRONG_LINK = "/break-glass/" + "A" * 43 + "/"
 FIVE = override_settings(LOGIN_FAILURE_LIMIT=5, LOGIN_USERNAME_FAILURE_LIMIT=20)
 
 
@@ -51,6 +53,8 @@ class Check:
     ready: Callable = lambda client, world: None
     # A failed confirmation is not listed as a failed sign-in.
     events: bool = True
+    # The limits it counts toward: per name and address, and per name.
+    limits: int = 2
 
 
 CHECKS = {
@@ -72,6 +76,17 @@ CHECKS = {
         passkey_views, "assert_passkey", _passkey_world,
         lambda client, world: _json(client, reverse("passkey-reauth-assert"), {"credential": {}}),
         ready=lambda client, world: client.force_login(world.user), events=False),
+    "setup code": Check(auth_views, "setup_code_matches", lambda: None,
+                        lambda client, world: client.post(reverse("setup"), _setup_form(setup_code="wrong")),
+                        events=False),
+    "setup code with Google": Check(
+        auth_views, "setup_code_matches", lambda: None,
+        lambda client, world: client.post(reverse("setup"), {**_setup_form(setup_code="wrong"), "intent": "google"}),
+        events=False),
+    "one-time link opened": Check(auth_views, "break_glass_token_is_usable", _prepare_login,
+                                  lambda client, world: client.get(WRONG_LINK), events=False, limits=1),
+    "one-time link used": Check(auth_views, "redeem_break_glass_token", _prepare_login,
+                                lambda client, world: client.post(WRONG_LINK), events=False, limits=1),
 }
 
 
@@ -114,6 +129,7 @@ def _rows():
     return sorted(LoginThrottle.objects.values_list("key_digest", "failure_count", "window_started_at", "blocked_until"))
 
 
+@_google_settings(SETUP_CODE=SYNTHETIC_SETUP_CODE)
 @PASSKEY_SETTINGS
 @THROTTLE_SETTINGS
 @FIVE
@@ -132,7 +148,7 @@ def test_the_limit_holds_for_attempts_that_arrive_together(check):
         _together(attempts)
 
     assert len(checked) == 5
-    assert [count for _digest, count, _start, _until in blocked] == [5, 5]
+    assert [count for _digest, count, _start, _until in blocked] == [5] * check.limits
     assert _rows() == blocked
     failures = MemberSecurityEvent.objects.filter(event_type=MemberSecurityEvent.EventType.SIGN_IN_FAILURE)
     assert failures.count() == (5 if check.events else 0)

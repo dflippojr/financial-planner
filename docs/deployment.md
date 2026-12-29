@@ -177,10 +177,16 @@ The app's Gunicorn worker (`financial_planner/request_worker.py`) ends a request
 - A request of the second kind whose body the app does not read to the end keeps its place among those two until its answer has been sent. That answer says `Connection: close`.
 - A request that ends because its header did not become complete in time gets no answer, not even a 400.
 - When the app stops, a request of the first kind that is still arriving has 2 more seconds.
-- Only waiting for the client counts. An answer may take as long as it needs, such as a chat answer of 10 minutes or a streamed export.
+- Only waiting for the client counts. The app may take as long as it needs to make its answer, such as 10 minutes for a chat answer.
 - Once it has its turn, an upload that keeps coming at 4 KiB a second or more arrives. At that rate the largest one the app accepts (13 MiB) takes about 55 minutes.
 - While slow uploads keep those threads busy, pages and small forms still work, but another upload may fail.
 - With `GUNICORN_THREADS=1` that one thread also reads uploads, so a slow upload holds up its whole process. Keep at least 2.
+
+### Answers that nobody reads
+
+An answer ends, and with it the connection, when some of it is still to be sent and the client has taken nothing for 60 seconds. Until then it keeps its thread. What fits into the buffers of the connection counts as sent, so an answer that fits as a whole frees its thread at once and does not end this way. As long as the client takes something, sending may last as long as it needs; one that takes only a few KiB a second may count as taking nothing. Time in which the app itself is still working does not count.
+
+The log then has a line that starts with `An answer ended early`, with the method and the path of the request. A path that mentions `break-glass`, as a one-time sign-in link does, is left out as a whole. The access log usually shows such an answer too, with the status it began with, usually 200.
 
 ## Backups
 
