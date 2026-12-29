@@ -340,7 +340,7 @@ def test_after_a_no_the_row_stays_quiet_until_enough_new_charges_came():
         shown = page(person)
         seen.append(ASKS in shown)
         assert "The latest charges don’t come" not in shown
-        assert "the latest not at a monthly interval" in shown  # The charges panel still says what is.
+        assert "3 occurrences at a monthly interval" in shown  # The bill has only its own charges now.
         charge(person, account, [on])
     # Asked again only once the charges after the answer show it by themselves.
     assert seen == [False] * 5 + [True] * 3 or seen == [False] * 6 + [True] * 2
@@ -582,11 +582,14 @@ def test_an_answer_holds_when_a_sync_replaces_every_charge(cadence):
     connection_rows = [row for row in rows if row.day >= date(2026, 1, 1)]
     ledger.sync(home.people[0], home.connection, [(f"s{index}", row) for index, row in enumerate(connection_rows)])
 
-    synced = bill.members.filter(transaction__import_batch__source=ImportBatch.Source.SIMPLEFIN).count()
+    rows = active(home.people[0])
+    assert rows[0].pk == bill.pk
+    synced = rows[-1].members.filter(transaction__import_batch__source=ImportBatch.Source.SIMPLEFIN).count()
     assert synced > 0
     assert stored(bill) == held
     assert ASKS not in page(home.people[0])
-    assert [row.pk for row in active(home.people[0])] == [bill.pk]
+    # After a no the charges every two weeks are a suggestion beside the bill.
+    assert [(row.cadence, row.members.count()) for row in rows[1:]] == ([] if cadence == "biweekly" else [("biweekly", 10)])
 
 
 @in_both_orders
@@ -1259,7 +1262,8 @@ def test_a_no_holds_whichever_charges_leave_the_bill(change, out, by, each):
 
 @every_loss
 def test_a_no_holds_however_the_charge_is_lost(loss):
-    (owner, partner), bills, _rows, lost = two_members_bill(lent=(-1,))
+    # A no leaves the latest charges beside the bill, so the member can remove only an older one.
+    (owner, partner), bills, _rows, lost = two_members_bill(lent=(0 if loss == "removed" else -1,))
     answer(owner, bills[0], "monthly")
     LOSSES[loss](owner, partner, bills[0], lost)
     refresh_recurring_series(owner)
@@ -1450,3 +1454,144 @@ def test_a_cadence_set_for_a_bill_whose_charges_all_just_left_is_no_server_error
     assert set_recurring_cadence(person, bill.pk, "quarterly").is_active is False
     refresh_recurring_series(person)
     assert signed_in(person).get(reverse("recurring-review")).status_code == 200
+
+
+# Who gets the charges at the other cadence without a yes ----------------------
+
+
+def outcome(person, bill, today):
+    """What the page and the plan show, for the comparison of the two refresh orders."""
+    bill.refresh_from_db()
+    rows = sorted((row.status, row.cadence, tuple(held_dates(row))) for row in active(person))
+    planned = [(row.cadence, row.start, row.amount_minor) for row in visible_projection_inputs(person, today=today)]
+    return rows, next_expected_date(bill), total(person), planned
+
+
+def held_dates(series):
+    return sorted(series.members.values_list("transaction__transaction_date", flat=True))
+
+
+ENDINGS = {
+    **{name: change[:3] for name, change in CHANGES.items()},
+    "four monthly to weekly": (months(date(2026, 1, 5), 4), days(date(2026, 4, 5), 11, 7)[1:], "monthly"),
+    "yearly to weekly": (months(date(2022, 1, 5), 4, 12), days(date(2025, 1, 5), 11, 7)[1:], "annual"),
+    "quarterly to biweekly": (months(date(2024, 1, 5), 6, 3), days(date(2025, 4, 5), 11, 14)[1:], "quarterly"),
+    # So few that they could also come twice a month, so the page does not ask yet.
+    "quarterly to a few biweekly": (months(date(2024, 1, 14), 3, 3), days(date(2024, 7, 14), 4, 14)[1:], "quarterly"),
+}
+
+
+@pytest.mark.parametrize("chosen", ["weekly", "biweekly", "monthly", "quarterly", "annual"])
+@pytest.mark.parametrize("change", ENDINGS)
+def test_a_kept_bill_is_the_same_in_both_refresh_orders(change, chosen):
+    """Also one whose cadence is set by hand, to that of the latest charges or to any other (#1070)."""
+    old, new, _was = ENDINGS[change]
+    results = []
+    for each in (True, False):
+        person, account = member(f"each{each}")
+        bill = confirmed(person, account, old)
+        arrive(person, account, new, each=each)
+        answer(person, bill, chosen)
+        refresh_recurring_series(person)
+        results.append(outcome(person, bill, new[-1]))
+    assert results[0] == results[1]
+
+
+@in_both_orders
+def test_after_a_no_the_bill_keeps_its_charges_and_the_others_are_a_suggestion_beside_it(each):
+    old, new, _was = ENDINGS["four monthly to weekly"]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new, each=each)
+    answer(person, bill, "monthly")
+    refresh_recurring_series(person)
+    (kept, beside) = active(person)
+    assert (kept.pk, kept.status, held_dates(kept)) == (bill.pk, "confirmed", old)
+    assert (beside.status, beside.cadence, held_dates(beside)) == ("suggested", "weekly", new)
+    shown = page(person)
+    assert f'id="series-{beside.pk}"' in shown and ASKS not in shown
+
+
+@in_both_orders
+def test_a_no_leaves_the_bill_the_charges_on_its_own_dates(each):
+    """A second bill every two weeks began a week after the first; both together look like one every week."""
+    person, account = member()
+    bill = confirmed(person, account, days(date(2026, 1, 5), 4, 14))
+    arrive(person, account, days(date(2026, 2, 16), 11, 7)[1:], each=each)
+    answer(person, bill, "biweekly")
+    refresh_recurring_series(person)
+    assert [held_dates(row) for row in active(person)] == [
+        days(date(2026, 1, 5), 9, 14), days(date(2026, 2, 23), 5, 14),
+    ]
+    arrive(person, account, days(date(2026, 4, 27), 7, 7)[1:], each=each)
+    assert [held_dates(row) for row in active(person)] == [
+        days(date(2026, 1, 5), 12, 14), days(date(2026, 2, 23), 8, 14),
+    ]
+
+
+@in_both_orders
+def test_a_no_takes_no_charge_out_that_the_member_put_in(each):
+    old, new, _was = ENDINGS["four monthly to weekly"]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new, each=each)
+    put_in = Transaction.objects.get(account=account, transaction_date=new[4])
+    for row in active(person):
+        if row.members.filter(transaction=put_in).exists():
+            remove_recurring_member(person, row.pk, put_in.pk)
+    add_recurring_members(person, bill.pk, [put_in.pk])
+    answer(person, bill, "monthly")
+    refresh_recurring_series(person)
+    assert new[4] in held_dates(bill)
+
+
+def test_a_yes_after_a_no_takes_every_charge_at_the_new_cadence():
+    """The page asks again once enough later charges came, and names all of them."""
+    person, account, bill, last = asked()
+    answer(person, bill, "monthly")
+    arrive(person, account, days(last, 8, 14)[1:], each=True)
+    assert "The last 18 charges came every two weeks." in page(person)
+    answer(person, bill, "biweekly")
+    assert [row.members.count() for row in active(person)] == [3 + 10 + 7]
+
+
+@in_both_orders
+@pytest.mark.parametrize("was, spell, back", [
+    (months(date(2025, 1, 5), 6), days(date(2025, 6, 5), 7, 7)[1:], months(date(2025, 8, 5), 5)),
+    (days(date(2025, 1, 6), 8, 14), months(date(2025, 4, 14), 6)[1:], days(date(2025, 9, 28), 8, 14)),
+], ids=["monthly", "biweekly"])
+def test_a_kept_bill_gets_its_charges_again_when_they_come_as_before(was, spell, back, each):
+    """So it stays in the forecast; the charges at the other cadence stay beside it."""
+    person, account = member()
+    bill = confirmed(person, account, was)
+    arrive(person, account, spell, each=each)
+    answer(person, bill, bill.cadence)
+    arrive(person, account, back, each=each)
+    assert [on for on in held_dates(bill) if on not in spell] == [*was, *back]
+    assert [item.source for item in visible_projection_inputs(person, today=back[-1])] == ["series"]
+
+
+@in_both_orders
+def test_a_bill_kept_before_the_page_asks_loses_none_of_its_charges_later(each):
+    old = months(date(2025, 1, 5), 4, 3)
+    person, account = member()
+    bill = confirmed(person, account, old)
+    new = days(old[-1], 7, 14)[1:]
+    arrive(person, account, new[:2], each=each)
+    answer(person, bill, "quarterly")
+    arrive(person, account, new[2:], each=each)
+    assert set(old) <= set(held_dates(bill))
+
+
+@in_both_orders
+@pytest.mark.parametrize("count", [2, 3, 6])
+def test_a_kept_monthly_bill_keeps_its_dates_when_a_second_one_comes_in_the_middle_of_the_month(count, each):
+    old = months(date(2025, 1, 1), 4)
+    person, account = member()
+    bill = confirmed(person, account, old)
+    own, other = months(date(2025, 5, 1), count), months(date(2025, 4, 15), count)
+    arrive(person, account, sorted([*own, *other]), each=each)
+    held = set(held_dates(bill))
+    answer(person, bill, "monthly")
+    refresh_recurring_series(person)
+    assert held & {*old, *own} <= set(held_dates(bill))

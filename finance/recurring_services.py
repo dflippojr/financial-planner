@@ -509,7 +509,7 @@ def _on_fixed_dates(dates, cadence):
     return max(late) - min(late) <= cadence_tolerance_days(cadence)
 
 
-def _may_be_twice_a_month(dates):
+def may_be_twice_a_month(dates):
     """Charges on two days of the month, the 1st and the 15th say, look like every two weeks at first."""
     return all(_on_fixed_dates(half, RecurringSeries.Cadence.MONTHLY) for half in (dates[0::2], dates[1::2]))
 
@@ -522,15 +522,18 @@ def latest_run(dates, cadence):
     return count
 
 
-def cadence_of_latest(dates, current):
-    """(another cadence than `current` that the latest of `dates` show, how many do), or (None, 0)."""
+def cadence_of_latest(dates, current, *, to_ask=True):
+    """(another cadence than `current` that the latest of `dates` show, how many do), or (None, 0).
+
+    With to_ask, not every two weeks while the charges may also come twice a month.
+    """
     for cadence in CADENCE_ORDER:
         if cadence == current:
             continue
         count = latest_run(dates, cadence)
         if count < ENOUGH_CHARGES[cadence]:
             continue
-        if cadence == RecurringSeries.Cadence.BIWEEKLY and _may_be_twice_a_month(dates[-count:]):
+        if to_ask and cadence == RecurringSeries.Cadence.BIWEEKLY and may_be_twice_a_month(dates[-count:]):
             continue
         return cadence, count
     return None, 0
@@ -1206,6 +1209,95 @@ def _member_transaction_ids(series):
         ids = set(series.members.values_list("transaction_id", flat=True))
         series._member_transaction_ids = ids
     return ids
+
+
+# The cadences whose dates take in every date of a bill's own: two bills every two weeks look like one every week.
+WITHIN = {
+    RecurringSeries.Cadence.BIWEEKLY: (RecurringSeries.Cadence.WEEKLY,),
+    RecurringSeries.Cadence.QUARTERLY: (RecurringSeries.Cadence.MONTHLY,),
+    RecurringSeries.Cadence.ANNUAL: (RecurringSeries.Cadence.MONTHLY, RecurringSeries.Cadence.QUARTERLY),
+}
+
+
+def on_its_dates(cadence, before, rows):
+    """The ids of the charges in `rows`, oldest first, that come on a bill's own dates after its charges `before`."""
+    dates, found = [row.transaction_date for row in before], set()
+    for row in rows:
+        if row.transaction_date > dates[-1]:
+            slop, _skipped = step_slops([*dates, row.transaction_date], cadence)[-1]
+            if slop <= cadence_tolerance_days(cadence):
+                dates.append(row.transaction_date)
+                found.add(row.pk)
+    return found
+
+
+def _own_after_a_no(series, detected, rows_by_pk, elsewhere):
+    """The ids of the charges that are the bill's though its latest ones came at a cadence that the member refused.
+
+    Those it holds, those on its own dates where the refused cadence takes in all of these,
+    and the latest ones once enough of them come at its cadence again. None when nothing was
+    refused, or when charges at that cadence are the bill's own, as after one set by hand.
+    """
+    refused = set(series.cadence_declined or {}) - {series.cadence}
+    members = _member_transaction_ids(series) & rows_by_pk.keys() if refused else set()
+    if not members:
+        return None
+    held = sorted((rows_by_pk[pk] for pk in members), key=charge_order)
+    own = set(members)
+    on_time = {held[0].pk} | {later.pk for one, later in pairwise(held) if on_its_dates(series.cadence, [one], [later])}
+    for item in detected:
+        if item.cadence not in refused or not members & set(item.transaction_ids):
+            continue
+        if 2 * len((members & set(item.transaction_ids)) - on_time) >= len(on_time):
+            return None
+        if item.cadence in WITHIN.get(series.cadence, ()):
+            own |= on_its_dates(series.cadence, held, [rows_by_pk[pk] for pk in item.transaction_ids])
+    pool = sorted(
+        (
+            row
+            for row in rows_by_pk.values()
+            if row.pk not in elsewhere
+            and row.currency == series.currency
+            and _in_confirmed_amount_band(series.typical_amount_minor, row.amount_minor)
+            and merchant_key(row.description) == series.merchant_key
+        ),
+        key=charge_order,
+    )
+    count = latest_run([row.transaction_date for row in pool], series.cadence)
+    if count >= MIN_DETECTED_CHARGES:
+        own |= {row.pk for row in pool[-count:]}
+    return own
+
+
+def _keep_apart_after_a_no(person, confirmed, detected, rows_by_pk):
+    """Give a bill whose member said no to another cadence its own charges, and leave the rest beside it (#1070).
+
+    Otherwise the chain that shares charges with both would go to one of them whole,
+    whatever the member answered.
+    """
+    if not any(series.cadence_declined for series in confirmed):
+        return detected
+    chosen = RecurringSeriesMember.objects.filter(series__person=person, series__is_active=True).filter(
+        Q(series__status__in=(RecurringSeries.Status.CONFIRMED, RecurringSeries.Status.DISMISSED))
+        | Q(source=RecurringSeriesMember.Source.MANUAL)
+    )
+    holders = list(chosen.values_list("transaction_id", "series_id"))
+    for series in confirmed:
+        elsewhere = {pk for pk, holder in holders if holder != series.pk}
+        own = _own_after_a_no(series, detected, rows_by_pk, elsewhere)
+        if own is None:
+            continue
+        members = _member_transaction_ids(series)
+        for item in detected:  # What goes on at the bill's cadence from a charge it holds is the bill's as ever.
+            if item.cadence == series.cadence and item.merchant_key == series.merchant_key and members & set(item.transaction_ids):
+                own |= set(item.transaction_ids)
+        mixed = [item for item in detected if own & set(item.transaction_ids)]
+        detected = [item for item in detected if item not in mixed]
+        mine = [rows_by_pk[pk] for pk in own]
+        detected.append(_detected_series(series.merchant_key, series.cadence, mine))
+        for item in mixed:
+            _detect_for_merchant(item.merchant_key, [rows_by_pk[pk] for pk in item.transaction_ids if pk not in own], detected)
+    return detected
 
 
 def _overlapping_owner(series_list, item):
@@ -1957,7 +2049,8 @@ def _write_detected(person, candidates, detected, skipped, signature, stored, *,
     rows_by_pk = {row.pk: row for row in candidates}
     detected = _untangle_detected(detected, _confirmed_charges(person), rows_by_pk)
     # The parts of a cut chain are shorter than it was, so sort again.
-    detected = sorted(_cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk), key=_chain_order)
+    detected = _cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk)
+    detected = sorted(_keep_apart_after_a_no(person, confirmed, detected, rows_by_pk), key=_chain_order)
     detected = _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerprints, rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
@@ -2078,6 +2171,23 @@ def keep_charges(series):
     cadence, and the whole bill ends when a sync replaces them all.
     """
     RecurringSeriesMember.objects.filter(series=series).update(source=RecurringSeriesMember.Source.MANUAL)
+
+
+def charges_on_schedule(series, rows):
+    """The ids among `rows`, charges of one merchant, that detection finds at the bill's cadence with one that it holds."""
+    held = _member_transaction_ids(series)
+    chains, _skipped = detect_recurring_series_with_skips(rows)
+    found = [set(chain.transaction_ids) for chain in chains if chain.cadence == series.cadence]
+    return set().union(*(ids for ids in found if ids & held))
+
+
+def suggest_charges(series, rows):
+    """Make the chains in `rows`, which no active series holds, suggestions beside this member's bill."""
+    found = []
+    _detect_for_merchant(series.merchant_key, rows, found)
+    for item in found:
+        if not _fingerprint_taken(series.person, item.fingerprint, exclude_pk=None):
+            _create_series(series.person, item)
 
 
 def _record_series(person, action, series, **metadata):

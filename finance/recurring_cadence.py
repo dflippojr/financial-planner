@@ -32,28 +32,34 @@ from .models import (
 )
 from .money_display import format_minor
 from .recurring_services import (
+    ENOUGH_CHARGES,
     MANUAL_CREATED_REASON,
     MANUAL_REASON,
     MIN_DETECTED_CHARGES,
     REMEMBERED,
-    ENOUGH_CHARGES,
+    WITHIN,
     cadence_copies,
-    candidate_queryset,
+    cadence_interval_days,
     cadence_of_latest,
-    charges_show,
+    cadence_tolerance_days,
+    candidate_queryset,
     charge_order,
+    charges_on_schedule,
+    charges_show,
     drop_uncounted,
     follow_replaced_charges,
-    lock_confirmed_series,
-    misfit_since,
-    note_joined_charges,
-    settle_series,
-    step_slops,
-    cadence_interval_days,
-    cadence_tolerance_days,
     in_confirmed_amount_band,
     keep_charges,
+    latest_run,
+    lock_confirmed_series,
+    may_be_twice_a_month,
     merchant_key,
+    misfit_since,
+    note_joined_charges,
+    on_its_dates,
+    settle_series,
+    step_slops,
+    suggest_charges,
     typical_amount_minor_from,
 )
 
@@ -285,8 +291,17 @@ def _question(series, charges, own, rows):
             held = about = []  # Made before the app stored what these charges showed.
     cadence, run = _latest_at_another(series, charges, held, about, date.min)
     if answered is not None and (cadence is None or _said_no_to(series, cadence, [row.transaction_date for row in run])):
-        return _latest_at_another(series, charges, own, rows, answered)
+        cadence, run = _latest_at_another(series, charges, own, rows, answered)
+        # The question is a new one, but a yes is about all the latest charges at that cadence.
+        whole = latest_run([row.transaction_date for row in rows], cadence) if run and run[-1] == rows[-1] else 0
+        run = rows[-whole:] if whole > len(run) else run
     return cadence, run
+
+
+def _follows(series, charges, run, cadence):
+    """Whether `run`, charges at another cadence, goes on from the bill's charges before it."""
+    earlier = [row for row in charges.of(series)[1] if charge_order(row) < charge_order(run[0])]
+    return _goes_on_from(earlier[-1:], run, max((series.cadence, cadence), key=cadence_interval_days))
 
 
 def _offer(series, charges):
@@ -301,8 +316,7 @@ def _offer(series, charges):
     cadence, run = _question(series, charges, own, rows)
     if cadence is None:
         return None
-    earlier = [row for row in rows if charge_order(row) < charge_order(run[0])]
-    if not _goes_on_from(earlier[-1:], run, max((series.cadence, cadence), key=cadence_interval_days)):
+    if not _follows(series, charges, run, cadence):
         return None
     # Until one of the bill's own dates has passed without a charge, these can be a second bill beside it.
     own_period = timedelta(days=cadence_interval_days(series.cadence) + cadence_tolerance_days(series.cadence))
@@ -453,18 +467,70 @@ def _free_for(copy, run):
     return ids - set(_elsewhere(copy, ids).exclude(OPEN_DETECTED).values_list("transaction_id", flat=True))
 
 
-def _take_in(copy, run):
-    """Put the offer's charges that are free for this copy in as added by hand."""
-    ids = _free_for(copy, run)
+def _free_from_suggestions(copy, ids):
+    """Take these charges off the suggestions of the copy's owner that hold them as detected."""
     given = _elsewhere(copy, ids).filter(OPEN_DETECTED)
     suggestions = set(given.values_list("series_id", flat=True))
     given.delete()
     # The owner's next refresh settles what is left of a suggestion; an empty one goes now.
     RecurringSeries.objects.filter(pk__in=suggestions, members__isnull=True).delete()
+
+
+def _take_in(copy, run):
+    """Put the offer's charges that are free for this copy in as added by hand."""
+    ids = _free_for(copy, run)
+    _free_from_suggestions(copy, ids)
     RecurringSeriesMember.objects.bulk_create(
         RecurringSeriesMember(series=copy, transaction_id=pk, source=MANUAL) for pk in sorted(ids)
     )
     return sorted(ids)
+
+
+def _latest_run(series, charges, offer):
+    """(another cadence, the bill's latest charges at it), those of the offer or, without one, whatever was answered."""
+    rows = charges.of(series)[1]
+    if offer is not None:
+        ids = set(offer.run)
+        return offer.cadence, [row for row in rows if row.pk in ids]
+    cadence, count = cadence_of_latest([row.transaction_date for row in rows], series.cadence, to_ask=False)
+    return cadence, rows[-count:] if cadence else []
+
+
+def _sort_without_a_yes(copy, charges, cadence, run):
+    """Decide who gets the charges that came at another cadence when the member did not choose that cadence.
+
+    What a refresh left in the bill depends on how often it ran, so this sorts them once, the
+    same way each time: the bill keeps its charges up to the change, and those after it are a
+    suggestion beside it. Only here is that chosen. To put them into the bill instead:
+    `joined = _take_in(copy, [row.pk for row in run])`, then `keep_charges(copy)`.
+
+    Charges on the bill's own dates stay where the other cadence takes in all of those, as they
+    can be another bill's beside it. A charge that a member added by hand stays, and a bill with
+    no charges at its own cadence before the change stays as it is. Returns the ids of the
+    charges that joined it, or None when there is nothing to sort.
+    """
+    own, rows = charges.of(copy)
+    if not run:
+        # Too few yet to tell, but what comes later takes none of the bill's own charges out.
+        copy.members.filter(transaction_id__in=charges_on_schedule(copy, own)).update(source=MANUAL)
+        return None
+    until = charge_order(run[0])
+    before = [row for row in rows if charge_order(row) <= until]
+    scheduled = charges_on_schedule(copy, before)
+    if not scheduled:
+        return None
+    stay = scheduled | {row.pk for row in own if charge_order(row) < until} | charges.by_hand[copy.pk]
+    twice_a_month = copy.cadence == Cadence.MONTHLY and may_be_twice_a_month([row.transaction_date for row in run])
+    if twice_a_month or cadence in WITHIN.get(copy.cadence, ()):
+        stay |= on_its_dates(copy.cadence, [row for row in before if row.pk in stay], run)
+    beside = [row for row in run if row.pk not in stay]
+    ids = {row.pk for row in beside}
+    copy.members.filter(transaction_id__in=ids).delete()
+    joined = _take_in(copy, stay)
+    keep_charges(copy)
+    _free_from_suggestions(copy, ids)
+    suggest_charges(copy, beside)
+    return joined
 
 
 @transaction.atomic
@@ -495,17 +561,30 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
     dates = [row.transaction_date for row in charges.of(series)[1]]
     answered_on = max(dates, default=None)
     if cadence == series.cadence:
+        had_ids = stored_charge_ids([series.pk])[series.pk]
+        joined = _sort_without_a_yes(series, charges, *_latest_run(series, charges, offer))
+        if joined is not None:
+            settle_series(series)
+            note_joined_charges(person, series, joined, had_ids=had_ids)
         series.cadence_answered_on = answered_on
-        remember_charges(series, charges, offer=offer)
+        remember_charges(series, MemberCharges(person), offer=offer)
         series.save(update_fields=("cadence_answered_on", *REMEMBERED, "updated_at"))
+        Person.objects.filter(pk=person.pk).update(recurring_inputs_signature="")
         return series
     copies = {copy.pk for copy in cadence_copies(person, series)}
     rows = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=copies).order_by("pk")
     locked = list(rows.select_related("person"))
     follow_replaced_charges(locked)
-    run = offer.run if offer is not None and offer.cadence == cadence else ()
+    latest_cadence, latest = _latest_run(series, charges, offer)
+    yes = latest_cadence == cadence and (offer is not None or _follows(series, charges, latest, cadence))
+    run = [row.pk for row in latest] if yes else []
     for copy in locked:
         changed = copy.cadence != cadence
+        had_ids = stored_charge_ids([copy.pk])[copy.pk]
+        sorted_in = None
+        if not yes and copy.is_active and copy.cancelled_at is None:
+            theirs = MemberCharges(copy.person)
+            sorted_in = _sort_without_a_yes(copy, theirs, *_latest_run(copy, theirs, None))
         copy.cadence, copy.cadence_answered_on, copy.cadence_chosen_on = cadence, answered_on, answered_on
         copy.save(update_fields=("cadence", "cadence_answered_on", "cadence_chosen_on", "updated_at"))
         if changed:
@@ -513,11 +592,10 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
                    audience=personal_audience(person), fields=("cadence",))
         if not copy.is_active:
             continue
-        had_ids = stored_charge_ids([copy.pk])[copy.pk]
         _kept, others = drop_uncounted(copy)
-        joined = []
+        joined = sorted_in or []
         if copy.cancelled_at is None:
-            joined = _take_in(copy, run)
+            joined += _take_in(copy, run)
             keep_charges(copy)
         settled = settle_series(copy, others=others, extra_reasons=(MANUAL_REASON,))
         if settled is not None:
