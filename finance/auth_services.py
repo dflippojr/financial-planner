@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import secrets
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -249,6 +250,30 @@ def login_is_blocked(key):
     return LoginThrottle.objects.filter(
         key_digest__in=key.digests(), blocked_until__gt=timezone.now()
     ).exists()
+
+
+@contextmanager
+def one_attempt_at_a_time(key):
+    """Hold a name's other attempts back, and yield whether this one may be checked.
+
+    Compare the secret and call record_login_failure inside the block. The next
+    attempt on the name starts when the block ends, so attempts that arrive
+    together meet the same count as attempts sent one after another, and a right
+    one is never counted. An exception that leaves the block undoes the count:
+    handle a failed check inside it.
+
+    The lock covers the name across addresses, for the limit per name. Like
+    lock_first_member_creation it is PostgreSQL's; SQLite has no equivalent.
+    """
+    with transaction.atomic():
+        if connection.vendor == "postgresql":
+            digest = key.username_digest or key.pair_digest
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    [int.from_bytes(bytes.fromhex(digest)[:8], "big", signed=True)],
+                )
+        yield not login_is_blocked(key)
 
 
 @transaction.atomic

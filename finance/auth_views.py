@@ -24,6 +24,7 @@ from .auth_services import (
     invitation_is_usable,
     login_is_blocked,
     normalize_username,
+    one_attempt_at_a_time,
     recover_account,
     record_login_failure,
     reauth_throttle_key,
@@ -91,7 +92,7 @@ from .households import current_household
 
 
 def _authenticate_member(request, username, password, key):
-    """Resolve a signed-in member for (username, password), or None.
+    """Resolve (member or None, whether the password was checked) for (username, password).
 
     Only a genuine failed authentication attempt counts toward the login
     throttle: recording one for a request that was already blocked would let
@@ -101,14 +102,17 @@ def _authenticate_member(request, username, password, key):
     Every password check in the app goes through here, so production mode
     (#792) answers None before the password is looked at.
     """
-    if not password_sign_in_enabled() or login_is_blocked(key):
-        return None
-    user = authenticate(request, username=username, password=password)
-    if user is not None and not hasattr(user, "person"):
-        user = None
-    if user is None:
-        record_login_failure(key)
-    return user
+    if not password_sign_in_enabled():
+        return None, False
+    with one_attempt_at_a_time(key) as allowed:
+        if not allowed:
+            return None, False
+        user = authenticate(request, username=username, password=password)
+        if user is not None and not hasattr(user, "person"):
+            user = None
+        if user is None:
+            record_login_failure(key)
+        return user, True
 
 
 
@@ -156,11 +160,10 @@ def sign_in(request):
     if request.method == "POST" and form.is_valid():
         username = normalize_username(form.cleaned_data["username"])
         key = throttle_key(username, client_ip(request))
-        already_blocked = login_is_blocked(key)
-        user = _authenticate_member(request, username, form.cleaned_data["password"], key)
+        user, checked = _authenticate_member(request, username, form.cleaned_data["password"], key)
         if user is None:
             form.add_error(None, "Sign-in failed. Check your credentials and try again later.")
-            if not already_blocked:
+            if checked:
                 record_sign_in_failure_for_username(username, request)
         else:
             from .passkey_services import passkey_required_after_password, store_pending_passkey_login
@@ -578,7 +581,7 @@ def reauth(request):
         # checked, so it is not counted.
         return _render_reauth(request, ReauthPasswordForm(), REAUTH_FAILED)
     key = reauth_throttle_key(request.user.username, client_ip(request))
-    user = _authenticate_member(request, request.user.username, request.POST.get("password", ""), key)
+    user, _checked = _authenticate_member(request, request.user.username, request.POST.get("password", ""), key)
     if user is None or user.pk != request.user.pk:
         form.add_error(None, REAUTH_FAILED)
         return _render_reauth(request, form)
@@ -621,25 +624,26 @@ def recover(request):
     if request.method == "POST" and form.is_valid():
         username = normalize_username(form.cleaned_data["username"])
         key = recovery_throttle_key(username, client_ip(request))
-        if login_is_blocked(key):
-            # Not counted as a failure: that would let retries reset the window.
-            form.add_error(None, RECOVERY_FAILED)
-        else:
-            try:
-                recovered_user = recover_account(
-                    form.cleaned_data["username"],
-                    form.cleaned_data["recovery_code"],
-                    form.cleaned_data["password1"],
-                )
-            except InvalidOneTimeCode:
-                record_login_failure(key)
-                record_sign_in_failure_for_username(username, request)
+        with one_attempt_at_a_time(key) as allowed:
+            if not allowed:
+                # Not counted as a failure: that would let retries reset the window.
                 form.add_error(None, RECOVERY_FAILED)
             else:
-                clear_login_failures(key)
-                recovered = True
-                record_security_event(recovered_user, EVENT_TYPES.RECOVERY_CODE_USED, request=request)
-                record_security_event(recovered_user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
+                try:
+                    recovered_user = recover_account(
+                        form.cleaned_data["username"],
+                        form.cleaned_data["recovery_code"],
+                        form.cleaned_data["password1"],
+                    )
+                except InvalidOneTimeCode:
+                    record_login_failure(key)
+                    record_sign_in_failure_for_username(username, request)
+                    form.add_error(None, RECOVERY_FAILED)
+                else:
+                    clear_login_failures(key)
+                    recovered = True
+                    record_security_event(recovered_user, EVENT_TYPES.RECOVERY_CODE_USED, request=request)
+                    record_security_event(recovered_user, EVENT_TYPES.PASSWORD_CHANGED, request=request)
     return render(request, "finance/recover.html", {"form": form, "recovered": recovered})
 
 

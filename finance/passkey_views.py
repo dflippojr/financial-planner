@@ -13,6 +13,7 @@ from .auth_services import (
     clear_login_failures,
     complete_member_session,
     login_is_blocked,
+    one_attempt_at_a_time,
     reauth_throttle_key,
     record_login_failure,
     throttle_key,
@@ -133,6 +134,39 @@ def passkey_require(request):
     return redirect("account-settings")
 
 
+def _recovery_code_accepted(request, user, code, key):
+    with one_attempt_at_a_time(key) as allowed:
+        if not allowed:
+            return False
+        try:
+            complete_login_with_recovery_code(user, code, request=request)
+        except InvalidOneTimeCode:
+            record_login_failure(key)
+            record_sign_in_failure_for_username(user.username, request)
+            return False
+        return True
+
+
+def _passkey_refusal(request, person, payload, key, message, *, username=None):
+    """Check the passkey answer in `payload`: None when it is right, else the error to send.
+
+    With a username, a wrong answer is also listed among that member's failed sign-ins.
+    """
+    with one_attempt_at_a_time(key) as allowed:
+        if not allowed:
+            return _json_error(message, status=429)
+        try:
+            if payload is None or "credential" not in payload:
+                raise PasskeyError("No passkey answer was sent.")
+            assert_passkey(request, person, payload["credential"])
+        except PasskeyError:
+            record_login_failure(key)
+            if username is not None:
+                record_sign_in_failure_for_username(username, request)
+            return _json_error(message)
+        return None
+
+
 @login_not_required
 @never_cache
 @require_http_methods(["GET", "POST"])
@@ -145,25 +179,15 @@ def passkey_sign_in(request):
     error = None
     if request.method == "POST":
         key = throttle_key(user.username, client_ip(request))
-        if login_is_blocked(key):
-            error = PASSKEY_FAILED
-        elif form.is_valid():
-            try:
-                complete_login_with_recovery_code(user, form.cleaned_data["recovery_code"], request=request)
-            except InvalidOneTimeCode:
-                record_login_failure(key)
-                record_sign_in_failure_for_username(user.username, request)
-                error = PASSKEY_FAILED
-            else:
-                clear_login_failures(key)
-                next_url = pending_passkey_next(request)
-                clear_pending_passkey_login(request)
-                # Signed in, but this does not count as a passkey or Google
-                # confirmation for a member who requires a passkey.
-                complete_member_session(request, user, method=CONFIRMED_BY_RECOVERY_CODE)
-                return redirect(safe_next_url(request, next_url))
-        else:
-            error = PASSKEY_FAILED
+        if form.is_valid() and _recovery_code_accepted(request, user, form.cleaned_data["recovery_code"], key):
+            clear_login_failures(key)
+            next_url = pending_passkey_next(request)
+            clear_pending_passkey_login(request)
+            # Signed in, but this does not count as a passkey or Google
+            # confirmation for a member who requires a passkey.
+            complete_member_session(request, user, method=CONFIRMED_BY_RECOVERY_CODE)
+            return redirect(safe_next_url(request, next_url))
+        error = PASSKEY_FAILED
     return render(
         request,
         "finance/passkey_sign_in.html",
@@ -198,19 +222,9 @@ def passkey_sign_in_assert(request):
     if user is None or not hasattr(user, "person"):
         return _json_error(PASSKEY_FAILED, status=403)
     key = throttle_key(user.username, client_ip(request))
-    if login_is_blocked(key):
-        return _json_error(PASSKEY_FAILED, status=429)
-    payload = _json_body(request)
-    if payload is None or "credential" not in payload:
-        record_login_failure(key)
-        record_sign_in_failure_for_username(user.username, request)
-        return _json_error(PASSKEY_FAILED)
-    try:
-        assert_passkey(request, user.person, payload["credential"])
-    except PasskeyError:
-        record_login_failure(key)
-        record_sign_in_failure_for_username(user.username, request)
-        return _json_error(PASSKEY_FAILED)
+    refusal = _passkey_refusal(request, user.person, _json_body(request), key, PASSKEY_FAILED, username=user.username)
+    if refusal is not None:
+        return refusal
     clear_login_failures(key)
     next_url = pending_passkey_next(request)
     clear_pending_passkey_login(request)
@@ -237,18 +251,11 @@ def passkey_reauth_assert(request):
     if not passkeys_for(person).exists():
         raise Http404()
     key = reauth_throttle_key(request.user.username, client_ip(request))
-    if login_is_blocked(key):
-        return _json_error(REAUTH_FAILED, status=429)
     payload = _json_body(request)
-    if payload is None or "credential" not in payload:
-        record_login_failure(key)
-        return _json_error(REAUTH_FAILED)
-    try:
-        assert_passkey(request, person, payload["credential"])
-    except PasskeyError:
-        record_login_failure(key)
-        return _json_error(REAUTH_FAILED)
+    refusal = _passkey_refusal(request, person, payload, key, REAUTH_FAILED)
+    if refusal is not None:
+        return refusal
     clear_login_failures(key)
     stamp_recent_auth(request, CONFIRMED_BY_PASSKEY)
-    next_url = safe_next_url(request, payload.get("next") or request.GET.get("next", ""))
+    next_url = safe_next_url(request, (payload or {}).get("next") or request.GET.get("next", ""))
     return JsonResponse({"ok": True, "redirect": next_url})

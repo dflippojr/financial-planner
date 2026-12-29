@@ -181,6 +181,8 @@ AUTHENTICATION_BACKENDS = [
 ]
 LOGIN_URL = "login"
 LOGIN_REDIRECT_URL = "home"
+# A cookie that no session can have counts as signed out (finance/session_store.py).
+SESSION_ENGINE = "finance.session_store"
 SESSION_COOKIE_AGE = positive_int_from_env("DJANGO_SESSION_COOKIE_AGE", str(60 * 60 * 24 * 28))
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 SESSION_SAVE_EVERY_REQUEST = False
