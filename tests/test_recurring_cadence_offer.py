@@ -410,12 +410,19 @@ def test_a_yes_holds_and_new_charges_join(change):
     assert "occurrences at a" not in " ".join(shown_reasons(series))
 
 
+FORM_SAYS = (
+    "The latest charges can leave the bill and become a suggestion when they do not come at the cadence you choose."
+    " Charges that you added stay. To take one out, use Remove from series next to it."
+)
+KEEP_SAYS = "If you keep it, the later charges become a suggestion beside the bill."
+
+
 def test_the_member_sets_a_cadence_by_hand_and_back_and_the_charges_stay():
     person, _account, bill, last = asked(change="two years monthly to biweekly")
     form = signed_in(person).get(reverse("recurring-review"), {"cadence_series": bill.pk}).content.decode()
     assert "Biweekly (every two weeks)" in form
     held = 25 + 10
-    assert re.search(r"No charge leaves the bill.* If you choose every two weeks, \d+ more charges join it\.", " ".join(form.split()))
+    assert re.search(re.escape(FORM_SAYS) + r" If you choose every two weeks, \d+ more charges join it\.", " ".join(form.split()))
 
     answer(person, bill, "biweekly")
     assert stored(bill) == ("biweekly", last, held)
@@ -1529,17 +1536,22 @@ def test_a_no_leaves_the_bill_the_charges_on_its_own_dates(each):
     ]
 
 
+def put_in(person, bill, on):
+    """The member adds the charge on this date to the bill by hand, out of whatever holds it."""
+    row = Transaction.objects.get(account__owner=person, transaction_date=on)
+    for series in active(person):
+        if series.members.filter(transaction=row).exists():
+            remove_recurring_member(person, series.pk, row.pk)
+    add_recurring_members(person, bill.pk, [row.pk])
+
+
 @in_both_orders
 def test_a_no_takes_no_charge_out_that_the_member_put_in(each):
     old, new, _was = ENDINGS["four monthly to weekly"]
     person, account = member()
     bill = confirmed(person, account, old)
     arrive(person, account, new, each=each)
-    put_in = Transaction.objects.get(account=account, transaction_date=new[4])
-    for row in active(person):
-        if row.members.filter(transaction=put_in).exists():
-            remove_recurring_member(person, row.pk, put_in.pk)
-    add_recurring_members(person, bill.pk, [put_in.pk])
+    put_in(person, bill, new[4])
     answer(person, bill, "monthly")
     refresh_recurring_series(person)
     assert new[4] in held_dates(bill)
@@ -1595,3 +1607,138 @@ def test_a_kept_monthly_bill_keeps_its_dates_when_a_second_one_comes_in_the_midd
     answer(person, bill, "monthly")
     refresh_recurring_series(person)
     assert held & {*old, *own} <= set(held_dates(bill))
+
+
+def places(person, bill, dates):
+    """Where the member's charge on each date is: "bill", "beside" (in a suggestion) or "none"; a charge in two places fails."""
+    found = {}
+    for row in active(person):
+        for on in held_dates(row):
+            assert on not in found, f"{on} is in two series"
+            found[on] = "bill" if row.pk == bill.pk else "beside"
+    return [found.get(on, "none") for on in dates]
+
+
+KEPT_BESIDE = {
+    "monthly to weekly": (months(date(2010, 1, 14), 7), days(date(2010, 7, 14), 12, 7)[1:]),
+    "monthly to biweekly": (months(date(2010, 1, 14), 7), days(date(2010, 7, 14), 12, 14)[1:]),
+}
+
+
+@in_both_orders
+@pytest.mark.parametrize("before", [5, 6, 8])
+@pytest.mark.parametrize("change", ["monthly to weekly", "monthly to biweekly"])
+def test_what_a_no_puts_beside_the_bill_stays_there_through_later_refreshes(change, before, each):
+    """Also a charge that comes near the bill's own date by chance, and when the others go on after the answer."""
+    old, new = KEPT_BESIDE[change]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new[:before], each=each)
+    answer(person, bill, "monthly")
+    for _ in range(3):
+        assert places(person, bill, old + new[:before]) == ["bill"] * len(old) + ["beside"] * before
+        refresh_recurring_series(person)
+    arrive(person, account, new[before:], each=each)
+    refresh_recurring_series(person)
+    assert places(person, bill, old + new) == ["bill"] * len(old) + ["beside"] * len(new)
+
+
+@in_both_orders
+def test_after_a_no_the_bills_own_later_charges_are_its_own_while_the_others_go_on(each):
+    old, new = KEPT_BESIDE["monthly to weekly"]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new[:5], each=each)
+    answer(person, bill, "monthly")
+    own = [date(2010, 9, 11), date(2010, 10, 14), date(2010, 11, 13), date(2010, 12, 11)]  # None within three days before a weekly one.
+    weekly = days(new[4], 18, 7)[1:]
+    arrive(person, account, sorted([*own, *weekly]), each=each)
+    refresh_recurring_series(person)
+    assert places(person, bill, [*new[:5], *weekly]) == ["beside"] * 22
+    assert places(person, bill, own) == ["bill"] * 4
+
+
+@in_both_orders
+def test_a_later_charge_that_fits_the_bill_and_the_others_goes_beside_and_the_next_one_to_the_bill(each):
+    """The 14th is the bill's day and also within a day of a weekly charge: each of the two gets one."""
+    old, new = KEPT_BESIDE["monthly to weekly"]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new[:5], each=each)
+    answer(person, bill, "monthly")
+    weekly = days(new[4], 6, 7)[1:]  # Until 2010-09-22, with one on 2010-09-15.
+    arrive(person, account, sorted([date(2010, 9, 14), *weekly]), each=each)
+    refresh_recurring_series(person)
+    assert places(person, bill, [date(2010, 9, 14), date(2010, 9, 15)]) == ["beside", "bill"]
+    assert places(person, bill, [on for on in weekly if on != date(2010, 9, 15)]) == ["beside"] * 4
+
+
+SAID = {**{name: change[:3] for name, change in CHANGES.items()}, "four monthly to weekly": ENDINGS["four monthly to weekly"]}
+
+
+@in_both_orders
+@pytest.mark.parametrize("change", SAID)
+def test_the_question_says_what_a_no_does_only_where_every_later_charge_goes_beside_the_bill(change, each):
+    """Not where charges on the bill's own dates stay: every week takes in every two weeks, every month every three."""
+    old, new, was = SAID[change]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new, each=each)
+    shown = page(person)
+    assert ASKS in shown
+    said = KEEP_SAYS in shown
+    assert said == (change not in ("biweekly to weekly", "quarterly to monthly"))
+    answer(person, bill, was)
+    for _ in range(3):
+        refresh_recurring_series(person)
+        assert (places(person, bill, new) == ["beside"] * len(new)) == said
+
+
+@in_both_orders
+def test_the_question_does_not_say_so_when_the_member_added_one_of_the_later_charges(each):
+    old, new, was = SAID["four monthly to weekly"]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new, each=each)
+    assert KEEP_SAYS in page(person)
+    put_in(person, bill, new[4])
+    shown = page(person)
+    assert ASKS in shown
+    assert KEEP_SAYS not in shown
+    answer(person, bill, was)
+    refresh_recurring_series(person)
+    assert places(person, bill, new) == ["bill" if on == new[4] else "beside" for on in new]
+
+
+@in_both_orders
+def test_after_a_no_the_bills_own_charges_come_again_after_several_periods_while_the_others_go_on(each):
+    """From the second one on they are the bill's; one alone could be anything."""
+    old = months(date(2010, 1, 14), 4)
+    new = days(old[-1], 12, 14)[1:]  # Until 2010-09-15.
+    own = [date(2010, 7, 14), date(2010, 8, 14), date(2010, 9, 11)]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new[:5], each=each)
+    answer(person, bill, "monthly")
+    arrive(person, account, sorted([*own[:1], *(on for on in new[5:] if on < own[1])]), each=each)
+    assert places(person, bill, own[:1]) != ["bill"]
+    arrive(person, account, sorted([*own[1:], *(on for on in new[5:] if on > own[1])]), each=each)
+    refresh_recurring_series(person)
+    assert places(person, bill, own) == ["bill"] * 3
+    assert places(person, bill, new) == ["beside"] * 11
+
+
+@in_both_orders
+def test_a_charge_that_a_no_put_beside_the_bill_stays_in_the_suggestion_when_the_later_ones_chain_without_it(each):
+    old = days(date(2010, 1, 14), 4, 14)
+    new = days(old[-1], 10, 7)[1:]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new[:3], each=each)
+    answer(person, bill, "biweekly")
+    refresh_recurring_series(person)
+    assert places(person, bill, new[:3]) == ["beside", "bill", "beside"]
+    own = days(new[1] + timedelta(days=1), 4, 14)[1:]
+    arrive(person, account, sorted([*own, *new[3:]]), each=each)
+    refresh_recurring_series(person)
+    assert places(person, bill, new[:1]) == ["beside"]

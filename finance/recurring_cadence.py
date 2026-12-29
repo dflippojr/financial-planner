@@ -37,13 +37,13 @@ from .recurring_services import (
     MANUAL_REASON,
     MIN_DETECTED_CHARGES,
     REMEMBERED,
-    WITHIN,
     cadence_copies,
     cadence_interval_days,
     cadence_of_latest,
     cadence_tolerance_days,
     candidate_queryset,
     charge_order,
+    chains_in,
     charges_on_schedule,
     charges_show,
     drop_uncounted,
@@ -52,13 +52,12 @@ from .recurring_services import (
     keep_charges,
     latest_run,
     lock_confirmed_series,
-    may_be_twice_a_month,
     merchant_key,
     misfit_since,
     note_joined_charges,
-    on_its_dates,
     settle_series,
     step_slops,
+    stay_without_a_yes,
     suggest_charges,
     typical_amount_minor_from,
 )
@@ -92,6 +91,7 @@ class CadenceOffer:
     through: date  # and the newest.
     run: tuple  # Their ids.
     joining: int  # How many of them are not in the bill yet.
+    to_suggestion: bool  # Whether a no makes each of them after the first a suggestion beside the bill.
     now_minor: int  # What the totals count a month for the bill now,
     monthly_minor: int  # and after a yes.
     currency: str
@@ -304,6 +304,18 @@ def _follows(series, charges, run, cadence):
     return _goes_on_from(earlier[-1:], run, max((series.cadence, cadence), key=cadence_interval_days))
 
 
+def _all_to_a_suggestion(series, charges, cadence, run):
+    """Whether a no puts every charge since the change beside the bill, so that the page can say so.
+
+    The first of `run` is the one that the change starts from.
+    """
+    sorted_out = _without_a_yes(series, charges, cadence, run)
+    if sorted_out is None:
+        return False
+    chained = {pk for chain in chains_in(series, sorted_out[1]) for pk in chain.transaction_ids}
+    return all(row.pk in chained for row in run[1:])
+
+
 def _offer(series, charges):
     """The offer that stands for a confirmed bill, or None."""
     if series.status != Status.CONFIRMED or not series.is_active or series.cancelled_at is not None:
@@ -337,6 +349,7 @@ def _offer(series, charges):
         through=run[-1].transaction_date,
         run=run_ids,
         joining=len(joining),
+        to_suggestion=_all_to_a_suggestion(series, charges, cadence, run),
         now_minor=now,
         monthly_minor=monthly,
         currency=series.currency,
@@ -496,34 +509,40 @@ def _latest_run(series, charges, offer):
     return cadence, rows[-count:] if cadence else []
 
 
-def _sort_without_a_yes(copy, charges, cadence, run):
-    """Decide who gets the charges that came at another cadence when the member did not choose that cadence.
+def _without_a_yes(series, charges, cadence, run):
+    """(the ids that the bill keeps, those of `run` that go beside it), or None when an answer sorts nothing.
 
-    What a refresh left in the bill depends on how often it ran, so this sorts them once, the
+    What a refresh left in the bill depends on how often it ran, so an answer sorts the charges once, the
     same way each time: the bill keeps its charges up to the change, and those after it are a
-    suggestion beside it. Only here is that chosen. To put them into the bill instead:
-    `joined = _take_in(copy, [row.pk for row in run])`, then `keep_charges(copy)`.
-
-    Charges on the bill's own dates stay where the other cadence takes in all of those, as they
-    can be another bill's beside it. A charge that a member added by hand stays, and a bill with
-    no charges at its own cadence before the change stays as it is. Returns the ids of the
-    charges that joined it, or None when there is nothing to sort.
+    suggestion beside it. Only here is that chosen, for the answer and for what the page says about it.
+    Charges on the bill's own dates stay where they can be the bill's and the rest a second
+    bill (`stay_without_a_yes`), and one that a member added by hand stays.
     """
-    own, rows = charges.of(copy)
+    if not run:
+        return None
+    own, rows = charges.of(series)
+    stay = stay_without_a_yes(series, {row.pk for row in own}, rows, cadence, run)
+    if stay is None:
+        return None
+    stay |= charges.by_hand[series.pk]
+    return stay, [row for row in run if row.pk not in stay]
+
+
+def _sort_without_a_yes(copy, charges, cadence, run):
+    """Give a bill and the suggestion beside it their charges when the member did not choose the charges' cadence.
+
+    Returns the ids of the charges that joined the bill, or None when there is nothing to sort.
+    """
     if not run:
         # Too few yet to tell, but what comes later takes none of the bill's own charges out.
-        copy.members.filter(transaction_id__in=charges_on_schedule(copy, own)).update(source=MANUAL)
+        own = charges.of(copy)[0]
+        on_time = charges_on_schedule(copy, {row.pk for row in own}, own)
+        copy.members.filter(transaction_id__in=on_time).update(source=MANUAL)
         return None
-    until = charge_order(run[0])
-    before = [row for row in rows if charge_order(row) <= until]
-    scheduled = charges_on_schedule(copy, before)
-    if not scheduled:
+    sorted_out = _without_a_yes(copy, charges, cadence, run)
+    if sorted_out is None:
         return None
-    stay = scheduled | {row.pk for row in own if charge_order(row) < until} | charges.by_hand[copy.pk]
-    twice_a_month = copy.cadence == Cadence.MONTHLY and may_be_twice_a_month([row.transaction_date for row in run])
-    if twice_a_month or cadence in WITHIN.get(copy.cadence, ()):
-        stay |= on_its_dates(copy.cadence, [row for row in before if row.pk in stay], run)
-    beside = [row for row in run if row.pk not in stay]
+    stay, beside = sorted_out
     ids = {row.pk for row in beside}
     copy.members.filter(transaction_id__in=ids).delete()
     joined = _take_in(copy, stay)

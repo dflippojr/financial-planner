@@ -31,7 +31,7 @@
     </select>
   </label>
   <button type="submit" class="btn btn-sm">Save cadence</button>
-  <p class="w-full text-sm opacity-80">No charge leaves the bill, also when you set an earlier cadence again. To take a charge out, use Remove from series next to it.{% with offer=series.cadence_offer %}{% if offer.joining %} If you choose {{ offer.every }}, {{ offer.joining }} more charge{{ offer.joining|pluralize }} join{{ offer.joining|pluralize:"s," }} it.{% endif %}{% endwith %}</p>
+  <p class="w-full text-sm opacity-80">The latest charges can leave the bill and become a suggestion when they do not come at the cadence you choose. Charges that you added stay. To take one out, use Remove from series next to it.{% with offer=series.cadence_offer %}{% if offer.joining %} If you choose {{ offer.every }}, {{ offer.joining }} more charge{{ offer.joining|pluralize }} join{{ offer.joining|pluralize:"s," }} it.{% endif %}{% endwith %}</p>
 </form>
 {% endif %}
 <form method="get" action="#series-{{ series.pk }}-charges" class="mb-2 flex flex-wrap items-end gap-2">
