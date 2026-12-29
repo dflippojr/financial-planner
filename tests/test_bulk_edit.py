@@ -12,6 +12,7 @@ from finance.bulk_edit_services import (
     ACTION_APPEND_NOTE,
     ACTION_CATEGORY,
     ACTION_REMOVE_TAGS,
+    BULK_EDIT_CAP,
     CHANGED_SINCE,
     OVER_CAP,
     UNDO_UNAVAILABLE,
@@ -37,6 +38,7 @@ from finance.models import (
 )
 from finance.rule_services import apply_enabled_rules_to_transactions, save_category_rule
 from finance.tag_services import add_tag, set_transaction_note_and_tags
+from tests.page_forms import OpenForm
 
 
 PASSWORD = "Synthetic-passphrase-42!"
@@ -151,7 +153,7 @@ def post_bulk(client, view, ids=(), *, follow=False, **fields):
 
 
 def apply_previewed(client, preview, **fields):
-    """Post what the preview page's apply form carries: the selection and its eligible ids."""
+    """Post the selection and its eligible ids, as a preview page opened before each row went along once does."""
     return client.post(
         reverse("transaction-bulk-apply"),
         {
@@ -573,7 +575,7 @@ def test_apply_writes_previewed_ids_not_rows_imported_later():
         },
     )
     body = preview.content.decode()
-    assert f'name="transaction_id" value="{first.pk}"' in body
+    assert f'name="eligible_id" value="{first.pk}"' in body
     assert 'name="select_matching"' not in body
     second = make_transaction(owner, account, description="Synthetic later", fingerprint="2" * 64)
     apply = client.post(
@@ -772,3 +774,59 @@ def test_undo_refuses_when_a_linked_refund_was_recategorized_by_hand():
     assert purchase.category_id == dine.pk
     assert refund.category_id == grocery.pk
     assert refund.category_source == Transaction.CategorySource.MANUAL
+
+
+def _rows_in_bulk(owner, account, count):
+    batch = ImportBatch.objects.create(
+        account=account, imported_by=owner, source=ImportBatch.Source.HUNTINGTON, source_file_sha256="b" * 64,
+        date_range_start=date(2026, 1, 1), date_range_end=date(2026, 1, 31),
+    )
+    return Transaction.objects.bulk_create([
+        Transaction(
+            account=account, import_batch=batch, transaction_date=date(2026, 1, 10), amount_minor=-1000 - number,
+            description="Synthetic row", source_row_number=number + 1, fingerprint=f"{number:064d}", original_fields={},
+        )
+        for number in range(count)
+    ])
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("skipped", [0, 3], ids=["every row changes", "three rows are skipped"])
+def test_the_preview_page_applies_the_largest_selection_and_sends_each_row_once(skipped):
+    owner = make_person("owner")
+    household = make_household(owner)
+    rows = _rows_in_bulk(owner, make_account(owner), BULK_EDIT_CAP)
+    investment = [row.pk for row in rows[:skipped]]
+    Transaction.objects.filter(pk__in=investment).update(kind=Transaction.Kind.INVESTMENT_ACTIVITY)
+    client = Client()
+    client.force_login(owner.user)
+    preview = post_bulk(client, "transaction-bulk-preview", [row.pk for row in rows],
+                        action=ACTION_CATEGORY, category=str(dining(household).pk))
+    form = OpenForm(client, reverse("transaction-bulk-preview"), preview.content.decode(), "eligible_id")
+
+    ids = [value for name, value in form.fields if name in ("transaction_id", "eligible_id")]
+    applied = form.send()
+
+    assert applied.status_code == 302
+    assert Transaction.objects.filter(category=dining(household)).count() == BULK_EDIT_CAP - skipped
+    assert sorted(map(int, ids)) == sorted(row.pk for row in rows)
+
+
+@pytest.mark.django_db
+def test_the_preview_page_still_refuses_when_a_skipped_row_would_change_by_now():
+    owner = make_person("owner")
+    household = make_household(owner)
+    account = make_account(owner)
+    plain = make_transaction(owner, account, description="Synthetic plain", fingerprint="1" * 64)
+    other = make_transaction(owner, account, description="Synthetic other", fingerprint="2" * 64,
+                             kind=Transaction.Kind.INVESTMENT_ACTIVITY)
+    client = Client()
+    client.force_login(owner.user)
+    preview = post_bulk(client, "transaction-bulk-preview", [plain.pk, other.pk],
+                        action=ACTION_CATEGORY, category=str(dining(household).pk))
+    form = OpenForm(client, reverse("transaction-bulk-preview"), preview.content.decode(), "eligible_id")
+    Transaction.objects.filter(pk=other.pk).update(kind=Transaction.Kind.CASH_FLOW)
+
+    assert form.send().status_code == 302
+
+    assert not Transaction.objects.filter(category=dining(household)).exists()

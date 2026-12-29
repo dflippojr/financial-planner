@@ -366,8 +366,12 @@ def assign_split_part_category(principal, part_id, category_id):
         raise PermissionDenied(DENIED)
     by_id = {item.pk: item for item in locked}
     parent = by_id[parent.pk]
+    # Recheck on the locked rows: an unsplit or a new split saved while this call waited
+    # for the household lock is seen here, and refused as if it came second (#979).
+    part = TransactionSplit.objects.select_for_update().filter(pk=part.pk, transaction=parent).first()
+    if part is None or parent.category_source != Transaction.CategorySource.SPLIT:
+        raise PermissionDenied(DENIED)
     refunds = [by_id[item.pk] for item in refunds]
-    part = TransactionSplit.objects.select_for_update().get(pk=part.pk)
     boundary = CategoryBoundary(person)
     previous_label = _split_history_label(_parts_with_categories(parent), boundary)
     previous_category_ids = category_ids_of([part, *refunds])

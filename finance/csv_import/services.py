@@ -343,11 +343,11 @@ def commit_csv_import(
             # Nothing serialized this import with a concurrent Save calculated
             # balances before the account lock, so the lock query may have
             # waited for it and read a stale answer: check again now.
-            refresh_calculated_balances(person, account.pk)
+            refresh_calculated_balances(person, account.pk, refuse_too_large=True)
         elif account._has_calculated:
             # Save takes the same household lock first, so the lock query
             # started after any concurrent Save committed and its answer is current.
-            refresh_locked_calculated_balances(person, account)
+            refresh_locked_calculated_balances(person, account, refuse_too_large=True)
     counts = {"new_count": preview.new_count, "duplicate_count": preview.duplicate_count,
               "invalid_count": preview.invalid_count, "format": source, "batch_id": batch.pk}
     if new_rows:

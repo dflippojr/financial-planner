@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import logging
 import os
 import secrets
 from datetime import timedelta
@@ -17,7 +19,10 @@ from .lifecycle_services import lock_actor_household
 from .models import Account, AuditEvent, Person, Receipt, Transaction, person_for
 from .account_locks import lock_account
 
+logger = logging.getLogger(__name__)
+
 _REJECTED = "That file could not be attached."
+STORAGE_ERROR = "Upload storage is unavailable. The receipt was not attached. Try again later."
 _TOO_MANY = "A transaction can have at most 5 receipts."
 _MAX_NAME_CHARS = 255
 _JPEG = b"\xff\xd8\xff"
@@ -126,6 +131,20 @@ def sweep_orphan_receipt_files(now=None):
     return removed
 
 
+def _store_file(destination: Path, payload: bytes):
+    """Write the file whole, or leave nothing behind and say that the folder can't take it."""
+    try:
+        receipts_root().mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(payload)
+    except OSError as exc:
+        logger.warning("A receipt could not be stored: %s", errno.errorcode.get(exc.errno or 0, type(exc).__name__))
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass  # What is left has no receipt, so the daily sweep removes it.
+        raise ValidationError(STORAGE_ERROR) from exc
+
+
 @transaction.atomic
 def attach_receipt(principal, transaction_id, uploaded_file) -> Receipt:
     person = _require_person(principal)
@@ -143,8 +162,7 @@ def attach_receipt(principal, transaction_id, uploaded_file) -> Receipt:
     original_name = _safe_original_name(getattr(uploaded_file, "name", "") or "")
     stored_name = _unique_stored_name()
     destination = stored_receipt_path(stored_name)
-    receipts_root().mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(payload)
+    _store_file(destination, payload)
     try:
         receipt = Receipt.objects.create(
             transaction=financial_transaction,

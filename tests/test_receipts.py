@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from io import BytesIO
+import errno
 import os
 from pathlib import Path
 import zipfile
@@ -16,7 +17,7 @@ from finance.alert_services import run_daily_alert_pass
 from finance.csv_import.services import undo_import_batch
 from finance.export import write_export_zip
 from finance.lifecycle_services import delete_account, delete_member_data
-from finance.models import Account, Household, ImportBatch, Membership, Person, Receipt, Transaction, TransactionSplit
+from finance.models import Account, AuditEvent, Household, ImportBatch, Membership, Person, Receipt, Transaction, TransactionSplit
 from finance.receipt_services import (
     attach_receipt,
     receipt_download_name,
@@ -402,3 +403,51 @@ def test_the_sync_container_can_sweep_receipts():
 
     assert "RECEIPTS_DIR: /receipts" in scheduler
     assert "- receipts:/receipts" in scheduler
+
+
+def _blocked_folder(monkeypatch, folder):
+    """The receipts folder can't be made, so nothing can be written in it."""
+    folder.write_text("in the way")
+    return folder.unlink
+
+
+def _full_disk(monkeypatch, folder):
+    """The disk is full after the first bytes of the file."""
+    real_write = Path.write_bytes
+
+    def write_a_part(path, payload):
+        real_write(path, payload[:4])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", write_a_part)
+    return monkeypatch.undo
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("break_storage", [_blocked_folder, _full_disk], ids=["folder", "full disk"])
+def test_a_receipt_that_cannot_be_stored_gets_a_message_and_leaves_nothing(tmp_path, settings, break_storage):
+    folder = tmp_path / "receipts"
+    settings.RECEIPTS_DIR = str(folder)
+    txn = make_transaction(make_person("owner"))
+    client = Client()
+    client.force_login(txn.account.owner.user)
+
+    def send():
+        return client.post(reverse("transaction-receipt-upload", args=(txn.pk,)),
+                           {"receipt": upload_bytes("synthetic-lunch.jpg", JPEG)})
+
+    with pytest.MonkeyPatch.context() as patched:
+        repair = break_storage(patched, folder)
+        refused = send()
+        left = [path.name for path in folder.iterdir()] if folder.is_dir() else []
+        repair()
+
+    assert refused.status_code == 200
+    assert "Upload storage is unavailable. The receipt was not attached. Try again later." in refused.content.decode()
+    assert not Receipt.objects.exists()
+    assert left == []
+    assert not AuditEvent.objects.filter(action=AuditEvent.Action.RECEIPT_ATTACHED).exists()
+
+    assert send().status_code == 302
+    stored = folder / Receipt.objects.get().stored_name
+    assert stored.read_bytes() == JPEG

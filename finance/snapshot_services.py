@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 
 from .audit_services import changed_names, record, snapshot as audit_snapshot
@@ -48,11 +48,14 @@ def _record_snapshot(person, account, snapshot, action, changed=()):
     record(person, action, AuditEvent.TargetType.BALANCE, snapshot.pk, audience={"account": account}, fields=changed)
 
 
-def _refresh_calculated(person, account):
+def _refresh_calculated(person, account, *, refuse_too_large=True):
     # A manual balance may be, or become, the anchor of saved calculated rows (#676).
     from .calculated_balances import refresh_calculated_balances
 
-    refresh_calculated_balances(person, account.pk)
+    try:
+        refresh_calculated_balances(person, account.pk, refuse_too_large=refuse_too_large)
+    except ValidationError as exc:
+        raise SnapshotError(exc.messages[0]) from exc
 
 
 def _apply_manual_fields(person, account, snapshot, *, snapshot_date, amount_minor, note, net_contribution_minor):
@@ -155,4 +158,4 @@ def delete_manual_snapshot(principal, account_id, snapshot_id):
     person = require_person(principal)
     record(person, AuditEvent.Action.RECORD_DELETED, AuditEvent.TargetType.BALANCE, target_id,
            audience={"account": account})
-    _refresh_calculated(person, account)
+    _refresh_calculated(person, account, refuse_too_large=False)

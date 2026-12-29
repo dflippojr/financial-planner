@@ -7,16 +7,20 @@ balance remains. SimpleFIN and manual rows are never changed. Synthetic data onl
 """
 
 from datetime import date
+from html import unescape
 from unittest.mock import patch
 
 import pytest
+from django.core.exceptions import ValidationError
+from django.db import connection
 from django.urls import reverse
+from django.utils import timezone
 
 from finance.calculated_balances import CalculationError, calculate, save_calculated_balances
 from finance.csv_import.parser import read_csv
 from finance.csv_import.services import commit_csv_import, undo_import_batch
 from finance.manual_entry_services import add_manual_transaction, delete_manual_transaction
-from finance.models import Account, AuditEvent, BalanceSnapshot, ImportBatch, Transaction
+from finance.models import Account, AuditEvent, BalanceSnapshot, ImportBatch, Membership, Transaction
 from finance.net_worth import net_worth_report
 from finance.simplefin_services import sync_connection
 from finance.snapshot_services import delete_manual_snapshot, record_manual_snapshot, update_manual_snapshot
@@ -439,3 +443,170 @@ def test_saving_calculated_balances_stays_strict_about_the_audit():
     with pytest.raises(PermissionDenied):
         save_calculated_balances(stranger, checking.pk)
     assert calculated(checking) == []
+
+
+# --- an amount that takes a calculated balance past what can be stored ----------------------
+
+LARGEST = 2**63 - 1
+TOO_LARGE = (
+    "Amount is too large: this account's calculated balances can't go past $92,233,720,368,547,758.07."
+)
+
+
+def _saved_checking(name):
+    owner = make_person(name)
+    checking = checking_with_history(owner)  # 5,000.00 on Oct 31
+    save_calculated_balances(owner, checking.pk)
+    return owner, checking
+
+
+def _ledger(account):
+    return (
+        list(account.transactions.order_by("pk").values_list("pk", "transaction_date", "amount_minor", "status")),
+        list(ImportBatch.objects.filter(account=account).order_by("pk").values_list("pk", "status")),
+        list(BalanceSnapshot.objects.filter(account=account).order_by("pk").values_list("pk", "amount_minor")),
+        AuditEvent.objects.count(),
+    )
+
+
+def _add_page(owner, checking):
+    return signed_in(owner).post(reverse("transaction-add"), {
+        "account": checking.pk, "transaction_date": "2026-10-06", "direction": "out",
+        "amount": "92,233,720,368,547,758.07", "description": "SYNTHETIC TYPO",
+    })
+
+
+def _edit_page(owner, checking):
+    row = checking.transactions.get(transaction_date=date(2026, 10, 20))
+    return signed_in(owner).post(reverse("transaction-edit", args=[row.pk]), {
+        "transaction_date": "2026-10-20", "description": "SYNTHETIC TYPO", "amount": "-92233720368547758.07",
+    })
+
+
+@pytest.mark.parametrize("send", [_add_page, _edit_page], ids=["add", "edit"])
+def test_a_typed_amount_past_the_largest_calculated_balance_names_the_field_and_the_limit(send):
+    owner, checking = _saved_checking("typed-large")
+    before = _ledger(checking)
+
+    response = send(owner, checking)
+
+    assert response.status_code == 200
+    assert TOO_LARGE in unescape(response.content.decode())
+    assert _ledger(checking) == before
+
+
+def test_postgres_refuses_an_amount_whose_day_already_adds_up_to_more_than_can_be_stored():
+    if connection.vendor != "postgresql":
+        pytest.skip("SQLite cannot add up a day past the largest integer; PostgreSQL can")
+    owner, checking = _saved_checking("same-day-large")
+    row = checking.transactions.get(transaction_date=date(2026, 10, 2))
+    assert row.amount_minor < 0
+    before = _ledger(checking)
+
+    with pytest.raises(ValidationError) as refused:
+        add_manual_transaction(owner, checking.pk, transaction_date=row.transaction_date,
+                               amount_minor=-LARGEST, description="SYNTHETIC TYPO")
+
+    assert refused.value.messages == [TOO_LARGE]
+    assert _ledger(checking) == before
+
+
+@pytest.mark.parametrize("in_household", [True, False], ids=["household", "no household"])
+def test_a_file_with_an_amount_past_the_largest_calculated_balance_is_refused_whole(in_household):
+    owner, checking = _saved_checking("file-large")
+    if not in_household:
+        Membership.objects.filter(person=owner).update(ended_at=timezone.now())
+    before = _ledger(checking)
+    content = b"When,Memo,Amount,Currency\n10/06/2026,SYNTHETIC TYPO,-92233720368547758.07,USD\n"
+
+    with pytest.raises(ValidationError) as refused:
+        commit_csv_import(
+            owner.user, checking.pk, content=content, document=read_csv(content), mapping=mapping(),
+            source=ImportBatch.Source.HUNTINGTON, date_range_start=date(2026, 10, 6), date_range_end=date(2026, 10, 6),
+        )
+
+    assert refused.value.messages == [TOO_LARGE]
+    assert _ledger(checking) == before
+
+
+@pytest.mark.parametrize("how", ["record", "record again for its day", "edit"])
+def test_a_recorded_balance_that_takes_a_calculated_one_too_far_is_refused(how):
+    owner = make_person("anchor-large")
+    checking = checking_with_history(owner)  # 5,000.00 on Oct 31
+    # The balance of Jul 31 comes out as the largest that can be stored.
+    add_manual_transaction(owner, checking.pk, transaction_date=date(2026, 10, 6),
+                           amount_minor=-(LARGEST - 523_000), description="SYNTHETIC LARGE")
+    save_calculated_balances(owner, checking.pk)
+    assert (date(2026, 7, 31), LARGEST) in calculated(checking)
+    if how != "record":
+        BalanceSnapshot.objects.filter(account=checking).exclude(source=CALCULATED).update(source=MANUAL)
+    before = _ledger(checking)
+    data = {"snapshot_date": "2026-10-30" if how == "record" else "2026-10-31", "amount": "5000.01"}
+    url = reverse("account-balances", args=[checking.pk])
+    if how == "edit":
+        anchor = BalanceSnapshot.objects.get(account=checking, source=MANUAL)
+        url = reverse("account-snapshot-edit", args=[checking.pk, anchor.pk])
+
+    response = signed_in(owner).post(url, data)
+
+    assert response.status_code == 200
+    assert TOO_LARGE in unescape(response.content.decode())
+    assert _ledger(checking) == before
+
+
+def test_the_calculate_page_says_why_a_balance_is_too_large_to_save():
+    owner = make_person("calculate-large")
+    checking = checking_with_history(owner)
+    add_manual_transaction(owner, checking.pk, transaction_date=date(2026, 10, 6),
+                           amount_minor=-LARGEST, description="SYNTHETIC LARGE")
+    client = signed_in(owner)
+    url = reverse("account-balances-calculate", args=[checking.pk])
+    message = "Past balances cannot be calculated: one of them would go past $92,233,720,368,547,758.07."
+
+    assert message in unescape(client.get(url).content.decode())
+    assert message in unescape(client.post(url, follow=True).content.decode())
+    assert calculated(checking) == []
+
+
+def test_a_removal_never_stops_at_a_calculated_balance_that_is_too_large():
+    """Without one of two large amounts that cancel out no balance can be stored, so the calculated rows go."""
+    owner, checking = _saved_checking("remove-large")
+    large = [
+        add_manual_transaction(owner, checking.pk, transaction_date=date(2026, 10, 6),
+                               amount_minor=amount, description="SYNTHETIC LARGE")
+        for amount in (LARGEST, -LARGEST)
+    ]
+    assert calculated(checking) != []
+
+    delete_manual_transaction(owner, large[0].pk)
+    assert calculated(checking) == expected(checking) == []
+
+
+def test_deleting_a_manual_balance_never_stops_at_a_calculated_balance_that_is_too_large():
+    """The next balance then counts back over the large amount, which came after the deleted one."""
+    owner, checking = _saved_checking("delete-large")
+    earlier = record_manual_snapshot(owner, checking.pk, snapshot_date=date(2026, 10, 5), amount_minor=400_000)
+    add_manual_transaction(owner, checking.pk, transaction_date=date(2026, 10, 6),
+                           amount_minor=-LARGEST, description="SYNTHETIC LARGE")
+    assert calculated(checking) != []
+
+    delete_manual_snapshot(owner, checking.pk, earlier.pk)
+
+    assert not BalanceSnapshot.objects.filter(pk=earlier.pk).exists()
+    assert calculated(checking) == expected(checking) == []
+
+
+def test_a_sync_with_an_amount_past_the_largest_calculated_balance_stores_its_rows():
+    owner = make_person("sync-large")
+    checking = make_account(owner)
+    connection = harness.link_simplefin(owner, checking, date(2026, 8, 1))
+    first = [(1, (date(2026, 8, 5), -10_000)), (2, (date(2026, 9, 10), 200_000))]
+    _sync(owner, connection, _sync_payload(first, balance=100_000, balance_day=date(2026, 11, 3)))
+    save_calculated_balances(owner, checking.pk)
+    payload = _sync_payload([*first, (3, (date(2026, 11, 2), 0))], balance=100_000, balance_day=date(2026, 11, 4))
+    payload["accounts"][0]["transactions"][-1]["amount"] = "-92233720368547758.07"
+
+    _sync(owner, connection, payload)
+
+    assert checking.transactions.filter(amount_minor=-LARGEST).count() == 1
+    assert calculated(checking) == expected(checking) == []

@@ -2,6 +2,7 @@ from calendar import month_name
 from decimal import Decimal
 from urllib.parse import urlencode
 
+from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import prefetch_related_objects
 from django.http import Http404
@@ -13,6 +14,7 @@ from django.views.decorators.http import require_http_methods
 from .access import request_person as _person
 from .access import service_or_404
 from .budget_services import (
+    BUDGET_ARCHIVED,
     NEAR_LIMIT_PERCENT,
     amount_for,
     budget_coverage,
@@ -130,8 +132,14 @@ def budget_edit(request, budget_id):
     prefetch_related_objects([budget], "amounts")  # The save compares with the amounts as read here.
     month = parse_month(request.GET.get("month") or request.POST.get("month"))
     if request.method == "POST":
-        saved, page = _save_budget_page(request, person, budget, month)
-        if saved:
+        archived = budget.status == Budget.Status.ARCHIVED
+        if not archived:
+            saved, page = _save_budget_page(request, person, budget, month)
+            # The save read the budget again under its locks.
+            archived = not saved and budget.status == Budget.Status.ARCHIVED
+        if archived:
+            messages.error(request, BUDGET_ARCHIVED)
+        if archived or saved:
             return redirect(_list_url(month))
     else:
         page = new_page("budget", budget_page_values(budget, month), _form(request, person, instance=budget, month=month))

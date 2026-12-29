@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection
 from django.test import Client
 from django.urls import reverse
@@ -681,10 +681,11 @@ def _budget_and_earlier_copy():
 def test_amount_edit_starts_from_the_stored_status():
     ann, ben, budget, earlier, data = _budget_and_earlier_copy()
     set_budget_archived(ben, budget, True)
-    save_budget(ann, data, budget=earlier)
+    with pytest.raises(ValidationError, match="This budget is archived, so the amount was not saved."):
+        save_budget(ann, data, budget=earlier)
     budget.refresh_from_db()
     assert budget.status == Budget.Status.ARCHIVED and budget.archived_at is not None
-    assert amount_for(budget, date(2026, 12, 1)) == 12_000
+    assert amount_for(budget, date(2026, 12, 1)) == 10_000
 
 
 @pytest.mark.django_db

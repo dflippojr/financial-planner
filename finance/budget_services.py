@@ -49,6 +49,7 @@ def validate_budget_month(value, *, today=None):
 
 
 DUPLICATE_BUDGET = "An active budget already exists for this category and scope."
+BUDGET_ARCHIVED = "This budget is archived, so the amount was not saved."
 
 
 def parse_month(raw, *, today=None):
@@ -612,7 +613,8 @@ def save_budget(principal, payload, *, budget=None, page=None):
 
     An edit starts from the budget as stored. It writes the amount when it differs from
     the one read before the locks, or when the month has no amount of its own yet.
-    `page` is the OpenedPage the edit came from; it stops the save to ask.
+    `page` is the OpenedPage the edit came from; it stops the save to ask. An archived
+    budget is refused before that, as no answer could save it.
     """
     try:
         with transaction.atomic():
@@ -632,6 +634,8 @@ def _save_budget(principal, payload, budget, page):
         payload = changes_on_stored(payload, shown, budget, (("scope",),))
         stored = stored_columns(budget)
         check_can_edit(person, budget)
+        if budget.status == Budget.Status.ARCHIVED:
+            raise ValidationError(BUDGET_ARCHIVED)
         if page is not None:
             page.check(budget_page_values(budget, payload["effective_month"]))
         if budget.scope != payload.get("scope", budget.scope) and budget.owner_id != person.pk:
