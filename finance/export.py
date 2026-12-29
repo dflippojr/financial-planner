@@ -389,10 +389,13 @@ recurring_series.csv / recurring_series.json
   cadence_answered_on is the date of the bill's newest charge when a member
   last chose its cadence or said that it stays, empty when nobody did.
   cadence_chosen_on is that date for the last time a member chose one.
-  cadence_declined is a JSON object mapping each other cadence at which the
-  charges came at such an answer, or as the member made the series, to the
-  date of the first charge that did. cadence_misfit_from is the date from
-  which the charges did not come at the cadence then, empty when they did.
+  cadence_declined is a JSON object with an entry for each other cadence at
+  which the charges came at such an answer, or as the member made the
+  series. In it, since is the date of the first charge that did, beside lists
+  the dates of the charges that the answer put beside the bill, and
+  own_dates_stay says whether those on the bill's own dates stayed in it.
+  cadence_misfit_from is the date from which the charges did not come at the
+  cadence then, empty when they did.
 
 recurring_exclusions.csv / recurring_exclusions.json
   Transaction ids this member excluded from recurring detection.

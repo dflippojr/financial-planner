@@ -1,4 +1,4 @@
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -515,27 +515,33 @@ def may_be_twice_a_month(dates):
 
 
 def latest_run(dates, cadence):
-    """How many of the latest of `dates`, oldest first, come at `cadence` with no other charge between them."""
-    count = min(len(dates), 1)
-    while count < len(dates) and _on_fixed_dates(dates[-count - 1 :], cadence):
+    """How many of the latest of `dates`, oldest first, come at `cadence` with no other charge between them.
+
+    Several on one day are all in it or all not.
+    """
+    days = sorted(set(dates))
+    count = min(len(days), 1)
+    while count < len(days) and _on_fixed_dates(days[-count - 1 :], cadence):
         count += 1
-    return count
+    return sum(on >= days[-count] for on in dates) if days else 0
 
 
 def cadence_of_latest(dates, current, *, to_ask=True):
     """(another cadence than `current` that the latest of `dates` show, how many do), or (None, 0).
 
-    With to_ask, not every two weeks while the charges may also come twice a month.
+    With to_ask, not every two weeks while the charges may also come twice a month. Several on one day
+    count as one for whether they are enough, and all go with that day.
     """
+    days = sorted(set(dates))
     for cadence in CADENCE_ORDER:
         if cadence == current:
             continue
-        count = latest_run(dates, cadence)
+        count = latest_run(days, cadence)
         if count < ENOUGH_CHARGES[cadence]:
             continue
-        if to_ask and cadence == RecurringSeries.Cadence.BIWEEKLY and may_be_twice_a_month(dates[-count:]):
+        if to_ask and cadence == RecurringSeries.Cadence.BIWEEKLY and may_be_twice_a_month(days[-count:]):
             continue
-        return cadence, count
+        return cadence, sum(on >= days[-count] for on in dates)
     return None, 0
 
 
@@ -549,6 +555,16 @@ def misfit_since(dates, cadence):
 REMEMBERED = ("cadence_declined", "cadence_misfit_from")
 
 
+def declined(since=None, beside=(), *, own_dates_stay=False):
+    """What `cadence_declined` holds for one other cadence.
+
+    `since` is the date of the first charge that came at it as the member was asked or made the series,
+    None when they were not asked. `beside` are the dates of the charges that the answer put beside the
+    bill, one for each. With own_dates_stay those on the bill's own dates stayed in it.
+    """
+    return {"since": since and since.isoformat(), "beside": [on.isoformat() for on in sorted(beside)], "own_dates_stay": own_dates_stay}
+
+
 def charges_show(dates, cadence):
     """What charges on `dates`, oldest first, show instead of `cadence`: what a series stores at a member's choice.
 
@@ -560,7 +576,7 @@ def charges_show(dates, cadence):
     if other is None:
         return {}, misfit
     since = dates[-count]
-    return {other: since.isoformat()}, min(since, misfit or since)
+    return {other: since}, min(since, misfit or since)
 
 
 def _confidence_and_reasons(chain, cadence):
@@ -1232,13 +1248,16 @@ def on_its_dates(cadence, before, rows):
 
 
 def charges_on_schedule(series, held, rows):
-    """The ids among `rows`, charges of one merchant, that detection finds at the bill's cadence with one in `held`."""
+    """The ids among `rows`, charges of one merchant, that detection finds at the bill's cadence with one in `held`.
+
+    With nothing in `held`, as after an undone import, those of any chain at that cadence.
+    """
     chains, _skipped = detect_recurring_series_with_skips(rows)
     found = [set(chain.transaction_ids) for chain in chains if chain.cadence == series.cadence]
-    return set().union(*(ids for ids in found if ids & held))
+    return set().union(*(ids for ids in found if ids & held or not held))
 
 
-def _own_dates_count(series, cadence, run):
+def own_dates_count(series, cadence, run):
     """Whether charges of `run`, at another cadence, on the bill's own dates can be the bill's, and the rest a second bill.
 
     So they can where the other cadence takes in all of the bill's dates, or while they may come twice a month.
@@ -1259,183 +1278,237 @@ def stay_without_a_yes(series, held, rows, cadence, run):
     """
     until = charge_order(run[0])
     before = [row for row in rows if charge_order(row) <= until]
-    scheduled = charges_on_schedule(series, held, before)
+    # The first of `run` can hide the bill's own cadence, when it makes a chain at a third one with these.
+    scheduled = charges_on_schedule(series, held, before) or charges_on_schedule(series, held, before[:-1])
     if not scheduled:
         return None
     stay = scheduled | {row.pk for row in before if row.pk in held and charge_order(row) < until}
-    if _own_dates_count(series, cadence, run):
+    if own_dates_count(series, cadence, run):
         stay |= on_its_dates(series.cadence, [row for row in before if row.pk in stay], run)
     return stay
 
 
-def _follows(cadence, dates, on):
-    """Whether a charge on `on` comes at `cadence` after those on `dates`, one skipped period included."""
-    return bool(dates) and step_slops([*dates, on], cadence)[-1][0] <= cadence_tolerance_days(cadence)
+def refused_among(cadence, dates, rows, elsewhere=()):
+    """(those of `rows`, in charge_order, that an answer put beside the bill on `dates`, the dates left without one).
+
+    A date stands in `dates` once for each such charge. The charge on it is the one, of two that day
+    the one stored first, as they are alike. When there is none, as after its day was corrected, the
+    nearest one within the cadence's tolerance stands for it, unless a series in `elsewhere` holds that.
+    """
+    on_day = defaultdict(list)
+    for row in rows:
+        on_day[row.transaction_date].append(row)
+    found, missing = [], sorted(dates)
+    tolerance = cadence_tolerance_days(cadence)
+    for apart in sorted(range(-tolerance, tolerance + 1), key=abs):
+        without = []
+        for on in missing:
+            there = [row for row in on_day[on + timedelta(days=apart)] if not apart or row.pk not in elsewhere]
+            if there:
+                on_day[there[0].transaction_date].remove(there[0])
+                found.append(there[0])
+            else:
+                without.append(on)
+        missing = without
+    return found, missing
+
+
+def dates_beside(series):
+    """{another cadence: the dates of the charges at it that answers put beside the bill}."""
+    return {
+        cadence: [date.fromisoformat(on) for on in said["beside"]]
+        for cadence, said in (series.cadence_declined or {}).items()
+        if said["beside"]
+    }
+
+
+def _comes_next(cadence, dates, on):
+    """Whether a charge on `on` comes at `cadence` after those before it on `dates`, one skipped period included."""
+    before = dates[: bisect_left(dates, on)][-ANCHOR_CHARGES - 2 :]  # A step depends on no older ones.
+    return bool(before) and step_slops([*before, on], cadence)[-1][0] <= cadence_tolerance_days(cadence)
 
 
 def _on_a_date_of(cadence, dates, on):
-    """Whether `on` is about one of the dates that charges on `dates` go on to at `cadence`, however many are missing."""
-    due, anchor = dates[-1], _anchor_day(dates[-ANCHOR_CHARGES:], cadence)
-    while due is not None and due < on - timedelta(days=cadence_tolerance_days(cadence)):
-        due = add_cadence(due, cadence, anchor)
-    return due is not None and abs((on - due).days) <= cadence_tolerance_days(cadence)
+    """Whether `on` is about a date that the charges before it on `dates` go on to, however many are missing."""
+    before = dates[: bisect_left(dates, on)][-ANCHOR_CHARGES:]
+    if not before:
+        return False
+    tolerance = cadence_tolerance_days(cadence)
+    if cadence in WEEK_STEP_DAYS:
+        late = (on - before[-1]).days % WEEK_STEP_DAYS[cadence]
+        return min(late, WEEK_STEP_DAYS[cadence] - late) <= tolerance
+    start, day = _anchored(before[-1], cadence, _anchor_day(before, cadence))
+    step = MONTH_STEPS[cadence]
+    periods = ((on.year - start.year) * 12 + on.month - start.month) // step
+    for count in range(max(periods - 1, 1), periods + 2):
+        try:
+            due = _on_day(add_months(start, count * step), day)
+        except (OverflowError, ValueError):  # Past the calendar's end.
+            return False
+        if abs((on - due).days) <= tolerance:
+            return True
+    return False
 
 
-def _own_since_the_answer(series, by_hand, own, beside, own_first, later):
-    """The ids among `later`, the charges since the answer, oldest first, that are the bill's.
+def _is_taken(cadence, dates, on):
+    """Whether one of the charges on `dates` stands for the same period of `cadence` as one on `on`."""
+    index = bisect_left(dates, on)
+    return any(abs((near - on).days) <= cadence_tolerance_days(cadence) for near in dates[max(index - 1, 0) : index + 1])
 
-    `own` are the dates of the bill's charges up to the answer, and `beside` those of the charges that
-    the answer put beside it, by their cadence. Only the charges before a charge decide about it, and
-    not where a refresh has put it, so it makes no difference how often one ran. One in `by_hand`
-    is the bill's.
 
-    One that fits both goes beside the bill: without it the others would miss one, and when the bill
-    has a charge of its own at about that time, that one is still there for it. For the cadences in
-    `own_first` it is the bill's. One that fits the bill only after several missing charges is the
-    bill's once the next one comes too. Three in a row at the bill's cadence are always the bill's.
+def _own_after_an_answer(series, by_hand, elsewhere, rows):
+    """(the ids of the bill's charges among `rows`, those that an answer put beside it), or None.
+
+    `rows` are all charges that could be the bill's, in charge_order, also those that another
+    series holds (`elsewhere`, by which), so it makes no difference what the member does with the suggestion.
+    None when nothing is beside the bill because of an answer: detection decides as ever.
+
+    What the answer put beside the bill stays there. Another charge is the bill's when it comes on one
+    of its dates and not as the next of the others too: without that one they would miss one. At a cadence
+    that the bill never came at, that takes the next date or the one after it. Where charges
+    on the bill's own dates stay in it, one that fits both is the bill's. So are three in a row at its
+    cadence. A period that has its charge takes no second one.
     """
-    found, seen, own, waiting = set(), [], list(own), None
-    for row in later:
-        on, before = row.transaction_date, seen[-1] if seen else None
-        if before is None or before.transaction_date != on:  # Two on one day count once in a row of three.
-            seen.append(row)
-        after_other = [before.transaction_date] if before is not None and before.pk not in found else []
-        fits = {
-            cadence
-            for cadence, dates in beside.items()
-            if _follows(cadence, dates, on) or _follows(cadence, after_other, on)
-        }
-        if row.pk in by_hand or (fits <= own_first and _follows(series.cadence, own, on)):
-            found.add(row.pk)
-            own.append(on)
-            continue
-        if not fits and _on_a_date_of(series.cadence, own, on):
-            if waiting is not None and _follows(series.cadence, [waiting.transaction_date], on):
-                found |= {waiting.pk, row.pk}
-                own += [waiting.transaction_date, on]
-                continue
-            waiting = row
-        for cadence in fits:
-            beside[cadence].append(on)
-        count = latest_run([one.transaction_date for one in seen], series.cadence)
-        if count >= MIN_DETECTED_CHARGES:
-            found |= {one.pk for one in seen[-count:] if one.transaction_date not in own}
-            own = sorted({*own, *(one.transaction_date for one in seen[-count:])})
-    return found
-
-
-def _own_after_an_answer(series, by_hand, rows):
-    """(the ids of the bill's charges, those that the answer put beside it), or None.
-
-    `rows` are the charges that could be the bill's own, oldest first.
-
-    None when no answer put a charge beside the bill, so that detection decides as ever. What an answer
-    stores tells since when charges came at another cadence and how far it reached. A charge in
-    between that the bill does not hold was put beside it, and stays there until the member says otherwise.
-    """
-    held = _member_transaction_ids(series)
-    answered = series.cadence_answered_on
-    if answered is None and series.cadence_declined:  # Made by hand: its charges are the answer.
-        answered = max((row.transaction_date for row in rows if row.pk in held), default=None)
-    if answered is None:
-        return None
-    known = [row for row in rows if row.transaction_date <= answered]
-    since = {cadence: date.fromisoformat(on) for cadence, on in (series.cadence_declined or {}).items()}
-    since.pop(series.cadence, None)
-    if not since:  # Too few to ask about, so nothing about them is stored.
-        cadence, count = cadence_of_latest([row.transaction_date for row in known], series.cadence, to_ask=False)
-        since = {cadence: known[-count].transaction_date} if cadence else {}
-    own, beside, own_first = {row.pk for row in known if row.pk in held}, {}, set()
-    if not own:
-        return None
-    for cadence, on in since.items():
-        run = [row for row in known if row.transaction_date >= on]
-        if run:
-            own |= stay_without_a_yes(series, held, known, cadence, run) or set()
-            beside[cadence] = run
-            if _own_dates_count(series, cadence, run):
-                own_first.add(cadence)
-    beside = {cadence: [row.transaction_date for row in run if row.pk not in own] for cadence, run in beside.items()}
+    listed = dates_beside(series)
+    free = [row for row in rows if row.pk not in by_hand]
+    added = {row.transaction_date for row in rows if row.pk in by_hand}
+    out, placed, beside = set(), {}, {}
+    for cadence, dates in listed.items():
+        found, missing = refused_among(cadence, dates, free, elsewhere)
+        out |= {row.pk for row in found}
+        placed[cadence] = sorted(row.transaction_date for row in found)
+        # A date whose charge is gone, as after an undone import, still counts; one the member put into the bill does not.
+        beside[cadence] = sorted([*placed[cadence], *(on for on in missing if on not in added)])
     if not any(beside.values()):
         return None
-    dates = [row.transaction_date for row in known if row.pk in own]
-    refused = {row.pk for row in known if row.transaction_date >= min(since.values()) and row.pk not in own}
-    return own | _own_since_the_answer(series, by_hand, dates, beside, own_first, rows[len(known) :]), refused
+    own_first = {cadence for cadence in listed if series.cadence_declined[cadence]["own_dates_stay"]}
+    sides = set().union(*(elsewhere.get(pk, ()) for pk in out))
+    first = min(min(dates) for dates in listed.values())
+    # The change starts from the bill's last charge before them, also for a charge whose day was corrected since.
+    start = max((on for on in added if on < first), default=first - timedelta(days=1))
+    before = [row for row in rows if row.transaction_date <= start and row.pk not in elsewhere]
+    held = {row.pk for row in before} & (by_hand | _member_transaction_ids(series))
+    own = by_hand | held | charges_on_schedule(series, held, before)
+    # One that went beside the bill and that the member added since does not say which dates are the bill's.
+    theirs = set().union(*listed.values())
+    dates = [row.transaction_date for row in rows if row.pk in own and row.transaction_date not in theirs]
+    # A cadence set by hand that the bill never came at meets a later charge after a gap only by chance.
+    never = len(dates) > 1 and not any(_comes_next(series.cadence, dates[:at], dates[at]) for at in range(1, len(dates)))
+    on_its_date = _comes_next if never else _on_a_date_of
+    seen = []
+    for row in rows:
+        on = row.transaction_date
+        if on <= start:
+            continue
+        if not seen or seen[-1].transaction_date != on:  # Two on one day count once in a row of three.
+            seen.append(row)
+        holders = elsewhere.get(row.pk)
+        if row.pk in own or row.pk in out or (holders and not holders & sides):  # Another bill's says nothing here.
+            continue
+        # The others can go on after a longer gap too: then the one before shows their pace.
+        previous = [one.transaction_date for one in seen[-2:-1] if one.pk not in own]
+        fits = {
+            cadence
+            for cadence in beside
+            if any(_comes_next(cadence, others, on) for others in ([start, *beside[cadence]], previous))
+            and not _is_taken(cadence, placed[cadence], on)
+        }
+        if not holders and fits <= own_first and on_its_date(series.cadence, dates, on) and not _is_taken(series.cadence, dates, on):
+            own.add(row.pk)
+            insort(dates, on)
+            seen[-1] = row  # Of two on this day it is the bill's.
+            on_its_date = _on_a_date_of
+        else:
+            for cadence in fits:
+                insort(beside[cadence], on)
+                insort(placed[cadence], on)
+        latest = seen[-MIN_DETECTED_CHARGES:]
+        if len(latest) == MIN_DETECTED_CHARGES and not out & {one.pk for one in latest}:
+            if _on_fixed_dates([one.transaction_date for one in latest], series.cadence):
+                own |= {one.pk for one in latest}
+                dates = sorted({*dates, *(one.transaction_date for one in latest)})
+                on_its_date = _on_a_date_of
+    return own - set(elsewhere), out
 
 
-def _keep_apart_after_a_no(person, confirmed, detected, rows_by_pk):
-    """Give a bill whose member said no to another cadence its own charges, and leave the rest beside it (#1070).
+def _split_after_an_answer(person, confirmed, detected, skipped, rows_by_pk):
+    """Give each bill with an answer that put charges beside it its own charges first (#1070).
 
-    Otherwise the chain that shares charges with both would go to one of them whole,
-    whatever the member answered.
+    Returns (the chains of all other charges, {a bill's own chain: that bill}, {the id of a charge that an answer put beside a bill: that bill}).
+    Without it, the chain that shares charges with the bill and with the suggestion would go to one
+    of them whole, whatever the member answered.
     """
-    answered = [series for series in confirmed if series.cadence_declined or series.cadence_answered_on]
+    answered = [series for series in confirmed if series.cadence_answered_on and dates_beside(series)]
     if not answered:
-        return detected
-    chosen = RecurringSeriesMember.objects.filter(series__person=person, series__is_active=True).filter(
-        Q(series__status__in=(RecurringSeries.Status.CONFIRMED, RecurringSeries.Status.DISMISSED))
-        | Q(source=RecurringSeriesMember.Source.MANUAL)
-    )
-    holders = list(chosen.values_list("transaction_id", "series_id", "source"))
+        return detected, {}, {}
+    elsewhere, by_hand = defaultdict(set), defaultdict(set)
+    chosen = Q(series__status__in=(RecurringSeries.Status.CONFIRMED, RecurringSeries.Status.DISMISSED))
+    manual = RecurringSeriesMember.Source.MANUAL
+    for pk, holder, source in RecurringSeriesMember.objects.filter(
+        chosen | Q(source=manual), series__person=person, series__is_active=True
+    ).values_list("transaction_id", "series_id", "source"):
+        elsewhere[pk].add(holder)
+        if source == manual:
+            by_hand[holder].add(pk)
+    by_merchant = _group_by_merchant(rows_by_pk.values())
+    own_chains, refused, taken, merchants = {}, {}, set(), set()
     for series in answered:
-        elsewhere = {pk for pk, holder, _source in holders if holder != series.pk}
-        by_hand = {pk for pk, holder, source in holders if holder == series.pk and source == RecurringSeriesMember.Source.MANUAL}
-        held = _member_transaction_ids(series)
-        rows = sorted(
-            (
-                row
-                for row in rows_by_pk.values()
-                if row.pk in held
-                or (
-                    row.pk not in elsewhere
-                    and row.currency == series.currency
-                    and _in_confirmed_amount_band(series.typical_amount_minor, row.amount_minor)
-                    and merchant_key(row.description) == series.merchant_key
-                )
-            ),
-            key=charge_order,
-        )
-        shares = _own_after_an_answer(series, by_hand, rows)
+        if series.merchant_key in skipped:
+            continue
+        held = by_hand[series.pk] & rows_by_pk.keys()
+        others = {pk: holders - {series.pk} for pk, holders in elsewhere.items() if holders != {series.pk}}
+        rows = [
+            row
+            for row in by_merchant.get(series.merchant_key, ())
+            if row.pk not in taken
+            and row.currency == series.currency
+            and _in_confirmed_amount_band(series.typical_amount_minor, row.amount_minor)
+        ]
+        rows = sorted({*rows, *(rows_by_pk[pk] for pk in held)}, key=charge_order)
+        shares = _own_after_an_answer(series, held, others, rows)
         if shares is None:
             continue
-        own, refused = shares
-        around = {row.pk for row in rows}
-        # Its charges and those beside it are chained anew, each by themselves; another bill's chain only loses the bill's.
-        mixed = [item for item in detected if around & set(item.transaction_ids)]
-        detected = [item for item in detected if item not in mixed]
-        detected.append(_detected_series(series.merchant_key, series.cadence, [rows_by_pk[pk] for pk in own]))
-        rest = around - own
-        for item in mixed:
-            ids = set(item.transaction_ids) - own
-            if ids & elsewhere:
-                _detect_for_merchant(item.merchant_key, [rows_by_pk[pk] for pk in item.transaction_ids if pk in ids], detected)
-                rest -= ids
-            else:
-                rest |= ids
-        chains = chains_in(series, sorted((rows_by_pk[pk] for pk in rest), key=charge_order))
-        detected += _with_the_ones_left(chains, refused & rest, rows_by_pk)
-    return detected
+        own, out = shares
+        if own:
+            own_chains[_detected_series(series.merchant_key, series.cadence, [rows_by_pk[pk] for pk in own])] = series
+        taken |= own
+        refused |= dict.fromkeys(out, series)
+        merchants |= {series.merchant_key, *(merchant_key(rows_by_pk[pk].description) for pk in own)}
+    if not merchants:
+        return detected, {}, {}
+    rest = [row for key in merchants for row in by_merchant[key] if row.pk not in taken]
+    found, _skipped = detect_recurring_series_with_skips(rest)
+    return [item for item in detected if item.merchant_key not in merchants] + found, own_chains, refused
 
 
-def _with_the_ones_left(chains, refused, rows_by_pk):
+def with_the_ones_left(chains, refused, rows_by_pk):
     """`chains`, where each charge that an answer put beside a bill and that is in none of them is in the nearest one.
 
-    As the charges on the bill's own dates stay in the bill, one before a gap can miss the chain of the later ones.
+    As the charges on the bill's own dates stay in the bill, one before a gap can miss the chain of
+    the later ones. The second of two charges on one day is in no chain either.
     """
-    left = refused - {pk for chain in chains for pk in chain.transaction_ids}
-    if not chains:
+    left = refused - _used_transaction_ids(chains)
+    keys = {merchant_key(rows_by_pk[pk].description) for pk in left}
+    near = [chain for chain in chains if chain.merchant_key in keys and refused & set(chain.transaction_ids)]
+    if not near:
         return chains
     joining = defaultdict(set)
     for pk in left:
         on = rows_by_pk[pk].transaction_date
-        near = [min(abs((rows_by_pk[one].transaction_date - on).days) for one in chain.transaction_ids) for chain in chains]
-        joining[near.index(min(near))].add(pk)
+        gaps = [min(abs((rows_by_pk[one].transaction_date - on).days) for one in chain.transaction_ids) for chain in near]
+        joining[near[gaps.index(min(gaps))]].add(pk)
     return [
-        _detected_series(chain.merchant_key, chain.cadence, [rows_by_pk[pk] for pk in {*chain.transaction_ids, *joining[index]}])
-        if joining[index]
+        _detected_series(chain.merchant_key, chain.cadence, [rows_by_pk[pk] for pk in {*chain.transaction_ids, *joining[chain]}])
+        if chain in joining
         else chain
-        for index, chain in enumerate(chains)
+        for chain in chains
     ]
+
+
+def _not_refusing(series_list, item, refused):
+    """The series whose member did not say no to one of the chain's charges (`refused`: {such a charge: the bill})."""
+    out = {refused[pk].pk for pk in item.transaction_ids if pk in refused}
+    return [series for series in series_list if series.pk not in out]
 
 
 def _overlapping_owner(series_list, item):
@@ -1536,27 +1609,32 @@ def _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerpri
                 chains.append((item, settled))
 
 
-def _apply_overlapping_detections(confirmed, open_rows, detected, *, dismissed_fingerprints, kept_ids):
+def _apply_overlapping_detections(confirmed, open_rows, detected, *, own_chains, refused, dismissed_fingerprints, kept_ids):
     """Attach every overlapping chain for a series before pruning detected members.
 
     Refresh detects $100 and $130 as two clusters. After a merge both still
     overlap the surviving series; applying either cluster with deletion would
     drop the other amount's detected members and undo the merge. Chains that
     must not share a bill were split before, by _keep_side_by_side_apart.
+    `own_chains` says which bill a chain was worked out for, also when it holds none of the charges now.
     """
     pending = defaultdict(list)
     unmatched = []
     owners = confirmed + open_rows
     for item in detected:
-        if item.fingerprint in dismissed_fingerprints:
+        overlap = own_chains.get(item)
+        if overlap is None and item.fingerprint in dismissed_fingerprints:
             continue
-        overlap = _preferred_owner(confirmed, owners, item)
+        overlap = overlap or _preferred_owner(
+            _not_refusing(confirmed, item, refused), _not_refusing(owners, item, refused), item
+        )
         if overlap is None:
             unmatched.append(item)
             continue
         pending[overlap.pk].append(item)
     by_pk = {series.pk: series for series in owners}
-    for series_pk, items in pending.items():
+    first = {series.pk for series in own_chains.values()}  # A suggestion can take only what its bill has let go.
+    for series_pk, items in sorted(pending.items(), key=lambda entry: entry[0] not in first):
         series = by_pk[series_pk]
         _release_from_open_rows(series, items, open_rows)
         preserve_identity = any(
@@ -2185,15 +2263,18 @@ def _write_detected(person, candidates, detected, skipped, signature, stored, *,
     kept_ids = {series.pk for series in existing if series.status == RecurringSeries.Status.DISMISSED}
     open_by_fingerprint = {series.fingerprint: series for series in open_rows}
     rows_by_pk = {row.pk: row for row in candidates}
+    detected, own_chains, refused = _split_after_an_answer(person, confirmed, detected, skipped, rows_by_pk)
     detected = _untangle_detected(detected, _confirmed_charges(person), rows_by_pk)
     # The parts of a cut chain are shorter than it was, so sort again.
     detected = _cut_at_dismissed_gaps(detected, _dismissed_holders(person), rows_by_pk)
-    detected = sorted(_keep_apart_after_a_no(person, confirmed, detected, rows_by_pk), key=_chain_order)
+    detected = sorted(with_the_ones_left(detected, set(refused), rows_by_pk) + [*own_chains], key=_chain_order)
     detected = _keep_side_by_side_apart(confirmed, open_rows, detected, dismissed_fingerprints, rows_by_pk)
     unmatched = _apply_overlapping_detections(
         confirmed,
         open_rows,
         detected,
+        own_chains=own_chains,
+        refused=refused,
         dismissed_fingerprints=dismissed_fingerprints,
         kept_ids=kept_ids,
     )
@@ -2202,7 +2283,7 @@ def _write_detected(person, candidates, detected, skipped, signature, stored, *,
             person,
             item,
             dismissed_fingerprints=dismissed_fingerprints,
-            confirmed=confirmed,
+            confirmed=_not_refusing(confirmed, item, refused),
             open_rows=open_rows,
             open_by_fingerprint=open_by_fingerprint,
             kept_ids=kept_ids,
@@ -2295,11 +2376,61 @@ def _give_chosen_cadence(person, series):
         series.cadence = latest.cadence
         series.cadence_answered_on = series.cadence_chosen_on = latest.cadence_chosen_on
         # What that choice was about, and not what the other member said no to since.
-        until, declined = latest.cadence_chosen_on, latest.cadence_declined or {}
-        series.cadence_declined = {cadence: on for cadence, on in declined.items() if on < until.isoformat()}
+        until = latest.cadence_chosen_on.isoformat()
+        series.cadence_declined = {
+            cadence: said | {"beside": [on for on in said["beside"] if on < until]}
+            for cadence, said in (latest.cadence_declined or {}).items()
+            if min([*said["beside"], said["since"] or until]) < until
+        }
         misfit = latest.cadence_misfit_from
-        series.cadence_misfit_from = misfit if misfit is not None and misfit < until else None
+        series.cadence_misfit_from = misfit if misfit is not None and misfit < latest.cadence_chosen_on else None
+        keep_seen_dates(series)
         series.save(update_fields=("cadence", "cadence_answered_on", "cadence_chosen_on", *REMEMBERED, "updated_at"))
+
+
+def keep_seen_dates(series):
+    """Keep of a bill's answer only dates of charges that its owner sees now, and that can still be beside it (#1070).
+
+    The data export shows these dates, so a date of another member's private charge would tell its owner
+    about it. A charge that the bill holds by now is not beside it any more, so the list never outgrows the charges.
+    """
+    rows = [
+        row
+        for row in candidate_queryset(series.person).filter(currency=series.currency).order_by()
+        if merchant_key(row.description) == series.merchant_key
+        and _in_confirmed_amount_band(series.typical_amount_minor, row.amount_minor)
+    ]
+    held = _charge_ids(series)
+    seen = {row.transaction_date for row in rows}
+    seen.update(candidate_queryset(series.person).filter(pk__in=held).values_list("transaction_date", flat=True))
+    free = sorted((row for row in rows if row.pk not in held), key=charge_order)
+
+    def first_from(on):
+        return min((day for day in seen if on is not None and day >= on), default=None)
+
+    def last_until(on):
+        return max((day for day in seen if on is not None and day <= on), default=None)
+
+    kept = {}
+    for cadence, said in (series.cadence_declined or {}).items():
+        out, _missing = refused_among(cadence, [date.fromisoformat(on) for on in said["beside"]], free)
+        since = first_from(said["since"] and date.fromisoformat(said["since"]))
+        if since or out:
+            kept[cadence] = declined(since, [row.transaction_date for row in out], own_dates_stay=said["own_dates_stay"])
+    if series.cadence_declined is not None:
+        series.cadence_declined = kept
+    series.cadence_misfit_from = first_from(series.cadence_misfit_from)
+    series.cadence_answered_on = last_until(series.cadence_answered_on)
+    series.cadence_chosen_on = last_until(series.cadence_chosen_on)
+
+
+def forget_unseen_dates(people):
+    """After an account left these members' sight, take the dates of its charges off their answers (#1070)."""
+    for series in RecurringSeries.objects.select_for_update(of=("self",)).filter(
+        person__in=people, status=RecurringSeries.Status.CONFIRMED
+    ).exclude(cadence_answered_on=None, cadence_declined=None).select_related("person").order_by("pk"):
+        keep_seen_dates(series)
+        series.save(update_fields=("cadence_answered_on", "cadence_chosen_on", *REMEMBERED, "updated_at"))
 
 
 def keep_charges(series):
@@ -2318,9 +2449,15 @@ def chains_in(series, rows):
     return found
 
 
+def suggested_chains(series, rows):
+    """The suggestions that charges put beside a bill make, each charge in one of them when there is one."""
+    by_pk = {row.pk: row for row in rows}
+    return with_the_ones_left(chains_in(series, rows), set(by_pk), by_pk)
+
+
 def suggest_charges(series, rows):
     """Make the chains in `rows`, which no active series holds, suggestions beside this member's bill."""
-    for item in chains_in(series, rows):
+    for item in suggested_chains(series, rows):
         if not _fingerprint_taken(series.person, item.fingerprint, exclude_pk=None):
             _create_series(series.person, item)
 
@@ -2466,11 +2603,18 @@ def _hand_over_declined(source, target):
 
     Returns the fields to save.
     """
-    said_no = {cadence: on for cadence, on in (source.cadence_declined or {}).items() if cadence != target.cadence}
+    said_no = {cadence: said for cadence, said in (source.cadence_declined or {}).items() if cadence != target.cadence}
     if source.cadence_answered_on is None or not said_no:
         return ()
     own = target.cadence_declined or {}
-    target.cadence_declined = own | {cadence: min(on, own.get(cadence, on)) for cadence, on in said_no.items()}
+    target.cadence_declined = own | {
+        cadence: {
+            "since": min((on for on in (said["since"], own.get(cadence, said)["since"]) if on), default=None),
+            "beside": sorted(said["beside"] + (own[cadence]["beside"] if cadence in own else [])),
+            "own_dates_stay": own.get(cadence, said)["own_dates_stay"],
+        }
+        for cadence, said in said_no.items()
+    }
     target.cadence_answered_on = max(source.cadence_answered_on, target.cadence_answered_on or date.min)
     if source.cadence == target.cadence and source.cadence_misfit_from is not None:
         target.cadence_misfit_from = min(source.cadence_misfit_from, target.cadence_misfit_from or date.max)
@@ -2848,7 +2992,7 @@ def create_manual_series(principal, name, cadence, transaction_ids):
     lock_ledger_writer(person)
     name, requested, ordered = _validated_manual_selection(person, name, cadence, transaction_ids)
     descriptions = Counter(merchant_key(row.description) for row in ordered)
-    declined, misfit_from = charges_show([row.transaction_date for row in ordered], cadence)
+    showed, misfit_from = charges_show([row.transaction_date for row in ordered], cadence)
     series = RecurringSeries.objects.create(
         person=person,
         merchant_key=descriptions.most_common(1)[0][0],
@@ -2862,7 +3006,7 @@ def create_manual_series(principal, name, cadence, transaction_ids):
         reasons=[MANUAL_CREATED_REASON],
         fingerprint=_fingerprint(requested),
         name_typed=True,
-        cadence_declined=declined,
+        cadence_declined={other: declined(since) for other, since in showed.items()},
         cadence_misfit_from=misfit_from,
     )
     RecurringExclusion.objects.filter(person=person, transaction_id__in=requested).delete()

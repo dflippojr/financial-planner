@@ -43,22 +43,26 @@ from .recurring_services import (
     cadence_tolerance_days,
     candidate_queryset,
     charge_order,
-    chains_in,
     charges_on_schedule,
     charges_show,
+    declined,
     drop_uncounted,
     follow_replaced_charges,
     in_confirmed_amount_band,
     keep_charges,
+    keep_seen_dates,
     latest_run,
     lock_confirmed_series,
     merchant_key,
     misfit_since,
     note_joined_charges,
+    own_dates_count,
     settle_series,
     step_slops,
+    refused_among,
     stay_without_a_yes,
     suggest_charges,
+    suggested_chains,
     typical_amount_minor_from,
 )
 
@@ -169,7 +173,7 @@ class MemberCharges:
         shared = RecurringSeries.objects.shared_with(person, linkers=True).values_list("pk", "person_id")  # pyright: ignore[reportAttributeAccessIssue] - QuerySet.as_manager() is untyped, as for the other shared_with calls in the baseline
         owner_of = dict(shared)
         others = stored_charge_ids(owner_of)
-        self.copies, self.unclear = defaultdict(set), set()
+        self.copies, self.unclear, self.others = defaultdict(set), set(), others
         if not others:
             return
         mine = household_only_ids(RecurringSeries.objects.filter(pk__in=[series.pk for series in confirmed]))
@@ -191,8 +195,9 @@ class MemberCharges:
         """(the bill's own charges that count, those and the free ones that could be the bill's), oldest first."""
         own = [self.rows[pk] for pk in self.held[series.pk] if pk in self.rows]
         household_only = series.pk in self.household_only
-        same_bill = {series.pk} | self.copies[series.pk]
         ids = {row.pk for row in own}
+        # Another member's bill with a charge of this one is the same bill, also when a private charge keeps them unlinked.
+        same_bill = {series.pk} | self.copies[series.pk] | {pk for pk, held in self.others.items() if held & ids}
         free = [
             row
             for row in self.by_merchant[series.merchant_key]
@@ -270,7 +275,7 @@ def _said_no_to(series, cadence, dates):
     A no reaches back over a few older charges as it reaches forward over a few later
     ones: only enough of them to show the cadence by themselves are another question.
     """
-    since = (series.cadence_declined or {}).get(cadence)
+    since = (series.cadence_declined or {}).get(cadence, {}).get("since")
     return since is not None and sum(on < date.fromisoformat(since) for on in dates) < ENOUGH_CHARGES[cadence]
 
 
@@ -312,7 +317,7 @@ def _all_to_a_suggestion(series, charges, cadence, run):
     sorted_out = _without_a_yes(series, charges, cadence, run)
     if sorted_out is None:
         return False
-    chained = {pk for chain in chains_in(series, sorted_out[1]) for pk in chain.transaction_ids}
+    chained = {pk for chain in suggested_chains(series, sorted_out[1]) for pk in chain.transaction_ids}
     return all(row.pk in chained for row in run[1:])
 
 
@@ -417,25 +422,32 @@ def latest_does_not_fit(series):
     return answered_on is not None and not _still_as_answered(series, dates, answered_on)
 
 
-def remember_charges(series, charges, *, offer=None):
+def remember_charges(series, charges, *, offer=None, sorted_out=None):
     """Store what a bill's charges showed when the member chose its cadence or kept it, so that is not asked again.
 
-    `cadence_declined` gets the other cadence at which they came, with the date of the
-    first charge that did, and `cadence_misfit_from` where the row starts to be quiet about
-    a latest charge that does not fit. What the member said no to before stays, except the
-    cadence that the bill has now.
+    `cadence_declined` gets the other cadence at which they came, with the date of the first charge
+    that did, and `cadence_misfit_from` where the row starts to be quiet about a latest charge that
+    does not fit. `sorted_out` is what `_sort_without_a_yes` put beside the bill: refreshes leave those
+    charges there. What the member said no to before stays, except the cadence that the bill has now.
     """
     own, rows = charges.of(series)
     showed, _misfit = charges_show([row.transaction_date for row in rows], series.cadence)
     if offer is not None and offer.cadence != series.cadence:
-        showed = {offer.cadence: offer.since.isoformat()}
-    before = {cadence: on for cadence, on in (series.cadence_declined or {}).items() if cadence != series.cadence}
-    showed = {cadence: min(on, before.get(cadence, on)) for cadence, on in showed.items()}
+        showed = {offer.cadence: offer.since}
+    said = {cadence: before for cadence, before in (series.cadence_declined or {}).items() if cadence != series.cadence}
+    for cadence, on in showed.items():
+        before = said.get(cadence) or declined()
+        said[cadence] = before | {"since": min(on.isoformat(), before["since"] or on.isoformat())}
+    if sorted_out is not None and sorted_out.cadence != series.cadence:
+        before = said.get(sorted_out.cadence) or declined()
+        known = [date.fromisoformat(on) for on in before["beside"]]
+        found, missing = refused_among(sorted_out.cadence, known, sorted_out.beside)
+        there = {*found, *sorted_out.beside}  # Those that an earlier answer put there stay in the list once.
+        said[sorted_out.cadence] = declined(None, [*missing, *(row.transaction_date for row in there)], own_dates_stay=sorted_out.own_dates_stay) | {"since": before["since"]}
     misfit = misfit_since([row.transaction_date for row in own], series.cadence)
-    series.cadence_declined = before | showed
-    series.cadence_misfit_from = min(
-        (on for on in (misfit, *map(date.fromisoformat, showed.values())) if on is not None), default=None
-    )
+    series.cadence_declined = said
+    series.cadence_misfit_from = min((on for on in (misfit, *showed.values()) if on is not None), default=None)
+    keep_seen_dates(series)
 
 
 def shown_reasons(series):
@@ -528,10 +540,20 @@ def _without_a_yes(series, charges, cadence, run):
     return stay, [row for row in run if row.pk not in stay]
 
 
+@dataclass(frozen=True)
+class SortedOut:
+    """What an answer without a yes did with the charges at the other cadence."""
+
+    cadence: str
+    beside: list  # The charges that went beside the bill,
+    joined: list  # and the ids of those that joined it.
+    own_dates_stay: bool
+
+
 def _sort_without_a_yes(copy, charges, cadence, run):
     """Give a bill and the suggestion beside it their charges when the member did not choose the charges' cadence.
 
-    Returns the ids of the charges that joined the bill, or None when there is nothing to sort.
+    Returns a SortedOut, or None when there is nothing to sort.
     """
     if not run:
         # Too few yet to tell, but what comes later takes none of the bill's own charges out.
@@ -549,7 +571,7 @@ def _sort_without_a_yes(copy, charges, cadence, run):
     keep_charges(copy)
     _free_from_suggestions(copy, ids)
     suggest_charges(copy, beside)
-    return joined
+    return SortedOut(cadence, beside, joined, own_dates_count(copy, cadence, run))
 
 
 @transaction.atomic
@@ -581,13 +603,13 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
     answered_on = max(dates, default=None)
     if cadence == series.cadence:
         had_ids = stored_charge_ids([series.pk])[series.pk]
-        joined = _sort_without_a_yes(series, charges, *_latest_run(series, charges, offer))
-        if joined is not None:
+        sorted_out = _sort_without_a_yes(series, charges, *_latest_run(series, charges, offer))
+        if sorted_out is not None:
             settle_series(series)
-            note_joined_charges(person, series, joined, had_ids=had_ids)
+            note_joined_charges(person, series, sorted_out.joined, had_ids=had_ids)
         series.cadence_answered_on = answered_on
-        remember_charges(series, MemberCharges(person), offer=offer)
-        series.save(update_fields=("cadence_answered_on", *REMEMBERED, "updated_at"))
+        remember_charges(series, MemberCharges(person), offer=offer, sorted_out=sorted_out)
+        series.save(update_fields=("cadence_answered_on", "cadence_chosen_on", *REMEMBERED, "updated_at"))
         Person.objects.filter(pk=person.pk).update(recurring_inputs_signature="")
         return series
     copies = {copy.pk for copy in cadence_copies(person, series)}
@@ -600,10 +622,10 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
     for copy in locked:
         changed = copy.cadence != cadence
         had_ids = stored_charge_ids([copy.pk])[copy.pk]
-        sorted_in = None
+        sorted_out = None
         if not yes and copy.is_active and copy.cancelled_at is None:
             theirs = MemberCharges(copy.person)
-            sorted_in = _sort_without_a_yes(copy, theirs, *_latest_run(copy, theirs, None))
+            sorted_out = _sort_without_a_yes(copy, theirs, *_latest_run(copy, theirs, None))
         copy.cadence, copy.cadence_answered_on, copy.cadence_chosen_on = cadence, answered_on, answered_on
         copy.save(update_fields=("cadence", "cadence_answered_on", "cadence_chosen_on", "updated_at"))
         if changed:
@@ -612,15 +634,16 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
         if not copy.is_active:
             continue
         _kept, others = drop_uncounted(copy)
-        joined = sorted_in or []
+        joined = sorted_out.joined if sorted_out else []
         if copy.cancelled_at is None:
             joined += _take_in(copy, run)
             keep_charges(copy)
         settled = settle_series(copy, others=others, extra_reasons=(MANUAL_REASON,))
         if settled is not None:
             if settled.is_active:  # One left without charges has nothing to remember.
-                remember_charges(copy, MemberCharges(copy.person), offer=offer)
-                copy.save(update_fields=(*REMEMBERED, "updated_at"))
+                own_offer = offer if copy.pk == series.pk else None  # Its first charge can be a private one.
+                remember_charges(copy, MemberCharges(copy.person), offer=own_offer, sorted_out=sorted_out)
+                copy.save(update_fields=("cadence_answered_on", "cadence_chosen_on", *REMEMBERED, "updated_at"))
             note_joined_charges(person, settled, joined, had_ids=had_ids)
         if copy.pk == series.pk:
             series = copy

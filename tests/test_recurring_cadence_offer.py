@@ -646,8 +646,10 @@ def test_the_export_tells_a_kept_cadence_from_a_chosen_one():
     answer(person, bill, "monthly")
     row = next(row for row in collect_export_tables(person)["recurring_series"] if row["id"] == bill.pk)
     assert (row["cadence"], row["cadence_answered_on"], row["cadence_chosen_on"]) == ("monthly", last, None)
-    # The question that the no was about: ten charges, the first of them on March 5.
-    assert (row["cadence_declined"], row["cadence_misfit_from"]) == ({"biweekly": "2026-03-05"}, date(2026, 3, 5))
+    # The question that the no was about: ten charges, the first of them on March 5. They went beside the bill.
+    said = row["cadence_declined"]["biweekly"]
+    assert (said["since"], row["cadence_misfit_from"]) == ("2026-03-05", date(2026, 3, 5))
+    assert (len(said["beside"]), said["beside"][-1], said["own_dates_stay"]) == (10, last.isoformat(), False)
 
 
 @pytest.mark.parametrize("way", ["the offer", "by hand"])
@@ -1712,7 +1714,7 @@ def test_the_question_does_not_say_so_when_the_member_added_one_of_the_later_cha
 
 @in_both_orders
 def test_after_a_no_the_bills_own_charges_come_again_after_several_periods_while_the_others_go_on(each):
-    """From the second one on they are the bill's; one alone could be anything."""
+    """From the first one on, however many are missing, as it comes on the bill's date and not on one of the others'."""
     old = months(date(2010, 1, 14), 4)
     new = days(old[-1], 12, 14)[1:]  # Until 2010-09-15.
     own = [date(2010, 7, 14), date(2010, 8, 14), date(2010, 9, 11)]
@@ -1721,7 +1723,7 @@ def test_after_a_no_the_bills_own_charges_come_again_after_several_periods_while
     arrive(person, account, new[:5], each=each)
     answer(person, bill, "monthly")
     arrive(person, account, sorted([*own[:1], *(on for on in new[5:] if on < own[1])]), each=each)
-    assert places(person, bill, own[:1]) != ["bill"]
+    assert places(person, bill, own[:1]) == ["bill"]
     arrive(person, account, sorted([*own[1:], *(on for on in new[5:] if on > own[1])]), each=each)
     refresh_recurring_series(person)
     assert places(person, bill, own) == ["bill"] * 3

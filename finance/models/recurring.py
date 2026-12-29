@@ -82,7 +82,8 @@ class RecurringSeries(models.Model):
     # it, because it speaks for one member, and a copy confirmed later must not take it over.
     cadence_chosen_on = models.DateField(null=True, blank=True)
     # What the charges showed at that answer, or as the member made the series, so that it is not asked
-    # again when charges leave the bill: {another cadence: the date of the first charge that came at it}.
+    # again when charges leave the bill, and which charges it put beside the bill, so that they stay there:
+    # {another cadence: recurring_services.declined(...)}.
     # None when nothing was stored yet. `recurring_services.charges_show` finds this and the next one.
     cadence_declined = models.JSONField(null=True, blank=True)
     # From this charge on they did not fit the cadence then, so the row says nothing about it. None when they did fit.
