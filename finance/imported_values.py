@@ -1,10 +1,10 @@
-"""The day and amount a transaction was imported with, before any correction (#1031).
+"""The day, amount and description a transaction was imported with, before any correction (#1031).
 
-A correction rewrites `transaction_date` and `amount_minor`. Anything that asks
-"is this the same bank transaction?" must compare what the source sent, or a
-corrected row stops matching its other copy and the purchase counts twice. The
-source's values are the first ones the append-only correction history replaced;
-a field that was never corrected still holds them.
+A correction rewrites `transaction_date`, `amount_minor` and `description`.
+Anything that asks "is this the same bank transaction?" must compare what the
+source sent, or a corrected row stops matching its other copy and the purchase
+counts twice. The source's values are the first ones the append-only correction
+history replaced; a field that was never corrected still holds them.
 
 Needs only the models, so import, sync and link code can all use it.
 """
@@ -23,10 +23,11 @@ _Field = TransactionCorrectionHistory.Field
 
 @dataclass(frozen=True)
 class ImportedValues:
-    """The imported day and amount of each corrected row, by transaction id; other rows are absent."""
+    """The imported day, amount and description of each corrected row, by transaction id; other rows are absent."""
 
     days: dict[int, date] = field(default_factory=dict)
     amounts: dict[int, int] = field(default_factory=dict)
+    descriptions: dict[int, str] = field(default_factory=dict)
 
     def day(self, pk: int, current: date) -> date:
         return self.days.get(pk, current)
@@ -34,23 +35,29 @@ class ImportedValues:
     def amount(self, pk: int, current: int) -> int:
         return self.amounts.get(pk, current)
 
+    def description(self, pk: int, current: str) -> str:
+        return self.descriptions.get(pk, current)
+
 
 def imported_values(transactions) -> ImportedValues:
     """The imported values of the corrected rows among `transactions`, a queryset or list of ids. One query."""
     values = ImportedValues()
     history = (
         TransactionCorrectionHistory.objects.filter(
-            transaction__in=transactions, field_name__in=(_Field.TRANSACTION_DATE, _Field.AMOUNT_MINOR)
+            transaction__in=transactions,
+            field_name__in=(_Field.TRANSACTION_DATE, _Field.AMOUNT_MINOR, _Field.DESCRIPTION),
         )
         # Newest first, so the first correction of each field is the one left standing.
         .order_by("-recorded_at", "-pk")
-        .values_list("transaction_id", "field_name", "previous_date", "previous_amount_minor")
+        .values_list("transaction_id", "field_name", "previous_date", "previous_amount_minor", "previous_description")
     )
-    for pk, field_name, day, amount in history:
+    for pk, field_name, day, amount, description in history:
         if field_name == _Field.TRANSACTION_DATE:
             values.days[pk] = day
-        else:
+        elif field_name == _Field.AMOUNT_MINOR:
             values.amounts[pk] = amount
+        else:
+            values.descriptions[pk] = description
     return values
 
 

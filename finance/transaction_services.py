@@ -7,6 +7,7 @@ The form only validates input; it never writes.
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError
+from django.db import transaction as database_transaction
 from django.utils import timezone
 
 from .calculated_balances import refresh_calculated_balances
@@ -65,12 +66,15 @@ def correction_page_values(transaction):
     }
 
 
+@database_transaction.atomic
 def correct_transaction(actor, transaction, cleaned_data):
     """Apply a validated correction; the caller holds the account and transaction locks.
 
     cleaned_data is TransactionCorrectionForm.cleaned_data. Raises ValidationError
-    for a split's amount or an incompatible linked-refund amount. Returns the
-    transaction unchanged when nothing differs.
+    for a split's amount, an incompatible linked-refund amount, or an amount that
+    takes a calculated balance too far; nothing is stored then, also when the
+    caller's own transaction goes on. Returns the transaction unchanged when
+    nothing differs.
     """
     new_date = cleaned_data["transaction_date"]
     new_description = cleaned_data["description"]
@@ -103,5 +107,5 @@ def correct_transaction(actor, transaction, cleaned_data):
     transaction.amount_minor = new_amount_minor
     transaction.save(update_fields=("transaction_date", "description", "amount_minor", "updated_at"))
     TransactionCorrectionHistory.objects.bulk_create(history_rows)
-    refresh_calculated_balances(actor, transaction.account_id)
+    refresh_calculated_balances(actor, transaction.account_id, refuse_too_large=True)
     return transaction

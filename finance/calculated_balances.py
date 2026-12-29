@@ -29,8 +29,9 @@ never go to logs or error messages.
 
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Exists, Min, OuterRef
 
@@ -55,10 +56,19 @@ CONVERTED = (
     "This account's balances were converted from another currency, so past balances "
     "cannot be calculated exactly from its transactions."
 )
+# The largest amount that the balance column holds; the same limit counts below zero.
+MAX_BALANCE_MINOR = 2**63 - 1
+_LIMIT = f"${Decimal(MAX_BALANCE_MINOR) / 100:,.2f}"
+BALANCE_TOO_LARGE = f"Past balances cannot be calculated: one of them would go past {_LIMIT}."
+AMOUNT_TOO_LARGE = f"Amount is too large: this account's calculated balances can't go past {_LIMIT}."
 
 
 class CalculationError(Exception):
     """Safe, non-leaking reason why past balances cannot be calculated."""
+
+
+class CalculatedBalanceTooLarge(CalculationError):
+    """A month-end balance would not fit in the balance column."""
 
 
 @dataclass(frozen=True)
@@ -127,6 +137,8 @@ def calculate(account):
         )
         for end in _month_ends(first_day, anchor.snapshot_date)
     )
+    if any(abs(row.balance_minor) > MAX_BALANCE_MINOR for row in rows):
+        raise CalculatedBalanceTooLarge(BALANCE_TOO_LARGE)
     return Calculation(
         anchor_date=anchor.snapshot_date,
         anchor_source=anchor.source,
@@ -219,7 +231,7 @@ def save_calculated_balances(principal, account_id):
     return SaveResult(saved=len(calculation.rows), created=created, updated=updated, deleted=deleted)
 
 
-def refresh_calculated_balances(person, account_id):
+def refresh_calculated_balances(person, account_id, *, refuse_too_large=False):
     """Keep saved calculated rows equal to calculate() after a ledger change (#641, #676).
 
     Every path that adds, edits, archives or deletes an account's transactions,
@@ -235,6 +247,11 @@ def refresh_calculated_balances(person, account_id):
     produce them now. A change only after the anchor leaves calculate()
     unchanged, so nothing is written or recorded. Returns (created, updated,
     deleted).
+
+    `refuse_too_large` is for a change that brings in an amount a member can
+    correct: a ValidationError with AMOUNT_TOO_LARGE then rolls it back when a
+    calculated balance would not fit in its column. A removal and a sync leave
+    it off, so they always go through and the calculated rows are deleted.
     """
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError("refresh_calculated_balances must run inside the caller's transaction.")
@@ -242,7 +259,7 @@ def refresh_calculated_balances(person, account_id):
     if account is None or account.status != Account.Status.ACTIVE or account.archived_at is not None:
         # An archived account keeps its history as it was, calculated rows included.
         return (0, 0, 0)
-    return refresh_locked_calculated_balances(person, account)
+    return refresh_locked_calculated_balances(person, account, refuse_too_large=refuse_too_large)
 
 
 def has_calculated_expression():
@@ -250,7 +267,7 @@ def has_calculated_expression():
     return Exists(BalanceSnapshot.objects.filter(account=OuterRef("pk"), source=BalanceSnapshot.Source.CALCULATED))
 
 
-def refresh_locked_calculated_balances(person, account):
+def refresh_locked_calculated_balances(person, account, *, refuse_too_large=False):
     """refresh_calculated_balances for a caller that already holds the account lock.
 
     For a hot path that read has_calculated_expression() with its own lock
@@ -260,7 +277,9 @@ def refresh_locked_calculated_balances(person, account):
         raise RuntimeError("refresh_locked_calculated_balances must run inside the caller's transaction.")
     try:
         wanted = {row.month_end: row.balance_minor for row in calculate(account).rows}
-    except CalculationError:
+    except CalculationError as exc:
+        if refuse_too_large and isinstance(exc, CalculatedBalanceTooLarge):
+            raise ValidationError(AMOUNT_TOO_LARGE) from exc
         wanted = {}
     return _replace_calculated_rows(person, account, wanted, hidden_ok=True)
 

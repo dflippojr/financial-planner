@@ -28,7 +28,8 @@
   {% if form.cleaned_data.note_line %}
   <input type="hidden" name="note_line" value="{{ form.cleaned_data.note_line }}">
   {% endif %}
-  {% for txn_id in transaction_ids %}
+  {# Each row goes along once: a full selection sent twice is over Django's limit of 1,000 fields. #}
+  {% for txn_id in skipped_ids %}
   <input type="hidden" name="transaction_id" value="{{ txn_id }}">
   {% endfor %}
   {% for txn_id in eligible_ids %}

@@ -102,16 +102,16 @@ def _json_cell(value):
         return ""
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (str, int, Decimal)):
-        text = str(value)
-        _reject_nul(text)  # a JSON escape for NUL only decodes after the text check
-        return text.strip()
+    if isinstance(value, str):
+        _reject_nul(value)  # a JSON escape for NUL only decodes after the text check
+        return value.strip()
     raise GoalFileError("Each JSON value must be text, a number, true/false or null.")
 
 
 def _json_records(text):
     try:
-        data = json.loads(text, parse_float=Decimal, parse_constant=_reject_constant)
+        # Numbers stay as written, so that a row names its own column when one is too long to convert.
+        data = json.loads(text, parse_int=str, parse_float=str, parse_constant=_reject_constant)
     except (ValueError, RecursionError) as exc:
         raise GoalFileError("The JSON could not be read.") from exc
     if isinstance(data, dict):
@@ -201,9 +201,11 @@ def _parse_amount(text):
 
 
 def _parse_priority(text):
-    if not text.isascii() or not text.isdigit() or not 1 <= int(text) <= MAX_PRIORITY:
+    digits = text.lstrip("0") if text.isascii() and text.isdigit() else ""
+    # The length comes first: Python refuses to convert thousands of digits.
+    if not 1 <= len(digits) <= len(str(MAX_PRIORITY)) or int(digits) > MAX_PRIORITY:
         return None, f"priority must be a whole number from 1 to {MAX_PRIORITY}."
-    return int(text), None
+    return int(digits), None
 
 
 def _parse_bool(text):

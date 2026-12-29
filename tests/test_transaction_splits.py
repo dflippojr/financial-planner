@@ -4,6 +4,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection
+from django.db import transaction as database_transaction
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
@@ -18,6 +19,7 @@ from finance.splits import (
     SPLIT_REFUND_ERROR,
     SPLIT_SIGN_ERROR,
     SPLIT_SUM_ERROR,
+    assign_split_part_category,
     split_transaction,
     SPLIT_TRANSFER_ERROR,
     unsplit_transaction,
@@ -740,6 +742,88 @@ def test_postgres_unsplit_waiting_on_a_committed_unsplit_is_refused_and_keeps_it
     assert purchase.category_source == Transaction.CategorySource.MANUAL
     assert purchase.category_id == dining.pk
     assert not TransactionCorrectionHistory.objects.filter(transaction=purchase, new_description="Housing").exists()
+
+
+def _part_edit_case():
+    owner, purchase, parts, dining = _split_race_case()
+    split_transaction(owner, purchase.pk, parts)
+    part = purchase.splits.order_by("position").first()
+    return owner, purchase, part, dining
+
+
+def _unsplit(owner, purchase, dining):
+    unsplit_transaction(owner, purchase.pk, None)
+
+
+def _unsplit_and_split_again(owner, purchase, dining):
+    unsplit_transaction(owner, purchase.pk, None)
+    _split_anew(owner, purchase, dining)
+
+
+def _split_anew(owner, purchase, dining):
+    housing = dining.household.categories.get(name="Housing")
+    split_transaction(owner, purchase.pk, (
+        {"category_id": housing.pk, "amount_minor": -1000}, {"category_id": housing.pk, "amount_minor": -4000},
+    ))
+
+
+PART_GOES = pytest.mark.parametrize("part_goes", [_unsplit, _unsplit_and_split_again, _split_anew],
+                                    ids=["unsplit", "unsplit and split again", "split anew"])
+
+
+@pytest.mark.django_db
+@PART_GOES
+def test_a_part_edit_that_waited_until_its_part_was_gone_is_refused(monkeypatch, part_goes):
+    # #979: the part goes between the edit's first read and its locks.
+    owner, purchase, part, dining = _part_edit_case()
+    real_lock = splits.lock_actor_household
+
+    def part_goes_before_lock(person):
+        monkeypatch.setattr(splits, "lock_actor_household", real_lock)
+        part_goes(owner, purchase, dining)
+        return real_lock(person)
+
+    monkeypatch.setattr(splits, "lock_actor_household", part_goes_before_lock)
+
+    with pytest.raises(PermissionDenied):
+        assign_split_part_category(owner, part.pk, dining.pk)
+
+
+@pytest.mark.django_db(transaction=True)
+@PART_GOES
+def test_postgres_part_edit_waiting_until_its_part_was_gone_answers_as_for_a_part_that_is_gone(part_goes):
+    if connection.vendor != "postgresql":
+        pytest.skip("two committed transactions racing for the household lock require PostgreSQL")
+    owner, purchase, part, dining = _part_edit_case()
+    ben = make_person("ben")
+    Membership.objects.create(person=ben, household=dining.household)
+    Account.objects.filter(pk=purchase.account_id).update(
+        scope=Account.Scope.HOUSEHOLD, household=dining.household, share_mode=Account.ShareMode.CO_OWNED)
+    client = Client()
+    client.force_login(owner.user)
+    answers = []
+
+    def edit_part():
+        answers.append(client.post(
+            reverse("transaction-split-part-category", args=(purchase.pk, part.pk)),
+            {f"part{part.pk}-category": str(dining.pk)},
+        ))
+
+    def in_one_transaction():
+        with database_transaction.atomic():
+            part_goes(ben, purchase, dining)
+
+    errors = race_two_transactions(in_one_transaction, edit_part, splits, "lock_actor_household")
+    after = list(purchase.splits.values_list("category__name", "amount_minor"))
+    edit_part()
+
+    assert errors == {"first": None, "competing": None}
+    assert [answer.status_code for answer in answers] == [404, 404]
+    assert answers[0].content == answers[1].content
+    assert list(purchase.splits.values_list("category__name", "amount_minor")) == after
+    assert "Dining" not in [name for name, _amount in after]
+    assert not TransactionCorrectionHistory.objects.filter(
+        transaction=purchase, new_description__contains="Dining").exists()
 
 
 # #982: a refund linked while a split writer waits on the household lock.
