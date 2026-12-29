@@ -490,8 +490,9 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
             keep_charges(copy)
         settled = settle_series(copy, others=others, extra_reasons=(MANUAL_REASON,))
         if settled is not None:
-            remember_charges(copy, MemberCharges(copy.person), offer=offer)
-            copy.save(update_fields=(*REMEMBERED, "updated_at"))
+            if settled.is_active:  # One left without charges has nothing to remember.
+                remember_charges(copy, MemberCharges(copy.person), offer=offer)
+                copy.save(update_fields=(*REMEMBERED, "updated_at"))
             note_joined_charges(person, settled, joined, had_ids=had_ids)
         if copy.pk == series.pk:
             series = copy

@@ -1377,3 +1377,16 @@ def test_after_a_yes_a_later_charge_that_does_not_fit_gets_the_line():
     if not bill.members.filter(transaction=late[0]).exists():
         add_recurring_members(person, bill.pk, [late[0].pk])
     assert "The latest charges don’t come every two weeks." in page(person)
+
+
+def test_a_cadence_set_for_a_bill_whose_charges_all_just_left_is_no_server_error():
+    """The page was open while every charge became an untracked transfer, and no refresh has run since."""
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 6))
+    for row in Transaction.objects.filter(account=account):
+        mark_untracked_transfer(person, row.pk)
+    bill.refresh_from_db()
+    assert bill.is_active
+    assert set_recurring_cadence(person, bill.pk, "quarterly").is_active is False
+    refresh_recurring_series(person)
+    assert signed_in(person).get(reverse("recurring-review")).status_code == 200
