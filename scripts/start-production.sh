@@ -12,11 +12,14 @@ python manage.py migrate --noinput
 # AGENT_HARNESS_SESSION_TIMEOUT_SECONDS (default 600). With gunicorn's default
 # 30 s timeout the worker was killed mid-answer, so the timeout must stay above
 # that wait. Threads keep one long chat from blocking every other page.
+# RequestWorker is Gunicorn's gthread worker with a limit on how long a client
+# may take to send a request (financial_planner/request_worker.py); the timeout
+# below does not end an unfinished request.
 exec gunicorn financial_planner.wsgi:application \
   --preload \
   --bind 0.0.0.0:8000 \
   --workers "${GUNICORN_WORKERS:-2}" \
-  --worker-class gthread \
+  --worker-class financial_planner.request_worker.RequestWorker \
   --threads "${GUNICORN_THREADS:-4}" \
   --timeout "${GUNICORN_TIMEOUT:-660}" \
   --access-logfile - \
