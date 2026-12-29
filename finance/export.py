@@ -163,6 +163,8 @@ CSV_FIELDS = {
         "kind_set_at",
         "cadence_answered_on",
         "cadence_chosen_on",
+        "cadence_declined",
+        "cadence_misfit_from",
     ),
     "recurring_exclusions": ("transaction_id",),
     "category_rules": (
@@ -377,7 +379,7 @@ recurring_series.csv / recurring_series.json
   typical_amount_decimal, currency, status, confidence, is_active,
   cancelled_at, acknowledged_amount_minor, member_transaction_ids,
   member_sources, fingerprint, note, note_updated_at, kind, kind_set_at,
-  cadence_answered_on, cadence_chosen_on
+  cadence_answered_on, cadence_chosen_on, cadence_declined, cadence_misfit_from
   member_sources is a JSON object mapping each member transaction id to
   detected or manual. note is the line added to each new charge that joins
   the series; note_updated_at is when it was last set. kind is subscription
@@ -387,6 +389,10 @@ recurring_series.csv / recurring_series.json
   cadence_answered_on is the date of the bill's newest charge when a member
   last chose its cadence or said that it stays, empty when nobody did.
   cadence_chosen_on is that date for the last time a member chose one.
+  cadence_declined is a JSON object mapping each other cadence at which the
+  charges came at such an answer, or as the member made the series, to the
+  date of the first charge that did. cadence_misfit_from is the date from
+  which the charges did not come at the cadence then, empty when they did.
 
 recurring_exclusions.csv / recurring_exclusions.json
   Transaction ids this member excluded from recurring detection.
@@ -771,6 +777,8 @@ def _recurring_series_rows(person):
                 "kind_set_at": series.kind_set_at,
                 "cadence_answered_on": series.cadence_answered_on,
                 "cadence_chosen_on": series.cadence_chosen_on,
+                "cadence_declined": series.cadence_declined,
+                "cadence_misfit_from": series.cadence_misfit_from,
             }
         )
     return rows

@@ -268,7 +268,7 @@ def test_a_bill_whose_first_charges_leave_its_schedule_follows_the_ones_it_keeps
 
 
 @pytest.mark.parametrize("loss", ["mark", "archive"])
-def test_a_bill_left_with_a_chain_of_another_merchant_takes_that_chains_name_and_cadence(loss):
+def test_a_bill_left_with_a_chain_of_another_merchant_takes_that_chains_name_but_not_its_cadence(loss):
     other, builder, joint, card = _world()
     second = make_account(builder, name="Synthetic Builder Second")
 
@@ -284,7 +284,8 @@ def test_a_bill_left_with_a_chain_of_another_merchant_takes_that_chains_name_and
 
     stored = _stored(series)
     assert (stored["display_name"], stored["merchant_key"]) == (JOINT_NAME, JOINT_MERCHANT)
-    assert stored["cadence"] == RecurringSeries.Cadence.BIWEEKLY
+    # Only a member's answer changes a confirmed bill's cadence (#1070).
+    assert stored["cadence"] == RecurringSeries.Cadence.MONTHLY
     _assert_a_second_refresh_changes_nothing(builder, series)
 
 
@@ -752,7 +753,8 @@ def _hand_made_bill(builder, rows, *, name=NAME, merchant=MERCHANT):
     """A bill of exactly rows whose name and cadence count as taken from its charges, as on a merged bill."""
     bill = create_manual_series(builder, "Synthetic Bill", "monthly", [row.pk for row in rows])
     RecurringSeries.objects.filter(pk=bill.pk).update(
-        name_typed=False, display_name=name, merchant_key=merchant, reasons=[]
+        name_typed=False, display_name=name, merchant_key=merchant, reasons=[], cadence_declined=None,
+        cadence_misfit_from=None,
     )
     return bill
 
@@ -891,7 +893,7 @@ def test_the_longest_chain_gives_a_bill_its_spelling_next_to_a_dismissed_run():
 
 
 @every_others_loss
-def test_the_chain_that_names_a_bill_gives_it_its_cadence(loss):
+def test_the_chain_that_names_a_bill_does_not_change_its_cadence(loss):
     other, builder, lent, card = _lent_world()
     rows = [_charge(builder, card, _days_ago(ago), -4400, SHOP_NAME) for ago in (92, 78, 64, 50)]
     lost = _charge(other, lent, _days_ago(22))
@@ -899,13 +901,12 @@ def test_the_chain_that_names_a_bill_gives_it_its_cadence(loss):
 
     _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
 
-    if loss == "page":  # A member took the charge out: only an answer changes the cadence (#1070).
-        assert _stored(bill)["cadence"] == RecurringSeries.Cadence.MONTHLY
+    # However the charge was lost, only an answer changes the cadence (#1070).
+    assert _stored(bill)["cadence"] == RecurringSeries.Cadence.MONTHLY
+    if loss != "keep_cancelled":  # A cancelled bill is not asked about.
         shown = signed_in(builder).get(reverse("recurring-review")).content.decode()
         # Four charges can still be two days of each month, which the page only remarks on.
         assert "data-cadence-offer" in shown or "data-cadence-note" in shown
-    else:
-        assert _stored(bill)["cadence"] == RecurringSeries.Cadence.BIWEEKLY
 
 
 @every_others_loss

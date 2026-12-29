@@ -272,6 +272,8 @@ def test_populated_database_migrates_to_head(start):
         # 0113 (#1070): nobody has answered for a cadence yet.
         assert not Series.objects.filter(cadence_answered_on__isnull=False).exists()
         assert not Series.objects.filter(cadence_chosen_on__isnull=False).exists()
+        assert not Series.objects.filter(cadence_declined__isnull=False).exists()
+        assert not Series.objects.filter(cadence_misfit_from__isnull=False).exists()
         # 0106 (#925) drops the changing code from the one merchant that has it, and no other.
         old_merchants = {name: key for name, key in merchants if name not in DELETED_DISMISSED_NAMES | {DELETED_SERIES_NAME}}
         assert old_merchants["Synthetic coded"] == "synthetic coded p a f c"

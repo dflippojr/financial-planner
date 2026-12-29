@@ -21,9 +21,7 @@ from .access import DENIED, require_person
 from .audit_services import personal_audience, record
 from .bill_grouping import choose_copy, eligible_bill_charges, group_bills, household_only_ids, stored_charge_ids
 from .models import (
-    MONTH_STEPS,
     PERIODS_PER_YEAR,
-    WEEK_STEP_DAYS,
     Account,
     AuditEvent,
     Person,
@@ -33,19 +31,21 @@ from .models import (
     monthly_from_annual_minor,
 )
 from .money_display import format_minor
-from .months import add_months, month_end
 from .recurring_services import (
-    CADENCE_ORDER,
     MANUAL_CREATED_REASON,
     MANUAL_REASON,
     MIN_DETECTED_CHARGES,
-    MONTH_END_DAY,
+    REMEMBERED,
+    ENOUGH_CHARGES,
     cadence_copies,
     candidate_queryset,
+    cadence_of_latest,
+    charges_show,
     charge_order,
     drop_uncounted,
     follow_replaced_charges,
     lock_confirmed_series,
+    misfit_since,
     note_joined_charges,
     settle_series,
     step_slops,
@@ -64,10 +64,6 @@ MANUAL = RecurringSeriesMember.Source.MANUAL
 # What an offer reads of a charge; `charge_order` needs all but the scope.
 CHARGE_FIELDS = ("pk", "transaction_date", "amount_minor", "currency", "description", "account_id", "account__scope")
 
-# How many charges at another cadence are enough to ask.
-ENOUGH_CHARGES = {
-    Cadence.WEEKLY: 4, Cadence.BIWEEKLY: 4, Cadence.MONTHLY: 4, Cadence.QUARTERLY: 3, Cadence.ANNUAL: 3,
-}
 # "Biweekly" can also be read as twice a week, so the page says each cadence in words.
 EVERY = {
     Cadence.WEEKLY: "every week",
@@ -86,7 +82,8 @@ class OfferChanged(Exception):
 class CadenceOffer:
     cadence: str
     count: int  # The latest charges that come at this cadence.
-    through: date  # The newest of them.
+    since: date  # The oldest of them,
+    through: date  # and the newest.
     run: tuple  # Their ids.
     joining: int  # How many of them are not in the bill yet.
     now_minor: int  # What the totals count a month for the bill now,
@@ -113,56 +110,7 @@ class CadenceOffer:
         return format_minor(self.now_minor, self.currency)
 
 
-def _on_fixed_dates(dates, cadence):
-    """Whether `dates` are one for each period of `cadence`, on dates counted from the first of them.
-
-    How late they are may differ by the cadence's tolerance. Counting from one
-    date, not from charge to charge, tells every four weeks from every month.
-    """
-    first = dates[0]
-    days = [value.day for value in dates]
-    anchor = max(days) if max(days) >= MONTH_END_DAY else first.day
-    late = []
-    for index, value in enumerate(dates):
-        if cadence in WEEK_STEP_DAYS:
-            late.append((value - first).days - WEEK_STEP_DAYS[cadence] * index)
-            continue
-        try:
-            due = add_months(first, MONTH_STEPS[cadence] * index)
-        except ValueError:  # Past the calendar's end, so no charge can be on time.
-            return False
-        late.append((value - due.replace(day=min(anchor, month_end(due).day))).days)
-    return max(late) - min(late) <= cadence_tolerance_days(cadence)
-
-
-def _may_be_twice_a_month(dates):
-    """Charges on two days of the month, the 1st and the 15th say, look like every two weeks at first."""
-    return all(_on_fixed_dates(half, Cadence.MONTHLY) for half in (dates[0::2], dates[1::2]))
-
-
-def latest_run(dates, cadence):
-    """How many of the latest of `dates`, oldest first, come at `cadence` with no other charge between them."""
-    count = min(len(dates), 1)
-    while count < len(dates) and _on_fixed_dates(dates[-count - 1 :], cadence):
-        count += 1
-    return count
-
-
-def cadence_of_latest(dates, current):
-    """(another cadence than `current` that the latest of `dates` show, how many do), or (None, 0)."""
-    for cadence in CADENCE_ORDER:
-        if cadence == current:
-            continue
-        count = latest_run(dates, cadence)
-        if count < ENOUGH_CHARGES[cadence]:
-            continue
-        if cadence == Cadence.BIWEEKLY and _may_be_twice_a_month(dates[-count:]):
-            continue
-        return cadence, count
-    return None, 0
-
-
-class _Charges:
+class MemberCharges:
     """The member's charges that an offer for one of their bills may look at, read once.
 
     Always for all their confirmed bills, so the page and an answer to it see the same.
@@ -295,6 +243,52 @@ def _goes_on_from(before, run, period):
     )
 
 
+def _latest_at_another(series, charges, own, rows, after):
+    """(another cadence, the charges that came at it), read from the latest of those after a day, or (None, [])."""
+    later = [row for row in rows if row.transaction_date > after]
+    cadence, count = cadence_of_latest([row.transaction_date for row in later], series.cadence)
+    if cadence is None:
+        # A member who takes charges out says which ones are the bill's, and a refresh can
+        # leave one more of them beside it (#1100). Without that, only the first reading
+        # counts: what a bill holds can depend on how often a refresh ran.
+        later = [row for row in own if row.transaction_date > after]
+        cadence, count = cadence_of_latest([row.transaction_date for row in later], series.cadence)
+        if cadence is None or not charges.removed_since(series, later[-count].transaction_date):
+            return None, []
+    return cadence, later[-count:]
+
+
+def _said_no_to(series, cadence, dates):
+    """Whether the member said no to counting the charges on `dates` at this cadence.
+
+    A no reaches back over a few older charges as it reaches forward over a few later
+    ones: only enough of them to show the cadence by themselves are another question.
+    """
+    since = (series.cadence_declined or {}).get(cadence)
+    return since is not None and sum(on < date.fromisoformat(since) for on in dates) < ENOUGH_CHARGES[cadence]
+
+
+def _question(series, charges, own, rows):
+    """(another cadence, the charges that came at it) to ask the member about, or (None, []).
+
+    A question that the member said no to is not asked again, also when charges have left
+    the bill since. Another cadence is another question, and so are enough charges that
+    the no was not about.
+    """
+    answered, held, about = series.cadence_answered_on, own, rows
+    if answered is None and MANUAL_CREATED_REASON in series.reasons:
+        # Whoever makes a series by hand chooses its cadence for the charges they put in,
+        # and only what is left of these shows whether that still fits.
+        held = about = [row for row in own if row.pk in charges.by_hand[series.pk]]
+        answered = about[-1].transaction_date if about else None
+        if series.cadence_declined is None and not charges.removed_since(series, own[0].transaction_date):
+            held = about = []  # Made before the app stored what these charges showed.
+    cadence, run = _latest_at_another(series, charges, held, about, date.min)
+    if answered is not None and (cadence is None or _said_no_to(series, cadence, [row.transaction_date for row in run])):
+        return _latest_at_another(series, charges, own, rows, answered)
+    return cadence, run
+
+
 def _offer(series, charges):
     """The offer that stands for a confirmed bill, or None."""
     if series.status != Status.CONFIRMED or not series.is_active or series.cancelled_at is not None:
@@ -304,22 +298,9 @@ def _offer(series, charges):
     own, rows = charges.of(series)
     if not own:
         return None
-    # Charges that a member already answered for are not asked about again.
-    since = series.cadence_answered_on or date.min
-    if series.cadence_answered_on is None and MANUAL_CREATED_REASON in series.reasons:
-        # Whoever makes a series by hand chooses its cadence for the charges they put in.
-        since = max((row.transaction_date for row in own if row.pk in charges.by_hand[series.pk]), default=date.min)
-    later = [row for row in rows if row.transaction_date > since]
-    cadence, count = cadence_of_latest([row.transaction_date for row in later], series.cadence)
+    cadence, run = _question(series, charges, own, rows)
     if cadence is None:
-        # A member who takes charges out says which ones are the bill's, and a refresh can
-        # leave one more of them beside it (#1100). Without that, only the first reading
-        # counts: what a bill holds can depend on how often a refresh ran.
-        later = [row for row in own if row.transaction_date > since]
-        cadence, count = cadence_of_latest([row.transaction_date for row in later], series.cadence)
-        if cadence is None or not charges.removed_since(series, later[-count].transaction_date):
-            return None
-    run = later[-count:]
+        return None
     earlier = [row for row in rows if charge_order(row) < charge_order(run[0])]
     if not _goes_on_from(earlier[-1:], run, max((series.cadence, cadence), key=cadence_interval_days)):
         return None
@@ -337,7 +318,8 @@ def _offer(series, charges):
         now, monthly = series.monthly_minor, _monthly_minor(typical_amount_minor_from([*own, *joining]), cadence)
     return CadenceOffer(
         cadence=cadence,
-        count=count,
+        count=len(run),
+        since=run[0].transaction_date,
         through=run[-1].transaction_date,
         run=run_ids,
         joining=len(joining),
@@ -353,7 +335,7 @@ def cadence_offers(principal, series_list):
     own = [series for series in series_list if series.person_id == person.pk and series.status == Status.CONFIRMED]
     if not own:
         return {}
-    charges = _Charges(person)
+    charges = MemberCharges(person)
     return {series.pk: offer for series in own if (offer := _offer(series, charges)) is not None}
 
 
@@ -366,15 +348,36 @@ def _held_steps(series):
 def latest_does_not_fit(series):
     """Whether to say, without an offer, that the bill's latest charge does not come at its cadence.
 
-    Not once a member chose the cadence for its charges, for a series made by hand or later.
+    Not when it was so already as the member chose the cadence or kept it.
     """
-    answered = series.cadence_answered_on
-    if answered is None and MANUAL_CREATED_REASON in series.reasons:
+    if series.cadence_declined is None and MANUAL_CREATED_REASON in series.reasons:
         return False
-    if answered is not None and any(answered >= member.transaction.transaction_date for member in series.members.all()):
-        return False
-    steps = _held_steps(series)
-    return bool(steps) and steps[-1] > cadence_tolerance_days(series.cadence)
+    since = misfit_since(sorted(member.transaction.transaction_date for member in series.members.all()), series.cadence)
+    known = series.cadence_misfit_from
+    # A sync can move a date by a day or two.
+    tolerance = timedelta(days=cadence_tolerance_days(series.cadence))
+    return since is not None and (known is None or known - since > tolerance)
+
+
+def remember_charges(series, charges, *, offer=None):
+    """Store what a bill's charges showed when the member chose its cadence or kept it, so that is not asked again.
+
+    `cadence_declined` gets the other cadence at which they came, with the date of the
+    first charge that did, and `cadence_misfit_from` where the row starts to be quiet about
+    a latest charge that does not fit. What the member said no to before stays, except the
+    cadence that the bill has now.
+    """
+    own, rows = charges.of(series)
+    showed, _misfit = charges_show([row.transaction_date for row in rows], series.cadence)
+    if offer is not None and offer.cadence != series.cadence:
+        showed = {offer.cadence: offer.since.isoformat()}
+    before = {cadence: on for cadence, on in (series.cadence_declined or {}).items() if cadence != series.cadence}
+    showed = {cadence: min(on, before.get(cadence, on)) for cadence, on in showed.items()}
+    misfit = misfit_since([row.transaction_date for row in own], series.cadence)
+    series.cadence_declined = before | showed
+    series.cadence_misfit_from = min(
+        (on for on in (misfit, *map(date.fromisoformat, showed.values())) if on is not None), default=None
+    )
 
 
 def shown_reasons(series):
@@ -393,10 +396,11 @@ def shown_reasons(series):
 
 def _already_answered(series, cadence, offered):
     """Whether this very answer is stored already, as after a double tap."""
-    _cadence, _, rest = offered.partition("|")
+    asked, _, rest = offered.partition("|")
     return (
         series.cadence == cadence
         and series.cadence_answered_on is not None
+        and (asked == cadence or asked in (series.cadence_declined or {}))
         and rest.partition("|")[0] <= series.cadence_answered_on.isoformat()
     )
 
@@ -450,7 +454,7 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
     person, series = lock_confirmed_series(principal, series_id, own_only=True)
     if series.cancelled_at is not None:
         raise PermissionDenied(DENIED)
-    charges = _Charges(person)
+    charges = MemberCharges(person)
     offer = _offer(series, charges)
     present = offer.key if offer else ""
     if present != offered:
@@ -461,7 +465,8 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
     answered_on = max(dates, default=None)
     if cadence == series.cadence:
         series.cadence_answered_on = answered_on
-        series.save(update_fields=("cadence_answered_on", "updated_at"))
+        remember_charges(series, charges, offer=offer)
+        series.save(update_fields=("cadence_answered_on", *REMEMBERED, "updated_at"))
         return series
     copies = {copy.pk for copy in cadence_copies(person, series)}
     rows = RecurringSeries.objects.select_for_update(of=("self",)).filter(pk__in=copies).order_by("pk")
@@ -485,6 +490,8 @@ def set_recurring_cadence(principal, series_id, cadence, *, offered=""):
             keep_charges(copy)
         settled = settle_series(copy, others=others, extra_reasons=(MANUAL_REASON,))
         if settled is not None:
+            remember_charges(copy, MemberCharges(copy.person), offer=offer)
+            copy.save(update_fields=(*REMEMBERED, "updated_at"))
             note_joined_charges(person, settled, joined, had_ids=had_ids)
         if copy.pk == series.pk:
             series = copy

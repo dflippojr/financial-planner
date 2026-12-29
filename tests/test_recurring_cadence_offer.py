@@ -12,7 +12,9 @@ from django.urls import reverse
 from django.utils import timezone
 
 from finance.bills_calendar import calendar_inputs
+from finance.csv_import.services import undo_import_batch
 from finance.export import collect_export_tables
+from finance.lifecycle_services import archive_account, delete_account, leave_household, unshare_account
 from finance.models import Account, ImportBatch, RecurringSeries, Transaction
 from finance.planning_services import cash_flow_with_projection, visible_projection_inputs
 from finance.recurring_cadence import cadence_of_latest, set_recurring_cadence, shown_reasons
@@ -23,11 +25,14 @@ from finance.recurring_services import (
     cancel_recurring_series,
     confirm_recurring_series,
     create_manual_series,
+    keep_cancelled_recurring_series,
     merge_recurring_series,
     refresh_recurring_series,
     remove_recurring_member,
+    undo_cancel_recurring_series,
 )
 from finance.savings_goal_plan import build_funding_plan
+from finance.untracked_transfers import mark_untracked_transfer
 from tests.properties import harness as ledger
 from tests.properties.strategies import APPLE_CARD, Row
 from tests.test_alerts import signed_in
@@ -631,6 +636,8 @@ def test_the_export_tells_a_kept_cadence_from_a_chosen_one():
     answer(person, bill, "monthly")
     row = next(row for row in collect_export_tables(person)["recurring_series"] if row["id"] == bill.pk)
     assert (row["cadence"], row["cadence_answered_on"], row["cadence_chosen_on"]) == ("monthly", last, None)
+    # The question that the no was about: ten charges, the first of them on March 5.
+    assert (row["cadence_declined"], row["cadence_misfit_from"]) == ({"biweekly": "2026-03-05"}, date(2026, 3, 5))
 
 
 @pytest.mark.parametrize("way", ["the offer", "by hand"])
@@ -1136,3 +1143,237 @@ def test_a_kept_cadence_stays_when_the_bill_is_merged_into_a_suggestion_at_anoth
     assert stored(new)[:2] == (("monthly", last) if answered else ("weekly", None))
     if answered:
         assert ASKS not in page(person)
+
+
+# However a bill loses a charge -----------------------------------------------
+
+
+def two_members_bill(change="monthly to biweekly", *, lent=(0,), each=True):
+    """Both members' bill, unanswered. The charges at `lent` are on an account that only the partner lends."""
+    old, new, _was, _now = CHANGES[change]
+    owner, partner, card = joint_card()
+    account = make_account(
+        partner, name="Synthetic Lent", scope=Account.Scope.HOUSEHOLD, household=card.household,
+        share_mode=Account.ShareMode.LENT,
+    )
+    dates = [*old, *new]
+    lent = [index % len(dates) for index in lent]
+    rows = []
+    for index, on in enumerate(dates):
+        if index == len(old):
+            bills = [confirm_all(person)[0] for person in (owner, partner)]
+        rows += charge(partner, account if index in lent else card, [on])
+        if index >= len(old) and (each or index == len(dates) - 1):
+            refresh_recurring_series(owner)
+            refresh_recurring_series(partner)
+    return (owner, partner), bills, rows, [rows[index] for index in lent]
+
+
+def keep_cancelled(person, bill, lost):
+    """The member had cancelled before the lost charges came, says so, and resumes the bill later."""
+    day = min(row.transaction_date for row in lost) - timedelta(days=1)
+    at = timezone.make_aware(timezone.datetime(day.year, day.month, day.day, 12))
+    RecurringSeries.objects.filter(pk=bill.pk).update(cancelled_at=at)
+    keep_cancelled_recurring_series(person, bill.pk)
+    undo_cancel_recurring_series(person, bill.pk)
+
+
+# How the owner's bill loses the charges on the partner's account.
+LOSSES = {
+    "removed": lambda owner, partner, bill, lost: [remove_recurring_member(owner, bill.pk, row.pk) for row in lost],
+    "untracked transfer": lambda owner, partner, bill, lost: [mark_untracked_transfer(partner, row.pk) for row in lost],
+    "import undone": lambda owner, partner, bill, lost: [
+        undo_import_batch(partner, row.account_id, row.import_batch_id) for row in lost
+    ],
+    "account made private": lambda owner, partner, bill, lost: unshare_account(partner, lost[0].account_id),
+    "account archived": lambda owner, partner, bill, lost: archive_account(partner, lost[0].account_id),
+    "account deleted": lambda owner, partner, bill, lost: delete_account(partner, lost[0].account_id),
+    "partner leaves": lambda owner, partner, bill, lost: leave_household(partner),
+    "kept cancelled": lambda owner, partner, bill, lost: keep_cancelled(owner, bill, lost),
+}
+every_loss = pytest.mark.parametrize("loss", LOSSES)
+
+
+@in_both_orders
+@every_loss
+def test_no_way_to_lose_a_charge_changes_the_cadence_or_answers_the_question(loss, each):
+    """A joint bill that lost a charge took the cadence of the others unless Remove took it out (#1070)."""
+    cancelled = loss == "kept cancelled"  # That takes the latest charges, the others lose the oldest one.
+    (owner, partner), bills, rows, lost = two_members_bill(lent=(-1 if cancelled else 0,), each=each)
+    if cancelled:
+        remove_recurring_member(owner, bills[0].pk, rows[0].pk)
+    assert (total(owner), ASKS in page(owner)) == ("120.00", True)
+    LOSSES[loss](owner, partner, bills[0], lost)
+    refresh_recurring_series(owner)
+    assert stored(bills[0])[:2] == ("monthly", None)
+    assert (total(owner), ASKS in page(owner)) == ("120.00", True)
+
+
+# "kept cancelled" takes the latest charges, which leaves no gap.
+@pytest.mark.parametrize("loss", [loss for loss in LOSSES if loss != "kept cancelled"])
+def test_a_chosen_cadence_stays_and_the_page_says_when_a_loss_leaves_charges_that_do_not_fit(loss):
+    """The partner's account had the third and second of the last four charges, so the last step is six weeks."""
+    (owner, partner), bills, _rows, lost = two_members_bill(lent=(-3, -2))
+    answer(owner, bills[0], "biweekly")
+    assert "data-cadence-note" not in page(owner)
+    LOSSES[loss](owner, partner, bills[0], lost)
+    refresh_recurring_series(owner)
+    assert stored(bills[0])[0] == "biweekly"
+    assert "The latest charges don’t come every two weeks." in page(owner)
+
+
+def test_only_a_suggestion_takes_its_cadence_from_the_charges_it_keeps():
+    person, account = member()
+    charge(person, account, days(date(2026, 1, 5), 6, 14))
+    refresh_recurring_series(person)
+    series = RecurringSeries.objects.get(person=person)
+    for status, cadence in (("suggested", "biweekly"), ("confirmed", "monthly")):
+        RecurringSeries.objects.filter(pk=series.pk).update(status=status, cadence="monthly")
+        series.refresh_from_db()
+        assert settle_series(series, anew=True).cadence == cadence
+
+
+# A no holds ------------------------------------------------------------------
+
+
+@in_both_orders
+@pytest.mark.parametrize("by", [0, 1], ids=["the bill's own", "the other member's copy"])
+@pytest.mark.parametrize("out", [(0,), (2,), (-5,), (-1,), (-2, -1), (-1, -2, -4)], ids=str)
+@pytest.mark.parametrize("change", ["monthly to biweekly", "weekly to biweekly", "monthly to quarterly"])
+def test_a_no_holds_whichever_charges_leave_the_bill(change, out, by, each):
+    """Out of the question, or an older one that was no part of it: what is left is no new question (#1070)."""
+    people, bills, rows, _lost = two_members_bill(change, each=each)
+    person, bill, was = people[by], bills[by], CHANGES[change][2]
+    answer(person, bill, was)
+    for index in out:
+        if bill.members.filter(transaction=rows[index]).exists():
+            remove_recurring_member(person, bill.pk, rows[index].pk)
+        else:  # It never joined, so it leaves the question in another way.
+            mark_untracked_transfer(person, rows[index].pk)
+        assert ASKS not in page(person)
+        refresh_recurring_series(person)
+        shown = page(person)
+        assert ASKS not in shown and "data-cadence-note" not in shown
+    assert stored(bill)[0] == was
+
+
+@every_loss
+def test_a_no_holds_however_the_charge_is_lost(loss):
+    (owner, partner), bills, _rows, lost = two_members_bill(lent=(-1,))
+    answer(owner, bills[0], "monthly")
+    LOSSES[loss](owner, partner, bills[0], lost)
+    refresh_recurring_series(owner)
+    shown = page(owner)
+    assert ASKS not in shown and "data-cadence-note" not in shown
+    assert stored(bills[0])[0] == "monthly"
+
+
+@pytest.mark.parametrize("start", ["Keep", "made by hand"])
+def test_charges_lost_in_another_way_than_remove_bring_the_question_too(start):
+    """Only quarterly charges are left, for which nobody has answered (#1100)."""
+    person, account = member()
+    rows = charge(person, account, months(date(2025, 1, 5), 12))
+    if start == "Keep":
+        refresh_recurring_series(person)
+        bill = confirm_recurring_series(person, RecurringSeries.objects.get(person=person).pk)
+        set_recurring_cadence(person, bill.pk, "monthly")
+    else:
+        bill = create_manual_series(person, "My gym", "monthly", [row.pk for row in rows])
+    for row in rows:
+        if row.transaction_date.month % 3 != 1:
+            mark_untracked_transfer(person, row.pk)
+    refresh_recurring_series(person)
+    assert "Count every three months</button>" in page(person)
+    answer(person, bill, "monthly")
+    mark_untracked_transfer(person, rows[0].pk)
+    refresh_recurring_series(person)
+    assert ASKS not in page(person)
+
+
+def test_a_second_no_does_not_bring_the_first_question_back():
+    person, account, bill, last = asked()
+    answer(person, bill, "monthly")
+    later = charge(person, account, days(last, 9, 7)[1:])
+    refresh_recurring_series(person)
+    assert f"{ASKS} week?" in page(person)
+    answer(person, bill, "monthly")
+    for row in later:
+        mark_untracked_transfer(person, row.pk)
+    refresh_recurring_series(person)
+    assert ASKS not in page(person)
+
+
+@pytest.mark.parametrize("older", [1, 4])
+def test_a_no_is_asked_again_only_for_enough_charges_it_was_not_about(older):
+    """A charge off the rhythm ended the question; without it the same rhythm goes further back."""
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 6))
+    run = days(date(2025, 6, 19), older + 8, 14)
+    off = run[older] - timedelta(days=6)
+    charge(person, account, sorted([*run, off]))
+    refresh_recurring_series(person)
+    offer = shown_offer(person)
+    assert offer.startswith("biweekly|") and offer.split("|")[2] == "8"
+    answer(person, bill, "monthly")
+    mark_untracked_transfer(person, Transaction.objects.get(transaction_date=off).pk)
+    refresh_recurring_series(person)
+    assert (ASKS in page(person)) is (older == 4)
+
+
+def test_a_no_goes_with_the_charges_into_a_confirmed_bill():
+    person, account, bill, _last = asked()
+    charge(person, account, months(date(2025, 1, 7), 8), description="Synthetic Pool")
+    refresh_recurring_series(person)
+    pool = RecurringSeries.objects.get(display_name="Synthetic Pool")
+    confirm_recurring_series(person, pool.pk)
+    answer(person, bill, "monthly")
+    merge_recurring_series(person, bill.pk, pool.pk)
+    refresh_recurring_series(person)
+    shown = page(person)
+    assert ASKS not in shown and "data-cadence-note" not in shown
+    assert stored(pool)[0] == "monthly"
+
+
+def test_a_no_holds_when_a_sync_moves_the_charges_by_a_day():
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    rows = [Row(on, PRICE, GYM, "", "") for on in [*old, *new]]
+    home = Home(rows[: len(old)])
+    ledger.import_rows(home.people[0], home.card, APPLE_CARD, rows)
+    home.refresh()
+    bill = home.bill(0, GYM)
+    answer(home.people[0], bill, "monthly")
+    synced = [row for row in rows if row.day >= date(2026, 1, 1)]
+    moved = [Row(row.day - timedelta(days=1), PRICE, GYM, "", "") for row in synced]
+    ledger.sync(home.people[0], home.connection, [(f"s{index}", row) for index, row in enumerate(moved)])
+    remove_recurring_member(home.people[0], bill.pk, bill.members.order_by("transaction__transaction_date").first().transaction_id)
+    shown = page(home.people[0])
+    assert ASKS not in shown and "data-cadence-note" not in shown
+
+
+def test_a_copy_confirmed_after_a_choice_is_asked_when_the_charges_changed_before():
+    """The owner chose "every month" for monthly charges; the partner confirms once only quarterly ones are left."""
+    owner, partner, card = joint_card()
+    rows = charge(owner, card, months(date(2025, 1, 5), 12))
+    (bill,) = confirm_all(owner)
+    refresh_recurring_series(partner)
+    for cadence in ("biweekly", "monthly"):
+        answer(owner, bill, cadence)
+    for row in rows:
+        if row.transaction_date.month % 3 != 1:
+            mark_untracked_transfer(owner, row.pk)
+    refresh_recurring_series(partner)
+    theirs = RecurringSeries.objects.get(person=partner)
+    confirm_recurring_series(partner, theirs.pk)
+    assert stored(theirs)[0] == "monthly"
+    assert "Count every three months</button>" in page(partner)
+
+
+def test_after_a_yes_a_later_charge_that_does_not_fit_gets_the_line():
+    person, account, bill, last = asked()
+    answer(person, bill, "biweekly")
+    assert "data-cadence-note" not in page(person)
+    late = charge(person, account, [last + timedelta(days=21)])
+    refresh_recurring_series(person)
+    if not bill.members.filter(transaction=late[0]).exists():
+        add_recurring_members(person, bill.pk, [late[0].pk])
+    assert "The latest charges don’t come every two weeks." in page(person)
