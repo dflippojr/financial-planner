@@ -214,15 +214,20 @@ def _start_google_join(request, google_form):
 
 
 
+def _setup_code_accepted(request, key):
+    with one_attempt_at_a_time(key) as allowed:
+        accepted = allowed and setup_code_matches(request.POST.get("setup_code", ""))
+        if allowed and not accepted:
+            record_login_failure(key)
+    return accepted
+
+
+
 def _start_google_setup(request, google_form):
     if not google_signin_enabled():
         raise Http404()
     key = throttle_key(SETUP_THROTTLE_USERNAME, client_ip(request))
-    if login_is_blocked(key):
-        google_form.add_error(None, SETUP_FAILED)
-        return None
-    if not setup_code_matches(request.POST.get("setup_code", "")):
-        record_login_failure(key)
+    if not _setup_code_accepted(request, key):
         google_form.add_error(None, SETUP_FAILED)
         return None
     if not google_form.is_valid():
@@ -248,11 +253,7 @@ def _start_google_setup(request, google_form):
 
 def _complete_password_setup(request, form):
     key = throttle_key(SETUP_THROTTLE_USERNAME, client_ip(request))
-    if login_is_blocked(key):
-        form.add_error(None, SETUP_FAILED)
-        return None
-    if not setup_code_matches(request.POST.get("setup_code", "")):
-        record_login_failure(key)
+    if not _setup_code_accepted(request, key):
         form.add_error(None, SETUP_FAILED)
         return None
     if not form.is_valid():
@@ -662,18 +663,18 @@ def break_glass(request, token):
     if "HTTP_CF_CONNECTING_IP" in request.META:
         raise Http404()
     key = break_glass_throttle_key(client_ip(request))
-    if login_is_blocked(key):
+    # Opening the link changes nothing, so a link preview cannot use it up.
+    check = break_glass_token_is_usable if request.method == "GET" else redeem_break_glass_token
+    with one_attempt_at_a_time(key) as allowed:
+        result = check(token) if allowed else None
+        if allowed and not result:
+            record_login_failure(key)
+    # After the block: an exception that leaves it would undo the count.
+    if not result:
         raise Http404()
     if request.method == "GET":
-        # Opening the link changes nothing, so a link preview cannot use it up.
-        if not break_glass_token_is_usable(token):
-            record_login_failure(key)
-            raise Http404()
         return render(request, "finance/break_glass.html", {"auth_card_layout": True})
-    user = redeem_break_glass_token(token)
-    if user is None:
-        record_login_failure(key)
-        raise Http404()
+    user = result
     clear_login_failures(key)
     # Redeeming ended every session of the member, this browser's included,
     # so start from an empty session with a new key.

@@ -12,19 +12,33 @@ before a thread gets it:
   STALL_SECONDS in all plus one second for every BYTES_PER_SECOND it has sent,
   and never more than STALL_SECONDS between two pieces.
 
+An answer is sent by its thread. It ends when the client takes nothing of it for
+SEND_SECONDS. As long as it takes something, sending may last as long as it needs.
+
 Only waiting for the client counts. Once a request has arrived, nothing here
 limits how long the app takes to answer it.
+
+A process accepts only as many connections as leave some of the files it may
+have open to the app.
 
 The number of processes and threads is gthread's. This builds on the internals
 of the Gunicorn version in requirements.lock; tests/test_request_limits.py runs
 the production start command against it.
 """
+import errno
+import fcntl
 import math
+import os
+import resource
+import select
 import socket
+import struct
+import termios
 import time
 from collections import deque
 from functools import partial
 from selectors import EVENT_READ
+from urllib.parse import unquote
 
 from gunicorn import http
 from gunicorn.http.errors import NoMoreData
@@ -48,6 +62,16 @@ TURN_SECONDS = 60
 # the answer.
 LINGER_SECONDS = 2
 LINGER_PIECE = 64 * 1024
+# How long a client may take nothing of its answer.
+SEND_SECONDS = 60
+# A file is read and sent in pieces of this size.
+FILE_PIECE = 256 * 1024
+# The open files that connections leave to the process itself, and to each of its
+# threads: a database connection, an uploaded file and the like.
+SPARE_FILES = 32
+SPARE_FILES_PER_THREAD = 8
+# How long the process accepts nothing after it could not open a file for a connection.
+ACCEPT_PAUSE_SECONDS = 1
 
 
 class RequestTooSlow(NoMoreData):
@@ -102,6 +126,67 @@ class ArrivingBody:
             self.unread = False
             self.finished()
         return data
+
+
+class ClientTakesNothing(BrokenPipeError):
+    """Gunicorn handles it like a client that has gone."""
+
+
+class AnswerSocket(socket.socket):
+    """A client's socket that waits for the client only as long as it takes something."""
+
+    def __init__(self, sock):
+        super().__init__(sock.family, sock.type, sock.proto, fileno=sock.detach())
+
+    def send(self, data, flags=0):
+        """Send all of it, as Gunicorn does not look at how much was sent."""
+        self.sendall(data, flags)
+        return len(data)
+
+    def sendall(self, data, flags=0):
+        rest = memoryview(data)
+        most, end, room = -math.inf, 0.0, False
+        while rest:
+            try:
+                rest, room = rest[super().send(rest, flags | socket.MSG_DONTWAIT):], False
+            except BlockingIOError:
+                if self.gettimeout() == 0:
+                    # Gunicorn's short answer to a request it refuses: now or not at all.
+                    raise
+                if (taken := len(data) - len(rest) - self.queued()) > most:
+                    most, end = taken, time.monotonic() + SEND_SECONDS
+                elif time.monotonic() >= end:
+                    raise ClientTakesNothing(errno.EPIPE, "The client takes nothing of its answer.") from None
+                if room:
+                    # The kernel promised room and then had none, as when its memory is short.
+                    time.sleep(0.1)
+                room = self.has_room()
+
+    def sendfile(self, file, offset=0, count=None):
+        start, end = offset, math.inf if count is None else offset + count
+        while piece := os.pread(file.fileno(), int(min(FILE_PIECE, end - offset)), offset):  # pyright: ignore[reportAttributeAccessIssue] - Gunicorn passes only files that have one
+            self.sendall(piece)
+            offset += len(piece)
+        if count is not None and offset < end:
+            # The next answer on this connection would be read as the rest of the file.
+            raise OSError(errno.EIO, "The file is shorter than its answer said.")
+        return offset - start
+
+    def has_room(self):
+        """Wait up to a second until the kernel says that it takes more of the answer."""
+        poll = select.poll()
+        poll.register(self, select.POLLOUT)
+        return bool(poll.poll(1000))
+
+    def queued(self):
+        """The bytes in the kernel's queue that the client has not taken yet.
+
+        A large queue counts as full until about a third of it is gone. On a slow
+        line that takes minutes, so a full queue alone does not mean a client that
+        takes nothing. At a few KiB a second even this number can stand still for
+        SEND_SECONDS, since the client's kernel makes room in large steps.
+        """
+        return struct.unpack("i", fcntl.ioctl(self, termios.TIOCOUTQ, b"\0" * 4))[0]
 
 
 class Connection(TConn):
@@ -167,6 +252,12 @@ def _announced_size(head, body_start):
 class RequestWorker(ThreadWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        files = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        if files != resource.RLIM_INFINITY:
+            spare = SPARE_FILES + SPARE_FILES_PER_THREAD * self.cfg.threads
+            self.worker_connections = max(1, min(self.worker_connections, files - spare))
+            self.max_keepalived = self.worker_connections - self.cfg.threads
+        self.accept_again = 0.0
         self.max_reading = max(1, self.cfg.threads // 2)
         self.reading = 0
         # Collecting their request, waiting for a reading thread, closing after an answer.
@@ -187,8 +278,19 @@ class RequestWorker(ThreadWorker):
             sock, client = listener.accept()
         except (BlockingIOError, ConnectionAbortedError):
             return
+        except OSError as error:
+            if error.errno not in (errno.EMFILE, errno.ENFILE):
+                raise
+            self.log.warning("No open file is left for another connection.")
+            self.accept_again = time.monotonic() + ACCEPT_PAUSE_SECONDS
+            self.set_accept_enabled(False)
+            return
         self.nr_conns += 1
-        self.enqueue_req(Connection(self.cfg, sock, client, listener.getsockname()))
+        self.enqueue_req(Connection(self.cfg, AnswerSocket(sock), client, listener.getsockname()))
+
+    def set_accept_enabled(self, enabled):
+        """gthread calls this before it waits for events, as long as the state is not the one it wants."""
+        super().set_accept_enabled(enabled and time.monotonic() >= self.accept_again)
 
     def enqueue_req(self, conn: Connection):
         """gthread calls this for every request that starts, also on a kept connection."""
@@ -246,7 +348,15 @@ class RequestWorker(ThreadWorker):
             else:
                 req.body.reader = ArrivingBody(req.body.reader, finished)  # pyright: ignore[reportAttributeAccessIssue] - it reads like Gunicorn's own readers
                 req.should_close = partial(self.closes_after, req)
-        return super().handle_request(req, conn)
+        try:
+            return super().handle_request(req, conn)
+        except ClientTakesNothing:
+            # No more about the request than the access log has. A one-time link is a secret,
+            # also with letters written as %62, which Gunicorn decodes once for the app.
+            path = "/break-glass/..." if "break-glass" in unquote(req.path or "").lower() else req.path
+            self.log.warning("An answer ended early, as its client took nothing of it for %s seconds: %s %r",
+                             SEND_SECONDS, req.method, path)
+            raise
 
     @staticmethod
     def closes_after(req):
