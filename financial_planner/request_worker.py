@@ -38,6 +38,9 @@ BYTES_PER_SECOND = 4096
 # The largest body Django accepts (DATA_UPLOAD_MAX_MEMORY_SIZE). Bytes beyond it
 # earn no more time.
 LARGEST_BODY_BYTES = 13 * 1024 * 1024
+# The most a thread receives at once, when Gunicorn says how much it wants. The
+# same as Gunicorn's own limit.
+LARGEST_PIECE = 1024 * 1024
 # How long an upload waits for one of the threads that read uploads.
 TURN_SECONDS = 60
 # How long an answered connection may take to close its side. What is left of a
@@ -75,7 +78,7 @@ class LimitedUnreader(SocketUnreader):
         started = time.monotonic()
         self.sock.settimeout(left)
         try:
-            data = super().chunk(size_hint)  # pyright: ignore[reportCallIssue] - pyright's stubs are for an older Gunicorn
+            data = self.sock.recv(max(self.mxchunk, min(size_hint or 0, LARGEST_PIECE)))
         except TimeoutError:
             raise RequestTooSlow() from None
         finally:
