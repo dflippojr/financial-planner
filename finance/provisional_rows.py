@@ -9,13 +9,14 @@ purchases match one for one (owner decision 1, 2026-12-15).
 
 Matching a file row with a SimpleFIN row compares (day, amount) buckets and
 never descriptions, which differ between a bank's file and SimpleFIN. Only
-which rows of one bucket a sync pairs with each other goes by the merchant
-they name, then by age, so a member's work stays on its purchase (#1101). The
-values compared are the ones each row was imported with, never a member's
-correction (#1031), so a corrected row still meets its other copy. Matching
-it with a row an earlier file stored compares the fingerprint too, as before
-the cut-over, so two files that each hold a different purchase of the same day
-and amount keep both (#999). A file row is new only for the copies beyond the
+which rows of one bucket a sync pairs with each other goes by the name, then
+by the merchant, then by age, so a member's work stays on its purchase when
+the names agree (#1101). The values compared are the ones each row was
+imported with, never a member's correction (#1031), so a corrected row still
+meets its other copy. Matching it with a row an earlier file stored compares
+the fingerprint too, as before the cut-over, so two files that each hold a
+different purchase of the same day and amount keep both (#999). A file row is
+new only for the copies beyond the
 active rows already standing for it. So a file imported after SimpleFIN sent
 its rows, or reimported after its rows retired, adds nothing.
 
@@ -214,7 +215,7 @@ def retire_matched_provisional_rows(person, account, synced_rows):
     """
     wanted = defaultdict(list)
     for row in synced_rows:
-        wanted[(row.transaction_date, row.amount_minor)].append((row.pk, merchant_key(row.description)))
+        wanted[(row.transaction_date, row.amount_minor)].append((row.pk, row.description))
     if not wanted:
         return []
     candidates = defaultdict(list)
@@ -229,7 +230,7 @@ def retire_matched_provisional_rows(person, account, synced_rows):
         .values_list("pk", "provisional_day", "amount_minor", "description")
     ):
         bucket = (day, imported.amount(pk, amount))
-        candidates[bucket].append((pk, merchant_key(imported.description(pk, description))))
+        candidates[bucket].append((pk, imported.description(pk, description)))
     pairs = [
         pair for bucket, synced in wanted.items() for pair in _pairs_in_bucket(candidates.get(bucket, ()), synced)
     ]
@@ -243,20 +244,52 @@ def retire_matched_provisional_rows(person, account, synced_rows):
     return retired_ids
 
 
+def _same_text(description):
+    """An imported description to compare to the letter, but with its spaces as a page shows them.
+
+    A card's file keeps the spaces around a name, other files lose them, and
+    SimpleFIN's text is stored as sent. Both sides are cut to the same length.
+    """
+    return " ".join(description.split())
+
+
+def _letters_and_digits(description):
+    """What is left of a description without its spaces, its signs and its upper and lower case."""
+    return "".join(character for character in description.casefold() if character.isalnum())
+
+
+def _letters_and_merchant(description):
+    """The letters and digits together with the merchant key, which can be empty; None without a letter or digit."""
+    letters = _letters_and_digits(description)
+    return (letters, merchant_key(description)) if letters else None
+
+
 def _pairs_in_bucket(provisional, synced):
     """[(provisional row id, SimpleFIN row id)] for rows of one day and imported amount, as many as there can be.
 
-    Both sides are (id, merchant key), the oldest first. Rows that name the
-    same merchant pair first, then the rest, each time in that order (#1101).
-    An empty key names no merchant.
+    Both sides are (id, imported description), the oldest first. The rows go
+    through these steps, each time in that order (#1101):
+
+    1. the same description;
+    2. the same letters and digits, and the same merchant key or none on both;
+    3. the same merchant key;
+    4. the same letters and digits under another key;
+    5. any row that is left.
+
+    Step 4 comes after the key because a key tells words apart: "SYN-MART" is
+    "SYN MART 7" before it is "SYNMART". An empty text or key names nothing.
     """
-    waiting = defaultdict(deque)
-    for synced_id, merchant in synced:
-        waiting[merchant].append(synced_id)
-    replacement = {pk: waiting[merchant].popleft() for pk, merchant in provisional if merchant and waiting[merchant]}
-    taken = set(replacement.values())
-    rest = (synced_id for synced_id, _merchant in synced if synced_id not in taken)
-    replacement |= zip((pk for pk, _merchant in provisional if pk not in replacement), rest, strict=False)
+    replacement = {}
+    steps = (_same_text, _letters_and_merchant, merchant_key, _letters_and_digits, lambda _description: "any")
+    for name_of in steps:
+        taken = set(replacement.values())
+        waiting = defaultdict(deque)
+        for synced_id, description in synced:
+            if synced_id not in taken:
+                waiting[name_of(description)].append(synced_id)
+        for pk, description in provisional:
+            if pk not in replacement and (name := name_of(description)) and waiting[name]:
+                replacement[pk] = waiting[name].popleft()
     return sorted(replacement.items())
 
 

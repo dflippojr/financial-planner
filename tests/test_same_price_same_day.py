@@ -1,9 +1,11 @@
 """Two merchants at the same price on one day keep what a member added to each (#1101).
 
 A sync replaces provisional file rows by account, day and imported amount.
-Among rows that share all three, those of the same merchant are paired first
-and the rest the oldest first, so the order SimpleFIN sends them in does not
-move a member's work to the other purchase. All data is synthetic.
+Among rows that share all three, those with the identical name are paired first,
+then those with the same letters and digits, then those of the same merchant,
+then the rest the oldest first. So when both
+sources name the purchases alike, the order SimpleFIN sends them in does not move
+a member's work to the other purchase. All data is synthetic.
 """
 
 from collections import Counter
@@ -12,6 +14,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+from django.urls import reverse
 
 from finance.category_services import assign_category
 from finance.models import (
@@ -36,11 +39,14 @@ from finance.recurring_services import (
 from finance.transaction_services import correct_transaction
 from finance.untracked_transfers import mark_untracked_transfer
 from tests.properties import harness as ledger
-from tests.properties.strategies import APPLE_CARD, Row
+from tests.properties.strategies import APPLE_CARD, Row, simplefin_payload
+from tests.test_simplefin import signed_in
 
 pytestmark = pytest.mark.django_db
 
 GYM, POOL, CAFE = "SYN GYM", "SYN POOL", "SYN CAFE"
+# Each pair has one merchant key, or none: only the whole name tells its two rows apart.
+ONE_KEY = [("CHECK 1201", "CHECK 1202"), ("10011", "20022"), ("健身房", "游泳池"), ("SYN GYM A1B2C3", "SYN GYM D4E5F6")]
 
 
 def charge(name, month=10):
@@ -247,12 +253,84 @@ def test_without_a_name_in_common_the_oldest_goes_first(card):
     assert replaced_by(*rows) == ["SYNSWIM CLUB", "SYNFIT STUDIO"]
 
 
-@pytest.mark.parametrize("names", [("10011", "20022"), ("CHECK 1201", "CHECK 1202")])
-def test_rows_that_differ_only_in_digits_go_by_age(card, names):
-    """The known limit: digits name no merchant, so the same digits on both sides do not count."""
+@pytest.mark.parametrize("names", ONE_KEY)
+def test_rows_with_the_identical_name_pair_first(card, names):
     rows = card.file(*names)
     card.sync(*reversed(names))
-    assert replaced_by(*rows) == list(reversed(names))
+    assert replaced_by(*rows) == list(names)
+
+
+@pytest.mark.parametrize("names", ONE_KEY)
+def test_a_note_stays_on_the_row_with_the_identical_name_on_the_pages(card, names):
+    first, _second = card.file(*names)
+    client = signed_in(card.owner)
+    client.post(reverse("transaction-note-tags", args=(first,)), {"note": "Synthetic note"})
+    feed = simplefin_payload([(name, charge(name)) for name in reversed(names)])
+    with patch("finance.simplefin_services.fetch_accounts", return_value=feed):
+        client.post(reverse("simplefin-sync"))
+    pages = [client.get(reverse("transaction-edit", args=(pk,))) for pk in card.rows().values_list("pk", flat=True)]
+    notes = {page.context["transaction"].description: page.context["note_form"]["note"].value() for page in pages}
+    assert notes == {names[0]: "Synthetic note", names[1]: ""}
+
+
+def test_the_identical_name_goes_before_the_merchant_and_the_merchant_before_age(card):
+    rows = card.file(GYM, "CHECK 1201", "CHECK 1202", "CHECK 1203")
+    card.sync("CHECK 1299", "SYNFIT STUDIO", "CHECK 1203", "CHECK 1201")
+    assert replaced_by(*rows) == ["SYNFIT STUDIO", "CHECK 1201", "CHECK 1299", "CHECK 1203"]
+
+
+def test_identical_names_match_one_for_one_beside_another_of_their_merchant(card):
+    rows = card.file("CHECK 1201", "CHECK 1202", "CHECK 1201")
+    card.sync("CHECK 1202", "CHECK 1201")
+    assert replaced_by(*rows) == ["CHECK 1201", "CHECK 1202", None]
+
+
+def test_spaces_do_not_make_another_name(card):
+    """A card's file keeps the spaces around and inside a name; the pages show both names alike."""
+    rows = card.file("CHECK  1201 ", "CHECK 1202")
+    card.sync("CHECK 1202", " CHECK 1201")
+    assert replaced_by(*rows) == [" CHECK 1201", "CHECK 1202"]
+
+
+@pytest.mark.parametrize("sent", [("Check 1201", "Check 1202"), ("CHECK #1201", "CHECK #1202")])
+def test_upper_and_lower_case_and_signs_do_not_make_another_check(card, sent):
+    rows = card.file("CHECK 1201", "CHECK 1202")
+    card.sync(*reversed(sent))
+    assert replaced_by(*rows) == list(sent)
+
+
+@pytest.mark.parametrize(("filed", "sent"), [
+    # The identical name before the same letters and digits.
+    (("CHECK 1201", "CHECK #1201"), ("CHECK 1201", "CHECK #1201")),
+    # The same letters and digits before the merchant, where the merchant's key agrees or neither has one.
+    (("CHECK 1201", "CHECK 1202"), ("CHECK 9999", "CHECK #1202")),
+    (("10011", "20022"), ("#10011", "#20022")),
+    # The merchant before the same letters and digits under another key: "syn mart" is not "synmart".
+    (("SYNMART", "SYN MART 7"), ("SYNMART A1B2C3", "SYN-MART")),
+    # The same letters and digits under another key before age.
+    (("SYNMART 12", "SYNMART 34"), ("SYN-MART 12", "SYN-MART 34")),
+], ids=["identical", "letters and key", "letters without a key", "merchant", "letters alone"])
+def test_each_step_of_the_order_comes_before_the_next(card, filed, sent):
+    rows = card.file(*filed)
+    card.sync(*reversed(sent))
+    assert replaced_by(*rows) == list(sent)
+
+
+def test_signs_alone_are_no_name(card):
+    rows = card.file(GYM, "***")
+    card.sync("---", "SYNFIT STUDIO")
+    assert replaced_by(*rows) == ["---", "SYNFIT STUDIO"]
+
+
+@pytest.mark.parametrize(("filed", "sent"), [
+    (("CHECK 1201", "CHECK 1202"), ("CHECK 01201", "CHECK 01202")),
+    (("健身房", "游泳池"), ("健身房 1", "游泳池 1")),
+])
+def test_names_with_other_letters_or_digits_go_by_age_when_no_key_tells_them_apart(card, filed, sent):
+    """The known limit. Identical names used to go by age here as well; now only these do."""
+    rows = card.file(*filed)
+    card.sync(*reversed(sent))
+    assert replaced_by(*rows) == list(reversed(sent))
 
 
 def test_a_name_made_only_of_words_many_merchants_share_is_a_name(card):
