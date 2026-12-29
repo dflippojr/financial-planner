@@ -899,7 +899,13 @@ def test_the_chain_that_names_a_bill_gives_it_its_cadence(loss):
 
     _lose_and_check(loss, other, builder, bill, lost, SHOP_NAME, SHOP_MERCHANT)
 
-    assert _stored(bill)["cadence"] == RecurringSeries.Cadence.BIWEEKLY
+    if loss == "page":  # A member took the charge out: only an answer changes the cadence (#1070).
+        assert _stored(bill)["cadence"] == RecurringSeries.Cadence.MONTHLY
+        shown = signed_in(builder).get(reverse("recurring-review")).content.decode()
+        # Four charges can still be two days of each month, which the page only remarks on.
+        assert "data-cadence-offer" in shown or "data-cadence-note" in shown
+    else:
+        assert _stored(bill)["cadence"] == RecurringSeries.Cadence.BIWEEKLY
 
 
 @every_others_loss

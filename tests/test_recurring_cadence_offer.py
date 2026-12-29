@@ -1,0 +1,1138 @@
+"""The Recurring page asks when a bill's charges come at another cadence, and changes nothing before the answer (#1070, #1100).
+
+All charges are synthetic.
+"""
+
+import re
+from datetime import date, timedelta
+from html import unescape
+
+import pytest
+from django.urls import reverse
+from django.utils import timezone
+
+from finance.bills_calendar import calendar_inputs
+from finance.export import collect_export_tables
+from finance.models import Account, ImportBatch, RecurringSeries, Transaction
+from finance.planning_services import cash_flow_with_projection, visible_projection_inputs
+from finance.recurring_cadence import cadence_of_latest, set_recurring_cadence, shown_reasons
+from finance.recurring_review import next_expected_date
+from finance.recurring_services import (
+    add_recurring_members,
+    settle_series,
+    cancel_recurring_series,
+    confirm_recurring_series,
+    create_manual_series,
+    merge_recurring_series,
+    refresh_recurring_series,
+    remove_recurring_member,
+)
+from finance.savings_goal_plan import build_funding_plan
+from tests.properties import harness as ledger
+from tests.properties.strategies import APPLE_CARD, Row
+from tests.test_alerts import signed_in
+from tests.test_recurring import make_account, make_household, make_person, make_transaction
+from tests.test_recurring_household_refresh import Home
+from tests.test_recurring_skipped_period import add_months
+
+pytestmark = pytest.mark.django_db
+
+GYM = "Synthetic Gym"
+PRICE = -12_000
+
+
+def months(start, count, step=1):
+    return [add_months(start, step * index) for index in range(count)]
+
+
+def days(start, count, step):
+    return [start + timedelta(days=step * index) for index in range(count)]
+
+
+def member(name="owner"):
+    person = make_person(name)
+    make_household(person)
+    return person, make_account(person)
+
+
+def charge(person, account, dates, *, amount_minor=PRICE, description=GYM):
+    return [
+        make_transaction(person, account, transaction_date=on, amount_minor=amount_minor, description=description)
+        for on in dates
+    ]
+
+
+def confirmed(person, account, dates, **options):
+    """A confirmed bill of the charges on `dates`."""
+    charge(person, account, dates, **options)
+    refresh_recurring_series(person)
+    return confirm_recurring_series(person, RecurringSeries.objects.get(person=person).pk)
+
+
+def arrive(person, account, dates, *, each, **options):
+    """The charges on `dates` arrive one by one, each with a refresh, or all before one refresh."""
+    for batch in [[on] for on in dates] if each else [dates]:
+        charge(person, account, batch, **options)
+        refresh_recurring_series(person)
+
+
+def active(person):
+    return list(
+        RecurringSeries.objects.filter(person=person, is_active=True)
+        .exclude(status=RecurringSeries.Status.DISMISSED)
+        .order_by("pk")
+    )
+
+
+def page(person):
+    response = signed_in(person).get(reverse("recurring-review"))
+    assert response.status_code == 200
+    return " ".join(unescape(response.content.decode()).split())
+
+
+def shown_offer(person):
+    """What the offer's form on the page carries."""
+    found = re.search(r'name="offered" value="([^"]+)"', page(person))
+    return found[1] if found else ""
+
+
+def answer(person, series, cadence, offered=None):
+    """Press the offer's button for this cadence; `offered` is what an older page carried."""
+    return signed_in(person).post(
+        reverse("recurring-review"),
+        {
+            "series_id": series.pk, "action": "set_cadence", "cadence": cadence,
+            "offered": shown_offer(person) if offered is None else offered,
+        },
+        follow=True,
+    )
+
+
+in_both_orders = pytest.mark.parametrize("each", [True, False], ids=["refresh per charge", "one refresh"])
+
+# The dates at the old cadence, those at the new one after them, and the two cadences.
+CHANGES = {
+    "monthly to biweekly": (months(date(2026, 1, 5), 3), days(date(2026, 3, 5), 11, 14)[1:], "monthly", "biweekly"),
+    "two years monthly to biweekly": (
+        months(date(2024, 3, 5), 25), days(date(2026, 3, 5), 11, 14)[1:], "monthly", "biweekly",
+    ),
+    "monthly to weekly": (months(date(2025, 1, 5), 13), days(date(2026, 1, 5), 8, 7)[1:], "monthly", "weekly"),
+    "biweekly to weekly": (days(date(2025, 9, 1), 8, 14), days(date(2025, 12, 8), 8, 7)[1:], "biweekly", "weekly"),
+    "weekly to biweekly": (days(date(2025, 9, 1), 12, 7), days(date(2025, 11, 17), 9, 14)[1:], "weekly", "biweekly"),
+    "monthly to quarterly": (months(date(2024, 1, 5), 12), months(date(2024, 12, 5), 5, 3)[1:], "monthly", "quarterly"),
+    "quarterly to monthly": (months(date(2024, 1, 5), 6, 3), months(date(2025, 4, 5), 7)[1:], "quarterly", "monthly"),
+}
+EVERY = {
+    "weekly": "every week", "biweekly": "every two weeks", "monthly": "every month", "quarterly": "every three months",
+}
+ASKS = "Count this bill every"
+PER_YEAR = {"weekly": 52, "biweekly": 26, "monthly": 12, "quarterly": 4}
+
+
+@in_both_orders
+@pytest.mark.parametrize("change", CHANGES)
+def test_the_page_asks_and_a_yes_makes_it_one_bill_at_the_new_cadence(change, each):
+    old, new, was, now = CHANGES[change]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new, each=each)
+    bill.refresh_from_db()
+    assert bill.cadence == was  # Nothing switches before the click.
+    assert f"Count {EVERY[now]}</button>" in page(person)
+
+    assert answer(person, bill, now).status_code == 200
+
+    (series,) = active(person)
+    assert (series.pk, series.cadence, series.members.count()) == (bill.pk, now, len(old) + len(new))
+    assert series.annual_minor == 12_000 * PER_YEAR[now]
+    assert ASKS not in page(person)
+
+
+def test_until_the_answer_the_page_says_that_the_charges_no_longer_fit():
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    person, account = member()
+    confirmed(person, account, old)
+    arrive(person, account, new, each=True)
+    shown = page(person)
+    assert "occurrences at a monthly interval" not in shown
+    assert "13 charges, the latest not at a monthly interval" in shown
+
+
+def test_a_person_who_says_no_is_not_asked_again_for_the_same_charges():
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new, each=False)
+    assert "Keep monthly" in page(person)
+
+    assert answer(person, bill, "monthly").status_code == 200
+
+    assert ASKS not in page(person)
+    arrive(person, account, [new[-1] + timedelta(days=14)], each=True)
+    assert ASKS not in page(person)
+    bill.refresh_from_db()
+    assert bill.cadence == "monthly"
+
+
+def test_a_monthly_bill_left_with_quarterly_charges_does_not_go_on_as_monthly_without_a_word():
+    """Three quarterly bills a month apart were read as one monthly bill; the member takes the other two off (#1100)."""
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 12))
+    client = signed_in(person)
+    for row in list(bill.members.select_related("transaction")):
+        if row.transaction.transaction_date.month % 3 != 1:
+            client.post(
+                reverse("recurring-review"),
+                {"series_id": bill.pk, "action": "remove", "transaction_id": row.transaction_id},
+            )
+    bill.refresh_from_db()
+    assert (bill.cadence, bill.members.count()) == ("monthly", 4)
+    shown = page(person)
+    assert "occurrences at a monthly interval" not in shown
+    assert "Count every three months</button>" in shown
+
+    answer(person, bill, "quarterly")
+
+    bill.refresh_from_db()
+    assert (bill.cadence, bill.annual_minor) == ("quarterly", 48_000)
+
+
+# When it asks, and when it doesn't -------------------------------------------
+
+
+def dates_ask(dates, current):
+    return cadence_of_latest(sorted(dates), current)[0]
+
+
+@pytest.mark.parametrize("start", days(date(2026, 1, 1), 40, 9))
+def test_two_days_of_the_month_are_never_asked_about_as_every_two_weeks(start):
+    """24 charges a year, not 26; a cadence for them is a job of its own (#1079, find 16)."""
+    first = months(start.replace(day=1), 12)
+    for days_apart in (13, 14, 15):
+        both = sorted([*first, *(on + timedelta(days=days_apart) for on in first)])
+        assert [dates_ask(both[:upto], "monthly") for upto in range(2, len(both) + 1)] == [None] * (len(both) - 1)
+
+
+def test_every_four_weeks_is_not_every_month_and_a_month_end_bill_is():
+    assert dates_ask(days(date(2026, 1, 5), 4, 28), "weekly") is None
+    month_ends = [date(2026, 1, 31), date(2026, 2, 28), date(2026, 3, 31), date(2026, 5, 1)]
+    assert dates_ask(month_ends, "quarterly") == "monthly"
+
+
+@in_both_orders
+@pytest.mark.parametrize(
+    "beside",
+    [months(date(2026, 1, 19), 7), days(date(2026, 1, 13), 25, 7), months(date(2026, 1, 5), 7)],
+    ids=["a second monthly one", "a weekly one", "one on the same days"],
+)
+def test_a_bill_that_goes_on_beside_another_one_is_not_asked_about(beside, each):
+    person, account = member()
+    old = months(date(2025, 7, 5), 6)
+    confirmed(person, account, old)
+    arrive(person, account, sorted([*months(date(2026, 1, 5), 7), *beside]), each=each)
+    assert ASKS not in page(person)
+
+
+def test_a_weekly_bill_beside_a_monthly_one_is_never_asked_about():
+    """Between two monthly charges there are four weekly ones, which look like a change until the next monthly one."""
+    person, account = member()
+    confirmed(person, account, months(date(2025, 7, 5), 6))
+    for on in sorted([*months(date(2026, 1, 5), 4), *days(date(2026, 1, 13), 12, 7)]):
+        charge(person, account, [on])
+        assert ASKS not in page(person)
+
+
+def test_a_second_bill_that_starts_two_weeks_after_a_quarterly_charge_is_never_asked_about():
+    """That charge, with the first of the second bill, looks like every two weeks."""
+    person, account = member()
+    confirmed(person, account, months(date(2025, 1, 5), 5, 3))
+    for on in sorted([date(2026, 4, 5), *days(date(2026, 1, 19), 9, 14)]):
+        charge(person, account, [on])
+        assert ASKS not in page(person)
+
+
+def test_two_biweekly_bills_a_week_apart_are_asked_about_and_a_no_leaves_them_as_they_are():
+    """They leave the same charges as one weekly bill, so only the member can tell."""
+    person, account = member()
+    bill = confirmed(person, account, days(date(2026, 1, 5), 6, 14))
+    arrive(person, account, days(date(2026, 3, 16), 9, 7)[1:], each=True)
+    was = [(row.cadence, row.status, row.members.count()) for row in active(person)]
+    assert "Count every week</button>" in page(person)
+    answer(person, bill, "biweekly")
+    assert ASKS not in page(person)
+    assert [(row.cadence, row.status, row.members.count()) for row in active(person)] == was
+
+
+def test_a_second_confirmed_bill_keeps_its_charges_out_of_the_offer():
+    person, account = member()
+    confirmed(person, account, days(date(2026, 1, 5), 6, 14))
+    arrive(person, account, days(date(2026, 3, 16), 9, 7)[1:], each=True)
+    second = RecurringSeries.objects.get(person=person, status=RecurringSeries.Status.SUGGESTED)
+    confirm_recurring_series(person, second.pk)
+    assert ASKS not in page(person)
+
+
+def test_charges_that_begin_long_after_the_bill_ended_are_not_asked_about():
+    person, account = member()
+    confirmed(person, account, months(date(2024, 1, 5), 6))
+    arrive(person, account, days(date(2026, 1, 5), 6, 14), each=True)
+    assert ASKS not in page(person)
+
+
+# Older pages, double taps, and after a no ------------------------------------
+
+
+def asked(*, change="monthly to biweekly"):
+    old, new, _was, _now = CHANGES[change]
+    person, account = member()
+    bill = confirmed(person, account, old)
+    arrive(person, account, new, each=True)
+    return person, account, bill, new[-1]
+
+
+def stored(bill):
+    bill.refresh_from_db()
+    return bill.cadence, bill.cadence_answered_on, bill.members.count()
+
+
+@pytest.mark.parametrize("cadence", ["biweekly", "monthly"], ids=["yes", "no"])
+def test_an_answer_from_an_older_page_changes_nothing_and_shows_the_present_offer(cadence):
+    person, account, bill, last = asked()
+    offered, was = shown_offer(person), stored(bill)
+    charge(person, account, [last + timedelta(days=14)])
+
+    shown = " ".join(unescape(answer(person, bill, cadence, offered).content.decode()).split())
+
+    assert "Nothing was changed, because the bill has changed since this page was opened." in shown
+    assert "The last 12 charges came every two weeks." in shown
+    assert stored(bill)[:2] == was[:2] == ("monthly", None)
+
+
+@pytest.mark.parametrize("cadence", ["biweekly", "monthly"], ids=["yes", "no"])
+def test_a_double_tap_is_one_answer(cadence):
+    person, _account, bill, last = asked()
+    offered = shown_offer(person)
+    answer(person, bill, cadence, offered)
+    once = stored(bill)
+    assert once[:2] == (cadence, last)
+    assert "Nothing was changed" not in answer(person, bill, cadence, offered).content.decode()
+    assert stored(bill) == once
+
+
+def test_a_no_after_a_yes_from_an_older_page_does_not_undo_it():
+    person, _account, bill, _last = asked()
+    offered = shown_offer(person)
+    answer(person, bill, "biweekly", offered)
+    assert "Nothing was changed" in answer(person, bill, "monthly", offered).content.decode()
+    assert stored(bill)[0] == "biweekly"
+
+
+def test_after_a_no_the_row_stays_quiet_until_enough_new_charges_came():
+    person, account, bill, last = asked()
+    answer(person, bill, "monthly")
+    seen = []
+    for on in days(last, 9, 14)[1:]:
+        shown = page(person)
+        seen.append(ASKS in shown)
+        assert "The latest charges don’t come" not in shown
+        assert "the latest not at a monthly interval" in shown  # The charges panel still says what is.
+        charge(person, account, [on])
+    # Asked again only once the charges after the answer show it by themselves.
+    assert seen == [False] * 5 + [True] * 3 or seen == [False] * 6 + [True] * 2
+
+
+def test_too_few_charges_for_an_offer_are_said_in_the_row():
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 6))
+    keep = {date(2025, 1, 5), date(2025, 4, 5)}
+    for row in list(bill.members.select_related("transaction")):
+        if row.transaction.transaction_date not in keep:
+            remove_recurring_member(person, bill.pk, row.transaction_id)
+    shown = page(person)
+    assert ASKS not in shown
+    assert "The latest charges don’t come every month. You can change the cadence in the menu." in shown
+
+
+# What the answer changes -----------------------------------------------------
+
+
+def amounts(text):
+    return re.findall(r"\$([\d,]+\.\d\d)", re.sub(r"<[^>]+>", "", text))
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_the_offer_names_the_totals_that_the_page_shows_after_a_yes(change):
+    person, _account, bill, _last = asked(change=change)
+
+    def monthly_total(shown):
+        return amounts(shown[shown.index("Confirmed monthly total") :])[0]
+
+    shown = page(person)
+    offer = shown[shown.index("data-cadence-offer") :]
+    after, before = amounts(offer[: offer.index("<form")])
+    assert before == monthly_total(shown)
+    answer(person, bill, CHANGES[change][3])
+    assert after == monthly_total(page(person))
+
+
+def test_a_yes_moves_the_next_date_the_forecast_and_the_calendar():
+    person, _account, bill, last = asked()
+    today = last + timedelta(days=1)
+
+    def seen():
+        bill.refresh_from_db()
+        (item,) = visible_projection_inputs(person, today=today)
+        return next_expected_date(bill), item.cadence, item.start, item.amount_minor
+
+    assert seen() == (date(2026, 8, 23), "monthly", date(2026, 8, 23), 12_000)
+    answer(person, bill, "biweekly")
+    due = last + timedelta(days=14)
+    assert seen() == (due, "biweekly", due, 12_000)
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_yes_holds_and_new_charges_join(change):
+    old, new, _was, now = CHANGES[change]
+    person, account, bill, last = asked(change=change)
+    answer(person, bill, now)
+    step = {"weekly": 7, "biweekly": 14}.get(now)
+    later = days(last, 7, step)[1:] if step else months(last, 7, 3 if now == "quarterly" else 1)[1:]
+    for on in later:
+        charge(person, account, [on])
+        assert ASKS not in page(person)
+    (series,) = active(person)
+    assert (series.pk, series.cadence, series.members.count()) == (bill.pk, now, len(old) + len(new) + 6)
+    assert "occurrences at a" not in " ".join(shown_reasons(series))
+
+
+def test_the_member_sets_a_cadence_by_hand_and_back_and_the_charges_stay():
+    person, _account, bill, last = asked(change="two years monthly to biweekly")
+    form = signed_in(person).get(reverse("recurring-review"), {"cadence_series": bill.pk}).content.decode()
+    assert "Biweekly (every two weeks)" in form
+    held = 25 + 10
+    assert re.search(r"No charge leaves the bill.* If you choose every two weeks, \d+ more charges join it\.", " ".join(form.split()))
+
+    answer(person, bill, "biweekly")
+    assert stored(bill) == ("biweekly", last, held)
+    answer(person, bill, "monthly")
+    assert stored(bill) == ("monthly", last, held)
+    answer(person, bill, "quarterly")
+    refresh_recurring_series(person)
+    assert stored(bill) == ("quarterly", last, held)
+
+
+def test_a_cadence_the_member_chose_survives_when_the_name_is_taken_anew():
+    """A bill that loses another member's charges takes its name from the rest, but keeps the chosen cadence."""
+    person, account = member()
+    bill = confirmed(person, account, months(date(2026, 1, 5), 6))
+    answer(person, bill, "quarterly")
+    bill.refresh_from_db()
+    settle_series(bill, anew=True)
+    assert stored(bill)[0] == "quarterly"
+
+
+@pytest.mark.parametrize("made", ["merged", "by hand"])
+def test_a_merged_bill_and_one_made_by_hand_keep_their_cadence_until_a_click(made):
+    person, account = member()
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    rows = charge(person, account, old)
+    if made == "by hand":
+        bill = create_manual_series(person, "My gym", "monthly", [row.pk for row in rows])
+    else:
+        charge(person, account, months(date(2025, 10, 20), 3), description="Synthetic Fitness Club")
+        refresh_recurring_series(person)
+        bill = RecurringSeries.objects.get(display_name=GYM)
+        confirm_recurring_series(person, bill.pk)
+        merge_recurring_series(person, RecurringSeries.objects.exclude(pk=bill.pk).get().pk, bill.pk)
+    arrive(person, account, new, each=True)
+    assert stored(bill)[:2] == ("monthly", None)
+    answer(person, bill, "biweekly")
+    assert stored(bill)[0] == "biweekly"
+
+
+@pytest.mark.parametrize("cadence", ["every two weeks", "", "one_time"])
+def test_an_unknown_cadence_is_refused(cadence):
+    person, _account, bill, _last = asked()
+    assert answer(person, bill, cadence).status_code == 404
+
+
+def test_a_cancelled_or_suggested_bill_has_no_offer_and_takes_no_cadence():
+    person, account, bill, last = asked()
+    cancel_recurring_series(person, bill.pk)
+    shown = page(person)
+    assert ASKS not in shown and "cadence_series=" not in shown
+    assert answer(person, bill, "biweekly", "").status_code == 404
+    charge(person, account, days(last, 4, 14), description="Synthetic Pool")
+    assert ASKS not in page(person)
+    pool = RecurringSeries.objects.get(display_name="Synthetic Pool")
+    assert answer(person, pool, "monthly", "").status_code == 404
+
+
+# Two members -----------------------------------------------------------------
+
+
+def shared_bill(*, partner_confirms=True):
+    """A monthly bill on a joint card that both members confirmed, and that has gone biweekly."""
+    old, new, _was, _now = CHANGES["two years monthly to biweekly"]
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    card = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    charge(owner, card, old)
+    for person in (owner, partner) if partner_confirms else (owner,):
+        refresh_recurring_series(person)
+        confirm_recurring_series(person, RecurringSeries.objects.get(person=person).pk)
+    charge(owner, card, new)
+    copies = [RecurringSeries.objects.filter(person=person, status="confirmed").first() for person in (owner, partner)]
+    return owner, partner, card, copies
+
+
+by_either = pytest.mark.parametrize("by", [0, 1], ids=["owner", "partner"])
+
+
+@by_either
+def test_a_yes_changes_every_copy_of_a_household_bill(by):
+    owner, partner, _card, copies = shared_bill()
+    people = (owner, partner)
+    for person in people:
+        assert ASKS in page(person)
+    answer(people[by], copies[by], "biweekly")
+    assert stored(copies[0]) == stored(copies[1]) == ("biweekly", date(2026, 7, 23), 35)
+    for person, copy in zip(people, copies, strict=True):
+        assert ASKS not in page(person)
+        assert [row.pk for row in active(person)] == [copy.pk]
+        assert stored(copy) == ("biweekly", date(2026, 7, 23), 35)
+
+
+@by_either
+def test_a_no_is_only_that_members(by):
+    owner, partner, _card, copies = shared_bill()
+    people = (owner, partner)
+    answer(people[by], copies[by], "monthly")
+    assert ASKS not in page(people[by])
+    assert ASKS in page(people[1 - by])
+    answer(people[1 - by], copies[1 - by], "biweekly")
+    assert stored(copies[0]) == stored(copies[1])
+
+
+def test_an_answer_after_the_other_member_answered_changes_nothing():
+    owner, partner, _card, copies = shared_bill()
+    offered = shown_offer(partner)
+    answer(owner, copies[0], "biweekly")
+    assert "Nothing was changed" in answer(partner, copies[1], "monthly", offered).content.decode()
+    assert stored(copies[1])[0] == "biweekly"
+
+
+def test_a_member_who_sees_only_the_other_members_row_is_not_asked():
+    owner, partner, _card, copies = shared_bill(partner_confirms=False)
+    offered = shown_offer(owner)
+    shown = page(partner)
+    assert GYM in shown and ASKS not in shown
+    assert answer(partner, copies[0], "biweekly", offered).status_code == 404
+    assert stored(copies[0])[0] == "monthly"
+
+
+def test_a_private_card_neither_shows_in_a_shared_bill_nor_joins_it():
+    owner, partner, _card, copies = shared_bill()
+    private = make_account(owner, name="Synthetic Private Card")
+    before = {person: shown_offer(person) for person in (owner, partner)}
+    charge(owner, private, days(date(2026, 3, 12), 8, 14))
+    assert {person: shown_offer(person) for person in (owner, partner)} == before
+    answer(owner, copies[0], "biweekly")
+    for copy in copies:
+        assert not copy.members.filter(transaction__account=private).exists()
+
+
+def test_the_other_members_second_bill_stays_out_of_the_offer():
+    """Only the partner confirmed the second membership; its charges are not the first one's."""
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    card = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    bill = confirmed(owner, card, days(date(2026, 1, 5), 6, 14))
+    charge(owner, card, days(date(2026, 3, 16), 9, 7)[1:])
+    assert ASKS in page(owner)
+    refresh_recurring_series(partner)
+    rows = {
+        row.pk: set(row.members.values_list("transaction_id", flat=True))
+        for row in RecurringSeries.objects.filter(person=partner)
+    }
+    mine = set(bill.members.values_list("transaction_id", flat=True))
+    (second,) = [pk for pk, held in rows.items() if not held & mine]
+    confirm_recurring_series(partner, second)
+    assert ASKS not in page(owner)
+
+
+@pytest.mark.parametrize("cadence", ["biweekly", "monthly"], ids=["yes", "no"])
+def test_an_answer_holds_when_a_sync_replaces_every_charge(cadence):
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    rows = [Row(on, PRICE, GYM, "", "") for on in [*old, *new]]
+    home = Home(rows[: len(old)])
+    ledger.import_rows(home.people[0], home.card, APPLE_CARD, rows)
+    for person in home.people:
+        refresh_recurring_series(person)
+    bill = home.bill(0, GYM)
+    answer(home.people[0], bill, cadence)
+    held = stored(bill)
+    assert held[0] == cadence
+
+    connection_rows = [row for row in rows if row.day >= date(2026, 1, 1)]
+    ledger.sync(home.people[0], home.connection, [(f"s{index}", row) for index, row in enumerate(connection_rows)])
+
+    synced = bill.members.filter(transaction__import_batch__source=ImportBatch.Source.SIMPLEFIN).count()
+    assert synced > 0
+    assert stored(bill) == held
+    assert ASKS not in page(home.people[0])
+    assert [row.pk for row in active(home.people[0])] == [bill.pk]
+
+
+@in_both_orders
+@pytest.mark.parametrize("chosen", ["weekly", "biweekly", "quarterly", "annual"])
+def test_a_cadence_set_by_hand_holds_through_later_refreshes(chosen, each):
+    """The charges say monthly all along; the member's word stands, and no second bill appears beside it."""
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 8))
+    answer(person, bill, chosen, "")
+    assert stored(bill) == (chosen, date(2025, 8, 5), 8)
+    refresh_recurring_series(person)
+    assert stored(bill) == (chosen, date(2025, 8, 5), 8)
+    arrive(person, account, months(date(2025, 8, 5), 4)[1:], each=each)
+    assert [row.pk for row in active(person)] == [bill.pk]
+    assert stored(bill) == (chosen, date(2025, 8, 5), 11)
+
+
+def test_three_quarterly_bills_read_as_one_monthly_one_can_be_put_right():
+    """The way that docs/requirements.md describes (#1100)."""
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 12))
+    assert bill.cadence == "monthly"
+    others = [[], []]
+    for row in bill.members.select_related("transaction").order_by("transaction__transaction_date"):
+        which = (row.transaction.transaction_date.month - 1) % 3
+        if which:
+            others[which - 1].append(row.transaction_id)
+            remove_recurring_member(person, bill.pk, row.transaction_id)
+    answer(person, bill, "quarterly")
+    for name, ids in zip(("Second", "Third"), others, strict=True):
+        create_manual_series(person, name, "quarterly", ids)
+    refresh_recurring_series(person)
+    assert sorted((row.cadence, row.members.count()) for row in active(person)) == [("quarterly", 4)] * 3
+    assert "$120.00" in page(person)[page(person).index("Confirmed monthly total") :][:900]
+
+
+def test_the_export_carries_when_the_cadence_was_answered():
+    person, _account, bill, last = asked()
+    assert collect_export_tables(person)["recurring_series"][0]["cadence_answered_on"] is None
+    answer(person, bill, "biweekly")
+    row = next(row for row in collect_export_tables(person)["recurring_series"] if row["id"] == bill.pk)
+    assert (row["cadence"], row["cadence_answered_on"], row["cadence_chosen_on"]) == ("biweekly", last, last)
+
+
+def test_the_export_tells_a_kept_cadence_from_a_chosen_one():
+    person, _account, bill, last = asked()
+    answer(person, bill, "monthly")
+    row = next(row for row in collect_export_tables(person)["recurring_series"] if row["id"] == bill.pk)
+    assert (row["cadence"], row["cadence_answered_on"], row["cadence_chosen_on"]) == ("monthly", last, None)
+
+
+@pytest.mark.parametrize("way", ["the offer", "by hand"])
+def test_plan_cash_flow_calendar_and_savings_goals_show_the_new_cadence_at_once(way):
+    """A bill read as monthly that only has its quarterly charges left (#1100)."""
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 13))
+    for row in list(bill.members.select_related("transaction")):
+        if row.transaction.transaction_date.month % 3 != 1:
+            remove_recurring_member(person, bill.pk, row.transaction_id)
+    today = date(2026, 1, 20)
+
+    def seen():
+        flow = cash_flow_with_projection(
+            person, date_from=date(2025, 1, 1), date_to=today, grouping="month", today=today, horizon=12
+        )
+        (due,) = calendar_inputs(person, today=today)
+        (planned,) = visible_projection_inputs(person, today=today)
+        savings = build_funding_plan(person, today=today, horizon=12)
+        return {
+            "plan": (planned.cadence, planned.start, planned.amount_minor),
+            "calendar": (due.cadence, due.start, due.amount_minor),
+            "cash flow": [month.start.month for month in flow.projected_periods if month.spending_minor],
+            "savings goals": [month.start.month for month in savings.months if month.surplus_minor],
+        }
+
+    every_month = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1]
+    was = seen()
+    assert (was["cash flow"], was["savings goals"]) == (every_month, every_month)
+
+    if way == "the offer":
+        answer(person, bill, "quarterly")
+    else:
+        set_recurring_cadence(person, bill.pk, "quarterly", offered=shown_offer(person))
+
+    due = ("quarterly", date(2026, 4, 5), 12_000)
+    assert seen() == {"plan": due, "calendar": due, "cash flow": [4, 7, 10, 1], "savings goals": [4, 7, 10, 1]}
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["taken out", "one put back by hand"])
+def test_a_charge_put_back_by_hand_does_not_silence_the_offer(again):
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 10))
+    newest = bill.members.order_by("-transaction__transaction_date").first().transaction_id
+    remove_recurring_member(person, bill.pk, newest)
+    if again:
+        add_recurring_members(person, bill.pk, [newest])
+    for row in list(bill.members.select_related("transaction")):
+        if row.transaction.transaction_date.month % 3 != 1:
+            remove_recurring_member(person, bill.pk, row.transaction_id)
+    assert "Count every three months</button>" in page(person)
+
+
+@pytest.mark.parametrize("first", [0, 1], ids=["owner's first", "partner's first"])
+def test_a_copy_confirmed_after_a_yes_does_not_bring_the_old_cadence_back(first):
+    """The partner's suggestion is older than the owner's bill in one case, and then its copy leads the bill."""
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    card = make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+    charge(owner, card, old)
+    for person in (owner, partner) if first == 0 else (partner, owner):
+        refresh_recurring_series(person)
+    bill = RecurringSeries.objects.get(person=owner)
+    confirm_recurring_series(owner, bill.pk)
+    charge(owner, card, new)
+    answer(owner, bill, "biweekly")
+    refresh_recurring_series(partner)
+    copy = RecurringSeries.objects.filter(person=partner, status=RecurringSeries.Status.SUGGESTED).first()
+
+    confirm_recurring_series(partner, copy.pk)
+
+    copy.refresh_from_db()
+    assert copy.cadence == "biweekly"
+    for person in (owner, partner):
+        shown = page(person)
+        assert amounts(shown[shown.index("Confirmed monthly total") :])[0] == "260.00"
+
+
+@in_both_orders
+def test_a_second_bill_that_starts_after_a_yes_stays_its_own(each):
+    person, account, bill, last = asked()
+    answer(person, bill, "biweekly")
+    second = months(last + timedelta(days=5), 5)
+    going_on = [on for on in days(last, 12, 14)[1:] if on <= second[-1]]
+    for on in sorted([*second, *going_on]) if each else [None]:
+        charge(person, account, [on] if each else sorted([*second, *going_on]))
+        refresh_recurring_series(person)
+    # A charge of one can still be in the other, as for any two bills of one merchant at the same price.
+    found = [(row.pk == bill.pk, row.status, row.cadence) for row in active(person)]
+    assert found == [(True, "confirmed", "biweekly"), (False, "suggested", "monthly")]
+
+
+@pytest.mark.parametrize("start", ["a yes", "Keep", "made by hand"])
+def test_taking_charges_out_after_an_answer_brings_the_question_back(start):
+    """The charges that are left are not the ones the member answered for (#1100)."""
+    person, account = member()
+    three = months(date(2025, 1, 5), 12)
+    if start == "a yes":
+        bill = confirmed(person, account, months(date(2024, 1, 5), 4, 3))
+        arrive(person, account, three, each=True)
+        answer(person, bill, "monthly")
+    elif start == "Keep":
+        bill = confirmed(person, account, three)
+        set_recurring_cadence(person, bill.pk, "monthly")
+    else:
+        bill = create_manual_series(person, "My gym", "monthly", [row.pk for row in charge(person, account, three)])
+    assert ASKS not in page(person)
+    assert stored(bill)[0] == "monthly"
+
+    for row in list(bill.members.select_related("transaction")):
+        if row.transaction.transaction_date.month % 3 != 1:
+            remove_recurring_member(person, bill.pk, row.transaction_id)
+
+    assert "Count every three months</button>" in page(person)
+    answer(person, bill, "monthly")
+    shown = page(person)
+    assert ASKS not in shown and "The latest charges don’t come" not in shown
+
+
+def test_taking_a_charge_out_keeps_a_chosen_cadence_that_still_fits():
+    person, _account, bill, last = asked()
+    answer(person, bill, "biweekly")
+    remove_recurring_member(person, bill.pk, bill.members.order_by("transaction__transaction_date").first().transaction_id)
+    assert stored(bill)[:2] == ("biweekly", last)
+    assert ASKS not in page(person)
+
+
+@pytest.mark.parametrize("replaced", ["all", "some"])
+@pytest.mark.parametrize("first", [0, 1], ids=["owner's first", "partner's first"])
+def test_a_copy_confirmed_later_keeps_the_chosen_cadence_through_a_sync(first, replaced):
+    rows = [Row(on, PRICE, GYM, "", "") for on in months(date(2026, 3, 5), 9)]
+    people = [ledger.make_member("owner"), ledger.make_member("partner")]
+    owner, partner = people
+    card = ledger.make_account(owner, "credit_card", household=ledger.make_household(*people))
+    connection = ledger.link_simplefin(owner, card, date(2026, 3, 1) if replaced == "all" else date(2026, 7, 1))
+    ledger.import_rows(owner, card, APPLE_CARD, rows)
+    for person in people if first == 0 else people[::-1]:
+        refresh_recurring_series(person)
+    bills = [RecurringSeries.objects.get(person=person) for person in people]
+    confirm_recurring_series(owner, bills[0].pk)
+    set_recurring_cadence(owner, bills[0].pk, "quarterly")
+    confirm_recurring_series(partner, bills[1].pk)
+
+    def seen():
+        shown = [page(person) for person in people]
+        return [bill.cadence for bill in active(owner) + active(partner)], [
+            amounts(text[text.index("Confirmed monthly total") :])[0] for text in shown
+        ]
+
+    was = seen()
+    assert was[0] == ["quarterly", "quarterly"]
+    ledger.sync(owner, connection, [(f"s{index}", row) for index, row in enumerate(rows)])
+    assert Transaction.objects.filter(import_batch__source=ImportBatch.Source.SIMPLEFIN, status="active").exists()
+    assert seen() == was
+
+
+@pytest.mark.parametrize("cadence", ["weekly", "biweekly", "quarterly", "annual"])
+def test_a_cadence_set_by_hand_holds_when_a_sync_replaces_every_charge(cadence):
+    """The charges say monthly, so nothing but the member's word keeps the bill as it is."""
+    rows = [Row(on, PRICE, GYM, "", "") for on in months(date(2026, 1, 5), 9)]
+    person = ledger.make_member("owner")
+    card = ledger.make_account(person, "credit_card")
+    connection = ledger.link_simplefin(person, card, date(2026, 1, 1))
+    ledger.import_rows(person, card, APPLE_CARD, rows)
+    refresh_recurring_series(person)
+    bill = RecurringSeries.objects.get(person=person)
+    confirm_recurring_series(person, bill.pk)
+    set_recurring_cadence(person, bill.pk, cadence)
+    held = stored(bill)
+
+    ledger.sync(person, connection, [(f"s{index}", row) for index, row in enumerate(rows)])
+
+    assert stored(bill) == held == (cadence, date(2026, 9, 5), 9)
+    assert not bill.members.exclude(transaction__import_batch__source=ImportBatch.Source.SIMPLEFIN).exists()
+    assert [row.pk for row in active(person)] == [bill.pk]
+
+
+# One member's bill that covers several of another's ---------------------------
+
+
+def total(person):
+    shown = page(person)
+    return amounts(shown[shown.index("Confirmed monthly total") :])[0]
+
+
+def joint_card():
+    owner, partner = make_person("owner"), make_person("partner")
+    household = make_household(owner, partner)
+    return owner, partner, make_account(owner, scope=Account.Scope.HOUSEHOLD, household=household)
+
+
+def confirm_all(person):
+    refresh_recurring_series(person)
+    for series in RecurringSeries.objects.filter(person=person, status=RecurringSeries.Status.SUGGESTED):
+        confirm_recurring_series(person, series.pk)
+    return list(RecurringSeries.objects.filter(person=person, status=RecurringSeries.Status.CONFIRMED).order_by("pk"))
+
+
+def two_biweekly_bills_that_the_partner_has_as_one():
+    owner, partner, card = joint_card()
+    confirmed(owner, card, days(date(2026, 1, 5), 6, 14))
+    for on in days(date(2026, 3, 16), 13, 7)[1:]:
+        charge(owner, card, [on])
+        confirm_all(owner)
+    mine, theirs = confirm_all(owner), confirm_all(partner)[0]
+    assert [bill.cadence for bill in (*mine, theirs)] == ["biweekly", "biweekly", "weekly"]
+    return owner, partner, mine, theirs
+
+
+def split_in_three(person, bill, *, create=True):
+    """What docs/requirements.md says about three quarterly bills found as one, up to the answer."""
+    others = [[], []]
+    for row in bill.members.select_related("transaction").order_by("transaction__transaction_date"):
+        which = (row.transaction.transaction_date.month - 1) % 3
+        if which:
+            others[which - 1].append(row.transaction_id)
+            remove_recurring_member(person, bill.pk, row.transaction_id)
+    if ASKS in page(person):
+        answer(person, bill, "quarterly")
+    if create:
+        for name, ids in zip(("Second", "Third"), others, strict=True):
+            create_manual_series(person, name, "quarterly", ids)
+
+
+def cadences(*people):
+    return {row.pk: row.cadence for person in people for row in active(person)}
+
+
+def test_no_offer_for_charges_that_the_members_other_confirmed_bill_holds():
+    owner, partner, mine, theirs = two_biweekly_bills_that_the_partner_has_as_one()
+    assert ASKS not in page(owner)
+    assert ASKS not in page(partner)
+    for person, bill in ((owner, mine[0]), (partner, theirs)):
+        before = cadences(owner, partner)
+        assert "Nothing was changed" not in answer(person, bill, "annual").content.decode()
+        assert cadences(owner, partner) == before | {bill.pk: "annual"}
+
+
+def test_a_click_changes_only_the_bill_it_was_made_on_when_the_partners_covers_several():
+    owner, partner, card = joint_card()
+    charge(owner, card, months(date(2025, 1, 5), 12))
+    (bill,), (theirs,) = confirm_all(owner), confirm_all(partner)
+    split_in_three(owner, bill)
+    before = cadences(owner, partner)
+    second = RecurringSeries.objects.get(display_name="Second")
+    answer(owner, second, "annual")
+    assert cadences(owner, partner) == before | {second.pk: "annual"}
+    answer(owner, second, "annual")
+    answer(partner, theirs, "weekly")
+    assert cadences(owner, partner) == before | {second.pk: "annual", theirs.pk: "weekly"}
+
+
+def test_keep_is_stored_for_the_answered_bill_only():
+    owner, _partner, mine, _theirs = two_biweekly_bills_that_the_partner_has_as_one()
+    set_recurring_cadence(owner, mine[0].pk, "biweekly")
+    assert stored(mine[0])[1] is not None
+    assert stored(mine[1])[1] is None
+
+
+def test_a_copy_that_covers_several_bills_takes_no_cadence_from_one_of_them():
+    owner, partner, card = joint_card()
+    charge(owner, card, months(date(2025, 1, 5), 12))
+    (bill,) = confirm_all(owner)
+    split_in_three(owner, bill)
+    (theirs,) = confirm_all(partner)
+    assert theirs.cadence == "monthly"
+
+
+def test_three_quarterly_bills_can_be_put_right_in_a_household():
+    """Both members had confirmed the one monthly bill; each takes the other two bills' charges out of their copy."""
+    owner, partner, card = joint_card()
+    charge(owner, card, months(date(2025, 1, 5), 12))
+    (bill,), (theirs,) = confirm_all(owner), confirm_all(partner)
+    split_in_three(owner, bill)
+    split_in_three(partner, theirs, create=False)
+    assert set(cadences(owner, partner).values()) == {"quarterly"}
+    assert total(owner) == total(partner) == "120.00"
+    assert ASKS not in page(owner) + page(partner)
+
+
+@pytest.mark.parametrize("scope", ["household", "private"])
+def test_taking_a_charge_out_does_not_answer_the_question(scope):
+    owner, _partner, card = joint_card()
+    if scope == "private":
+        card = make_account(owner, name="Synthetic Private Card")
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    bill = confirmed(owner, card, old)
+    arrive(owner, card, new, each=True)
+    assert (total(owner), ASKS in page(owner)) == ("120.00", True)
+    remove_recurring_member(owner, bill.pk, bill.members.order_by("transaction__transaction_date").first().transaction_id)
+    assert stored(bill)[:2] == ("monthly", None)
+    assert (total(owner), ASKS in page(owner)) == ("120.00", True)
+
+
+@pytest.mark.parametrize("first", [0, 1], ids=["owner's first", "partner's first"])
+@pytest.mark.parametrize("apart", [False, True], ids=["same charges", "partner took one out"])
+def test_the_offer_names_the_total_whichever_copy_leads_the_bill(first, apart):
+    owner, partner, card = joint_card()
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    rows = charge(owner, card, [*old, *new[:-2]])
+    people = (owner, partner) if first == 0 else (partner, owner)
+    for person in people:
+        refresh_recurring_series(person)
+    for person in people:
+        for series in RecurringSeries.objects.filter(person=person, status=RecurringSeries.Status.SUGGESTED):
+            confirm_recurring_series(person, series.pk)
+    rows += [make_transaction(owner, card, transaction_date=on, amount_minor=minor, description=GYM)
+             for on, minor in zip(new[-2:], (-13_000, -14_000), strict=True)]
+    for person in people:
+        refresh_recurring_series(person)
+    bills = [RecurringSeries.objects.filter(person=person, status="confirmed").first() for person in (owner, partner)]
+    RecurringSeries.objects.update(cadence="monthly")
+    if apart:
+        remove_recurring_member(partner, bills[1].pk, rows[-2].pk)
+    before = total(owner)
+    shown = page(owner)
+    offer = shown[shown.index("data-cadence-offer") :]
+    after, now = amounts(offer[: offer.index("<form")])
+    assert now == before
+    answer(owner, bills[0], "biweekly")
+    assert total(owner) == total(partner) == after
+    assert bills[1].members.filter(transaction=rows[-2]).exists() is not apart
+
+
+def test_an_offer_that_leaves_the_total_as_it_is_says_so():
+    """The partner's older copy leads the bill and has the new cadence already."""
+    owner, partner, card = joint_card()
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    charge(owner, card, [*old, *new])
+    for person in (partner, owner):
+        confirm_all(person)
+    RecurringSeries.objects.filter(person=partner).update(cadence="biweekly")
+    bill = RecurringSeries.objects.filter(person=owner, status="confirmed").first()
+    RecurringSeries.objects.filter(person=owner).update(cadence="monthly")
+    assert total(owner) == "260.00"
+    shown = page(owner)
+    assert "The totals already count $260.00 a month for it." in re.sub(r"<[^>]+>", "", shown)
+    answer(owner, bill, "biweekly")
+    assert total(owner) == "260.00"
+
+
+def test_a_bill_beside_a_cancelled_one_that_the_partner_has_as_one_gets_the_line_without_an_offer():
+    owner, partner, card = joint_card()
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    charge(owner, card, [*months(add_months(old[0], -3), 3), *old])
+    (bill,), _theirs = confirm_all(owner), confirm_all(partner)
+    later = [row.transaction_id for row in bill.members.order_by("-transaction__transaction_date")[:3]]
+    for pk in later:
+        remove_recurring_member(owner, bill.pk, pk)
+    second = create_manual_series(owner, "Second", "monthly", later)
+    RecurringSeries.objects.filter(pk=bill.pk).update(cancelled_at=timezone.now())
+    arrive(owner, card, new, each=True)
+    refresh_recurring_series(partner)
+    assert ASKS not in page(owner) + page(partner)
+    assert "data-cadence-note" in page(partner)
+    assert bill.members.exists()
+    before = cadences(owner, partner)
+    answer(owner, second, "biweekly", "")
+    assert cadences(owner, partner) == before | {second.pk: "biweekly"}
+
+
+def test_a_yes_gives_the_partners_copy_every_charge_it_counted():
+    owner, partner, card = joint_card()
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    charge(owner, card, old)
+    (bill,), (theirs,) = confirm_all(owner), confirm_all(partner)
+    arrive(owner, card, new, each=True)
+    answer(owner, bill, "biweekly")
+    assert stored(bill)[2] == stored(theirs)[2] == 13
+    refresh_recurring_series(partner)
+    assert theirs.members.filter(source="manual").count() == 13
+
+
+@pytest.mark.parametrize("target", ["a suggestion", "a confirmed bill"])
+def test_a_merge_keeps_a_chosen_cadence_as_it_keeps_a_chosen_kind(target):
+    person, account = member()
+    bill = confirmed(person, account, months(date(2025, 1, 5), 8))
+    set_recurring_cadence(person, bill.pk, "quarterly")
+    charge(person, account, months(date(2025, 1, 20), 8), description="Synthetic Pool")
+    refresh_recurring_series(person)
+    pool = RecurringSeries.objects.get(display_name="Synthetic Pool")
+    if target == "a confirmed bill":
+        confirm_recurring_series(person, pool.pk)
+    merge_recurring_series(person, bill.pk, pool.pk)
+    kept = ("quarterly", date(2025, 8, 5)) if target == "a suggestion" else ("monthly", None)
+    assert stored(pool) == (*kept, 16)
+    refresh_recurring_series(person)
+    assert stored(pool) == (*kept, 16)
+
+
+def test_a_yearly_cadence_near_the_end_of_the_calendar_is_no_error():
+    person, account = member()
+    bill = confirmed(person, account, months(date(9999, 1, 5), 10))
+    assert answer(person, bill, "annual", "").status_code == 200
+    assert stored(bill)[0] == "annual"
+    assert page(person)
+
+
+# A copy confirmed after another member's answer ------------------------------
+
+
+def one_answers_before_the_other_confirms(change="monthly to biweekly"):
+    """The owner has confirmed the bill, the partner has only the suggestion, and the new charges are there."""
+    owner, partner, card = joint_card()
+    old, new, _was, _now = CHANGES[change]
+    charge(owner, card, old)
+    (bill,) = confirm_all(owner)
+    refresh_recurring_series(partner)
+    theirs = RecurringSeries.objects.get(person=partner)
+    arrive(owner, card, new, each=True)
+    return owner, partner, card, bill, theirs
+
+
+def confirm_late(partner, theirs):
+    refresh_recurring_series(partner)
+    confirm_recurring_series(partner, theirs.pk)
+    return page(partner)
+
+
+def test_after_another_members_keep_a_copy_confirmed_later_is_asked_like_any_other():
+    owner, partner, _card, bill, theirs = one_answers_before_the_other_confirms()
+    answer(owner, bill, "monthly")
+    shown = confirm_late(partner, theirs)
+    assert stored(theirs)[:2] == ("monthly", None)
+    assert f"{ASKS} two weeks?" in shown
+    assert ASKS not in page(owner)
+    answer(partner, theirs, "biweekly")
+    assert {stored(copy)[0] for copy in (bill, theirs)} == {"biweekly"}
+
+
+@pytest.mark.parametrize("how", ["a yes", "by hand"])
+def test_after_a_choice_a_copy_confirmed_later_takes_it_and_is_not_asked(how):
+    owner, partner, card = joint_card()
+    old, new, _was, _now = CHANGES["monthly to biweekly"]
+    charge(owner, card, old)
+    (bill,) = confirm_all(owner)
+    refresh_recurring_series(partner)
+    theirs = RecurringSeries.objects.get(person=partner)
+    if how == "a yes":
+        arrive(owner, card, new, each=True)
+    answer(owner, bill, "biweekly")
+    shown = confirm_late(partner, theirs)
+    assert stored(theirs)[:2] == stored(bill)[:2] == ("biweekly", max(new if how == "a yes" else old))
+    assert ASKS not in shown
+
+
+def test_after_a_yes_and_a_later_keep_the_copy_takes_the_yes_and_is_asked_about_the_charges_since():
+    owner, partner, card, bill, theirs = one_answers_before_the_other_confirms()
+    answer(owner, bill, "biweekly")
+    chosen_on = stored(bill)[1]
+    arrive(owner, card, days(chosen_on, 8, 7)[1:], each=True)
+    assert f"{ASKS} week?" in page(owner)
+    answer(owner, bill, "biweekly")
+    shown = confirm_late(partner, theirs)
+    assert stored(theirs)[:2] == ("biweekly", chosen_on)
+    assert f"{ASKS} week?" in shown
+    assert ASKS not in page(owner)
+
+
+def test_after_a_cadence_set_by_hand_and_a_later_keep_the_copy_takes_it_and_is_asked_about_the_charges_since():
+    owner, partner, card = joint_card()
+    dates = months(date(2025, 1, 5), 14)
+    charge(owner, card, dates[:6])
+    (bill,) = confirm_all(owner)
+    refresh_recurring_series(partner)
+    theirs = RecurringSeries.objects.get(person=partner)
+    answer(owner, bill, "biweekly")
+    arrive(owner, card, dates[6:], each=True)
+    assert f"{ASKS} month?" in page(owner)
+    answer(owner, bill, "biweekly")
+    shown = confirm_late(partner, theirs)
+    assert stored(theirs)[:2] == ("biweekly", dates[5])
+    assert f"{ASKS} month?" in shown
+    assert ASKS not in page(owner)
+
+
+def test_a_keep_goes_with_its_own_bill_through_a_merge_but_not_to_another_member():
+    owner, partner, card, bill, theirs = one_answers_before_the_other_confirms()
+    answer(owner, bill, "monthly")
+    kept = stored(bill)[:2]
+    charge(owner, card, months(date(2025, 1, 20), 8), description="Synthetic Pool")
+    refresh_recurring_series(owner)
+    pool = RecurringSeries.objects.get(person=owner, display_name="Synthetic Pool")
+    merge_recurring_series(owner, bill.pk, pool.pk)
+    refresh_recurring_series(owner)
+    assert stored(pool)[:2] == kept
+    shown = confirm_late(partner, theirs)
+    assert stored(theirs)[:2] == ("monthly", None)
+    assert f"{ASKS} two weeks?" in shown
+
+
+@pytest.mark.parametrize("answered", [True, False], ids=["after a keep", "without an answer"])
+def test_a_kept_cadence_stays_when_the_bill_is_merged_into_a_suggestion_at_another_one(answered):
+    """The member said monthly for these very charges, so the merge does not switch the bill."""
+    person, _account, bill, last = asked(change="monthly to weekly")
+    if answered:
+        answer(person, bill, "monthly")
+    new = RecurringSeries.objects.get(person=person, status=RecurringSeries.Status.SUGGESTED)
+    assert new.cadence == "weekly"
+    merge_recurring_series(person, bill.pk, new.pk)
+    refresh_recurring_series(person)
+    assert stored(new)[:2] == (("monthly", last) if answered else ("weekly", None))
+    if answered:
+        assert ASKS not in page(person)

@@ -6,6 +6,7 @@
 {% endif %}
 <li><a href="#series-{{ series.pk }}-add">Add charges…</a></li>
 {% if series.status == "confirmed" %}
+<li><a href="?cadence_series={{ series.pk }}#series-{{ series.pk }}-cadence">Change cadence…</a></li>
 <li><a href="{% url 'recurring-note' series.pk %}">{% if series.note %}Edit note for new charges…{% else %}Add a note for new charges…{% endif %}</a></li>
 {% endif %}
 {% endif %}

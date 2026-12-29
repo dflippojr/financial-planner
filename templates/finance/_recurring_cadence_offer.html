@@ -1,0 +1,18 @@
+{% comment %}What a confirmed row says when its charges come at another cadence (#1070, #1100): the offer with its two answers, or a plain line when there is none. Nothing changes before an answer. series carries cadence_offer, every and latest_does_not_fit from the view.{% endcomment %}
+{% load ui %}{% if series.cadence_offer %}{% with offer=series.cadence_offer %}
+<div class="mt-2 flex flex-col gap-2 border-l-4 border-warning pl-3 text-sm" data-cadence-offer>
+  <p><span class="font-semibold">The last {{ offer.count }} charges came {{ offer.every }}. Count this bill {{ offer.every }}?</span>
+    {% if offer.monthly_minor == offer.now_minor %}The totals already count <span class="whitespace-nowrap">{{ offer.now_display|amount_unsigned }}</span> a month for it.{% else %}It then counts <span class="whitespace-nowrap">{{ offer.monthly_display|amount_unsigned }}</span> a month instead of <span class="whitespace-nowrap">{{ offer.now_display|amount_unsigned }}</span>.{% endif %}{% if offer.joining %} {{ offer.joining }} of these charges {{ offer.joining|pluralize:"is,are" }} not in this bill yet and would join it.{% endif %}</p>
+  <form method="post" class="flex flex-wrap gap-2">
+    {% csrf_token %}
+    <input type="hidden" name="series_id" value="{{ series.pk }}">
+    <input type="hidden" name="action" value="set_cadence">
+    <input type="hidden" name="offered" value="{{ offer.key }}">
+    <input type="hidden" name="shown_kind" value="{{ kind_filter }}">
+    <button type="submit" name="cadence" value="{{ offer.cadence }}" class="btn btn-sm btn-primary max-md:min-h-11">Count {{ offer.every }}</button>
+    <button type="submit" name="cadence" value="{{ series.cadence }}" class="btn btn-sm max-md:min-h-11">Keep {{ series.get_cadence_display|lower }}</button>
+  </form>
+</div>
+{% endwith %}{% elif series.latest_does_not_fit %}
+<p class="mt-2 text-sm" data-cadence-note>The latest charges don’t come {{ series.every }}. You can change the cadence in the menu.</p>
+{% endif %}

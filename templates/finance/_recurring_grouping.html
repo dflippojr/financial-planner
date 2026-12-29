@@ -17,6 +17,23 @@
 </form>
 {% endif %}
 {% endif %}
+{% if cadence_series_id == series.pk and series.status == "confirmed" and series.is_active and not series.cancelled_at %}
+<form method="post" id="series-{{ series.pk }}-cadence" class="mb-2 flex flex-wrap items-end gap-2" data-cadence-form>
+  {% csrf_token %}
+  <input type="hidden" name="series_id" value="{{ series.pk }}">
+  <input type="hidden" name="action" value="set_cadence">
+  <input type="hidden" name="offered" value="{{ series.cadence_offer.key }}">
+  <input type="hidden" name="shown_kind" value="{{ kind_filter }}">
+  <label class="form-control w-full max-w-xs">
+    <span class="label-text">Cadence</span>
+    <select name="cadence" class="select select-bordered select-sm" required>
+      {% for value, label, every in cadences %}<option value="{{ value }}"{% if value == series.cadence %} selected{% endif %}>{{ label }} ({{ every }})</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit" class="btn btn-sm">Save cadence</button>
+  <p class="w-full text-sm opacity-80">No charge leaves the bill, also when you set an earlier cadence again. To take a charge out, use Remove from series next to it.{% with offer=series.cadence_offer %}{% if offer.joining %} If you choose {{ offer.every }}, {{ offer.joining }} more charge{{ offer.joining|pluralize }} join{{ offer.joining|pluralize:"s," }} it.{% endif %}{% endwith %}</p>
+</form>
+{% endif %}
 <form method="get" action="#series-{{ series.pk }}-charges" class="mb-2 flex flex-wrap items-end gap-2">
   <input type="hidden" name="add_series" value="{{ series.pk }}">
   <label class="form-control w-full max-w-xs">
