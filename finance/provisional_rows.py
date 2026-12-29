@@ -8,8 +8,10 @@ imports and retires (archives) exactly one provisional row, so identical
 purchases match one for one (owner decision 1, 2026-12-15).
 
 Matching a file row with a SimpleFIN row compares (day, amount) buckets and
-never descriptions, which differ between a bank's file and SimpleFIN. The day
-and amount are the ones each row was imported with, never a member's
+never descriptions, which differ between a bank's file and SimpleFIN. Only
+which rows of one bucket a sync pairs with each other goes by the merchant
+they name, then by age, so a member's work stays on its purchase (#1101). The
+values compared are the ones each row was imported with, never a member's
 correction (#1031), so a corrected row still meets its other copy. Matching
 it with a row an earlier file stored compares the fingerprint too, as before
 the cut-over, so two files that each hold a different purchase of the same day
@@ -29,7 +31,7 @@ are confirmed. Confirming does not stop a later match from retiring the row.
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import date, timedelta
 
 from django.core.exceptions import PermissionDenied
@@ -44,7 +46,7 @@ from finance.csv_import.parser import GAP, PROVISIONAL
 from finance.csv_import.profiles import POSTED_DATE_MAPPINGS
 from finance.imported_values import carry_corrected_amount, imported_values, latest_imported_days
 from finance.lifecycle_services import lock_actor_household
-from finance.recurring_services import move_dismissed_charges
+from finance.recurring_services import merchant_key, move_dismissed_charges
 from finance.refund_links import drop_refund_links_to_originals, track_deleted_refund_counting
 from finance.transaction_alerts import move_alerts_to_replacements
 from finance.transfer_pairing import revalidate_pairs_for_leg_ids
@@ -205,14 +207,14 @@ def retire_matched_provisional_rows(person, account, synced_rows):
     A SimpleFIN row that equals only the corrected amount may be another
     purchase, so it retires nothing and both stay visible.
 
-    `synced_rows` are this sync's new rows on `account`, already saved. The
-    oldest provisional row in a bucket retires first. Returns the retired
-    rows' ids. The sync holds the refund-dependency locks of the account, the
-    lock order every archive takes.
+    `synced_rows` are this sync's new rows on `account`, already saved.
+    `_pairs_in_bucket` says which row of a bucket retires for which SimpleFIN
+    row. Returns the retired rows' ids. The sync holds the refund-dependency
+    locks of the account, the lock order every archive takes.
     """
     wanted = defaultdict(list)
     for row in synced_rows:
-        wanted[(row.transaction_date, row.amount_minor)].append(row.pk)
+        wanted[(row.transaction_date, row.amount_minor)].append((row.pk, merchant_key(row.description)))
     if not wanted:
         return []
     candidates = defaultdict(list)
@@ -220,17 +222,16 @@ def retire_matched_provisional_rows(person, account, synced_rows):
         account=account, status=Transaction.Status.ACTIVE, provisional_day__in={day for day, _amount in wanted}
     )
     imported = imported_values(on_these_days)
-    for pk, day, amount in (
+    for pk, day, amount, description in (
         on_these_days.select_for_update()
         .filter(Q(amount_minor__in={amount for _day, amount in wanted}) | Q(pk__in=imported.amounts))
         .order_by("pk")
-        .values_list("pk", "provisional_day", "amount_minor")
+        .values_list("pk", "provisional_day", "amount_minor", "description")
     ):
-        candidates[(day, imported.amount(pk, amount))].append(pk)
+        bucket = (day, imported.amount(pk, amount))
+        candidates[bucket].append((pk, merchant_key(imported.description(pk, description))))
     pairs = [
-        (provisional, synced)
-        for bucket, synced_ids in wanted.items()
-        for provisional, synced in zip(candidates.get(bucket, ()), synced_ids, strict=False)
+        pair for bucket, synced in wanted.items() for pair in _pairs_in_bucket(candidates.get(bucket, ()), synced)
     ]
     if not pairs:
         return []
@@ -240,6 +241,23 @@ def retire_matched_provisional_rows(person, account, synced_rows):
     record(person, AuditEvent.Action.RECORD_ARCHIVED, AuditEvent.TargetType.ACCOUNT, account.pk,
            audience={"account": account}, metadata={"row_count": len(retired_ids)}, verified=True)
     return retired_ids
+
+
+def _pairs_in_bucket(provisional, synced):
+    """[(provisional row id, SimpleFIN row id)] for rows of one day and imported amount, as many as there can be.
+
+    Both sides are (id, merchant key), the oldest first. Rows that name the
+    same merchant pair first, then the rest, each time in that order (#1101).
+    An empty key names no merchant.
+    """
+    waiting = defaultdict(deque)
+    for synced_id, merchant in synced:
+        waiting[merchant].append(synced_id)
+    replacement = {pk: waiting[merchant].popleft() for pk, merchant in provisional if merchant and waiting[merchant]}
+    taken = set(replacement.values())
+    rest = (synced_id for synced_id, _merchant in synced if synced_id not in taken)
+    replacement |= zip((pk for pk, _merchant in provisional if pk not in replacement), rest, strict=False)
+    return sorted(replacement.items())
 
 
 def _archive_retired(person, pairs, retired_ids):
