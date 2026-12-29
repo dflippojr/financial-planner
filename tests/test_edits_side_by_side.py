@@ -17,7 +17,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from finance import savings_goal_services
-from finance.budget_services import save_budget
+from finance.budget_services import BUDGET_ARCHIVED, save_budget
 from finance.forms import SavingsGoalForm
 from finance.models import (
     Account,
@@ -495,9 +495,15 @@ def test_budget_edit_beside_another_members_change(planning):
             earlier = Budget.objects.prefetch_related("amounts").get(pk=budget.pk)
             changes[change]()
             amounts, rest = values()
+            sent = data | {"amount_minor": amount, "effective_month": month}
+            if change == "archived":  # refused, and what is stored stays
+                with pytest.raises(ValidationError) as refused:
+                    save_budget(p.ann, sent, budget=earlier)
+                assert refused.value.messages == [BUDGET_ARCHIVED]
+                return (amounts, rest), values()
             if amount != 100 or month not in amounts:  # every month reads 100 at first
                 amounts = amounts | {month: amount}
-            save_budget(p.ann, data | {"amount_minor": amount, "effective_month": month}, budget=earlier)
+            save_budget(p.ann, sent, budget=earlier)
             return (amounts, rest), values()
         return run
 

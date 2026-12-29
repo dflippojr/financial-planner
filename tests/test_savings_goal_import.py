@@ -649,3 +649,37 @@ def test_import_preview_shows_targets_in_the_shared_money_format(settings, tmp_p
     assert '<td class="tabular-nums">$1,800.00</td>' in body
     assert "1,200.50 USD" not in body
     assert "1,800.00 USD" not in body
+
+
+LONG_NUMBER = "9" * 4_301  # One digit more than Python turns into a number.
+PRIORITY_MESSAGE = "priority must be a whole number from 1 to 1000000."
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("content", [
+    csv_file(f"Laptop,10,{LONG_NUMBER},,,,"),
+    f'[{{"name": "Laptop", "target_amount": 10, "priority": {LONG_NUMBER}}}]'.encode(),
+    b'[{"name": "Laptop", "target_amount": 10, "priority": 1e99999999999999999999}]',
+], ids=["csv", "json", "json exponent"])
+def test_a_priority_that_is_far_too_long_names_the_field_and_its_limit(settings, tmp_path, content):
+    settings.CSV_IMPORT_STAGING_DIR = tmp_path
+    client = Client()
+    client.force_login(make_person("owner").user)
+
+    page = upload(client, content)
+
+    assert page.status_code == 200
+    assert PRIORITY_MESSAGE in page.content.decode()
+    client.post(reverse("savings-goal-import"), {"action": "commit", "token": page.context["token"]})
+    assert not SavingsGoal.objects.exists()
+
+
+@pytest.mark.parametrize("number", [LONG_NUMBER, "1e99999999999999999999"])
+def test_a_target_amount_in_json_that_is_far_too_long_is_an_error_of_its_row(number):
+    row, = parse_goal_file(f'[{{"name": "Laptop", "target_amount": {number}, "priority": 1}}]'.encode())
+    assert [error.split()[0] for error in row.errors] == ["target_amount"]
+
+
+def test_leading_zeros_do_not_count_against_a_priority():
+    row, = parse_goal_file(csv_file(f"Laptop,10,{'0' * 5_000}1000000,,,,"))
+    assert (row.errors, row.priority) == ([], 1_000_000)

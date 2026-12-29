@@ -83,6 +83,7 @@ def bulk_edit_preview(request):
             "cap": BULK_EDIT_CAP,
             "filter_query": request.POST.get("filter_query", ""),
             "transaction_ids": preview.selected_ids,
+            "skipped_ids": sorted(set(preview.selected_ids) - set(preview.eligible_ids)),
             "eligible_ids": preview.eligible_ids,
         },
     )
@@ -100,6 +101,7 @@ def bulk_edit_apply(request):
     kwargs.pop("select_matching")
     posted_eligible = form.data.getlist("eligible_id")
     kwargs["expected_eligible_ids"] = posted_eligible or None
+    kwargs["transaction_ids"] += posted_eligible  # The page sends each row once, as the one or the other.
     try:
         preview, undo = service_or_404(
             lambda: apply_bulk_edit(request.user, matching=matching, **kwargs)

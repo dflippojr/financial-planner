@@ -105,7 +105,7 @@ def _create_manual_entry(person, account_id, *, transaction_date, amount_minor, 
         category_source=Transaction.CategorySource.MANUAL if category else Transaction.CategorySource.UNSET,
     )
     entry.tags.set(tags)
-    refresh_calculated_balances(person, account.pk)
+    refresh_calculated_balances(person, account.pk, refuse_too_large=True)
     record(person, AuditEvent.Action.RECORD_CREATED, AuditEvent.TargetType.TRANSACTION, entry.pk,
            audience={"account": account}, metadata={"batch_id": batch.pk, "format": "manual"})
     return entry

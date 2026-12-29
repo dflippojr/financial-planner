@@ -7,9 +7,11 @@ import pytest
 from django.db import transaction
 from django.urls import reverse
 
+from finance import budget_services
 from finance.models import (
     Account,
     AuditEvent,
+    Budget,
     BudgetAmount,
     Category,
     CategoryRule,
@@ -522,3 +524,57 @@ def test_a_transaction_that_became_a_refund_is_refused_with_the_reason(home, thr
     assert "Unlink the refund before splitting." in shown(answer)
     assert CHANGED not in shown(answer)
     assert not Transaction.objects.get(pk=refund.pk).splits.exists()
+
+
+# Budget: archived after the page was opened
+
+ARCHIVED = "This budget is archived, so the amount was not saved."
+
+
+@pytest.mark.parametrize(("also_newer", "month"), [(False, "2026-11"), (True, "2026-11"), (False, "2027-03")],
+                         ids=["same month", "a newer amount too", "another month"])
+def test_a_budget_archived_after_the_page_was_opened_says_so_and_keeps_its_amount(home, also_newer, month):  # noqa: F811
+    budget = _budget(home, (NOV, 30_000))
+    page = open_form(home.ann_client, _budget_url(budget), "effective_month")
+    if also_newer:
+        _set_amount(budget, NOV, 25_000)
+    assert home.ben_client.post(reverse("budget-archive", args=[budget.pk])).status_code == 302
+    stored = _amounts(budget)
+    events = AuditEvent.objects.count()
+
+    answer = home.ann_client.get(page.send(amount="444", effective_month=month).url)
+
+    assert ARCHIVED in shown(answer)
+    assert (_amounts(budget), AuditEvent.objects.count()) == (stored, events)
+    budget.refresh_from_db()
+    assert budget.status == Budget.Status.ARCHIVED
+
+
+def test_keeping_the_newer_amount_of_an_archived_budget_says_so_too(home):  # noqa: F811
+    budget = _budget(home, (NOV, 30_000))
+    page = open_form(home.ann_client, _budget_url(budget), "effective_month")
+    _set_amount(budget, NOV, 25_000)
+    question = page.again(page.send(amount="444"))
+    home.ben_client.post(reverse("budget-archive", args=[budget.pk]))
+
+    answer = home.ann_client.get(question.send(**{"choice-amount": "keep"}).url)
+
+    assert ARCHIVED in shown(answer)
+    assert _amounts(budget) == {"2026-11": 25_000}
+
+
+def test_a_budget_archived_while_its_save_waits_says_so(home, monkeypatch):  # noqa: F811
+    budget = _budget(home, (NOV, 30_000))
+    page = open_form(home.ann_client, _budget_url(budget), "effective_month")
+    real_lock = budget_services.lock_actor_household
+
+    def archive_before_lock(person):
+        budget_services.set_budget_archived(home.ben, Budget.objects.get(pk=budget.pk), True)
+        return real_lock(person)
+
+    monkeypatch.setattr(budget_services, "lock_actor_household", archive_before_lock)
+
+    answer = home.ann_client.get(page.send(amount="444").url)
+
+    assert ARCHIVED in shown(answer)
+    assert _amounts(budget) == {"2026-11": 30_000}
