@@ -74,8 +74,8 @@ class RecurringSeries(models.Model):
     # copies of one household bill (see recurring_kinds.bill_kind).
     kind = models.CharField(max_length=12, choices=Kind, default=Kind.BILL)
     kind_set_at = models.DateTimeField(null=True, blank=True)
-    # The date of the bill's newest charge when a member last chose its cadence: by hand, or
-    # by a yes or a no to the page's offer (#1070, #1100). None when nobody did.
+    # The date of the newest charge that a member's answer about the cadence looked at, also one that it
+    # put beside the bill: by hand, or by a yes or a no to the page's offer (#1070, #1100). None when nobody did.
     # A date, not a charge, because a sync replaces the rows.
     cadence_answered_on = models.DateField(null=True, blank=True)
     # The same date, but only when that member chose a cadence: by hand or by a yes. A no leaves

@@ -61,6 +61,7 @@ from .recurring_services import (
     step_slops,
     refused_among,
     stay_without_a_yes,
+    stored_answers,
     suggest_charges,
     suggested_chains,
     typical_amount_minor_from,
@@ -275,7 +276,7 @@ def _said_no_to(series, cadence, dates):
     A no reaches back over a few older charges as it reaches forward over a few later
     ones: only enough of them to show the cadence by themselves are another question.
     """
-    since = (series.cadence_declined or {}).get(cadence, {}).get("since")
+    since = stored_answers(series).get(cadence, {}).get("since")
     return since is not None and sum(on < date.fromisoformat(since) for on in dates) < ENOUGH_CHARGES[cadence]
 
 
@@ -395,7 +396,7 @@ def _still_as_answered(series, dates, answered_on):
     before = dates[: -len(after)]
     if not before or any(_fits(one, on, series.cadence) for one, on in pairwise([before[-1], *after])):
         return False
-    if any(_fits(dates[-2], dates[-1], cadence) for cadence in series.cadence_declined or {}):
+    if any(_fits(dates[-2], dates[-1], cadence) for cadence in stored_answers(series)):
         return True
     # The first one after the answer can follow an odd charge that the member knew of, sooner than the cadence.
     return len(after) == 1 and after[0] - before[-1] < timedelta(days=cadence_interval_days(series.cadence))
@@ -434,7 +435,7 @@ def remember_charges(series, charges, *, offer=None, sorted_out=None):
     showed, _misfit = charges_show([row.transaction_date for row in rows], series.cadence)
     if offer is not None and offer.cadence != series.cadence:
         showed = {offer.cadence: offer.since}
-    said = {cadence: before for cadence, before in (series.cadence_declined or {}).items() if cadence != series.cadence}
+    said = {cadence: before for cadence, before in stored_answers(series).items() if cadence != series.cadence}
     for cadence, on in showed.items():
         before = said.get(cadence) or declined()
         said[cadence] = before | {"since": min(on.isoformat(), before["since"] or on.isoformat())}
@@ -470,7 +471,7 @@ def _already_answered(series, cadence, offered):
     return (
         series.cadence == cadence
         and series.cadence_answered_on is not None
-        and (asked == cadence or asked in (series.cadence_declined or {}))
+        and (asked == cadence or asked in stored_answers(series))
         and rest.partition("|")[0] <= series.cadence_answered_on.isoformat()
     )
 

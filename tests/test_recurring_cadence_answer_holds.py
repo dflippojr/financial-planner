@@ -8,17 +8,26 @@ tests/properties/test_cadence_answer.py draws such stories at random. All charge
 from datetime import date, timedelta
 
 import pytest
+from django.core.management import call_command
 
 from finance import recurring_services
 from finance.csv_import.services import undo_import_batch
 from finance.export import collect_export_tables
-from finance.lifecycle_services import leave_household, unshare_account
+from finance.lifecycle_services import (
+    LENT_DELETE,
+    archive_account,
+    delete_account,
+    delete_member_data,
+    leave_household,
+    unshare_account,
+)
 from finance.models import Account, RecurringSeries, RecurringSeriesMember, Transaction
 from finance.recurring_cadence import cadence_offers, set_recurring_cadence
 from finance.recurring_services import (
     add_recurring_members,
     confirm_recurring_series,
     create_manual_series,
+    declined,
     dismiss_recurring_series,
     merge_recurring_series,
     refresh_recurring_series,
@@ -183,6 +192,99 @@ def test_the_first_charge_of_the_change_does_not_hide_the_bills_own_cadence(each
     assert places(person, bill, old + new) == ["bill"] * 3 + ["beside"] * 5
 
 
+# One refused charge goes, and the bill's own charges stay ---------------------
+
+WEEKLY, MONTHLY = days(date(2026, 1, 5), 4, 7), months(date(2026, 2, 26), 5)
+AGAIN = days(date(2026, 6, 29), 4, 7)  # The bill's own next ones, the first three days after the last refused one.
+
+
+def take_out(person, on, way):
+    """The refused charge on `on`, the one stored first, goes: `way` says how."""
+    row = Transaction.objects.filter(account__owner=person, transaction_date=on, status=Transaction.Status.ACTIVE).earliest("pk")
+    if way == "removed":
+        remove_recurring_member(person, suggestion(person).pk, row.pk)
+    elif way == "undone":
+        undo_import_batch(person, row.account_id, row.import_batch_id)
+    elif way == "moved":
+        Transaction.objects.filter(pk=row.pk).update(transaction_date=on + timedelta(days=1))
+    elif way == "renamed":
+        Transaction.objects.filter(pk=row.pk).update(description="Another Shop")
+    else:
+        Transaction.objects.filter(pk=row.pk).update(amount_minor=-36_000)
+
+
+every_way = pytest.mark.parametrize("way", ["removed", "corrected", "undone"])
+
+
+@in_both_orders
+@pytest.mark.parametrize("way", ["removed", "corrected", "undone", "renamed", "moved"])
+def test_the_bills_own_charges_stay_when_a_refused_one_near_them_goes(way, each):
+    person, account, bill = kept(WEEKLY, MONTHLY, each=each)
+    arrive(person, account, AGAIN, each=each)
+    take_out(person, MONTHLY[-1], way)
+    refresh_recurring_series(person)
+    assert places(person, bill, WEEKLY + AGAIN) == ["bill"] * 8
+    arrive(person, account, months(MONTHLY[-1], 4)[1:], each=each)  # The others go on.
+    refresh_recurring_series(person)
+    assert places(person, bill, WEEKLY + AGAIN) == ["bill"] * 8
+    assert places(person, bill, MONTHLY[:-1]) == ["beside"] * 4
+
+
+@pytest.mark.parametrize("way", ["removed", "corrected", "undone", "renamed", "moved"])
+@pytest.mark.parametrize("on", [date(2026, 5, 25), date(2026, 5, 26)], ids=["the day before", "the same day"])
+def test_a_late_charge_of_the_bills_own_stays_when_a_refused_one_near_it_goes(way, on):
+    person, account, bill = kept(WEEKLY, MONTHLY)
+    (own,) = charge(person, account, [on])
+    refresh_recurring_series(person)
+    assert bill.members.filter(transaction=own).exists()
+    take_out(person, date(2026, 5, 26), way)
+    refresh_recurring_series(person)
+    assert bill.members.filter(transaction=own).exists()
+
+
+@in_both_orders
+def test_a_corrected_day_of_a_refused_charge_takes_no_charge_out_of_the_bill(each):
+    """The bill's charge on 2 May would come next after the corrected day, but not after the refused one's own day."""
+    weekly = [date(2026, 4, 8) + timedelta(weeks=index) for index in range(5)]
+    person, account, bill = kept(months(date(2026, 2, 2), 3), weekly, each=each)
+    arrive(person, account, [date(2026, 5, 2)], each=each)
+    assert places(person, bill, [date(2026, 5, 2)]) == ["bill"]
+    Transaction.objects.filter(transaction_date=date(2026, 4, 29)).update(transaction_date=date(2026, 4, 28))
+    refresh_recurring_series(person)
+    assert places(person, bill, [date(2026, 5, 2)]) == ["bill"]
+
+
+@in_both_orders
+@pytest.mark.parametrize("way", ["removed", "corrected"])
+def test_the_bills_own_charges_that_come_after_a_refused_one_near_them_went_are_the_bills(way, each):
+    person, account, bill = kept(WEEKLY, MONTHLY, each=each)
+    take_out(person, MONTHLY[-1], way)
+    refresh_recurring_series(person)
+    arrive(person, account, AGAIN, each=each)
+    assert places(person, bill, WEEKLY + AGAIN) == ["bill"] * 8
+
+
+@every_way
+def test_an_undone_or_changed_refused_charge_near_one_of_the_bills_own_does_not_wait_for_a_refresh(way):
+    """No refresh between the bill's own charge and the act: the result is the same."""
+    person, account, bill = kept(WEEKLY, MONTHLY)
+    charge(person, account, AGAIN[:1])
+    take_out(person, MONTHLY[-1], way)
+    refresh_recurring_series(person)
+    assert places(person, bill, AGAIN[:1]) == ["bill"]
+
+
+def test_a_refused_charge_undone_and_imported_with_another_day_stays_beside_the_bill():
+    """As when a file is undone and the bank's sync brings the same purchase with its posted day."""
+    person, account, bill = kept(WEEKLY, MONTHLY)
+    arrive(person, account, AGAIN, each=True)
+    undo(person, MONTHLY[-1])
+    refresh_recurring_series(person)
+    charge(person, account, [date(2026, 6, 27)])
+    refresh_recurring_series(person)
+    assert places(person, bill, [date(2026, 6, 27), *AGAIN]) == ["beside"] + ["bill"] * 4
+
+
 # Charges that come late or again ---------------------------------------------
 
 
@@ -328,7 +430,7 @@ def test_a_private_card_gives_the_same_bill_in_both_refresh_orders_and_the_other
     assert not [on for on in private if on.isoformat() in exported(other, bills[other]) or repr(on) in exported(other, bills[other])]
 
 
-@pytest.mark.parametrize("way", ["made private", "its owner leaves"])
+@pytest.mark.parametrize("way", ["made private", "archived", "deleted", "its owner leaves", "its owner is evicted", "its owner's data deleted"])
 def test_the_dates_of_an_account_that_leaves_a_members_sight_leave_their_answer(way):
     one, other, home, joint = couple()
     theirs = make_account(other, name="Shared Card", scope=Account.Scope.HOUSEHOLD, household=home, share_mode=Account.ShareMode.LENT)
@@ -338,16 +440,45 @@ def test_the_dates_of_an_account_that_leaves_a_members_sight_leave_their_answer(
     refresh_recurring_series(person)
     keep(person, bill)
     assert beside(bill, "weekly") == ASKED
-    if way == "made private":
-        unshare_account(other, theirs.pk)
-    else:
-        leave_household(other)
+    leave_sight = {
+        "made private": lambda: unshare_account(other, theirs.pk),
+        "archived": lambda: archive_account(other, theirs.pk),
+        "deleted": lambda: delete_account(other, theirs.pk),
+        "its owner leaves": lambda: leave_household(other),
+        "its owner is evicted": lambda: call_command("evict_household_member", username=other.user.username),
+        "its owner's data deleted": lambda: delete_member_data(other, {theirs.pk: LENT_DELETE}),
+    }
+    leave_sight[way]()
     assert beside(bill, "weekly") == ASKED[0::2]
+    assert not [on for on in ASKED[1::2] if on.isoformat() in exported(person, bill) or repr(on) in exported(person, bill)]
     # The newest charge that this member still sees, not the other one's of May 31.
     assert bill.cadence_answered_on == ASKED[-2]
     refresh_recurring_series(person)
     assert places(person, bill, OLD) == ["bill"] * 4
     assert not bill.members.filter(transaction__transaction_date__in=ASKED).exists()
+
+
+@pytest.mark.parametrize("way", ["leaves", "archives the account", "deletes the account"])
+def test_no_date_of_a_charge_that_is_out_of_sight_stays_in_the_members_own_answer(way):
+    one, other, _home, joint = couple()
+    if way == "leaves":
+        person, _account, bill = kept(people=(other, joint))
+        leave_household(other)
+    else:
+        person, _account, bill = kept(people=(one, joint))
+        (archive_account if way == "archives the account" else delete_account)(one, joint.pk)
+    left = RecurringSeries.objects.filter(pk=bill.pk).first()
+    assert left is None or not [on for on in OLD + ASKED if on.isoformat() in str(left.cadence_declined)]
+
+
+def test_the_dates_of_an_undone_import_stay_so_that_the_same_charges_are_known_again():
+    one, other, _home, joint = couple()
+    person, _account, bill = kept(people=(other, joint))
+    for on in ASKED:
+        row = Transaction.objects.get(account=joint, transaction_date=on, status=Transaction.Status.ACTIVE)
+        undo_import_batch(one, joint.pk, row.import_batch_id)
+    refresh_recurring_series(person)
+    assert beside(bill, "weekly") == ASKED
 
 
 def test_a_copy_confirmed_later_takes_no_date_of_a_charge_that_its_owner_does_not_see():
@@ -518,3 +649,30 @@ def test_the_time_of_a_refresh_grows_with_the_later_charges_and_not_with_their_s
     few = measured[-1]
     arrive(person, account, later[100:], each=False)
     assert few < measured[-1] < 5 * few
+
+
+# What the app does not write -------------------------------------------------
+
+
+@pytest.mark.parametrize("stored", [
+    ["weekly"], "weekly", {"weekly": "2026-04-12"}, {"weekly": {"since": "2026-04-12"}}, {"weekly": None}, {"daily": declined()},
+    {"weekly": declined() | {"beside": ["soon"]}}, {"weekly": declined() | {"beside": [7]}}, {"weekly": declined() | {"since": 7}},
+], ids=str)
+def test_a_stored_answer_of_another_shape_counts_as_none(stored):
+    person, account, bill = kept()
+    RecurringSeries.objects.filter(pk=bill.pk).update(cadence_declined=stored)
+    arrive(person, account, NEW[8:9], each=True)
+    bill.refresh_from_db()
+    cadence_offers(person, [bill])
+    recurring_services.forget_unseen_dates([person])
+    keep(person, bill)
+    refresh_recurring_series(person)
+    assert places(person, bill, OLD) == ["bill"] * 4
+
+
+def test_a_stored_date_at_the_end_of_the_calendar_does_not_stop_a_refresh():
+    person, _account, bill = kept()
+    last = declined(ASKED[0], [*ASKED, date(9999, 12, 31)])
+    RecurringSeries.objects.filter(pk=bill.pk).update(cadence_declined={"weekly": last})
+    refresh_recurring_series(person)
+    assert places(person, bill, OLD) == ["bill"] * 4

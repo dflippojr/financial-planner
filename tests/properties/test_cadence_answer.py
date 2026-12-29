@@ -3,8 +3,10 @@
 Hypothesis draws a bill whose charges change their cadence, the answer that keeps it, one to three
 acts of the member on the bill, the suggestion or the charges, and later charges: the others go on,
 both go on, or the old cadence comes back. It all runs twice, with a refresh after each charge and
-act and with one at the end of each stage. What the member did themselves (a charge added to the
-bill, a merge) is left out of the rule for these charges, and nothing else is. All charges are synthetic.
+act and with one at the end of each stage. No refused charge may be in the bill, and none of the
+bill's own may leave it. What the member did themselves (a charge added to the bill, a merge) is left
+out of the rule for these charges. After a merge the bill has charges at both cadences, and which of
+them are its own is not checked any more. All charges are synthetic.
 """
 
 from collections import Counter
@@ -44,18 +46,23 @@ CHANGES = (
 OWN_DATES_STAY = {("biweekly", "weekly"), ("quarterly", "monthly")}
 ACTS = (
     "nothing", "dismiss", "confirm", "remove", "import again", "import all again", "change an amount", "change a day",
-    "add by hand", "merge", "split", "a late import",
+    "add by hand", "merge", "split", "a late import", "undo an import",
 )
 # After these the suggestion can have too few charges or gaps.
-THINNER = ("remove", "change an amount", "add by hand", "split")
+THINNER = ("remove", "change an amount", "add by hand", "split", "undo an import")
+# Where the later charges come among the acts; without it, after them.
+THEN = "the later charges"
+# The refused charge nearest to one of the bill's own later ones: faults are where the two meet.
+NEAREST = -1
 LATER = ("the others go on", "both go on", "the old one comes back")
 PRICE = 12_000
 
 
-def dates_at(cadence, start, count):
+def dates_at(cadence, start, count, day=1):
+    """`count` dates from `start` on; every one, three or twelve months on this day of the month."""
     if cadence in DAYS:
         return [start + timedelta(days=DAYS[cadence] * index) for index in range(count)]
-    return [add_months(start, MONTHS[cadence] * index) for index in range(count)]
+    return [add_months(start, MONTHS[cadence] * index).replace(day=day) for index in range(count)]
 
 
 @st.composite
@@ -63,20 +70,24 @@ def stories(draw):
     change = draw(st.sampled_from(CHANGES), label="change of cadence")
     start = date(2010, 1, 1) + timedelta(days=draw(st.integers(0, 58), label="first day"))
     old, new = draw(st.integers(3, 6), label="charges before"), draw(st.integers(5, 9), label="charges after")
-    acts = draw(st.lists(st.tuples(st.sampled_from(ACTS), st.integers(0, 30)), min_size=1, max_size=3), label="acts")
-    return change, start, old, new, tuple(acts), draw(st.sampled_from(LATER), label="later"), draw(st.integers(1, 5), label="count")
+    pick = st.sampled_from((NEAREST, NEAREST, NEAREST, NEAREST, *range(4)))
+    act = st.sampled_from((*ACTS, "dismiss", "remove", "change an amount", "undo an import", "a late import"))  # Some twice.
+    acts = draw(st.lists(st.tuples(act, pick), min_size=1, max_size=3), label="acts")
+    acts.insert(draw(st.integers(0, len(acts)), label="acts before the later charges"), (THEN, 0))
+    later, count = draw(st.sampled_from(LATER), label="later"), draw(st.integers(1, 5), label="count")
+    return change, start, old, new, tuple(acts), later, count, draw(st.integers(1, 28), label="day of the month")
 
 
 class Story:
     """One run of a story, and what the member decided themselves in it."""
 
-    def __init__(self, each):
-        self.each = each
+    def __init__(self, each, day):
+        self.each, self.month_day = each, day
         self.person = make_person("owner")
         make_household(self.person)
         self.account = make_account(self.person)
         self.bill, self.refused, self.chosen, self.gone = None, set(), set(), set()
-        self.asked_until = None
+        self.asked_until, self.own, self.merged = None, set(), False
 
     def refresh(self):
         refresh_recurring_series(self.person)
@@ -132,19 +143,24 @@ class Story:
         refused = sorted(live.filter(pk__in=self.refused - self.chosen - self.gone).values_list("pk", flat=True))
         every = sorted(live.filter(account=self.account).values_list("pk", flat=True))
         one = refused[pick % len(refused)] if refused else None
+        own = [self.day(pk) for pk in self.own if one and self.day(pk) > self.day(refused[0])]
+        if pick == NEAREST and own:
+            one = min(refused, key=lambda pk: (min(abs(self.day(pk) - on) for on in own), pk))
         suggestion = one and self.suggestion_with(one)
         if act == "import again":
-            self.import_again([every[pick % len(every)]])
+            self.import_again([one if one and pick == NEAREST else every[pick % len(every)]])
         elif act == "import all again":
             self.import_again(every)
         elif act == "a late import":
             # The bill's own next charge, which came while the others were asked about.
             last = max(self.day(pk) for pk in every if pk not in self.refused)
-            on = dates_at(self.bill.cadence, last, 2)[1]
+            on = dates_at(self.bill.cadence, last, 2, self.month_day)[1]
             if on <= self.asked_until:
                 self.charge(on)
         elif one is None:
             return
+        elif act == "undo an import":
+            undo_import_batch(self.person, self.account.pk, Transaction.objects.get(pk=one).import_batch_id)
         elif act == "change an amount":
             Transaction.objects.filter(pk=one).update(amount_minor=-3 * PRICE)
             self.gone.add(one)
@@ -166,6 +182,7 @@ class Story:
             confirm_recurring_series(self.person, suggestion.pk)
         elif act == "merge":
             self.chosen |= set(suggestion.members.values_list("transaction_id", flat=True))
+            self.merged = True
             merge_recurring_series(self.person, suggestion.pk, self.bill.pk)
         elif act == "split":
             out = [pk for pk in refused[1::2] if self.suggestion_with(pk)]
@@ -187,6 +204,14 @@ class Story:
             if self.bill.pk in held.get(pk, ()) and not any(abs((self.day(pk) - on).days) <= 1 for on in places)
         )
         assert not back, f"{when}: in the bill though the member said no: {back}"
+        there = [self.day(pk) for pk in refused if self.bill.pk in held.get(pk, ())]
+        out = sorted(
+            str(self.day(pk))
+            for pk in self.own & live
+            if self.bill.pk not in held.get(pk, ()) and not any(abs((self.day(pk) - on).days) <= 1 for on in there)
+        )
+        assert self.merged or not out, f"{when}: the bill's own charges left it: {out}"
+        self.own = {pk for pk, series in held.items() if self.bill.pk in series} - refused
         dismissed = set(
             RecurringSeriesMember.objects.filter(series__person=self.person, series__status="dismissed").values_list("transaction_id", flat=True)
         )
@@ -204,10 +229,11 @@ class Story:
 
 def tell(story, each):
     """Run a story and check it after every stage. Returns where each charge is, or None when the page asks nothing."""
-    (was, now), start, old, new, acts, later, count = story
-    run = Story(each)
-    before = dates_at(was, start, old)
-    after = dates_at(now, before[-1], new + count + 1)[1:]
+    (was, now), start, old, new, acts, later, count, *rest = story
+    (day,) = rest or (1,)
+    run = Story(each, day)
+    before = dates_at(was, start, old, day)
+    after = dates_at(now, before[-1], new + count + 1, day)[1:]
     for on in before:
         run.charge(on)
     run.refresh()
@@ -224,22 +250,23 @@ def tell(story, each):
     run.asked_until = after[new - 1]
     run.refresh()
     run.check("after the answer", may_be_alone=False)
-    # Detection needs three charges for a series, so once some are taken away the rest can be too few.
-    thinner = False
-    for act, pick in acts:
-        run.do(act, pick)
-        thinner = thinner or act in THINNER
-        run.refresh()
-        run.check(f"after {act}", may_be_alone=thinner)
-    own = [on for on in dates_at(was, before[-1], 60) if on > after[new - 1]]
+    own = [on for on in dates_at(was, before[-1], 60, day) if on > after[new - 1]]
     others = [] if later == "the old one comes back" else after[new:]
     if later == "the others go on":
         own = []
     elif others:
         own = [on for on in own if on <= others[-1]]
-    came = run.arrive(sorted([*others, *own[:count]]))
-    run.refresh()
-    run.check("after later charges", may_be_alone=thinner)
+    came = []
+    # Detection needs three charges for a series, so once some are taken away the rest can be too few.
+    thinner = False
+    for act, pick in acts if (THEN, 0) in acts else (*acts, (THEN, 0)):
+        if act == THEN:
+            came = run.arrive(sorted([*others, *own[:count]]))
+        else:
+            run.do(act, pick)
+            thinner = thinner or act in THINNER
+        run.refresh()
+        run.check(f"after {act}", may_be_alone=thinner)
     if later == "the others go on" and (was, now) not in OWN_DATES_STAY and not run.chosen:
         held = run.holders()
         pulled = sorted(str(run.day(pk)) for pk in came if run.bill.pk in held.get(pk, ()))
@@ -252,7 +279,7 @@ def check_story(story):
     for each in (True, False):
         with ledger.isolated():
             results.append(tell(story, each))
-    if story[-2] == "the others go on":  # Where charges at the old cadence come back, they can differ until #1136.
+    if story[5] == "the others go on":  # Where charges at the old cadence come back, they can differ until #1136.
         acts = {act for act, _ in story[4]}
         if "dismiss" in acts and acts & set(THINNER):
             # What detection makes of a dismissed suggestion with gaps depends on the order without any answer too.
@@ -260,11 +287,16 @@ def check_story(story):
         assert results[0] == results[1], "the two refresh orders differ"
 
 
-# A story refreshes up to fifty times, so a fifth of the profile's number keeps it about as fast as the other properties.
-@settings(max_examples=settings().max_examples // 5)
+# A story refreshes up to fifty times, so fewer of them than of the other properties. In CI the 25 drawn ones
+# find by themselves the fault of a refused cadence whose later charges go into the bill. The others so far are
+# rarer: in CI the fixed examples carry this test for them, and a deep run finds them only with some seeds.
+@settings(max_examples=max(25, settings().max_examples // 5))
 @given(stories())
 @example((("monthly", "weekly"), date(2010, 1, 5), 4, 8, (("dismiss", 0),), "the others go on", 5))
 @example((("monthly", "weekly"), date(2010, 1, 1), 3, 5, (("dismiss", 0), ("change an amount", 0), ("change an amount", 2)), "the others go on", 2))
+@example((("weekly", "monthly"), date(2026, 1, 5), 4, 5, ((THEN, 0), ("remove", NEAREST)), "the old one comes back", 4, 26))
+@example((("monthly", "weekly"), date(2010, 1, 1), 3, 5, (("a late import", -1), (THEN, 0), ("change a day", -1)), "the others go on", 1))
+@example((("monthly", "weekly"), date(2010, 1, 1), 3, 5, (("a late import", -1), (THEN, 0), ("add by hand", -1)), "the others go on", 1))
 @example((("weekly", "biweekly"), date(2010, 1, 1), 3, 6, (("confirm", 0),), "both go on", 5))
 def test_a_keep_holds_whatever_the_member_does_next(story):
     check_story(story)

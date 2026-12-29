@@ -565,6 +565,20 @@ def declined(since=None, beside=(), *, own_dates_stay=False):
     return {"since": since and since.isoformat(), "beside": [on.isoformat() for on in sorted(beside)], "own_dates_stay": own_dates_stay}
 
 
+def stored_answers(series):
+    """`cadence_declined`: {another cadence: what `declined` gives}, and {} when it has any other shape, as if nobody answered."""
+    said = series.cadence_declined or {}
+    try:
+        for cadence, one in said.items():
+            RecurringSeries.Cadence(cadence)
+            for on in (one["since"] or "0001-01-01", *one["beside"]):
+                date.fromisoformat(on)
+            one["own_dates_stay"]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {}
+    return said
+
+
 def charges_show(dates, cadence):
     """What charges on `dates`, oldest first, show instead of `cadence`: what a series stores at a member's choice.
 
@@ -1288,24 +1302,45 @@ def stay_without_a_yes(series, held, rows, cadence, run):
     return stay
 
 
-def refused_among(cadence, dates, rows, elsewhere=()):
+def gone_from(person, series, dates, rows):
+    """{a day of `dates`: for each charge of the bill's merchant on it that is not in `rows`, when its import was undone, or None}.
+
+    None stands for one that the ledger still has: taken out, with another amount, or a transfer.
+    One that a sync replaced is not gone.
+    """
+    known, gone = {row.pk for row in rows}, defaultdict(list)
+    there = visible_rows(Transaction, person).filter(transaction_date__in=dates, retired_by=None)
+    for pk, on, description, undone_at in there.values_list("pk", "transaction_date", "description", "archived_at"):
+        if pk not in known and merchant_key(description) == series.merchant_key:
+            gone[on].append(undone_at)
+    return gone
+
+
+def refused_among(cadence, dates, rows, elsewhere=(), *, gone=None, held=()):
     """(those of `rows`, in charge_order, that an answer put beside the bill on `dates`, the dates left without one).
 
     A date stands in `dates` once for each such charge. The charge on it is the one, of two that day
     the one stored first, as they are alike. When there is none, as after its day was corrected, the
     nearest one within the cadence's tolerance stands for it, unless a series in `elsewhere` holds that.
+    One that the bill holds (`held`) stands for none, so the bill's own stay. For a charge that is
+    `gone` (`gone_from`), one from another day stands only if it came after its import was undone.
     """
     on_day = defaultdict(list)
     for row in rows:
-        on_day[row.transaction_date].append(row)
+        on_day[row.transaction_date.toordinal()].append(row)
     found, missing = [], sorted(dates)
     tolerance = cadence_tolerance_days(cadence)
+
+    def can_stand_for(row, on, apart):
+        went = any(undone_at is None or row.created_at < undone_at for undone_at in (gone or {}).get(on, ()))
+        return row.pk not in held and not (apart and (went or row.pk in elsewhere))
+
     for apart in sorted(range(-tolerance, tolerance + 1), key=abs):
         without = []
         for on in missing:
-            there = [row for row in on_day[on + timedelta(days=apart)] if not apart or row.pk not in elsewhere]
+            there = [row for row in on_day[on.toordinal() + apart] if can_stand_for(row, on, apart)]
             if there:
-                on_day[there[0].transaction_date].remove(there[0])
+                on_day[on.toordinal() + apart].remove(there[0])
                 found.append(there[0])
             else:
                 without.append(on)
@@ -1317,7 +1352,7 @@ def dates_beside(series):
     """{another cadence: the dates of the charges at it that answers put beside the bill}."""
     return {
         cadence: [date.fromisoformat(on) for on in said["beside"]]
-        for cadence, said in (series.cadence_declined or {}).items()
+        for cadence, said in stored_answers(series).items()
         if said["beside"]
     }
 
@@ -1356,11 +1391,12 @@ def _is_taken(cadence, dates, on):
     return any(abs((near - on).days) <= cadence_tolerance_days(cadence) for near in dates[max(index - 1, 0) : index + 1])
 
 
-def _own_after_an_answer(series, by_hand, elsewhere, rows):
+def _own_after_an_answer(series, by_hand, elsewhere, rows, gone):
     """(the ids of the bill's charges among `rows`, those that an answer put beside it), or None.
 
     `rows` are all charges that could be the bill's, in charge_order, also those that another
     series holds (`elsewhere`, by which), so it makes no difference what the member does with the suggestion.
+    `gone` is what gone_from says about the days of the refused ones.
     None when nothing is beside the bill because of an answer: detection decides as ever.
 
     What the answer put beside the bill stays there. Another charge is the bill's when it comes on one
@@ -1372,16 +1408,16 @@ def _own_after_an_answer(series, by_hand, elsewhere, rows):
     listed = dates_beside(series)
     free = [row for row in rows if row.pk not in by_hand]
     added = {row.transaction_date for row in rows if row.pk in by_hand}
-    out, placed, beside = set(), {}, {}
+    out, refused = set(), False
     for cadence, dates in listed.items():
-        found, missing = refused_among(cadence, dates, free, elsewhere)
+        found, missing = refused_among(cadence, dates, free, elsewhere, gone=gone, held=_member_transaction_ids(series))
         out |= {row.pk for row in found}
-        placed[cadence] = sorted(row.transaction_date for row in found)
-        # A date whose charge is gone, as after an undone import, still counts; one the member put into the bill does not.
-        beside[cadence] = sorted([*placed[cadence], *(on for on in missing if on not in added)])
-    if not any(beside.values()):
+        refused = refused or bool(found) or not added.issuperset(missing)
+    if not refused:  # The member put them all into the bill since.
         return None
-    own_first = {cadence for cadence in listed if series.cadence_declined[cadence]["own_dates_stay"]}
+    # The stored dates say what comes next beside the bill, whatever happened to the charges on them since.
+    beside = {cadence: list(dates) for cadence, dates in listed.items()}
+    own_first = {cadence for cadence in listed if stored_answers(series)[cadence]["own_dates_stay"]}
     sides = set().union(*(elsewhere.get(pk, ()) for pk in out))
     first = min(min(dates) for dates in listed.values())
     # The change starts from the bill's last charge before them, also for a charge whose day was corrected since.
@@ -1406,12 +1442,16 @@ def _own_after_an_answer(series, by_hand, elsewhere, rows):
         if row.pk in own or row.pk in out or (holders and not holders & sides):  # Another bill's says nothing here.
             continue
         # The others can go on after a longer gap too: then the one before shows their pace.
-        previous = [one.transaction_date for one in seen[-2:-1] if one.pk not in own]
+        previous = [
+            one.transaction_date
+            for one in seen[-2:-1]
+            if one.pk not in own and (one.pk not in out or one.transaction_date in theirs)
+        ]
         fits = {
             cadence
             for cadence in beside
             if any(_comes_next(cadence, others, on) for others in ([start, *beside[cadence]], previous))
-            and not _is_taken(cadence, placed[cadence], on)
+            and not _is_taken(cadence, beside[cadence], on)
         }
         if not holders and fits <= own_first and on_its_date(series.cadence, dates, on) and not _is_taken(series.cadence, dates, on):
             own.add(row.pk)
@@ -1421,7 +1461,6 @@ def _own_after_an_answer(series, by_hand, elsewhere, rows):
         else:
             for cadence in fits:
                 insort(beside[cadence], on)
-                insort(placed[cadence], on)
         latest = seen[-MIN_DETECTED_CHARGES:]
         if len(latest) == MIN_DETECTED_CHARGES and not out & {one.pk for one in latest}:
             if _on_fixed_dates([one.transaction_date for one in latest], series.cadence):
@@ -1465,7 +1504,8 @@ def _split_after_an_answer(person, confirmed, detected, skipped, rows_by_pk):
             and _in_confirmed_amount_band(series.typical_amount_minor, row.amount_minor)
         ]
         rows = sorted({*rows, *(rows_by_pk[pk] for pk in held)}, key=charge_order)
-        shares = _own_after_an_answer(series, held, others, rows)
+        gone = gone_from(person, series, set().union(*dates_beside(series).values()), rows)
+        shares = _own_after_an_answer(series, held, others, rows, gone)
         if shares is None:
             continue
         own, out = shares
@@ -2379,7 +2419,7 @@ def _give_chosen_cadence(person, series):
         until = latest.cadence_chosen_on.isoformat()
         series.cadence_declined = {
             cadence: said | {"beside": [on for on in said["beside"] if on < until]}
-            for cadence, said in (latest.cadence_declined or {}).items()
+            for cadence, said in stored_answers(latest).items()
             if min([*said["beside"], said["since"] or until]) < until
         }
         misfit = latest.cadence_misfit_from
@@ -2412,8 +2452,9 @@ def keep_seen_dates(series):
         return max((day for day in seen if on is not None and day <= on), default=None)
 
     kept = {}
-    for cadence, said in (series.cadence_declined or {}).items():
-        out, _missing = refused_among(cadence, [date.fromisoformat(on) for on in said["beside"]], free)
+    gone = gone_from(series.person, series, set().union(*dates_beside(series).values()), rows)
+    for cadence, said in stored_answers(series).items():
+        out, _missing = refused_among(cadence, [date.fromisoformat(on) for on in said["beside"]], free, gone=gone)
         since = first_from(said["since"] and date.fromisoformat(said["since"]))
         if since or out:
             kept[cadence] = declined(since, [row.transaction_date for row in out], own_dates_stay=said["own_dates_stay"])
@@ -2603,10 +2644,10 @@ def _hand_over_declined(source, target):
 
     Returns the fields to save.
     """
-    said_no = {cadence: said for cadence, said in (source.cadence_declined or {}).items() if cadence != target.cadence}
+    said_no = {cadence: said for cadence, said in stored_answers(source).items() if cadence != target.cadence}
     if source.cadence_answered_on is None or not said_no:
         return ()
-    own = target.cadence_declined or {}
+    own = stored_answers(target)
     target.cadence_declined = own | {
         cadence: {
             "since": min((on for on in (said["since"], own.get(cadence, said)["since"]) if on), default=None),

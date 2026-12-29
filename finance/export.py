@@ -386,14 +386,18 @@ recurring_series.csv / recurring_series.json
   or bill as stored on this series; kind_set_at is when a member chose it,
   empty while it is the default. The Recurring page shows one kind for all
   the copies of a household bill, which can differ from this stored value.
-  cadence_answered_on is the date of the bill's newest charge when a member
-  last chose its cadence or said that it stays, empty when nobody did.
+  cadence_answered_on is the date of the newest charge that was looked at
+  when a member last chose the cadence or said that it stays, also when that
+  charge then went beside the bill. It is empty when nobody did.
   cadence_chosen_on is that date for the last time a member chose one.
   cadence_declined is a JSON object with an entry for each other cadence at
   which the charges came at such an answer, or as the member made the
   series. In it, since is the date of the first charge that did, beside lists
   the dates of the charges that the answer put beside the bill, and
   own_dates_stay says whether those on the bill's own dates stayed in it.
+  When charges leave this member's sight because an account is made private,
+  archived or deleted or a member leaves, these dates go or move to a charge
+  that is still seen. After an undone import they stay until the next answer.
   cadence_misfit_from is the date from which the charges did not come at the
   cadence then, empty when they did.
 

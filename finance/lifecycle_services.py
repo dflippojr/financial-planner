@@ -421,7 +421,7 @@ def unshare_account(principal, account_id):
 def archive_account(principal, account_id):
     """Soft-delete a visible account and every active provenance row beneath it."""
     person = require_person(principal)
-    lock_actor_household(person)
+    _membership, memberships = lock_actor_household(person)
     if not Account.objects.visible_to(person).filter(pk=account_id).exists():
         raise PermissionDenied(DENIED)
     account = _lock_visible_account_with_pair_and_refund_counterparts(person, account_id)
@@ -455,6 +455,7 @@ def archive_account(principal, account_id):
     revalidate_pairs_touching_account(person, account_id)
     seed_ids = list(Transaction.objects.filter(account_id=account_id).values_list("pk", flat=True))
     transaction.on_commit(lambda: refresh_transfer_pairs(person, transaction_ids=seed_ids))
+    _recurring_services().forget_unseen_dates([person, *(membership.person for membership in memberships)])
 
 
 @refund_dependency_transaction
@@ -751,7 +752,7 @@ def _delete_rule_history_for_account(account, tx_ids):
 def delete_account(principal, account_id):
     """Permanently delete an account and every row that belongs to it."""
     person = require_person(principal)
-    lock_actor_household(person)
+    _membership, memberships = lock_actor_household(person)
     if not Account.objects.visible_to(person).filter(pk=account_id).exists():
         raise PermissionDenied(DENIED)
     account = _lock_visible_account_with_pair_and_refund_counterparts(person, account_id)
@@ -767,6 +768,7 @@ def delete_account(principal, account_id):
     from finance.chat.services import delete_conversations_for_account
 
     delete_conversations_for_account(kept_id)
+    _recurring_services().forget_unseen_dates([person, *(membership.person for membership in memberships)])
     return name
 
 
