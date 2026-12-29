@@ -490,7 +490,9 @@ def test_a_malformed_header_is_refused_at_once(short, header):
 
 @contextmanager
 def _started_by_script(directory):
-    with production_server(directory, app=APP) as (port, _log):
+    # One worker, so that the one that answers is all there is: a worker that is
+    # told to stop while it still boots never hears it, and Gunicorn waits 30 s.
+    with production_server(directory, app=APP, env={"GUNICORN_WORKERS": "1"}) as (port, _log):
         yield port
 
 
