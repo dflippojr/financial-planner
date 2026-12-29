@@ -14,12 +14,13 @@ import pytest
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.urls import reverse
+from django.utils import timezone
 
 from finance.calculated_balances import CalculationError, calculate, save_calculated_balances
 from finance.csv_import.parser import read_csv
 from finance.csv_import.services import commit_csv_import, undo_import_batch
 from finance.manual_entry_services import add_manual_transaction, delete_manual_transaction
-from finance.models import Account, AuditEvent, BalanceSnapshot, ImportBatch, Transaction
+from finance.models import Account, AuditEvent, BalanceSnapshot, ImportBatch, Membership, Transaction
 from finance.net_worth import net_worth_report
 from finance.simplefin_services import sync_connection
 from finance.snapshot_services import delete_manual_snapshot, record_manual_snapshot, update_manual_snapshot
@@ -510,8 +511,11 @@ def test_postgres_refuses_an_amount_whose_day_already_adds_up_to_more_than_can_b
     assert _ledger(checking) == before
 
 
-def test_a_file_with_an_amount_past_the_largest_calculated_balance_is_refused_whole():
+@pytest.mark.parametrize("in_household", [True, False], ids=["household", "no household"])
+def test_a_file_with_an_amount_past_the_largest_calculated_balance_is_refused_whole(in_household):
     owner, checking = _saved_checking("file-large")
+    if not in_household:
+        Membership.objects.filter(person=owner).update(ended_at=timezone.now())
     before = _ledger(checking)
     content = b"When,Memo,Amount,Currency\n10/06/2026,SYNTHETIC TYPO,-92233720368547758.07,USD\n"
 
@@ -525,8 +529,8 @@ def test_a_file_with_an_amount_past_the_largest_calculated_balance_is_refused_wh
     assert _ledger(checking) == before
 
 
-@pytest.mark.parametrize("edit", [False, True], ids=["record", "edit"])
-def test_a_recorded_balance_that_takes_a_calculated_one_too_far_is_refused(edit):
+@pytest.mark.parametrize("how", ["record", "record again for its day", "edit"])
+def test_a_recorded_balance_that_takes_a_calculated_one_too_far_is_refused(how):
     owner = make_person("anchor-large")
     checking = checking_with_history(owner)  # 5,000.00 on Oct 31
     # The balance of Jul 31 comes out as the largest that can be stored.
@@ -534,14 +538,13 @@ def test_a_recorded_balance_that_takes_a_calculated_one_too_far_is_refused(edit)
                            amount_minor=-(LARGEST - 523_000), description="SYNTHETIC LARGE")
     save_calculated_balances(owner, checking.pk)
     assert (date(2026, 7, 31), LARGEST) in calculated(checking)
-    if edit:
+    if how != "record":
         BalanceSnapshot.objects.filter(account=checking).exclude(source=CALCULATED).update(source=MANUAL)
     before = _ledger(checking)
-    data = {"snapshot_date": "2026-10-30", "amount": "5000.01"}
+    data = {"snapshot_date": "2026-10-30" if how == "record" else "2026-10-31", "amount": "5000.01"}
     url = reverse("account-balances", args=[checking.pk])
-    if edit:
+    if how == "edit":
         anchor = BalanceSnapshot.objects.get(account=checking, source=MANUAL)
-        data["snapshot_date"] = "2026-10-31"
         url = reverse("account-snapshot-edit", args=[checking.pk, anchor.pk])
 
     response = signed_in(owner).post(url, data)
@@ -576,6 +579,20 @@ def test_a_removal_never_stops_at_a_calculated_balance_that_is_too_large():
     assert calculated(checking) != []
 
     delete_manual_transaction(owner, large[0].pk)
+    assert calculated(checking) == expected(checking) == []
+
+
+def test_deleting_a_manual_balance_never_stops_at_a_calculated_balance_that_is_too_large():
+    """The next balance then counts back over the large amount, which came after the deleted one."""
+    owner, checking = _saved_checking("delete-large")
+    earlier = record_manual_snapshot(owner, checking.pk, snapshot_date=date(2026, 10, 5), amount_minor=400_000)
+    add_manual_transaction(owner, checking.pk, transaction_date=date(2026, 10, 6),
+                           amount_minor=-LARGEST, description="SYNTHETIC LARGE")
+    assert calculated(checking) != []
+
+    delete_manual_snapshot(owner, checking.pk, earlier.pk)
+
+    assert not BalanceSnapshot.objects.filter(pk=earlier.pk).exists()
     assert calculated(checking) == expected(checking) == []
 
 
