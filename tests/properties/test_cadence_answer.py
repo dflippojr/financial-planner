@@ -11,6 +11,7 @@ them are its own is not checked any more. All charges are synthetic.
 
 from collections import Counter
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pytest
 from hypothesis import example, given, settings
@@ -30,6 +31,7 @@ from finance.recurring_services import (
     refresh_recurring_series,
     remove_recurring_member,
 )
+from finance.transaction_services import correct_transaction
 from tests.test_categorization import make_account, make_household, make_person, make_transaction
 
 from . import harness as ledger
@@ -162,7 +164,9 @@ class Story:
         elif act == "undo an import":
             undo_import_batch(self.person, self.account.pk, Transaction.objects.get(pk=one).import_batch_id)
         elif act == "change an amount":
-            Transaction.objects.filter(pk=one).update(amount_minor=-3 * PRICE)
+            row = Transaction.objects.get(pk=one)
+            changed = {"transaction_date": row.transaction_date, "description": row.description, "amount": Decimal(-3 * PRICE) / 100}
+            correct_transaction(self.person, row, changed)
             self.gone.add(one)
         elif act == "change a day":
             Transaction.objects.filter(pk=one).update(transaction_date=self.day(one) + timedelta(days=-1 if pick % 2 else 1))

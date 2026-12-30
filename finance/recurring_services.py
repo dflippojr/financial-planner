@@ -54,6 +54,7 @@ from .models import (
     RecurringSeries,
     RecurringSeriesMember,
     Transaction,
+    TransactionCorrectionHistory,
     monthly_from_annual_minor,
 )
 from .months import add_months, month_end
@@ -1303,27 +1304,32 @@ def stay_without_a_yes(series, held, rows, cadence, run):
 
 
 def gone_from(person, series, dates, rows):
-    """{a day of `dates`: for each charge of the bill's merchant on it that is not in `rows`, when its import was undone, or None}.
+    """{a day of `dates`: (when it was stored, when its import was undone or None) for each charge on it that is gone}.
 
-    None stands for one that the ledger still has: taken out, with another amount, or a transfer.
-    One that a sync replaced is not gone.
+    Gone is a charge of the bill's merchant that is not in `rows` but could be: it was taken out, is a
+    transfer, has another amount since, or its import was undone. So one that never had an amount like
+    the bill's is not gone, and neither is one that a sync replaced.
     """
     known, gone = {row.pk for row in rows}, defaultdict(list)
     there = visible_rows(Transaction, person).filter(transaction_date__in=dates, retired_by=None)
-    for pk, on, description, undone_at in there.values_list("pk", "transaction_date", "description", "archived_at"):
-        if pk not in known and merchant_key(description) == series.merchant_key:
-            gone[on].append(undone_at)
+    corrected = TransactionCorrectionHistory.objects.filter(transaction__in=there, previous_amount_minor__lt=0)
+    amounts = [*there.values_list("pk", "amount_minor"), *corrected.values_list("transaction_id", "previous_amount_minor")]
+    like = {pk for pk, amount in amounts if amount < 0 and _in_confirmed_amount_band(series.typical_amount_minor, amount)}
+    for row in there.filter(pk__in=like - known):
+        if merchant_key(row.description) == series.merchant_key:
+            gone[row.transaction_date].append((row.created_at, row.archived_at))
     return gone
 
 
 def refused_among(cadence, dates, rows, elsewhere=(), *, gone=None, held=()):
     """(those of `rows`, in charge_order, that an answer put beside the bill on `dates`, the dates left without one).
 
-    A date stands in `dates` once for each such charge. The charge on it is the one, of two that day
-    the one stored first, as they are alike. When there is none, as after its day was corrected, the
+    A date stands in `dates` once for each such charge. The charge on it is the one, of two on one
+    card that day the one stored first, as they are alike. When there is none, as after its day was corrected, the
     nearest one within the cadence's tolerance stands for it, unless a series in `elsewhere` holds that.
     One that the bill holds (`held`) stands for none, so the bill's own stay. For a charge that is
-    `gone` (`gone_from`), one from another day stands only if it came after its import was undone.
+    `gone` (`gone_from`), one from another day stands only if its import was undone, and only one that
+    came after that or was there before the undone one: two imports of it, for example.
     """
     on_day = defaultdict(list)
     for row in rows:
@@ -1332,7 +1338,7 @@ def refused_among(cadence, dates, rows, elsewhere=(), *, gone=None, held=()):
     tolerance = cadence_tolerance_days(cadence)
 
     def can_stand_for(row, on, apart):
-        went = any(undone_at is None or row.created_at < undone_at for undone_at in (gone or {}).get(on, ()))
+        went = any(undone is None or stored <= row.created_at < undone for stored, undone in (gone or {}).get(on, ()))
         return row.pk not in held and not (apart and (went or row.pk in elsewhere))
 
     for apart in sorted(range(-tolerance, tolerance + 1), key=abs):

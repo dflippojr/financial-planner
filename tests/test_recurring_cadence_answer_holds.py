@@ -6,6 +6,7 @@ tests/properties/test_cadence_answer.py draws such stories at random. All charge
 """
 
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pytest
 from django.core.management import call_command
@@ -33,6 +34,7 @@ from finance.recurring_services import (
     refresh_recurring_series,
     remove_recurring_member,
 )
+from finance.transaction_services import correct_transaction
 from tests.properties.test_cadence_answer import check_story
 from tests.test_recurring import make_account, make_household, make_person
 from tests.test_recurring_cadence_offer import (
@@ -198,6 +200,13 @@ WEEKLY, MONTHLY = days(date(2026, 1, 5), 4, 7), months(date(2026, 2, 26), 5)
 AGAIN = days(date(2026, 6, 29), 4, 7)  # The bill's own next ones, the first three days after the last refused one.
 
 
+def correct(person, row, *, on=None, amount="-120.00"):
+    """Correct a charge as its page does, so that the ledger has the history of it."""
+    correct_transaction(
+        person, row, {"transaction_date": on or row.transaction_date, "description": row.description, "amount": Decimal(amount)}
+    )
+
+
 def take_out(person, on, way):
     """The refused charge on `on`, the one stored first, goes: `way` says how."""
     row = Transaction.objects.filter(account__owner=person, transaction_date=on, status=Transaction.Status.ACTIVE).earliest("pk")
@@ -206,11 +215,11 @@ def take_out(person, on, way):
     elif way == "undone":
         undo_import_batch(person, row.account_id, row.import_batch_id)
     elif way == "moved":
-        Transaction.objects.filter(pk=row.pk).update(transaction_date=on + timedelta(days=1))
+        correct(person, row, on=on + timedelta(days=1))
     elif way == "renamed":
         Transaction.objects.filter(pk=row.pk).update(description="Another Shop")
     else:
-        Transaction.objects.filter(pk=row.pk).update(amount_minor=-36_000)
+        correct(person, row, amount="-360.00")
 
 
 every_way = pytest.mark.parametrize("way", ["removed", "corrected", "undone"])
@@ -252,6 +261,25 @@ def test_a_corrected_day_of_a_refused_charge_takes_no_charge_out_of_the_bill(eac
     Transaction.objects.filter(transaction_date=date(2026, 4, 29)).update(transaction_date=date(2026, 4, 28))
     refresh_recurring_series(person)
     assert places(person, bill, [date(2026, 5, 2)]) == ["bill"]
+
+
+@in_both_orders
+@pytest.mark.parametrize("other", ["another price", "a refund", "another card", "a second import, undone"])
+def test_another_charge_on_its_day_does_not_put_a_refused_one_with_a_corrected_day_into_the_bill(other, each):
+    person, account, bill = kept(WEEKLY, MONTHLY, each=each)
+    refused = row_on(person, MONTHLY[1])
+    if other == "another card":
+        account = make_account(person, name="Second Card")
+    amount = {"a refund": 12_000, "a second import, undone": -12_000}.get(other, -3_600)
+    (beside_it,) = charge(person, account, [MONTHLY[1]], amount_minor=amount)
+    if "undone" in other:
+        undo_import_batch(person, account.pk, beside_it.import_batch_id)
+    refresh_recurring_series(person)
+    correct(person, refused, on=MONTHLY[1] - timedelta(days=2))
+    refresh_recurring_series(person)
+    refresh_recurring_series(person)
+    assert not bill.members.filter(transaction=refused).exists()
+    assert places(person, bill, WEEKLY) == ["bill"] * 4
 
 
 @in_both_orders
