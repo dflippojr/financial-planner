@@ -88,6 +88,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First, so that nothing reads a large body before it.
+    "finance.middleware.SignedOutBodyLimitMiddleware",
     "finance.middleware.SecurityPolicyHeadersMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Compresses HTML and JSON; WhiteNoise already serves static files gzipped
@@ -381,6 +383,9 @@ OPERATOR_USERNAMES = os.environ.get("OPERATOR_USERNAMES", "").strip()
 FILE_UPLOAD_HANDLERS = ["django.core.files.uploadhandler.MemoryFileUploadHandler"]
 FILE_UPLOAD_MAX_MEMORY_SIZE = 13 * 1024 * 1024
 DATA_UPLOAD_MAX_MEMORY_SIZE = 13 * 1024 * 1024
+# The largest body the app reads from somebody who is not signed in. Signing in,
+# joining, recovery codes and passkey answers take a few KiB.
+SIGNED_OUT_MAX_BODY_BYTES = 16 * 1024
 
 # Without this, DEBUG=False sends request errors only to mail_admins and the
 # traceback is lost. Errors go to the container's stdout with tracebacks. Logs

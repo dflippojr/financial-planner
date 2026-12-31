@@ -121,10 +121,11 @@ def test_unfinished_requests_end_after_twenty_seconds(server):
 
 
 @contextmanager
-def _worker_here(workers=None):
+def _worker_here(workers=None, connections=None):
     """Run one worker of the start script's kind on a thread of this process.
 
-    A test that looks into the worker passes a list, which gets it.
+    A test that looks into the worker passes a list, which gets it. `connections` is
+    how many connections the worker takes at a time, if not as many as Gunicorn says.
     """
     from gunicorn.config import Config
     from gunicorn.glogging import Logger
@@ -133,6 +134,8 @@ def _worker_here(workers=None):
 
     cfg = Config()
     cfg.set("threads", 4)
+    if connections:
+        cfg.set("worker_connections", connections)
     listener = socket.create_server(("127.0.0.1", 0), backlog=64)
     listener.setblocking(False)
     port = listener.getsockname()[1]
