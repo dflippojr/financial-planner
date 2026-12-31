@@ -165,28 +165,39 @@ That applies the same shared-account exit rules as leaving. It prints a short co
 
 ### Unfinished requests
 
-The app's Gunicorn worker (`financial_planner/request_worker.py`) ends a request that does not arrive. `GUNICORN_TIMEOUT` (660 seconds) does not do that: it restarts a worker process that hangs.
+The app's Gunicorn worker (`financial_planner/request_worker.py`) ends requests that do not arrive and answers that nobody reads. To leave room for others it can also end unfinished requests and large answers early, as told below. `GUNICORN_TIMEOUT` (660 seconds) does something else: it restarts a worker process that hangs. How long the app itself takes to make an answer is not limited here.
 
-| The client sends | The request ends, and with it the connection |
+Behind a proxy, a request that ends without an answer usually shows as the proxy's error page.
+
+- **Pages and small forms:** a browser has about 20 seconds to send one. After that it ends without an answer.
+- **Headers:** the server does not take a header of more than 32 KiB (status 431).
+- **Without signing in:** the body of a request may have at most 16 KiB. The app does not read a larger one.
+- **Waiting uploads:** a process reads one or a few uploads at a time, and the others wait. A member's upload that has not had its turn after about 60 seconds ends without an answer. Trying again later can help.
+- **Slow uploads:** once its turn has come, a file may arrive slowly: 4 KiB a second is enough. One that stalls for about 20 seconds ends.
+- **Very many unfinished requests at once** get a part of the connections of a process. When that part is full, some end early without an answer: of those still arriving the oldest, of those in line for their turn the newest. An upload that is already being read does not end for this reason.
+- **When the app stops,** what is still going on has a few seconds to finish. By default Docker Compose cuts off the rest after 10 seconds, for example a slow upload or a long chat answer.
+
+### Large answers that end early
+
+A large answer, such as a receipt or an export, can end before all of it has been sent:
+
+- when its client takes nothing of it for about 60 seconds. A client that takes a few KiB a second may count as taking nothing.
+- when several large answers wait for their clients and another request finds no free thread. After about 5 seconds the one that seems slowest can end. One that does not seem to be read can end sooner. Behind a proxy, a slow download can look like that too.
+
+### Settings and log lines of the worker
+
+- **Threads (`GUNICORN_THREADS`, usually 4):** keep at least 3, so that a page can still get a thread when slow clients hold all of them. Slow clients can make pages wait for several seconds, again for each request, for as long as they go on. A page can also wait while the app itself is busy, for example with several long chat answers.
+- **Open files:** with the usual limit of 1,024 and four threads, a process takes 960 connections.
+- **Bodies:** `SIGNED_OUT_MAX_BODY_BYTES` in `financial_planner/settings.py` is the limit for someone who is not signed in. Keep `SMALL_BODY_BYTES` in `financial_planner/request_worker.py` at least as large.
+
+| The log line contains | What it means, and what to do |
 |---|---|
-| Up to 16 KiB, header and body together: every page, and most forms | 20 seconds after it opened, or after the first byte of a later request on it, if the request is not complete |
-| More than 16 KiB: uploads and long texts. Also a smaller one whose size is not known in advance (chunked), or that asks before it sends its body (`Expect: 100-continue`); browsers send neither for a form | after 20 seconds without a new byte, or once the app has waited for 20 seconds plus one second for every 4 KiB received |
+| `This process takes only` | At the start: too few open files or too many threads. Allow more open files, or set fewer threads. |
+| `Too many unfinished requests at once` | Some ended early to leave room for others. Now and then this needs nothing. If it keeps coming, look in the proxy's log for who opens so many connections, as this line names no address. |
+| `Could not find out by its header who sends a large request` | The app could not check who sends an upload. The line names the kind of error; look at the database first. The upload can still arrive. |
+| `An answer ended early` | One of the two cases above. The line gives the reason, the method and the path, but not the path of a break-glass link. Many of these lines can mean slow clients, or clients that do not read. |
 
-- A request of the first kind takes no thread until it is complete. One of the second kind is read by a thread, and at most two of the four threads in each of the two worker processes do that at a time. The other threads stay free for complete requests.
-- An upload that finds both of those threads busy waits up to 60 seconds for its turn and is then closed without an answer, even if the other process has a free one.
-- A request of the second kind whose body the app does not read to the end keeps its place among those two until its answer has been sent. That answer says `Connection: close`.
-- A request that ends because its header did not become complete in time gets no answer, not even a 400.
-- When the app stops, a request of the first kind that is still arriving has 2 more seconds.
-- Only waiting for the client counts. The app may take as long as it needs to make its answer, such as 10 minutes for a chat answer.
-- Once it has its turn, an upload that keeps coming at 4 KiB a second or more arrives. At that rate the largest one the app accepts (13 MiB) takes about 55 minutes.
-- While slow uploads keep those threads busy, pages and small forms still work, but another upload may fail.
-- With `GUNICORN_THREADS=1` that one thread also reads uploads, so a slow upload holds up its whole process. Keep at least 2.
-
-### Answers that nobody reads
-
-An answer ends, and with it the connection, when some of it is still to be sent and the client has taken nothing for 60 seconds. Until then it keeps its thread. What fits into the buffers of the connection counts as sent, so an answer that fits as a whole frees its thread at once and does not end this way. As long as the client takes something, sending may last as long as it needs; one that takes only a few KiB a second may count as taking nothing. Time in which the app itself is still working does not count.
-
-The log then has a line that starts with `An answer ended early`, with the method and the path of the request. A path that mentions `break-glass`, as a one-time sign-in link does, is left out as a whole. The access log usually shows such an answer too, with the status it began with, usually 200.
+Each process holds back repeats of the second and the third line for about a minute.
 
 ## Backups
 
