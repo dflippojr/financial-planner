@@ -18,7 +18,7 @@ import pytest
 from django.urls import reverse
 
 from finance.reauth import RECENT_AUTH_SESSION_KEY
-from tests.production_server import ROOT, production_server
+from tests.production_server import ROOT
 from tests.request_limits_app import body_of
 from tests.test_receipts import PNG
 from tests.test_request_limits import MIB, SHORT, _ask, _worker_here
@@ -314,13 +314,11 @@ print(json.dumps({{"session": session.session_key, "transaction": first.pk}}))
 
 
 @pytest.fixture(scope="module")
-def app(tmp_path_factory):
-    from tests.test_slow_uploads import app_environment
+def app(tmp_path_factory, ui_template):
+    from tests.test_slow_uploads import app_server
 
     directory = tmp_path_factory.mktemp("app") / "financial-planner-ui-slow-answers"
-    directory.mkdir()
-    env = app_environment(directory)
-    with production_server(directory, limits={"SEND_SECONDS": SEND_SECONDS}, env=env) as (port, log):
+    with app_server(directory, {"SEND_SECONDS": SEND_SECONDS}, ui_template) as ((port, log), env):
         seeded = subprocess.run([sys.executable, "manage.py", "shell", "-v", "0", "-c", SEED], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=120)
         assert seeded.returncode == 0, seeded.stderr

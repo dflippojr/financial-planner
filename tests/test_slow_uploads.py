@@ -1,6 +1,6 @@
 """The largest receipt and the largest CSV still arrive over a slow line, in the real app.
 
-scripts/start-production.sh starts the app on a new SQLite file, with the
+scripts/start-production.sh starts the app on a SQLite file of its own, with the
 worker's limits shortened so that each upload takes longer than all of them.
 Synthetic data only.
 """
@@ -9,11 +9,13 @@ import json
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 
 import pytest
 from django.conf import settings
 
 from finance.csv_import.parser import MAX_FILE_BYTES
+from scripts import ui_instance
 from tests.production_server import ROOT, production_server
 from tests.test_request_limits import SHORT
 from tests.test_receipts import PNG
@@ -49,12 +51,27 @@ def app_environment(directory):
     }
 
 
-@pytest.fixture(scope="module")
-def app(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("app") / "financial-planner-ui-slow-uploads"
+@contextmanager
+def app_server(directory, limits, template):
+    """The real app on a SQLite file of its own; yields the server's (port, log path) and the environment.
+
+    The start command migrates that file. The first server of a test run starts with none, and a later one with
+    a copy of what the first one migrated, still without any rows (see `ui_template`).
+    """
     directory.mkdir()
     env = app_environment(directory)
-    with production_server(directory, limits=SHORT, env=env) as (port, log):
+    database, shared = directory / "db.sqlite3", ui_instance.template_path(template)
+    copied = ui_instance.copy_template(shared, database)
+    with production_server(directory, limits=limits, env=env) as server:
+        if not copied:
+            ui_instance.publish_template(database, shared)
+        yield server, env
+
+
+@pytest.fixture(scope="module")
+def app(tmp_path_factory, ui_template):
+    directory = tmp_path_factory.mktemp("app") / "financial-planner-ui-slow-uploads"
+    with app_server(directory, SHORT, ui_template) as ((port, log), env):
         seeded = subprocess.run([sys.executable, "manage.py", "shell", "-v", "0", "-c", SEED], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=120)
         assert seeded.returncode == 0, seeded.stderr
