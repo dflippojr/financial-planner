@@ -18,13 +18,15 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Four jobs on the same steps. The property marker splits off one (#685).
+  # Six jobs on the same steps. The property marker splits off two (#685).
   # The single job reached 14m57s against its 15-minute limit, and the
   # Hypothesis property tests (tests/properties) were 12 of the 15 slowest
-  # tests in its --durations list. The property job also runs the migration
-  # checks. The rest of the suite is three shards. As one job it took 8 to 15
-  # minutes depending on the runner (#1008), and two shards came to their
-  # limit again on slow runners (#1110). Each shard runs every third test
+  # tests in its --durations list. They are two halves since #1141: as one
+  # job, with the migration checks, they took up to 11 minutes. The first
+  # half is the lighter one, so its job runs those checks. The rest of the
+  # suite is four shards. As one job it took 8 to 15 minutes depending on the
+  # runner (#1008), and two shards (#1110) and then three (#1141) came to
+  # their limit again on slow runners. Each shard runs every fourth test
   # (pytest --coverage-shard K/N, see tests/conftest.py).
   # scripts/check_postgres_split.py proves the jobs together still run exactly
   # the tests the single job ran, each once. gate in ci.yml needs this whole
@@ -39,27 +41,36 @@ jobs:
         include:
           # If a suite shard nears its limit, find the slow tests in the
           # --durations list rather than raising it.
-          - name: postgres (suite 1/3)
+          - name: postgres (suite 1/4)
             group: suite
             markers: "not browser and not migration and not property"
-            shard: "1/3"
+            shard: "1/4"
             timeout: 15
-          - name: postgres (suite 2/3)
+          - name: postgres (suite 2/4)
             group: suite
             markers: "not browser and not migration and not property"
-            shard: "2/3"
+            shard: "2/4"
             timeout: 15
-          - name: postgres (suite 3/3)
+          - name: postgres (suite 3/4)
             group: suite
             markers: "not browser and not migration and not property"
-            shard: "3/3"
+            shard: "3/4"
+            timeout: 15
+          - name: postgres (suite 4/4)
+            group: suite
+            markers: "not browser and not migration and not property"
+            shard: "4/4"
             timeout: 15
           - name: postgres (property tests and migrations)
             group: property
             markers: "property and not browser and not migration"
-            shard: "1/1"
-            # About twice the 6 minutes it took then, 4.5 of them the
-            # property tests.
+            shard: "1/2"
+            timeout: 12
+          # A group of its own, so the steps for "property" run in one job only.
+          - name: postgres (property tests 2/2)
+            group: property-rest
+            markers: "property and not browser and not migration"
+            shard: "2/2"
             timeout: 12
     timeout-minutes: ${{ matrix.timeout }}
     env:
@@ -118,14 +129,15 @@ jobs:
       # 0059) through the historical models and migrates it to head, checking
       # row counts, money sums and new NOT NULL columns (issue #532). Its own
       # step so the output, with build and migrate timings, is easy to attach
-      # to a migration PR. The small fixture size keeps it near 1.5 minutes.
+      # to a migration PR. The small fixture size and a worker for each of the two
+      # start points keep it near 1 minute.
       - name: Migrate a populated synthetic database to head
         if: matrix.group == 'property'
         timeout-minutes: 5
         env:
           FINANCIAL_PLANNER_TEST_DB: postgres
           MIGRATION_FIXTURE_SIZE: small
-        run: python -m pytest tests -q -p no:cacheprovider -m migration -rP
+        run: python -m pytest tests -q -p no:cacheprovider -n 2 --dist worksteal -m migration -rP
 
       # One pytest-django test database per xdist worker (test_..._gw0 and
       # so on), matching the runner's 4 vCPUs. Work stealing keeps a few slow
