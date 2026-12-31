@@ -117,6 +117,9 @@ def test_a_request_that_leads_nowhere_leaves_a_large_body_unread(path, headers, 
     assert _status_and_asked_for(path, 100_000, **headers) == (status, False)
 
 
+# The app closes a connection that is inside a transaction when a request begins. So there is
+# none around this test, as there is none on the server.
+@pytest.mark.django_db(transaction=True)
 def test_a_small_body_is_read():
     make_member()
 
@@ -143,6 +146,8 @@ def test_the_server_collects_every_body_that_a_signed_out_visitor_may_send():
     assert SMALL_BODY_BYTES >= settings.SIGNED_OUT_MAX_BODY_BYTES
 
 
+# may_upload closes such a connection as well.
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("ended, answer", [(False, True), (True, False)], ids=["signed in", "session ended"])
 def test_the_server_learns_by_the_header_whether_a_member_sends_the_body(ended, answer):
     from django.utils import timezone
