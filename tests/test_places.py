@@ -8,6 +8,7 @@ nothing here comes free because its time is up.
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -277,8 +278,6 @@ def test_the_answers_whose_clients_took_nothing_for_longest_end_first(worker, mo
     (4, 0, 2), (4, 1, 2), (4, 2, 1), (8, 0, 4), (8, 4, 3), (3, 1, 1), (2, 1, 1), (1, 0, 1),
 ])
 def test_how_many_answers_may_wait_when_a_request_needs_a_thread(threads, reading, most):
-    from types import SimpleNamespace
-
     from financial_planner.request_worker import RequestWorker
 
     worker = SimpleNamespace(cfg=SimpleNamespace(threads=threads), reading=reading, in_threads=threads + 1)
@@ -299,6 +298,9 @@ class _Answer:
 
     def look(self):
         pass
+
+    def pace(self, _now):
+        return self.progress
 
     def end(self):
         self.ended = True
@@ -334,6 +336,9 @@ def test_the_wait_of_an_answer_does_not_count_from_an_earlier_one():
         def look(self):
             """The client took all of an earlier answer long ago, and nothing since."""
 
+        def pace(self, _now):
+            return 0
+
         def end(self):
             self.ended = True
 
@@ -343,6 +348,205 @@ def test_the_wait_of_an_answer_does_not_count_from_an_earlier_one():
     waiting.add(second)
 
     assert (first.ended, second.ended) == (True, False)
+
+
+# --- answers that are being read
+
+def _hold_uploads(port, running, number):
+    held = [_connect(port, UNFINISHED[LARGE]) for _ in range(number)]
+    assert _wait_until(lambda: running.reading == number, AT_ONCE)
+    return held
+
+
+@pytest.mark.parametrize("uploads, downloads", [(0, 6), (1, 4), (2, 2), (2, 4)])
+def test_quick_downloads_arrive_together(worker, monkeypatch, uploads, downloads):
+    from financial_planner import request_worker
+
+    # Far longer than any of them needs here, also on a busy computer.
+    monkeypatch.setattr(request_worker, "MAKE_ROOM_SECONDS", 60, raising=False)
+    port, running, warnings = worker
+    held = _hold_uploads(port, running, uploads)
+    try:
+        for _round in range(3):
+            quick = [Download(port, rate=16 * 1024 * 1024) for _ in range(downloads)]
+            while any(download.is_alive() for download in quick):
+                assert _ask(port, timeout=60) == OK
+            assert [download.is_whole() for download in quick] == [True] * downloads
+    finally:
+        _close(held)
+
+    assert warnings == []
+
+
+def test_the_slowest_makes_room_for_a_visitor_who_has_waited(worker, monkeypatch):
+    from financial_planner import request_worker
+
+    monkeypatch.setattr(request_worker, "MAKE_ROOM_SECONDS", 2, raising=False)
+    port, _running, warnings = worker
+    downloads = [Download(port, rate=rate * 1024) for rate in (900, 900, 300, 900)]
+    assert _wait_until(lambda: all(download.received > 512 * 1024 for download in downloads), AT_ONCE)
+    started = time.monotonic()
+    assert _ask(port, timeout=AT_ONCE) == OK
+    waited = time.monotonic() - started
+
+    assert [download.is_whole() for download in downloads] == [True, True, False, True]
+    assert warnings == [CROWDED + "'/file'"]
+    assert request_worker.MAKE_ROOM_SECONDS <= waited < request_worker.MAKE_ROOM_SECONDS + 1
+
+
+def test_answers_that_nobody_reads_end_together_soon(worker, monkeypatch):
+    from financial_planner import request_worker
+
+    # Long enough that this does not help the visitor here.
+    monkeypatch.setattr(request_worker, "MAKE_ROOM_SECONDS", 90, raising=False)
+    port, running, _warnings = worker
+    held = [_open(port, PATHS["file"]) for _ in range(60)]
+    try:
+        assert _wait_until(lambda: running.in_threads > 8, AT_ONCE)
+        # With a second for each of them, two at a time, this would take half a minute.
+        assert _ask(port, timeout=AT_ONCE) == OK
+    finally:
+        _close(held)
+
+
+def test_a_download_that_has_just_begun_arrives_while_a_page_with_many_files_opens(worker):
+    port, _running, warnings = worker
+    downloads = [Download(port, rate=1024 * 1024) for _ in range(2)]
+    assert _wait_until(lambda: all(download.received > 256 * 1024 for download in downloads), AT_ONCE)
+    with _open(port, PATHS["file"]) as begun:
+        time.sleep(0.1)
+        page = [_connect(port, b"GET /slow?seconds=0.02 HTTP/1.1\r\nHost: localhost\r\n\r\n") for _ in range(20)]
+        # The first bytes take a moment to its client, as on a slow line.
+        time.sleep(0.4)
+        whole = _comes_whole(begun)
+        _close(page)
+
+    assert whole
+    assert [download.is_whole() for download in downloads] == [True, True]
+    assert warnings == []
+
+
+def test_who_waits_for_a_turn_and_not_for_a_thread_ends_no_download(worker, monkeypatch):
+    from financial_planner import request_worker
+
+    monkeypatch.setattr(request_worker, "MAKE_ROOM_SECONDS", 0.5, raising=False)
+    port, running, warnings = worker
+    held = _hold_uploads(port, running, 2)
+    downloads = [Download(port) for _ in range(2)]
+    try:
+        held += [_connect(port, UNFINISHED[LARGE]) for _ in range(5)]
+        assert [download.is_whole() for download in downloads] == [True, True]
+    finally:
+        _close(held)
+
+    assert warnings == []
+
+
+def test_the_wait_of_a_request_counts_while_others_get_threads(worker, monkeypatch):
+    from financial_planner import request_worker
+
+    monkeypatch.setattr(request_worker, "MAKE_ROOM_SECONDS", 1, raising=False)
+    port, _running, warnings = worker
+    downloads = [Download(port, rate=512 * 1024) for _ in range(3)]
+    assert _wait_until(lambda: all(download.received > 256 * 1024 for download in downloads), AT_ONCE)
+    # The one free thread changes hands every 0.3 seconds, so the last of these waits for 1.5.
+    held = [_connect(port, b"GET /slow?seconds=0.3 HTTP/1.1\r\nHost: localhost\r\n\r\n") for _ in range(6)]
+    try:
+        assert _wait_until(lambda: warnings, AT_ONCE)
+    finally:
+        _close(held)
+
+    assert [download.is_whole() for download in downloads].count(False) == 1
+
+
+class _Reader(_Answer):
+    """An answer that has waited for its client for `age` seconds, and whose client takes `kib_a_second`."""
+
+    def __init__(self, idle, kib, age, kib_a_second):
+        super().__init__(idle, kib, time.monotonic() - age)
+        self.kib_a_second = kib_a_second
+
+    def pace(self, _now):
+        return self.kib_a_second * 1024
+
+
+# As _Reader takes them: idle, KiB taken, age, KiB a second.
+STEADY, SLOW = (0.1, 9000, 9, 900), (1.5, 9000, 30, 300)
+IGNORED, JUST_BEGUN = (1.1, 64, 1.1, 100), (0.1, 0, 0.1, 0)
+
+
+@pytest.mark.parametrize("answers, waited, ends", [
+    ([STEADY, SLOW, STEADY], [1.9], []),
+    ([STEADY, SLOW, STEADY], [2.1], [1]),
+    ([STEADY, SLOW, STEADY], [2.1, 2.1], [0, 1]),
+    ([STEADY, SLOW, STEADY], [2.1, 1.9], [1]),
+    ([SLOW, IGNORED, STEADY], [0], [1]),
+    ([IGNORED, IGNORED, SLOW], [0], [0, 1]),
+    ([SLOW, JUST_BEGUN, STEADY], [0], []),
+    ([SLOW, JUST_BEGUN, STEADY], [2.1], []),
+    ([SLOW, JUST_BEGUN, STEADY], [3.1], [1]),
+    ([SLOW, JUST_BEGUN, STEADY], [1.1] * 12, [1]),
+    ([SLOW, JUST_BEGUN, STEADY], [0.9] * 40, []),
+], ids=["not yet", "the slowest", "one for each request", "not for one that came later", "nobody reads it",
+        "nobody reads these", "a new one", "too new to tell", "not for ever",
+        "a crowd can't wait for each of them", "many that came just now"])
+def test_an_answer_that_is_read_ends_only_for_a_request_that_has_waited(monkeypatch, answers, waited, ends):
+    # `waited`: the seconds each request has waited for a thread, the first one first.
+    from financial_planner import request_worker
+
+    monkeypatch.setattr(request_worker, "MAKE_ROOM_SECONDS", 2, raising=False)
+    everyone = [_Reader(*answer) for answer in answers]
+    waiting = request_worker.WaitingAnswers(lambda: 1, [time.monotonic() - seconds for seconds in waited])
+    waiting.sockets = set(everyone)
+    waiting.make_room()
+    # Until the threads of those that ended are free, their requests count as served.
+    waiting.make_room()
+
+    assert [number for number, answer in enumerate(everyone) if answer.ended] == ends
+
+
+def test_a_request_counts_as_served_as_soon_as_a_thread_is_free(worker, monkeypatch):
+    from financial_planner import request_worker
+
+    clock = [100.0]
+    _port, running, _warnings = worker
+    with monkeypatch.context() as patch:
+        patch.setattr(request_worker, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        for _request in range(6):
+            clock[0] += 1
+            running.take_thread()
+        # Four have a thread; the fifth has waited since 105 and the sixth since 106.
+        waits = []
+        for _thread in range(6):
+            waits.append(list(running.waiting_answers.requests))
+            running.give_thread_back()
+
+    assert waits == [[105, 106], [106], [], [], [], []]
+    assert running.in_threads == 0
+
+
+def test_the_pace_is_that_of_the_last_seconds(monkeypatch):
+    import socket
+
+    from financial_planner import request_worker
+
+    clock = [100.0]
+    monkeypatch.setattr(request_worker.time, "monotonic", lambda: clock[0])
+    ours, theirs = socket.socketpair()
+    with theirs, request_worker.AnswerSocket(ours) as answer:
+        monkeypatch.setattr(answer, "queued", lambda: 0, raising=False)
+        answer.waiting.add(answer)
+        paces = []
+        for taken in [1_000_000] * 30 + [100] * 60:
+            clock[0] += 0.1
+            answer.sent += taken
+            answer.look()
+            paces.append(answer.pace(clock[0]))
+
+    # At first, while the client reads fast, and once it only pretends to read.
+    assert paces[0] >= 1_000_000
+    assert paces[29] == pytest.approx(10_000_000, rel=0.1)
+    assert paces[-1] == pytest.approx(1000, rel=0.1)
 
 
 # --- the look at the header of a large request

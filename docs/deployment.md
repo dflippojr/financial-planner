@@ -165,40 +165,39 @@ That applies the same shared-account exit rules as leaving. It prints a short co
 
 ### Unfinished requests
 
-The app's Gunicorn worker (`financial_planner/request_worker.py`) ends requests that do not arrive and answers that nobody reads, and leaves room for other visitors meanwhile. `GUNICORN_TIMEOUT` (660 seconds) does something else: it restarts a worker process that hangs. How long the app itself takes to make an answer is not limited here.
+The app's Gunicorn worker (`financial_planner/request_worker.py`) ends requests that do not arrive and answers that nobody reads. To leave room for others it can also end unfinished requests and large answers early, as told below. `GUNICORN_TIMEOUT` (660 seconds) does something else: it restarts a worker process that hangs. How long the app itself takes to make an answer is not limited here.
 
 Behind a proxy, a request that ends without an answer usually shows as the proxy's error page.
 
-- **Pages and small forms:** a browser has at most about 20 seconds to send one. After that it ends without an answer.
+- **Pages and small forms:** a browser has about 20 seconds to send one. After that it ends without an answer.
 - **Headers:** the server does not take a header of more than 32 KiB (status 431).
-- **Without signing in:** the body of a request may have at most 16 KiB. The app never reads a larger one.
-- **Waiting uploads:** a process reads only a few uploads at a time. A member's upload that has not had its turn after about 60 seconds ends without an answer. Trying again later can help.
-- **Slow uploads:** once its turn has come, a file of a size that the app accepts arrives from a browser as long as it keeps coming at 4 KiB a second or more, and one that stalls for about 20 seconds ends.
-- **Very many unfinished requests at once** get only a part of the connections of a process. When that part is full, some end early without an answer: of those still arriving the oldest, of those in line for their turn the newest. An upload that is already being read never ends for this reason.
-- **When the app stops,** what is still going on has a few seconds to finish. Docker Compose cuts off the rest after 10 seconds, for example a slow upload or a long chat answer.
+- **Without signing in:** the body of a request may have at most 16 KiB. The app does not read a larger one.
+- **Waiting uploads:** a process reads one or a few uploads at a time, and the others wait. A member's upload that has not had its turn after about 60 seconds ends without an answer. Trying again later can help.
+- **Slow uploads:** once its turn has come, a file may arrive slowly: 4 KiB a second is enough. One that stalls for about 20 seconds ends.
+- **Very many unfinished requests at once** get a part of the connections of a process. When that part is full, some end early without an answer: of those still arriving the oldest, of those in line for their turn the newest. An upload that is already being read does not end for this reason.
+- **When the app stops,** what is still going on has a few seconds to finish. By default Docker Compose cuts off the rest after 10 seconds, for example a slow upload or a long chat answer.
 
-### Answers that nobody reads
+### Large answers that end early
 
 A large answer, such as a receipt or an export, can end before all of it has been sent:
 
-- when its client takes nothing of it for about 60 seconds. A client that takes only a few KiB a second may count as taking nothing.
-- when other requests need the threads that slow downloads hold. A single slow download never ends for this reason. When several run at the same time, one of them can end even if its client keeps reading.
+- when its client takes nothing of it for about 60 seconds. A client that takes a few KiB a second may count as taking nothing.
+- when several large answers wait for their clients and another request finds no free thread. After about 5 seconds the one that seems slowest can end. One that does not seem to be read can end sooner. Behind a proxy, a slow download can look like that too.
 
 ### Settings and log lines of the worker
 
-- **Threads (`GUNICORN_THREADS`, usually 4):** keep at least 3. Then slow clients alone do not keep a page waiting. A page can still wait while the app itself is busy, for example with several long chat answers.
+- **Threads (`GUNICORN_THREADS`, usually 4):** keep at least 3, so that a page can still get a thread when slow clients hold all of them. Slow clients can make pages wait for several seconds, again for each request, for as long as they go on. A page can also wait while the app itself is busy, for example with several long chat answers.
 - **Open files:** with the usual limit of 1,024 and four threads, a process takes 960 connections.
 - **Bodies:** `SIGNED_OUT_MAX_BODY_BYTES` in `financial_planner/settings.py` is the limit for someone who is not signed in. Keep `SMALL_BODY_BYTES` in `financial_planner/request_worker.py` at least as large.
-- **Memory:** requests that wait take at most about 40 MiB in each worker process. Uploads that are being read come on top.
 
 | The log line contains | What it means, and what to do |
 |---|---|
 | `This process takes only` | At the start: too few open files or too many threads. Allow more open files, or set fewer threads. |
 | `Too many unfinished requests at once` | Some ended early to leave room for others. Now and then this needs nothing. If it keeps coming, look in the proxy's log for who opens so many connections, as this line names no address. |
 | `Could not find out by its header who sends a large request` | The app could not check who sends an upload. The line names the kind of error; look at the database first. The upload can still arrive. |
-| `An answer ended early` | One of the two cases above. The line gives the reason, the method and the path, but not the path of a break-glass link. Many of these lines mean many slow downloads, or clients that do not read. |
+| `An answer ended early` | One of the two cases above. The line gives the reason, the method and the path, but not the path of a break-glass link. Many of these lines can mean slow clients, or clients that do not read. |
 
-The second and the third line come at most once a minute from each process.
+Each process holds back repeats of the second and the third line for about a minute.
 
 ## Backups
 

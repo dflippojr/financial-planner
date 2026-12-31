@@ -1,18 +1,19 @@
 """Gunicorn's gthread worker, with a limit on how long a request may take to arrive.
 
-The main loop, which waits for all connections at once, collects each request
-before a thread gets it. The header may have HEADER_BYTES; a longer one is refused.
+The main loop, which waits for all connections at once, collects the header of each
+request, and a small body, before a thread gets it. The header may have HEADER_BYTES;
+a longer one is refused.
 
 - A request whose body has up to SMALL_BODY_BYTES gets a thread when all of it has
   arrived. It has ARRIVE_SECONDS for that.
-- A larger body is read by a thread while it arrives, so that no upload is held in
-  memory twice. So is one whose size is not known in advance (chunked). Half of the
-  threads may do that at a time; the others never wait for a body to arrive. The
-  client may take STALL_SECONDS in all plus one second for every BYTES_PER_SECOND it
-  has sent, and never more than STALL_SECONDS between two pieces.
+- A larger body is read by a thread while it arrives, and so is one whose size is not
+  known in advance (chunked). Half of the threads, or one, may do that at a time; the
+  others do not wait for a body to arrive. The client may take STALL_SECONDS in all plus
+  one second for every BYTES_PER_SECOND it has sent, and at most STALL_SECONDS between
+  two pieces.
 - Before such a request gets in line for one of those threads, the app says by its
   header whether it may send that much: `application.may_upload(environ)`. If not, the
-  app answers it without the body. One request at a time is looked at. When a look
+  app answers it without waiting for the body. One request at a time is looked at. When a look
   takes longer than LOOK_SECONDS, the next one may begin beside it, in the place of
   an upload: at most half of the threads look, and together with the uploads at most
   half and one. If the look fails, the request gets in line: the
@@ -21,32 +22,37 @@ before a thread gets it. The header may have HEADER_BYTES; a longer one is refus
 - A client that asks before it sends its body (Expect) is told to go on when its
   body is awaited: at once, or when a large one has its turn.
 
-Requests that are not complete get only a part of the connections of a process. One
+Requests that are not complete get a part of the connections of a process. One
 part each is for requests that are arriving, for large ones that the app has not
 looked at, for those that wait for a thread to read them, and for connections that
 have their answer and wait for the client to close, as after a body the app did not
-read. When the first part is full, the request that began to arrive first ends. One
-that has just begun stays, since an ordinary page looks like that for a moment too.
-When a line is full, the newest ends, so that the others keep their turn. Of the
-answered connections the oldest is closed first. An upload that a thread reads is
-never ended to make room.
+read. When the first part is full, the request that began to arrive first ends, as an
+ordinary page has usually just begun. When a line is full, the newest ends, so that the
+others keep their turn. Of the answered connections the oldest is closed first. An
+upload that a thread reads is not ended to make room.
 
-An answer is sent by its thread. It ends when the client takes nothing of it for
-SEND_SECONDS. As long as it takes something, sending may last as long as it needs,
-unless a request waits for a thread. Then the answers that wait for their clients may
-hold only half of the threads, and together with the uploads all but one. Threads in
-which the app itself is working do not count here, so a request can still wait for
-one, for example while the app makes long chat answers in the others. The answer
-whose client has taken nothing for the longest time ends first. Clients that took
-something in the last READS_SECONDS count as equal; of those the one ends that has
-taken least since it had to wait, and among those that took next to nothing the one
-that waits longest.
+An answer is sent by its thread. It ends when its client seems to take nothing of it
+for SEND_SECONDS. When requests wait for a thread, answers that wait for their clients
+can end sooner, until they hold at most half of the threads (but one may stay), and
+with 3 threads or more, together with the uploads, all but one:
 
-Only waiting for the client counts. Once a request has arrived, nothing here
-limits how long the app takes to answer it.
+- One that seems not to be read can end soon. Its client took nothing for READS_SECONDS,
+  or hardly anything since the answer had to wait. For a new answer that counts after a
+  moment (NEW_SECONDS). The one that was idle longest, or else has taken least, is first.
+- If there is none, the one that seems slowest ends when a request has waited
+  MAKE_ROOM_SECONDS for a thread, or a moment longer beside a new answer. At most one
+  ends for each such request.
 
-A process accepts only as many connections as leave some of the files it may
-have open to the app. It says so when it starts if that leaves only a few.
+A client can seem not to read although it does: a proxy may take an answer in large steps.
+
+Threads in which the app itself is working do not count here, nor do looks that hang.
+So a request can still wait for a thread, for example while the app makes long chat
+answers in the others. Slow clients can make requests wait too, again for each request.
+
+Once a request has arrived, nothing here limits how long the app takes to answer it.
+
+A process accepts as many connections as leave some of the files it may have open to
+the app, but at least one. It says so when it starts if that leaves only a few.
 
 The number of processes and threads is gthread's. This builds on the internals
 of the Gunicorn version in requirements.lock; tests/test_request_limits.py runs
@@ -83,14 +89,15 @@ SMALL_BODY_BYTES = 16 * 1024
 ARRIVE_SECONDS = 20
 STALL_SECONDS = 20
 BYTES_PER_SECOND = 4096
-# The largest body Django accepts (DATA_UPLOAD_MAX_MEMORY_SIZE). Bytes beyond it
-# earn no more time.
+# The largest file, and the largest form without its files, that the app takes in
+# (settings.py). Bytes beyond it earn no more time.
 LARGEST_BODY_BYTES = 13 * 1024 * 1024
 # The most a thread receives at once, when Gunicorn says how much it wants. The
 # same as Gunicorn's own limit.
 LARGEST_PIECE = 1024 * 1024
 # How long an upload may wait in all, for the look at its header and for one of the
-# threads that read uploads. A look that has begun is not cut short.
+# threads that read uploads. A look that has begun, or that waits for a thread, is not
+# cut short.
 TURN_SECONDS = 60
 # When a look at a header takes longer than this, the next one may begin beside it. A
 # database that can't be reached fails sooner: settings.py gives connecting 5 seconds.
@@ -102,10 +109,16 @@ LINGER_SECONDS = 2
 LINGER_PIECE = 64 * 1024
 # How long a client may take nothing of its answer.
 SEND_SECONDS = 60
-# A client that took something of its answer in this time counts as one that reads.
+# An answer seems not to be read when its client took nothing of it for this long.
 READS_SECONDS = 2
-# The client's system takes this much by itself, also when nobody reads.
+# The same when its client took no more than this since the answer had to wait: a system
+# can take that much by itself, also when nobody reads.
 READS_BYTES = 64 * 1024
+# How long a new answer has to show that its client reads it. The requests that have
+# waited this long for a thread share that time: a crowd can't wait that long for each.
+NEW_SECONDS = 1
+# How long a request waits for a thread before an answer that seems to be read can end for it.
+MAKE_ROOM_SECONDS = 5
 # A file is read and sent in pieces of this size.
 FILE_PIECE = 256 * 1024
 # The open files that connections leave to the process itself, and to each of its
@@ -115,7 +128,9 @@ SPARE_FILES_PER_THREAD = 8
 # Requests that are arriving, large ones the app has not looked at, uploads that wait
 # for a thread, and answered connections that are closing may each take one in so many
 # connections. The first kind keeps up to HEADER_BYTES and SMALL_BODY_BYTES of each in
-# memory, the next two HEADER_BYTES: about 21 MiB in all for a process of 960.
+# memory, the next two HEADER_BYTES. With the answered ones that was measured as about
+# 35 MiB for a process of 960. Complete requests that wait for a busy app are not
+# limited by this.
 UNFINISHED_PART = 5
 # The log says at most this often that unfinished requests ended to make room, and
 # that a look at a header failed.
@@ -185,12 +200,18 @@ class ClientTakesNothing(BrokenPipeError):
 
 
 class WaitingAnswers:
-    """The answers whose threads wait for the client; `most` says how many there may be now."""
+    """The answers whose threads wait for the client.
 
-    def __init__(self, most):
-        self.most = most
+    `most` says how many there may be now, and `requests` since when each request waits
+    for a thread. They get one in this order.
+    """
+
+    def __init__(self, most, requests=(-math.inf,)):
+        self.most, self.requests = most, requests
         self.lock = threading.Lock()
         self.sockets: set[AnswerSocket] = set()
+        # Those that ended, until their threads are free.
+        self.ended: set[AnswerSocket] = set()
 
     def add(self, sock):
         with self.lock:
@@ -199,6 +220,7 @@ class WaitingAnswers:
             sock.seen_at = time.monotonic()
             if sock.seen_first is None:
                 sock.seen_first, sock.waits_since = sock.seen, sock.seen_at
+                sock.window, sock.last_pace = (sock.seen_at, sock.seen), None
             self.sockets.add(sock)
         self.make_room()
 
@@ -207,20 +229,33 @@ class WaitingAnswers:
             self.sockets.discard(sock)
 
     def make_room(self):
+        """End answers that others need the threads of. The threads that wait ask for this again and again."""
         # Under the lock a socket in the set is open: its thread takes it out before it goes on.
         with self.lock:
             while len(self.sockets) > self.most():
                 for sock in self.sockets:
                     sock.look()
                 now = time.monotonic()
-                longest = min(self.sockets, key=lambda sock: (
-                    -max(now - sock.seen_at, READS_SECONDS), max(sock.progress, READS_BYTES), sock.waits_since))
-                self.sockets.remove(longest)
-                longest.end()
+                new = NEW_SECONDS / max(1, sum(now - since >= NEW_SECONDS for since in self.requests))
+                unread = [sock for sock in self.sockets if now - sock.seen_at >= READS_SECONDS
+                          or sock.progress <= READS_BYTES and now - sock.waits_since >= new]
+                if unread:
+                    last = min(unread, key=lambda sock: (
+                        -max(now - sock.seen_at, READS_SECONDS), max(sock.progress, READS_BYTES), sock.waits_since))
+                else:
+                    # With a new one among them, it takes a moment more to know which is the slowest.
+                    moment = new if any(now - sock.waits_since < new for sock in self.sockets) else 0
+                    late = [since for since in self.requests if now - since >= MAKE_ROOM_SECONDS + moment]
+                    if len(late) <= len(self.ended):
+                        break
+                    last = min(self.sockets, key=lambda sock: (sock.pace(now), sock.waits_since))
+                self.sockets.remove(last)
+                self.ended.add(last)
+                last.end()
 
 
 class AnswerSocket(socket.socket):
-    """A client's socket that waits for the client only as long as it takes something."""
+    """A client's socket that gives up when the client takes nothing for too long, or when others need the thread."""
 
     def __init__(self, sock, waiting=None):
         super().__init__(sock.family, sock.type, sock.proto, fileno=sock.detach())
@@ -233,11 +268,17 @@ class AnswerSocket(socket.socket):
         # The same when the present answer first had to wait.
         self.seen_first: int | None = None
         self.waits_since = 0.0
+        # When the pace was last taken and how much the client had then, and that pace.
+        self.window, self.last_pace = (0.0, 0), None
 
     @property
     def progress(self):
         """What the client has taken since the present answer first had to wait."""
         return self.seen - (self.seen if self.seen_first is None else self.seen_first)
+
+    def pace(self, now):
+        """The bytes a second that the client took of this answer lately."""
+        return self.last_pace if self.last_pace is not None else self.progress / max(now - self.waits_since, NEW_SECONDS)
 
     def end(self):
         """Called from another thread: the one that sends wakes up and can send no more."""
@@ -279,6 +320,7 @@ class AnswerSocket(socket.socket):
                     waits = True
                     self.waiting.add(self)
                 self.look()
+                self.waiting.make_room()
                 if time.monotonic() >= self.seen_at + SEND_SECONDS:
                     raise ClientTakesNothing(errno.EPIPE, "The client takes nothing of its answer.") from None
                 if room:
@@ -304,8 +346,12 @@ class AnswerSocket(socket.socket):
 
     def look(self):
         """Note whether the client has taken more, counted over all answers on this connection."""
+        now = time.monotonic()
         if (taken := self.sent - self.queued()) > self.seen:
-            self.seen, self.seen_at = taken, time.monotonic()
+            self.seen, self.seen_at = taken, now
+        since, had = self.window
+        if now - since >= READS_SECONDS:
+            self.last_pace, self.window = (self.seen - had) / (now - since), (now, self.seen)
 
     def queued(self):
         """The bytes in the kernel's queue that the client has not taken yet.
@@ -430,7 +476,7 @@ class RequestWorker(ThreadWorker):
         self.in_threads = self.looks = 0
         self.looking: Connection | None = None
         self.look_again = self.say_look_failed_again = 0.0
-        self.waiting_answers = WaitingAnswers(self.most_waiting_answers)
+        self.waiting_answers = WaitingAnswers(self.most_waiting_answers, deque())
         self.max_unfinished = max(1, self.worker_connections // UNFINISHED_PART)
         # Requests that ended to make room since the log last said so.
         self.ended_for_room = 0
@@ -449,10 +495,10 @@ class RequestWorker(ThreadWorker):
             raise RuntimeError("RequestWorker serves plain HTTP/1.1 only; a proxy in front does the rest.")
 
     def most_waiting_answers(self):
-        """As many as there are while every request has a thread; otherwise half of the threads.
+        """As many as there are while every request has a thread; otherwise at most half of the threads, or one.
 
-        With 3 threads or more that leaves one to others, unless the app itself is
-        working in it.
+        With 3 threads or more the uploads and these answers then leave one to others,
+        unless the app itself is working in it.
         """
         if self.in_threads <= self.cfg.threads:
             return math.inf
@@ -568,11 +614,16 @@ class RequestWorker(ThreadWorker):
     def take_thread(self):
         with self.waiting_answers.lock:
             self.in_threads += 1
+            if self.in_threads > self.cfg.threads:
+                self.waiting_answers.requests.append(time.monotonic())
         self.waiting_answers.make_room()
 
-    def give_thread_back(self):
+    def give_thread_back(self, sock=None):
         with self.waiting_answers.lock:
             self.in_threads -= 1
+            if self.waiting_answers.requests:
+                self.waiting_answers.requests.popleft()
+            self.waiting_answers.ended.discard(sock)  # pyright: ignore[reportArgumentType] - None is never in it
 
     def stop_reading(self, conn):
         if conn.reading:
@@ -586,7 +637,7 @@ class RequestWorker(ThreadWorker):
         try:
             return super().handle(conn)
         finally:
-            self.give_thread_back()
+            self.give_thread_back(conn.sock)
 
     def may_upload(self, conn):
         """Whether the app wants the large body of this request, by its header alone."""
