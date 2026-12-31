@@ -238,12 +238,24 @@ def _offered(p):
                                          .values_list("pk", flat=True))}
 
 
-def _expected_goal(p, shown, stored, sent, hidden):
+def _assigned(p):
+    return sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
+
+
+def _records(p):
+    """All that is stored now and decides an edit: the goal's values, and the records around it."""
+    return SimpleNamespace(
+        goal=_goal_values(p), money=_assigned(p),
+        accounts={row["pk"]: row for row in Account.objects.values("pk", "scope")},
+        items={row["pk"]: row for row in PlannedItem.objects.values("pk", "scope", "kind", "amount_minor", "start_date")},
+        taken=set(SavingsGoal.objects.exclude(pk=p.goal.pk).values_list("funds_planned_item_id", flat=True)),
+    )
+
+
+def _expected_goal(p, shown, records, sent, hidden):
     """The saved goal by the documented rule, or REFUSED. `hidden` are the links not offered at the read."""
-    accounts = {row["pk"]: row for row in Account.objects.values("pk", "scope")}
-    items = {row["pk"]: row for row in PlannedItem.objects.values("pk", "scope", "kind", "amount_minor", "start_date")}
-    money = sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
-    taken = set(SavingsGoal.objects.exclude(pk=p.goal.pk).values_list("funds_planned_item_id", flat=True))
+    stored, accounts, items = records.goal, records.accounts, records.items
+    money, taken = records.money, records.taken
     expects_item = sent["funds_planned_item_id"] is not None
     # A blank link that the form could not offer is no choice: it stays as stored.
     unseen = [name for name in hidden if sent[name] is None]
@@ -333,29 +345,34 @@ def _goal_as_read(p, as_read):
 
 def _goal_cases(p, shown, hidden, form, edits, before_the_form, stopped):
     """Label and runner of each case; `stopped` collects the ones that the form refuses."""
+    after_change = {}  # Every case starts from the same rows, so a change stores the same beside every edit.
+
     def case(label, change, edit):
         def run():
             earlier = SavingsGoal.objects.get(pk=p.goal.pk)
             seen = hidden_goal_links(p.ann, earlier)
             assert {f"{name}_id" for name in seen} == hidden
-            point = transaction.savepoint()
-            change(p)
-            stored, offered = _goal_values(p), _offered(p)
-            money = sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
-            expected = _expected_goal(p, shown, stored, sent, hidden)
+            if before_the_form or change not in after_change:
+                point = transaction.savepoint()
+                change(p)
+                after_change[change] = _records(p)
+                if not before_the_form:
+                    transaction.savepoint_rollback(point)
+            records = after_change[change]
+            stored, money = records.goal, records.money
+            expected = _expected_goal(p, shown, records, sent, hidden)
             if before_the_form and not _form_accepts(p, earlier, sent, seen):
                 stopped.append(label)
+                offered = _offered(p)
                 gone = any(sent[name] not in offered[name] | {None} for name in offered)
                 taken = SavingsGoal.objects.exclude(pk=p.goal.pk).filter(
                     funds_planned_item_id=sent["funds_planned_item_id"] or 0).exists()
                 # The form refuses more than the save: a link it no longer offers, or a check of the older copy.
                 return expected, expected if gone or taken or edit not in ("nothing", "name") else "form refused"
-            if not before_the_form:
-                transaction.savepoint_rollback(point)
             saved = _save_goal(p, earlier, sent, seen, (lambda: None) if before_the_form else (lambda: change(p)))
             got = _goal_values(p)
             if saved:
-                assert money == sum(FundEntry.objects.filter(goal=p.goal).values_list("amount_minor", flat=True))
+                assert money == _assigned(p)
             elif before_the_form:
                 assert got == stored, label
             return expected, got if saved else REFUSED
