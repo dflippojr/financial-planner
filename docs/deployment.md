@@ -171,7 +171,7 @@ The app's Gunicorn worker (`financial_planner/request_worker.py`) ends a request
 |---|---|
 | A header of at most 32 KiB and a body of at most 16 KiB: every page, and most forms | 20 seconds after it opened, or after the first byte of a later request on it, if the request is not complete |
 | A larger body: uploads and long texts. Also one whose size is not known in advance (chunked), which browsers do not send for a form | after 20 seconds without a new byte, or once the app has waited for 20 seconds plus one second for every 4 KiB received |
-| A header of 32 KiB or more | at once, with status 431 |
+| A header of more than 32 KiB | at once, with status 431 |
 
 - A request of the first kind takes no thread until it is complete. One of the second kind is read by a thread, and at most two of the four threads in each of the two worker processes do that at a time. The other threads never wait for a body to arrive.
 - Normally only a member's upload gets one of those two threads. Before a request of the second kind gets in line, the app looks at its header for a moment, one request at a time. If the request comes from someone who is not signed in, the app answers without waiting for the body.
@@ -198,7 +198,7 @@ Unfinished requests get only a part of the connections of a process, so that oth
 | Uploads that wait for a thread | The new one ends without an answer, for the same reason. |
 | Connections that have their answer and wait up to 2 seconds for the client to close, as after an upload the app did not read | The oldest is closed. |
 
-- What a process keeps of these requests takes at most about 21 MiB of its memory.
+- What a process keeps of all four kinds together takes at most about 35 MiB of its memory.
 - An upload that a thread already reads never ends to make room. Once it has its turn, a slow but steady upload therefore still arrives.
 - While very many requests are unfinished, a form that arrives slowly may end early, and an upload may find no place in line. Trying again later helps. Behind a proxy the visitor then sees the proxy's error page.
 - The log then has the line `Too many unfinished requests at once`, with how many ended early, at most once a minute for each process. It names no address and no path.
@@ -209,9 +209,9 @@ Unfinished requests get only a part of the connections of a process, so that oth
 
 An answer ends, and with it the connection, when some of it is still to be sent and the client has taken nothing for 60 seconds. Until then it keeps its thread. What fits into the buffers of the connection counts as sent, so an answer that fits as a whole frees its thread at once and does not end this way. As long as the client takes something, sending may last as long as it needs, unless other requests need the thread (see below). A client that takes only a few KiB a second may count as taking nothing. Time in which the app itself is still working does not count.
 
-Only answers too large for the buffers of the connection wait for the client at all: from about 1 MB, depending on the connection, such as a receipt or a large export. As long as every request has a thread, all of them may wait. When a request finds no free thread, at most half of the threads of a process, two of four, may go on waiting for clients, and only one while two uploads are being read. The others end early, so with at least 3 threads slow clients alone do not keep a page waiting. A page can still wait while the app itself is working in the other threads, for example on long chat answers or on looks that hang: this limit does not count those threads.
+Only answers too large for the buffers of the connection wait for the client at all, such as a receipt or a large export. The size depends on the connection: often from about 500 KB, but far less when the client takes in only little at a time. As long as every request has a thread, all of them may wait. When a request finds no free thread, at most half of the threads of a process, two of four, may go on waiting for clients, and only one while two uploads are being read. With `GUNICORN_THREADS=1` that one may. The others end early, so with at least 3 threads slow clients alone do not keep a page waiting. A page can still wait while the app itself is working in the other threads, for example on long chat answers or on looks that hang: this limit does not count those threads.
 
-- The answer whose client has taken nothing for the longest time ends first. Clients that took something in the last 2 seconds count as equal. Of those the answer ends whose client has taken least since it had to wait, so one that is read steadily outlasts ones that nobody reads. In the first moments of a download the two look the same.
+- The answer whose client has taken nothing for the longest time ends first. Clients that took something in the last 2 seconds count as equal. Of those the answer ends whose client has taken least since it had to wait, so one that is read steadily outlasts ones that nobody reads. Up to 64 KiB count as nothing, as the client's system takes that much by itself; among such answers the one that has waited longest ends. In the first moments of a download the two look the same.
 - Three slow downloads of that size at the same time in one process all arrive while the fourth thread is enough for everything else. When more requests come at the same moment, one of the three ends, even if its client reads steadily.
 - A single download is never ended this way.
 
