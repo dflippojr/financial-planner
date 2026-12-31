@@ -8,10 +8,12 @@ nothing here comes free because its time is up.
 import sys
 import threading
 import time
+from functools import lru_cache
 from types import SimpleNamespace
 
 import pytest
 
+from tests import request_limits_app
 from tests.test_request_limits import (
     UNFINISHED, _ask, _close, _connect, _digest, _post, _seconds_until_ended, _upload_steadily, _worker_here,
 )
@@ -27,6 +29,7 @@ AT_ONCE = 10
 LIMITS = dict.fromkeys(["ARRIVE_SECONDS", "STALL_SECONDS", "TURN_SECONDS", "SEND_SECONDS", "LINGER_SECONDS"], 90)
 SMALL, LARGE, UNREAD = "a small body", "a large body", "a large body nobody reads"
 CROWDED = "An answer ended early, as too many answers waited for their clients: GET "
+ready_body = lru_cache(request_limits_app.body_of)
 
 
 @pytest.fixture
@@ -36,6 +39,10 @@ def worker(monkeypatch):
 
     for name, value in LIMITS.items():
         monkeypatch.setattr(request_worker, name, value)
+    # Large answers are ready, as a receipt on the disk is. The app would make them one
+    # after another, and on a busy computer that takes longer than what is tested here.
+    monkeypatch.setattr(request_limits_app, "body_of", ready_body)
+    ready_body(SIZE)
     workers, warnings = [], []
     with _worker_here(workers, connections=CONNECTIONS) as port:
         monkeypatch.setattr(workers[0].log, "warning", lambda message, *values: warnings.append(message % values))
@@ -400,13 +407,23 @@ def test_answers_that_nobody_reads_end_together_soon(worker, monkeypatch):
     # Long enough that this does not help the visitor here.
     monkeypatch.setattr(request_worker, "MAKE_ROOM_SECONDS", 90, raising=False)
     port, running, _warnings = worker
-    held = [_open(port, PATHS["file"]) for _ in range(60)]
+    waited, end = [], request_worker.AnswerSocket.end
+
+    def noted(answer):
+        waited.append(time.monotonic() - answer.waits_since)
+        end(answer)
+
+    monkeypatch.setattr(request_worker.AnswerSocket, "end", noted)
+    held = [_open(port, PATHS["page"]) for _ in range(60)]
     try:
         assert _wait_until(lambda: running.in_threads > 8, AT_ONCE)
-        # With a second for each of them, two at a time, this would take half a minute.
-        assert _ask(port, timeout=AT_ONCE) == OK
+        assert _ask(port, timeout=60) == OK
     finally:
         _close(held)
+
+    # If each had the whole moment for itself, none would end before it is over, however
+    # fast or slow the computer is. They share it, so most do.
+    assert sum(seconds < request_worker.NEW_SECONDS for seconds in waited) > len(held) / 2
 
 
 def test_a_download_that_has_just_begun_arrives_while_a_page_with_many_files_opens(worker):
