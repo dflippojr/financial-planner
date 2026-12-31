@@ -19,7 +19,9 @@ SIZE = 2 * MIB
 
 @pytest.fixture
 def server(tmp_path):
-    with production_server(tmp_path, app=APP, env={"GUNICORN_WORKERS": "1"}, open_files=OPEN_FILES) as (port, log):
+    # Unfinished requests, which are easy to make, may take every place here instead of a part.
+    with production_server(tmp_path, app=APP, limits={"UNFINISHED_PART": 1}, env={"GUNICORN_WORKERS": "1"},
+                           open_files=OPEN_FILES) as (port, log):
         yield port
         # The process that started is the one that still runs.
         assert "Worker exiting" not in log.read_text()
@@ -55,3 +57,23 @@ def test_visitors_wait_while_no_file_can_be_opened(server):
             # Waiting costs next to nothing: nobody tries again and again without a pause.
             assert float(processor_seconds) < 0.5
             assert _answer(visitor) == OK
+
+
+def _log_of_a_start(directory, open_files, threads):
+    env = {"GUNICORN_WORKERS": "1", "GUNICORN_THREADS": str(threads)}
+    with production_server(directory, app=APP, env=env, open_files=open_files) as (port, log):
+        assert _ask(port) == OK
+        return log.read_text()
+
+
+@pytest.mark.parametrize("open_files, threads", [(1024, 124), (64, 4)], ids=["many threads", "few files"])
+def test_a_process_that_takes_few_connections_says_so_when_it_starts(tmp_path, open_files, threads):
+    text = _log_of_a_start(tmp_path, open_files, threads)
+
+    [line] = [line for line in text.splitlines() if "connections at a time" in line]
+    assert f"{open_files} open files" in line
+    assert f"{threads} threads" in line
+
+
+def test_a_process_with_the_usual_settings_says_nothing_of_the_kind(tmp_path):
+    assert "connections at a time" not in _log_of_a_start(tmp_path, 1024, 4)

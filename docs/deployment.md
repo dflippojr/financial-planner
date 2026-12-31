@@ -169,24 +169,53 @@ The app's Gunicorn worker (`financial_planner/request_worker.py`) ends a request
 
 | The client sends | The request ends, and with it the connection |
 |---|---|
-| Up to 16 KiB, header and body together: every page, and most forms | 20 seconds after it opened, or after the first byte of a later request on it, if the request is not complete |
-| More than 16 KiB: uploads and long texts. Also a smaller one whose size is not known in advance (chunked), or that asks before it sends its body (`Expect: 100-continue`); browsers send neither for a form | after 20 seconds without a new byte, or once the app has waited for 20 seconds plus one second for every 4 KiB received |
+| A header of at most 32 KiB and a body of at most 16 KiB: every page, and most forms | 20 seconds after it opened, or after the first byte of a later request on it, if the request is not complete |
+| A larger body: uploads and long texts. Also one whose size is not known in advance (chunked), which browsers do not send for a form | after 20 seconds without a new byte, or once the app has waited for 20 seconds plus one second for every 4 KiB received |
+| A header of 32 KiB or more | at once, with status 431 |
 
-- A request of the first kind takes no thread until it is complete. One of the second kind is read by a thread, and at most two of the four threads in each of the two worker processes do that at a time. The other threads stay free for complete requests.
-- An upload that finds both of those threads busy waits up to 60 seconds for its turn and is then closed without an answer, even if the other process has a free one.
+- A request of the first kind takes no thread until it is complete. One of the second kind is read by a thread, and at most two of the four threads in each of the two worker processes do that at a time. The other threads never wait for a body to arrive.
+- Normally only a member's upload gets one of those two threads. Before a request of the second kind gets in line, the app looks at its header for a moment, one request at a time. If the request comes from someone who is not signed in, the app answers without waiting for the body.
+- When that look fails, for example because the database refuses a connection, the request gets in line whoever sends it, and the app decides again before it reads the body. The log then has the line `Could not find out by its header who sends a large request`, at most once a minute for each process. It names the kind of the error, but no address, path or cookie.
+- A look can hang, for example with the database. When one takes more than 10 seconds, the next one may begin beside it, but it takes the place of an upload: at most two threads look, and looks and uploads together hold at most three of the four. When two hang, further uploads have to wait, but looks and uploads never take the last thread. Pages get it as long as nothing else holds it, such as the app's own work or large downloads that clients read slowly or not at all: how many of those may wait (see below) does not take looks that hang into account. For example, two looks that hang and two such downloads, or one look, two uploads and one download, hold all four threads. Then no page is answered in that process until one of them ends. With fewer than four threads no second look begins, so one that hangs holds up all uploads of its process until it is done. With `GUNICORN_THREADS=2` it holds up everything in that process together with one upload or one such download, with 1 it does so alone.
+- An upload waits up to 60 seconds in all, for the look and for its turn, and is then closed without an answer, even if the other process has a free thread. A look that is running by then, or is next for a thread, is not given up: the upload is closed when it is done.
+- The wait for a free thread for the look counts too. So an upload that finds none for that long, for example because the app itself is working in all of them, is closed as well, although nothing hangs and even if the client has sent all of it.
+- A request of the second kind that is still in line for its look after those 60 seconds is closed without an answer whoever sends it, also someone who is not signed in. That can happen when a look hangs while two uploads are being read, because no second look begins then, or when two looks hang. It is meant to be that way: more looks could take the last thread.
 - A request of the second kind whose body the app does not read to the end keeps its place among those two until its answer has been sent. That answer says `Connection: close`.
+- A client that asks before it sends its body (`Expect: 100-continue`) is told to go on when its body is awaited: at once for a small one, and when an upload has its turn.
 - A request that ends because its header did not become complete in time gets no answer, not even a 400.
 - When the app stops, a request of the first kind that is still arriving has 2 more seconds.
 - Only waiting for the client counts. The app may take as long as it needs to make its answer, such as 10 minutes for a chat answer.
 - Once it has its turn, an upload that keeps coming at 4 KiB a second or more arrives. At that rate the largest one the app accepts (13 MiB) takes about 55 minutes.
-- While slow uploads keep those threads busy, pages and small forms still work, but another upload may fail.
-- With `GUNICORN_THREADS=1` that one thread also reads uploads, so a slow upload holds up its whole process. Keep at least 2.
+- While slow uploads keep those threads busy, pages and small forms still work as long as one of the other threads is free, but another upload may fail. The app's own work, a look that hangs included, can hold both of them, or one while a slow large download holds the other.
+- With `GUNICORN_THREADS=1` that one thread also reads uploads, so a slow upload holds up its whole process. With 2, a slow upload and a slow large download together do. Keep at least 3.
+
+Unfinished requests get only a part of the connections of a process, so that others still get in. A process takes 960 connections with the usual 1,024 open files and four threads. A fifth of them, 192, is the most for each of these:
+
+| Kind | When there is one more |
+|---|---|
+| Requests of the first kind that are still arriving | The one that began to arrive first ends without an answer. A request for a page usually arrives in one piece and is through before that. |
+| Requests of the second kind whose header the app has not looked at | The new one ends without an answer, so that those in line keep their turn. |
+| Uploads that wait for a thread | The new one ends without an answer, for the same reason. |
+| Connections that have their answer and wait up to 2 seconds for the client to close, as after an upload the app did not read | The oldest is closed. |
+
+- What a process keeps of these requests takes at most about 21 MiB of its memory.
+- An upload that a thread already reads never ends to make room. Once it has its turn, a slow but steady upload therefore still arrives.
+- While very many requests are unfinished, a form that arrives slowly may end early, and an upload may find no place in line. Trying again later helps. Behind a proxy the visitor then sees the proxy's error page.
+- The log then has the line `Too many unfinished requests at once`, with how many ended early, at most once a minute for each process. It names no address and no path.
+- Someone who is not signed in may send at most 16 KiB in the body of a request (`SIGNED_OUT_MAX_BODY_BYTES` in `financial_planner/settings.py`). Unless a larger one ends while it waits (see above), the app answers it by its header, without reading the body: a page for members sends the visitor to sign in, a public page answers with status 413, and an address that leads nowhere answers as it does without a body. Keep `SMALL_BODY_BYTES` in `financial_planner/request_worker.py` at least as large.
+- A process that takes fewer than 64 connections, or fewer than four for each thread, says so in the log when it starts (`This process takes only`). That happens with very few open files or very many threads.
 
 ### Answers that nobody reads
 
-An answer ends, and with it the connection, when some of it is still to be sent and the client has taken nothing for 60 seconds. Until then it keeps its thread. What fits into the buffers of the connection counts as sent, so an answer that fits as a whole frees its thread at once and does not end this way. As long as the client takes something, sending may last as long as it needs; one that takes only a few KiB a second may count as taking nothing. Time in which the app itself is still working does not count.
+An answer ends, and with it the connection, when some of it is still to be sent and the client has taken nothing for 60 seconds. Until then it keeps its thread. What fits into the buffers of the connection counts as sent, so an answer that fits as a whole frees its thread at once and does not end this way. As long as the client takes something, sending may last as long as it needs, unless other requests need the thread (see below). A client that takes only a few KiB a second may count as taking nothing. Time in which the app itself is still working does not count.
 
-The log then has a line that starts with `An answer ended early`, with the method and the path of the request. A path that mentions `break-glass`, as a one-time sign-in link does, is left out as a whole. The access log usually shows such an answer too, with the status it began with, usually 200.
+Only answers too large for the buffers of the connection wait for the client at all: from about 1 MB, depending on the connection, such as a receipt or a large export. As long as every request has a thread, all of them may wait. When a request finds no free thread, at most half of the threads of a process, two of four, may go on waiting for clients, and only one while two uploads are being read. The others end early, so with at least 3 threads slow clients alone do not keep a page waiting. A page can still wait while the app itself is working in the other threads, for example on long chat answers or on looks that hang: this limit does not count those threads.
+
+- The answer whose client has taken nothing for the longest time ends first. Clients that took something in the last 2 seconds count as equal. Of those the answer ends whose client has taken least since it had to wait, so one that is read steadily outlasts ones that nobody reads. In the first moments of a download the two look the same.
+- Three slow downloads of that size at the same time in one process all arrive while the fourth thread is enough for everything else. When more requests come at the same moment, one of the three ends, even if its client reads steadily.
+- A single download is never ended this way.
+
+The log then has a line that starts with `An answer ended early`, with the reason, the method and the path of the request. A path that mentions `break-glass`, as a one-time sign-in link does, is left out as a whole. The access log usually shows such an answer too, with the status it began with, usually 200.
 
 ## Backups
 
