@@ -134,7 +134,7 @@ CALLERS = {
         'literal:_edit_excluded=1'),
     'finance/monthly_review.py:_large_transaction_facts': ('COUNTING',
         'call:excluded_transfer_ids=1'),
-    'finance/recurring_services.py:_candidate_queryset': ('COUNTING',
+    'finance/recurring_services.py:candidate_queryset': ('COUNTING',
         'call:exclusion_exists_for=1|kw:_excluded=2'),
     'finance/recurring_services.py:_grouping_queryset': ('COUNTING',
         'call:exclusion_exists_for=1|kw:_excluded=2'),

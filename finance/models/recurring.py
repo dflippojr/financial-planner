@@ -74,6 +74,20 @@ class RecurringSeries(models.Model):
     # copies of one household bill (see recurring_kinds.bill_kind).
     kind = models.CharField(max_length=12, choices=Kind, default=Kind.BILL)
     kind_set_at = models.DateTimeField(null=True, blank=True)
+    # The date of the newest charge that a member's answer about the cadence looked at, also one that it
+    # put beside the bill: by hand, or by a yes or a no to the page's offer (#1070, #1100). None when nobody did.
+    # A date, not a charge, because a sync replaces the rows.
+    cadence_answered_on = models.DateField(null=True, blank=True)
+    # The same date, but only when that member chose a cadence: by hand or by a yes. A no leaves
+    # it, because it speaks for one member, and a copy confirmed later must not take it over.
+    cadence_chosen_on = models.DateField(null=True, blank=True)
+    # What the charges showed at that answer, or as the member made the series, so that it is not asked
+    # again when charges leave the bill, and which charges it put beside the bill, so that they stay there:
+    # {another cadence: recurring_services.declined(...)}.
+    # None when nothing was stored yet. `recurring_services.charges_show` finds this and the next one.
+    cadence_declined = models.JSONField(null=True, blank=True)
+    # From this charge on they did not fit the cadence then, so the row says nothing about it. None when they did fit.
+    cadence_misfit_from = models.DateField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

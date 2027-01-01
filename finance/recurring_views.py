@@ -15,6 +15,14 @@ from .models import (
     Person,
     RecurringSeries,
 )
+from .recurring_cadence import (
+    EVERY,
+    OfferChanged,
+    cadence_offers,
+    latest_does_not_fit,
+    set_recurring_cadence,
+    shown_reasons,
+)
 from .recurring_services import (
     ManualSeriesError,
     add_recurring_members,
@@ -94,8 +102,9 @@ def _say_no_longer_replaces(request, planned_names, reason=""):
 
 # Actions that change no charge, so detection would find what it found before (#958).
 # The others (add, remove, merge, keep_cancelled) change a bill's charges and need the full refresh.
+# set_cadence changes them only with a new cadence, and then asks for it itself, for every copy's owner.
 _KEEPS_CHARGES = frozenset(
-    ("confirm", "dismiss", "cancel", "undo_cancel", "confirm_resume", "set_kind", "dismiss_price")
+    ("confirm", "dismiss", "cancel", "undo_cancel", "confirm_resume", "set_kind", "dismiss_price", "set_cadence")
 )
 
 
@@ -151,6 +160,13 @@ def _handle_recurring_post(request):
         service_or_404(lambda: set_recurring_series_kind(request.user, series_id, kind))
     elif action == "dismiss_price":
         service_or_404(lambda: dismiss_price_change(request.user, series_id))
+    elif action == "set_cadence":
+        cadence, offered = request.POST.get("cadence", ""), request.POST.get("offered", "")
+        try:
+            service_or_404(lambda: set_recurring_cadence(request.user, series_id, cadence, offered=offered))
+        except OfferChanged:
+            messages.info(request, "Nothing was changed, because the bill has changed since this page was opened. "
+                                   "Look at it again, then choose.")
     else:
         raise Http404
     _notice_unreplaced_planned_items(request, series_id, merged_names, reason="merged into another")
@@ -240,6 +256,18 @@ def _kind_filter(raw_kind, confirmed):
     return chosen, options, [series for series in confirmed if not chosen or series.bill_kind == chosen]
 
 
+def _attach_cadence(principal, visible, own):
+    """Give each row what the page says about its cadence: the offer, a plain line without one, and its reasons."""
+    offers = cadence_offers(principal, own)
+    for series in visible:
+        series.cadence_offer = offers.get(series.pk)
+        series.shown_reasons = shown_reasons(series)
+        series.every = EVERY[series.cadence]
+        series.latest_does_not_fit = (
+            series.cadence_offer is None and series.person_id == principal.person.pk and latest_does_not_fit(series)
+        )
+
+
 def _recurring_merge_selection(raw_merge, grouping_series):
     if raw_merge is None:
         return None, []
@@ -327,6 +355,11 @@ def recurring_review(request):
             add_candidates = list_addable_transactions(request.user, add_row, add_query)
         else:
             add_series_id = None
+    try:
+        cadence_series_id = int(request.GET.get("cadence_series", "0"))
+    except ValueError as exc:
+        raise Http404 from exc
+    _attach_cadence(request.user, visible, own)
     today = timezone.localdate()
     upcoming, price_change_rows, missed, cancelled = build_recurring_review(
         request.user, visible, today=today
@@ -367,6 +400,8 @@ def recurring_review(request):
             "add_candidates": add_candidates,
             "can_merge": len(grouping_series) > 1,
             "merge_series_id": merge_series_id,
+            "cadence_series_id": cadence_series_id,
+            "cadences": [(value, label, EVERY[value]) for value, label in RecurringSeries.Cadence.choices],
             "merge_targets": merge_targets,
             "chart_data": _recurring_chart_data(
                 confirmed,

@@ -161,6 +161,10 @@ CSV_FIELDS = {
         "note_updated_at",
         "kind",
         "kind_set_at",
+        "cadence_answered_on",
+        "cadence_chosen_on",
+        "cadence_declined",
+        "cadence_misfit_from",
     ),
     "recurring_exclusions": ("transaction_id",),
     "category_rules": (
@@ -374,13 +378,28 @@ recurring_series.csv / recurring_series.json
   id, merchant_key, display_name, cadence, typical_amount_minor,
   typical_amount_decimal, currency, status, confidence, is_active,
   cancelled_at, acknowledged_amount_minor, member_transaction_ids,
-  member_sources, fingerprint, note, note_updated_at, kind, kind_set_at
+  member_sources, fingerprint, note, note_updated_at, kind, kind_set_at,
+  cadence_answered_on, cadence_chosen_on, cadence_declined, cadence_misfit_from
   member_sources is a JSON object mapping each member transaction id to
   detected or manual. note is the line added to each new charge that joins
   the series; note_updated_at is when it was last set. kind is subscription
   or bill as stored on this series; kind_set_at is when a member chose it,
   empty while it is the default. The Recurring page shows one kind for all
   the copies of a household bill, which can differ from this stored value.
+  cadence_answered_on is the date of the newest charge that was looked at
+  when a member last chose the cadence or said that it stays, also when that
+  charge then went beside the bill. It is empty when nobody did.
+  cadence_chosen_on is that date for the last time a member chose one.
+  cadence_declined is a JSON object with an entry for each other cadence at
+  which the charges came at such an answer, or as the member made the
+  series. In it, since is the date of the first charge that did, beside lists
+  the dates of the charges that the answer put beside the bill, and
+  own_dates_stay says whether those on the bill's own dates stayed in it.
+  When charges leave this member's sight because an account is made private,
+  archived or deleted or a member leaves, these dates go or move to a charge
+  that is still seen. After an undone import they stay until the next answer.
+  cadence_misfit_from is the date from which the charges did not come at the
+  cadence then, empty when they did.
 
 recurring_exclusions.csv / recurring_exclusions.json
   Transaction ids this member excluded from recurring detection.
@@ -763,6 +782,10 @@ def _recurring_series_rows(person):
                 "note_updated_at": series.note_updated_at,
                 "kind": series.kind,
                 "kind_set_at": series.kind_set_at,
+                "cadence_answered_on": series.cadence_answered_on,
+                "cadence_chosen_on": series.cadence_chosen_on,
+                "cadence_declined": series.cadence_declined,
+                "cadence_misfit_from": series.cadence_misfit_from,
             }
         )
     return rows

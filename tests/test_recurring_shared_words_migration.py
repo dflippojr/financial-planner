@@ -62,9 +62,11 @@ def merchants():
 
 
 def everything_but_the_merchant():
-    """Every stored recurring row and column except merchant_key."""
+    """Every stored recurring row and column except merchant_key, and those that only 0113 adds."""
+    later = {"cadence_answered_on", "cadence_chosen_on", "cadence_declined", "cadence_misfit_from"}
+    columns = [field.attname for field in RecurringSeries._meta.concrete_fields if field.name not in later]
     return (
-        [{**row, "merchant_key": None} for row in RecurringSeries.objects.order_by("pk").values()],
+        [{**row, "merchant_key": None} for row in RecurringSeries.objects.order_by("pk").values(*columns)],
         list(RecurringSeriesMember.objects.order_by("pk").values()),
         list(RecurringExclusion.objects.order_by("pk").values()),
         list(RecurringPriceAcknowledgement.objects.order_by("pk").values()),

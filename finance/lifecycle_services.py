@@ -136,6 +136,13 @@ def _lock_ledgers(account_ids):
     list(Transaction.objects.select_for_update().filter(account_id__in=ids).order_by("pk"))
 
 
+def _recurring_services():
+    """That module imports this one, so it is read when it is needed."""
+    from finance import recurring_services
+
+    return recurring_services
+
+
 def _make_account_private(account, *, audit_actor=None):
     account.scope = Account.Scope.PRIVATE
     account.household = None
@@ -386,7 +393,7 @@ def update_debt_terms(principal, account_id, *, apr_percent, minimum_payment_min
 def unshare_account(principal, account_id):
     """Return a visible household account to its owner's private scope."""
     person = require_person(principal)
-    membership, _memberships = lock_actor_household(person)
+    membership, memberships = lock_actor_household(person)
     if not Account.objects.visible_to(person).filter(pk=account_id).exists():
         raise PermissionDenied(DENIED)
     account = _lock_visible_account_with_pair_counterparts(person, account_id)
@@ -407,13 +414,14 @@ def unshare_account(principal, account_id):
     from finance.chat.services import delete_conversations_without_access
 
     delete_conversations_without_access((account.pk,))
+    _recurring_services().forget_unseen_dates([other.person for other in memberships if other.person != account.owner])
 
 
 @refund_dependency_transaction
 def archive_account(principal, account_id):
     """Soft-delete a visible account and every active provenance row beneath it."""
     person = require_person(principal)
-    lock_actor_household(person)
+    _membership, memberships = lock_actor_household(person)
     if not Account.objects.visible_to(person).filter(pk=account_id).exists():
         raise PermissionDenied(DENIED)
     account = _lock_visible_account_with_pair_and_refund_counterparts(person, account_id)
@@ -447,6 +455,7 @@ def archive_account(principal, account_id):
     revalidate_pairs_touching_account(person, account_id)
     seed_ids = list(Transaction.objects.filter(account_id=account_id).values_list("pk", flat=True))
     transaction.on_commit(lambda: refresh_transfer_pairs(person, transaction_ids=seed_ids))
+    _recurring_services().forget_unseen_dates([person, *(membership.person for membership in memberships)])
 
 
 @refund_dependency_transaction
@@ -539,6 +548,7 @@ def end_current_membership(person, *, audit_actor=None):
         goal_ids=household_rows[SavingsGoal],
         rule_ids=household_rows[CategoryRule],
     )
+    _recurring_services().forget_unseen_dates([membership.person for membership in current_memberships])
     if audit_actor is not None:
         append_event(action=AuditEvent.Action.MEMBER_LEFT, actor=audit_actor, affected_member=person,
                      household=own_membership.household, target_id=person.pk)
@@ -675,14 +685,13 @@ def _lock_rows_for_account_delete(account):
 
 def _repair_then_delete_account_rows(person, account):
     from finance.transfer_pairing import unmark_locked_pairs
-    from finance.recurring_services import revalidate_series_after_member_removal, series_with_others_charges
 
     locked_txs, pairs, refunds, members, exclusions, series_ids, tx_ids = _lock_rows_for_account_delete(account)
     from finance.refund_links import track_deleted_refund_counting
 
     # Judged before the member rows go: a series built on charges that were
     # not its owner's own is removed, not kept with their name and amount.
-    others = series_with_others_charges(series_ids, tx_ids)
+    others = _recurring_services().series_with_others_charges(series_ids, tx_ids)
     with track_deleted_refund_counting(tx_ids, person):
         unmark_locked_pairs(pairs, {item.pk: item for item in locked_txs}, person)
         if pairs:
@@ -693,7 +702,7 @@ def _repair_then_delete_account_rows(person, account):
             RecurringSeriesMember.objects.filter(pk__in=[member.pk for member in members]).delete()
         if exclusions:
             RecurringExclusion.objects.filter(pk__in=[row.pk for row in exclusions]).delete()
-        revalidate_series_after_member_removal(person, series_ids, others_ids=others)
+        _recurring_services().revalidate_series_after_member_removal(person, series_ids, others_ids=others)
         _delete_rule_history_for_account(account, tx_ids)
         if tx_ids:
             from finance.receipt_services import delete_receipts_for_transactions
@@ -743,7 +752,7 @@ def _delete_rule_history_for_account(account, tx_ids):
 def delete_account(principal, account_id):
     """Permanently delete an account and every row that belongs to it."""
     person = require_person(principal)
-    lock_actor_household(person)
+    _membership, memberships = lock_actor_household(person)
     if not Account.objects.visible_to(person).filter(pk=account_id).exists():
         raise PermissionDenied(DENIED)
     account = _lock_visible_account_with_pair_and_refund_counterparts(person, account_id)
@@ -759,6 +768,7 @@ def delete_account(principal, account_id):
     from finance.chat.services import delete_conversations_for_account
 
     delete_conversations_for_account(kept_id)
+    _recurring_services().forget_unseen_dates([person, *(membership.person for membership in memberships)])
     return name
 
 
