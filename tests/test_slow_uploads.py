@@ -52,14 +52,14 @@ def app_environment(directory):
 
 
 @contextmanager
-def app_server(directory, limits, template):
+def app_server(directory, limits, template, **more):
     """The real app on a SQLite file of its own; yields the server's (port, log path) and the environment.
 
     The start command migrates that file. The first server of a test run starts with none, and a later one with
-    a copy of what the first one migrated, still without any rows (see `ui_template`).
+    a copy of what the first one migrated, still without any rows (see `ui_template`). `more` adds to the environment.
     """
     directory.mkdir()
-    env = app_environment(directory)
+    env = {**app_environment(directory), **more}
     database, shared = directory / "db.sqlite3", ui_instance.template_path(template)
     copied = ui_instance.copy_template(shared, database)
     with production_server(directory, limits=limits, env=env) as server:
@@ -68,14 +68,19 @@ def app_server(directory, limits, template):
         yield server, env
 
 
+def seed(env):
+    """Add a member with an account and a transaction to the app's database: the keys of all, and a session."""
+    seeded = subprocess.run([sys.executable, "manage.py", "shell", "-v", "0", "-c", SEED], cwd=ROOT, env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert seeded.returncode == 0, seeded.stderr
+    return json.loads(seeded.stdout.splitlines()[-1])
+
+
 @pytest.fixture(scope="module")
 def app(tmp_path_factory, ui_template):
     directory = tmp_path_factory.mktemp("app") / "financial-planner-ui-slow-uploads"
     with app_server(directory, SHORT, ui_template) as ((port, log), env):
-        seeded = subprocess.run([sys.executable, "manage.py", "shell", "-v", "0", "-c", SEED], cwd=ROOT, env=env,
-                                capture_output=True, text=True, timeout=120)
-        assert seeded.returncode == 0, seeded.stderr
-        yield {"port": port, "log": log, **json.loads(seeded.stdout.splitlines()[-1])}
+        yield {"port": port, "log": log, **seed(env)}
 
 
 def _request(app, method, path, body=None, headers=None):
