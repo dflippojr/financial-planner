@@ -51,6 +51,15 @@ answers in the others. Slow clients can make requests wait too, again for each r
 
 Once a request has arrived, nothing here limits how long the app takes to answer it.
 
+When the process is told to stop, requests that are still arriving get as long as Gunicorn
+gives kept connections, 2 seconds. After that a request with a larger body that has not
+been read to its end gets a short answer (STOPPING) instead, whether a thread reads it, it
+waits for one, or the app has not looked at it. The app never gets a part of its body as
+if it were all. The others end without an answer, also those with a small body. A request
+that begins on a kept connection meanwhile has at least LATE_SECONDS. The process still
+waits for what the app itself does, also for a look that hangs, and for answers that are
+being sent, up to Gunicorn's limit for a stop.
+
 A process accepts as many connections as leave some of the files it may have open to
 the app, but at least one. It says so when it starts if that leaves only a few.
 
@@ -137,6 +146,16 @@ UNFINISHED_PART = 5
 ROOM_LOG_SECONDS = 60
 # A process that takes fewer connections than this, or than four for each thread, says so.
 FEW_CONNECTIONS = 64
+# While the process stops, it looks this often for connections whose time is over.
+STOP_LOOK_SECONDS = 0.1
+# How soon a thread that waits for a piece of an upload notices that the process stops. It
+# has to be less than the time that uploads still get then.
+NOTICE_SECONDS = 1
+# How long a request may take to arrive that begins on a kept connection while the process
+# stops, if the time of the others is over sooner.
+LATE_SECONDS = 1
+# What the sender of an upload reads that ended because the process stops.
+STOPPING = b"The app is stopping or restarting. What you just sent was not saved. Please send it again in a few minutes."
 # How long the process accepts nothing after it could not open a file for a connection.
 ACCEPT_PAUSE_SECONDS = 1
 
@@ -146,11 +165,20 @@ class RequestTooSlow(NoMoreData):
         return "The client took too long to send its request."
 
 
-class LimitedUnreader(SocketUnreader):
-    """Reads from the client only while `may_wait`, and only for a limited time."""
+class ProcessStops(BaseException):
+    """The process stops before a body has been read to its end.
 
-    def __init__(self, sock):
+    Not an Exception, so that the app can't take the part that arrived for all of it,
+    or answer something else, as Django does when a form can't be read.
+    """
+
+
+class LimitedUnreader(SocketUnreader):
+    """Reads from the client only while `may_wait`, for a limited time, and not after `stops_at()`."""
+
+    def __init__(self, sock, stops_at=lambda: math.inf):
         super().__init__(sock)
+        self.stops_at = stops_at
         self.start(0)
 
     def start(self, received):
@@ -167,16 +195,26 @@ class LimitedUnreader(SocketUnreader):
         if left <= 0:
             raise RequestTooSlow()
         started = time.monotonic()
-        self.sock.settimeout(left)
         try:
-            data = self.sock.recv(max(self.mxchunk, min(size_hint or 0, LARGEST_PIECE)))
-        except TimeoutError:
-            raise RequestTooSlow() from None
+            data = self.receive(max(self.mxchunk, min(size_hint or 0, LARGEST_PIECE)), started + left)
         finally:
             self.sock.settimeout(None)
             self.waited += time.monotonic() - started
         self.received += len(data)
         return data
+
+    def receive(self, size, too_slow_at):
+        while True:
+            now, stops_at = time.monotonic(), self.stops_at()
+            if now >= stops_at:
+                raise ProcessStops()
+            if now >= too_slow_at:
+                raise RequestTooSlow()
+            self.sock.settimeout(min(too_slow_at - now, stops_at - now, NOTICE_SECONDS))
+            try:
+                return self.sock.recv(size)
+            except TimeoutError:
+                pass
 
 
 class ArrivingBody:
@@ -368,10 +406,10 @@ class Connection(TConn):
     timeout: float
     sock: AnswerSocket
 
-    def __init__(self, cfg, sock, client, server):
+    def __init__(self, cfg, sock, client, server, stops_at):
         super().__init__(cfg, sock, client, server)
         self.parser = http.get_parser(cfg, sock, client)
-        self.unreader = self.parser.unreader = LimitedUnreader(sock)
+        self.unreader = self.parser.unreader = LimitedUnreader(sock, stops_at)
         # Tells gthread not to make a parser of its own, nor to wait for data.
         self.initialized = self.data_ready = True
         self.start_request()
@@ -469,6 +507,8 @@ class RequestWorker(ThreadWorker):
                 "Visitors may have to wait. Allow it more open files, or give it fewer threads.",
                 self.worker_connections, "unlimited" if files == resource.RLIM_INFINITY else files, self.cfg.threads)
         self.accept_again = 0.0
+        # When the time of requests that are still arriving is over, once the process stops.
+        self.stops_at = math.inf
         self.max_reading = max(1, self.cfg.threads // 2)
         self.reading = 0
         # What the threads have to do or are doing, how many of them look at a large
@@ -519,7 +559,8 @@ class RequestWorker(ThreadWorker):
             self.set_accept_enabled(False)
             return
         self.nr_conns += 1
-        self.enqueue_req(Connection(self.cfg, AnswerSocket(sock, self.waiting_answers), client, listener.getsockname()))
+        self.enqueue_req(Connection(self.cfg, AnswerSocket(sock, self.waiting_answers), client, listener.getsockname(),
+                                    lambda: self.stops_at))
 
     def set_accept_enabled(self, enabled):
         """gthread calls this before it waits for events, as long as the state is not the one it wants."""
@@ -531,7 +572,11 @@ class RequestWorker(ThreadWorker):
         if self.send_on(conn):
             return
         if conn.awaits_body():
-            self.watch(conn, self.pending_conns, ARRIVE_SECONDS, self.on_request_bytes)
+            seconds = ARRIVE_SECONDS
+            if self.stops_at < math.inf:
+                # It begins on a kept connection while the process stops.
+                seconds = max(self.stops_at - time.monotonic(), LATE_SECONDS)
+            self.watch(conn, self.pending_conns, seconds, self.on_request_bytes)
         else:
             self.drop(conn)
 
@@ -551,7 +596,7 @@ class RequestWorker(ThreadWorker):
         if needs == "thread":
             self.hand_over(conn, reading=False)
         elif needs == "reading thread":
-            conn.timeout = time.monotonic() + TURN_SECONDS
+            conn.timeout = min(time.monotonic() + TURN_SECONDS, self.stops_at)
             self.large_requests.append(conn)
             self.look_at_large_requests()
         elif needs == "shorter header":
@@ -581,10 +626,11 @@ class RequestWorker(ThreadWorker):
         if self.looking is conn:
             self.looking = None
         if not future.cancelled() and future.result():
+            conn.timeout = min(conn.timeout, self.stops_at)
             if conn.timeout > time.monotonic():
                 self.get_in_line(conn)
             else:
-                self.drop(conn)
+                self.give_up(conn)
         else:
             # The app answers it, and gets no more of the body than what is there.
             conn.refused = True
@@ -595,6 +641,25 @@ class RequestWorker(ThreadWorker):
         # The one whose time is over first stays in front, also after a long look.
         insort(self.waiting_uploads, conn, key=lambda conn: conn.timeout)
         self.start_uploads()
+
+    def give_up(self, conn):
+        """End an upload that did not get its turn in time."""
+        if time.monotonic() < self.stops_at:
+            self.drop(conn)
+        else:
+            self.say_stopping(conn)
+            self.linger(conn)
+
+    @staticmethod
+    def say_stopping(conn):
+        # Not Gunicorn's write_error(): with Python 3.15 the last line of its header ends without a CR.
+        try:
+            util.write_nonblock(conn.sock, b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
+                                           b"Content-Type: text/plain; charset=utf-8\r\n"
+                                           b"Content-Length: %d\r\n\r\n%s" % (len(STOPPING), STOPPING))
+        except OSError:
+            # It has gone, or takes nothing of an earlier answer.
+            pass
 
     def start_uploads(self):
         # Every look but the first has the place of an upload.
@@ -666,7 +731,7 @@ class RequestWorker(ThreadWorker):
             self.give_thread_back()
 
     def handle_request(self, req, conn: Connection):
-        conn.sock.seen_first = None
+        conn.sock.seen_first, sent = None, conn.sock.sent
         if conn.asked or conn.refused:
             # Gunicorn need not ask for the body.
             req._expected_100_continue = False  # pyright: ignore[reportAttributeAccessIssue] - Gunicorn sets it without declaring it
@@ -682,6 +747,10 @@ class RequestWorker(ThreadWorker):
                 req.should_close = partial(self.closes_after, req)
         try:
             return super().handle_request(req, conn)
+        except ProcessStops:
+            if conn.sock.sent == sent:
+                self.say_stopping(conn)
+            return False
         except ClientTakesNothing:
             # No more about the request than the access log has. A one-time link is a secret,
             # also with letters written as %62, which Gunicorn decodes once for the app.
@@ -756,7 +825,7 @@ class RequestWorker(ThreadWorker):
                 self.drop(conn)
         for conns in (self.large_requests, self.waiting_uploads):
             while conns and conns[0].timeout <= now:
-                self.drop(conns.popleft())
+                self.give_up(conns.popleft())
         if self.looking and self.look_again <= now:
             self.looking = None
         self.start_uploads()
@@ -789,10 +858,15 @@ class RequestWorker(ThreadWorker):
             self.ended_for_room, self.say_again = 0, now + ROOM_LOG_SECONDS
 
     def _cap_keepalive(self, deadline):
-        # A stopping worker waits as briefly for unfinished requests as for kept connections.
+        """gthread calls this once, when it stops: unfinished requests get as long as kept connections."""
         super()._cap_keepalive(deadline)  # pyright: ignore[reportAttributeAccessIssue] - pyright's stubs are for an older Gunicorn
-        for conn in self.pending_conns:
-            conn.timeout = min(conn.timeout, deadline)
+        self.stops_at = deadline
+        for conns in (self.pending_conns, self.large_requests, self.waiting_uploads):
+            for conn in conns:
+                conn.timeout = min(conn.timeout, deadline)
+
+    def wait_for_and_dispatch_events(self, timeout: float):
+        super().wait_for_and_dispatch_events(timeout if self.alive else min(timeout, STOP_LOOK_SECONDS))
 
 
 def _receive(conn, size):

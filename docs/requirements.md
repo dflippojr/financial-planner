@@ -880,3 +880,10 @@ Chat, category suggestions and the monthly review say "The local model is parked
 The owner enters each month's statement ending balance as a `manual` balance entry for every account without SimpleFIN, so those accounts come under balance reconciliation (#535). SimpleFIN is not configured yet, so this covers every account for now.
 
 `compare_ledger` checks the cash-flow view against the owner's spreadsheet each month. The owner exports the sheet to a CSV outside the repository; the command reads it and stores nothing. It compares income and spending separately, exactly to the cent (tolerance was left to the recommended default), and prints month labels and `match`, `differs`, `excepted` or `open` only, never amounts. A month the owner names as a known timing difference is `excepted` when it differs. A month that has not ended is `open`. The command can be removed once the owner retires the sheet. Importing the sheet as data stays out of scope.
+
+## Uploads when the app stops (2026-12-31)
+
+- When the app is told to stop, an upload that is being read or waits for its turn has as long as other unfinished requests, 2 seconds. If the app has not read it whole by then, it ends, so that the process can end before Docker cuts it off after 10 seconds.
+- If its request has a body of more than 16 KiB, or of unknown size, its sender gets a short page with status 503, if the connection still takes one, that says that nothing was saved and to send it again. A smaller one ends without an answer, like other unfinished requests.
+- An upload that ends this way is not worked on: nothing half read is saved.
+- An upload that the app has read whole is still worked on and answered. The time that the app itself takes for this is not limited here.

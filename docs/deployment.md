@@ -175,7 +175,7 @@ Behind a proxy, a request that ends without an answer usually shows as the proxy
 - **Waiting uploads:** a process reads one or a few uploads at a time, and the others wait. A member's upload that has not had its turn after about 60 seconds ends without an answer. Trying again later can help.
 - **Slow uploads:** once its turn has come, a file may arrive slowly: 4 KiB a second is enough. One that stalls for about 20 seconds ends.
 - **Very many unfinished requests at once** get a part of the connections of a process. When that part is full, some end early without an answer: of those still arriving the oldest, of those in line for their turn the newest. An upload that is already being read does not end for this reason.
-- **When the app stops,** what is still going on has a few seconds to finish. By default Docker Compose cuts off the rest after 10 seconds, for example a slow upload or a long chat answer.
+- **When the app stops,** requests that are still arriving have about 2 more seconds. An upload that the app has not read whole by then ends, whether it was being read or was waiting for its turn, and nothing of it is saved. If the request has more than 16 KiB, the person usually sees "The app is stopping or restarting. What you just sent was not saved. Please send it again in a few minutes." The chat window shows its own error instead. Smaller uploads and other unfinished requests end without an answer. A request that the app has whole can still be answered. By default Docker Compose cuts off what is left after 10 seconds, for example a slow download or a long chat answer.
 
 ### Large answers that end early
 
@@ -183,6 +183,8 @@ A large answer, such as a receipt or an export, can end before all of it has bee
 
 - when its client takes nothing of it for about 60 seconds. A client that takes a few KiB a second may count as taking nothing.
 - when several large answers wait for their clients and another request finds no free thread. After about 5 seconds the one that seems slowest can end. One that does not seem to be read can end sooner. Behind a proxy, a slow download can look like that too.
+
+An export does not say in advance how large it is. Over HTTP/1.1 its end is marked, so a client can tell when it was cut off. Over HTTP/1.0 a cut-off export looks complete, so a proxy has to speak HTTP/1.1 to the app. Tailscale Serve and cloudflared do so by default. Check this before you put another proxy in front of the app.
 
 ### Settings and log lines of the worker
 

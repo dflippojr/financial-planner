@@ -3,16 +3,21 @@
 Every test talks over real sockets, as those in tests/test_request_limits.py do.
 The clients take little at a time (see RECEIVE_BYTES), so that an answer does not
 disappear into the buffers of the two sockets.
+
+Where a test waits for the server to end something, the limits go by a clock that the
+test moves (see `clock`), so a slow computer only makes it take longer.
 """
 import _socket
 import hashlib
 import http.client
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from django.urls import reverse
@@ -21,7 +26,7 @@ from finance.reauth import RECENT_AUTH_SESSION_KEY
 from tests.production_server import ROOT
 from tests.request_limits_app import body_of
 from tests.test_receipts import PNG
-from tests.test_request_limits import MIB, SHORT, _ask, _worker_here
+from tests.test_request_limits import MIB, SHORT, _answer, _ask, _close, _connect, _get, _worker_here
 
 RECEIVE_BYTES = 16 * 1024
 SEND_SECONDS = 1.5
@@ -31,6 +36,9 @@ PATHS = {
     "page": f"/page?size={SIZE}",
     "stream": f"/large-stream?size={SIZE}",
 }
+THREADS = 4
+# Ends a test that would wait for ever. Nothing is measured by it.
+HANG_SECONDS = 120
 
 
 def _open(port, *requests):
@@ -79,21 +87,75 @@ def short():
             yield port
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """The clock that the worker's limits go by. It stands still until the test moves `now`."""
+    from financial_planner import request_worker
+
+    held = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(request_worker, "time", SimpleNamespace(monotonic=lambda: held.now, sleep=time.sleep))
+    return held
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    """A worker of its own for one test: (port, worker, what it warned of)."""
+    from financial_planner import request_worker
+
+    monkeypatch.setattr(request_worker, "SEND_SECONDS", SEND_SECONDS, raising=False)
+    workers, warnings = [], []
+    with _worker_here(workers) as port:
+        monkeypatch.setattr(workers[0].log, "warning", lambda message, *values: warnings.append(message % values))
+        yield port, workers[0], warnings
+
+
+def _until(condition):
+    """Wait for something that the server does, however long this computer takes for it."""
+    assert _wait_until(condition, HANG_SECONDS), "The server never did it."
+
+
+def _pass_the_limit_until(clock, running, condition):
+    """Move the clock by the limit, once answers wait for their clients, until the server has done something.
+
+    It moves again only after each answer that waited has ended, or its client has taken more of it since: a
+    client's kernel can still take a little after the clock has moved. So a longer limit fails here.
+    """
+    def happened():
+        if done := condition():
+            return done
+        with running.waiting_answers.lock:
+            waiting = list(running.waiting_answers.sockets)
+        if waiting and all(sock.seen_at >= clock.now for sock in waiting):
+            clock.now += SEND_SECONDS
+        return False
+
+    _until(happened)
+
+
 @pytest.mark.parametrize("path", PATHS.values(), ids=PATHS.keys())
-def test_an_answer_nobody_reads_ends_after_the_limit(short, path):
-    with _open(short, path) as connection:
-        time.sleep(3 * SEND_SECONDS)
+def test_an_answer_nobody_reads_ends_after_the_limit(clock, worker, path):
+    port, running, warnings = worker
+    with _open(port, path) as connection:
+        _pass_the_limit_until(clock, running, lambda: warnings)
         assert _take_everything(connection) < SIZE
 
 
 @pytest.mark.parametrize("path", PATHS.values(), ids=PATHS.keys())
-def test_an_ended_answer_frees_its_place(short, path):
-    held = [_open(short, path) for _ in range(8)]
+def test_an_ended_answer_frees_its_place(clock, worker, path):
+    port, running, warnings = worker
+    held = [_open(port, path) for _ in range(2 * THREADS)]
     try:
-        assert _ask(short, timeout=10) == ("HTTP/1.1 200 OK", b"ok")
+        _until(lambda: running.in_threads == len(held))
+        with _connect(port, _get(), timeout=HANG_SECONDS) as page:
+            # Answers that nobody reads hold every thread, and the page is the last in line.
+            _until(lambda: running.in_threads == len(held) + 1 and len(running.waiting_answers.sockets) == THREADS)
+            assert warnings == []
+            _pass_the_limit_until(clock, running, lambda: select.select([page], [], [], 0)[0])
+            assert _answer(page) == ("HTTP/1.1 200 OK", b"ok")
+            # Four that ended made room for the other four, and one of those for the page.
+            assert len(warnings) > THREADS
     finally:
-        for connection in held:
-            connection.close()
+        _close(held)
 
 
 @pytest.mark.parametrize("path", PATHS.values(), ids=PATHS.keys())
@@ -138,31 +200,18 @@ def test_requests_sent_ahead_are_answered_whole_and_in_order(short):
         reader.close()
 
 
-def test_a_client_that_leaves_in_the_middle_leaves_nothing_open(short):
-    _ask(short)
+def test_a_client_that_leaves_in_the_middle_leaves_nothing_open(clock, worker):
+    port, running, _warnings = worker
+    _ask(port, timeout=HANG_SECONDS)
+    _until(lambda: running.nr_conns == 0)
     before = len(os.listdir("/proc/self/fd"))
-    held = [_open(short, PATHS["file"]) for _ in range(6)]
-    time.sleep(0.5)
-    for connection in held:
-        connection.close()
-    deadline = time.monotonic() + 10
-    while len(os.listdir("/proc/self/fd")) > before and time.monotonic() < deadline:
-        time.sleep(0.1)
+    held = [_open(port, PATHS["file"]) for _ in range(6)]
+    _until(lambda: running.in_threads == 6 and len(running.waiting_answers.sockets) == THREADS)
+    _close(held)
 
-    assert len(os.listdir("/proc/self/fd")) <= before
-    assert _ask(short) == ("HTTP/1.1 200 OK", b"ok")
-
-
-@pytest.fixture
-def worker(monkeypatch):
-    """A worker of its own for one test: (port, worker, what it warned of)."""
-    from financial_planner import request_worker
-
-    monkeypatch.setattr(request_worker, "SEND_SECONDS", SEND_SECONDS, raising=False)
-    workers, warnings = [], []
-    with _worker_here(workers) as port:
-        monkeypatch.setattr(workers[0].log, "warning", lambda message, *values: warnings.append(message % values))
-        yield port, workers[0], warnings
+    _until(lambda: running.nr_conns == 0)
+    _until(lambda: len(os.listdir("/proc/self/fd")) <= before)
+    assert _ask(port, timeout=HANG_SECONDS) == ("HTTP/1.1 200 OK", b"ok")
 
 
 def _fill(sock):
@@ -184,10 +233,10 @@ def _wait_until(condition, seconds):
     return condition()
 
 
-def test_the_log_says_that_an_answer_ended_early_but_not_for_whom(worker):
+def test_the_log_says_that_an_answer_ended_early_but_not_for_whom(clock, worker):
     port, running, warnings = worker
     with _open(port, PATHS["file"]) as connection:
-        assert _wait_until(lambda: warnings, 4 * SEND_SECONDS)
+        _pass_the_limit_until(clock, running, lambda: warnings)
         address = connection.getsockname()[0]
 
     assert len(warnings) == 1
@@ -198,32 +247,38 @@ def test_the_log_says_that_an_answer_ended_early_but_not_for_whom(worker):
 
 @pytest.mark.parametrize("spelled", ["/break-glass/", "/%62reak-glass/", "/break%2Dglass/", "/break-glass%2F",
                                      "//break-glass/", "/Break-Glass/"])
-def test_the_log_leaves_out_a_one_time_link(worker, spelled):
+def test_the_log_leaves_out_a_one_time_link(clock, worker, spelled):
     port, running, warnings = worker
     link = reverse("break-glass", args=["A" * 43]).replace("/break-glass/", spelled)
     assert link.startswith(spelled)
     with _open(port) as connection:
-        assert _wait_until(lambda: running.pending_conns, 5)
+        _until(lambda: running.pending_conns)
         _fill(running.pending_conns[0].sock)
         connection.sendall(f"GET {link} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
-        assert _wait_until(lambda: warnings, 4 * SEND_SECONDS)
+        _pass_the_limit_until(clock, running, lambda: warnings)
 
     assert len(warnings) == 1
     assert "A" * 43 not in warnings[0]
 
 
 @pytest.mark.parametrize("kernel_takes", [0, 1], ids=["nothing", "a byte now and then"])
-def test_the_limit_holds_when_the_kernel_promises_room_but_the_client_takes_nothing(monkeypatch, kernel_takes):
+def test_the_limit_holds_when_the_kernel_promises_room_but_the_client_takes_nothing(clock, monkeypatch, kernel_takes):
     from financial_planner import request_worker
 
+    def pause(seconds):
+        clock.now += seconds
+
     monkeypatch.setattr(request_worker, "SEND_SECONDS", SEND_SECONDS)
-    started, tries, queue = time.monotonic(), [], []
+    monkeypatch.setattr(request_worker.time, "sleep", pause)
+    started, tries, queue = clock.now, [], []
 
     def send(self, data, flags=0):
-        assert time.monotonic() - started < 3 * SEND_SECONDS, "The wait has no end."
+        assert clock.now - started < 3 * SEND_SECONDS, "The wait has no end."
+        # It does not try again and again without a pause.
+        assert len(tries) < 100
         tries.append(1)
         if kernel_takes and len(tries) % 2:
-            time.sleep(0.05)
+            pause(0.05)
             queue.append(data[0])
             return 1
         raise BlockingIOError
@@ -236,9 +291,34 @@ def test_the_limit_holds_when_the_kernel_promises_room_but_the_client_takes_noth
             with pytest.raises(request_worker.ClientTakesNothing):
                 answers.sendall(b"x" * 1000)
 
-    assert time.monotonic() - started >= SEND_SECONDS
-    # It does not try again and again without a pause.
+    assert clock.now - started >= SEND_SECONDS
     assert len(tries) < 100
+
+
+def test_a_thread_that_waits_for_its_client_looks_again_soon(clock, monkeypatch):
+    """The held clock does not see how long the thread waits for room, so here that wait moves it."""
+    from financial_planner import request_worker
+
+    class NoRoom:
+        def register(self, *_what):
+            pass
+
+        def poll(self, milliseconds):
+            clock.now += milliseconds / 1000
+            return []
+
+    def send(self, data, flags=0):
+        raise BlockingIOError
+
+    monkeypatch.setattr(request_worker, "SEND_SECONDS", SEND_SECONDS)
+    monkeypatch.setattr(request_worker, "select", SimpleNamespace(poll=NoRoom, POLLOUT=select.POLLOUT))
+    started, (here, there) = clock.now, socket.socketpair()
+    with there, request_worker.AnswerSocket(here) as answers:
+        monkeypatch.setattr(socket.socket, "send", send, raising=False)
+        with pytest.raises(request_worker.ClientTakesNothing):
+            answers.sendall(b"x")
+
+    assert SEND_SECONDS <= clock.now - started < SEND_SECONDS + 1
 
 
 def test_an_answer_that_is_read_to_its_end_leaves_no_warning(worker):
@@ -249,15 +329,19 @@ def test_an_answer_that_is_read_to_its_end_leaves_no_warning(worker):
     assert warnings == []
 
 
-def test_the_word_to_go_on_is_sent_with_the_same_limit(worker):
+def test_the_word_to_go_on_is_sent_with_the_same_limit(clock, worker):
+    from financial_planner.request_worker import LINGER_SECONDS
+
     port, running, _warnings = worker
     with _open(port) as connection:
-        assert _wait_until(lambda: running.pending_conns, 5)
+        _until(lambda: running.pending_conns)
         _fill(running.pending_conns[0].sock)
         connection.sendall(b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n")
 
-        # The limit and the short wait before a connection closes.
-        assert _wait_until(lambda: running.nr_conns == 0, 3 * SEND_SECONDS + 3)
+        _pass_the_limit_until(clock, running, lambda: running.lingering_conns)
+        # Then the short wait before a connection closes.
+        clock.now += LINGER_SECONDS
+        _until(lambda: running.nr_conns == 0)
 
 
 def test_the_word_to_go_on_is_sent_whole(worker, monkeypatch):
