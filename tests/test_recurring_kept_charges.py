@@ -46,10 +46,22 @@ JOINT_MINOR = -777
 # The first charges' name, and their amount as a month's and a year's cost.
 FIRST_VALUES = re.compile(r"zqx|43\.21|518\.52|\b4321\b", re.I)
 JOINT_DAYS_AGO = {"one": (5,), "chain": (65, 35, 5)}
+# The year-end page's sums of ordinary spending, by heading. Charges taken off a
+# bill by hand still count there; every other part of the page is about
+# something else, the bill itself under "Confirmed recurring".
+YEAR_END_SPENDING = {
+    "Year totals", "Income, spending, and net by month", "Spending by category", "Totals by account",
+}
 
 
 def _days_ago(days):
     return timezone.localdate() - timedelta(days=days)
+
+
+def _hold_today(monkeypatch, day):
+    noon = timezone.make_aware(datetime(day.year, day.month, day.day, 12))
+    monkeypatch.setattr(timezone, "now", lambda: noon)
+    assert timezone.localdate() == day
 
 
 def _charge(person, account, on, amount_minor=AMOUNT_MINOR, description=NAME):
@@ -142,16 +154,33 @@ def _shown_to(person):
     return shown
 
 
-def _assert_joint_values_only(person):
-    for reader, text in _shown_to(person).items():
+def _without_first_amount_in_spending(year_end):
+    """The year-end page with one first charge's amount blanked in YEAR_END_SPENDING's sections and all else kept."""
+
+    def blank(section):
+        heading = re.search(r"<h2[^>]*>([^<]*)</h2>", section[0])
+        return section[0].replace("43.21", "") if heading and heading[1] in YEAR_END_SPENDING else section[0]
+
+    return re.sub(r"<section\b.*?</section>", blank, year_end, flags=re.S)
+
+
+def _assert_joint_values_only(person, *, first_charges_are_own_spending=False):
+    """Every reader shows the bill's joint charges and nothing of the first ones.
+
+    With `first_charges_are_own_spending` the person still counts the first
+    charges, outside the bill: their amount may show in the year-end page's
+    sums of spending, which cover the last full year, and nowhere else. Their
+    name and yearly cost may not show there either.
+    """
+    shown = _shown_to(person)
+    if first_charges_are_own_spending:
+        shown["year-end"] = _without_first_amount_in_spending(shown["year-end"])
+    for reader, text in shown.items():
         assert FIRST_VALUES.findall(text) == [], reader
         assert JOINT_NAME in text, reader
 
 
-@pytest.mark.parametrize("form", list(JOINT_DAYS_AGO))
-@pytest.mark.parametrize("loss", list(LOSSES))
-@pytest.mark.parametrize("first_account", ["private", "lent_then_unshared"])
-def test_a_bill_keeping_joint_charges_shows_both_members_their_values(first_account, loss, form):
+def _check_a_bill_keeping_joint_charges(first_account, loss, form):
     other, builder, joint, account = _world(first_account)
     series, rows = _bill(builder, account, lambda: _joint_rows(other, joint, form))
 
@@ -166,7 +195,27 @@ def test_a_bill_keeping_joint_charges_shows_both_members_their_values(first_acco
 
     assert _values(series) == (JOINT_NAME, JOINT_MERCHANT, JOINT_MINOR)
     _assert_joint_values_only(other)
-    _assert_joint_values_only(builder)
+    _assert_joint_values_only(builder, first_charges_are_own_spending=loss == "remove_by_hand")
+
+
+@pytest.mark.parametrize("form", list(JOINT_DAYS_AGO))
+@pytest.mark.parametrize("loss", list(LOSSES))
+@pytest.mark.parametrize("first_account", ["private", "lent_then_unshared"])
+def test_a_bill_keeping_joint_charges_shows_both_members_their_values(first_account, loss, form):
+    _check_a_bill_keeping_joint_charges(first_account, loss, form)
+
+
+# The year-end page opens on the last full year, so the date decides which of
+# the first charges it sums: all four, some or none. On 1 April only one is left
+# in that year, and its amount is the whole year's total too (#1145).
+@pytest.mark.parametrize("form", list(JOINT_DAYS_AGO))
+@pytest.mark.parametrize("day", [
+    date(2027, 1, 1), date(2027, 2, 28), date(2027, 3, 1), date(2027, 4, 1),
+    date(2027, 6, 30), date(2027, 7, 1), date(2027, 12, 31), date(2028, 2, 29),
+], ids=str)
+def test_charges_taken_off_a_bill_by_hand_stay_out_of_it_on_any_day_of_the_year(day, form, monkeypatch):
+    _hold_today(monkeypatch, day)
+    _check_a_bill_keeping_joint_charges("private", "remove_by_hand", form)
 
 
 @pytest.mark.parametrize("form", list(JOINT_DAYS_AGO))
