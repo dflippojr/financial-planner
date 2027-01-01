@@ -1,6 +1,5 @@
 """Exercise the UI server lifecycle without requiring Chromium."""
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,24 +20,6 @@ import requests
 from scripts import ui_instance
 from tests.test_ui_instance import ui_process
 from tests.ui_diagnostics import diagnostic_summary
-
-
-@pytest.fixture(scope="session")
-def ui_template(tmp_path_factory):
-    """The key under which the first real launch publishes its migrated, unseeded database (#887).
-
-    Later launches copy it instead of rendering the whole migration history
-    again. The key comes from the base temp that xdist workers share, so each
-    run migrates about once; a worker that starts before the copy exists just
-    migrates itself.
-    """
-    root = tmp_path_factory.getbasetemp()
-    if os.environ.get("PYTEST_XDIST_WORKER"):
-        root = root.parent
-    key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:32]
-    yield key
-    # A worker that finishes first may remove it early; a later launch then migrates again.
-    ui_instance.template_path(key).unlink(missing_ok=True)
 
 
 def test_idle_browser_preconnection_does_not_block_shutdown():

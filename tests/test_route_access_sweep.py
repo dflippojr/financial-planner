@@ -26,12 +26,13 @@ from urllib.parse import urlparse
 import zipfile
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import cache
 from types import SimpleNamespace
 from collections.abc import Callable
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Model
 from django.urls import URLPattern, URLResolver, get_resolver, resolve, reverse
 from django.utils import timezone
@@ -1479,15 +1480,28 @@ def _ledger(requester):
     return {model.__name__: _rows(model, requester) for model in TRACKED_MODELS}
 
 
-def _rows(model: type[Model], requester):
+@cache
+def _rows_query(model: type[Model], requester_pk):
+    """SQL for every column of the model's rows. Building it took longer than running it."""
     rows = model._default_manager.order_by("pk")
     if model is MemberSession:
         # Middleware records the requester's own session on every request.
-        rows = rows.exclude(member=requester)
-    return [
-        {key: bytes(value) if isinstance(value, memoryview) else value for key, value in row.items()}
-        for row in rows.values()
-    ]
+        rows = rows.exclude(member=requester_pk)
+    return rows.values_list().query.sql_with_params()
+
+
+def _rows(model: type[Model], requester):
+    """The rows as the database returns them, to compare with an earlier or later reading."""
+    with connection.cursor() as cursor:
+        cursor.execute(*_rows_query(model, requester.pk if model is MemberSession else None))
+        names = [field.attname for field in model._meta.concrete_fields]
+        return [
+            {
+                name: bytes(value) if isinstance(value, memoryview) else value
+                for name, value in zip(names, row, strict=True)
+            }
+            for row in cursor.fetchall()
+        ]
 
 
 def _changes(before, after):
@@ -1513,8 +1527,8 @@ def _leaks(response, forbidden):
 
 def _assert_denied(requester, url, data, forbidden):
     client = _client(requester)
+    before = _ledger(requester)
     for method in ("get", "post"):
-        before = _ledger(requester)
         response = client.post(url, data) if method == "post" else client.get(url)
         label = f"{method.upper()} {url}"
         if method == "get" and hasattr(resolve(url).func, POST_ONLY_ATTR):
@@ -1523,8 +1537,10 @@ def _assert_denied(requester, url, data, forbidden):
             assert response.status_code in DENIED, f"{label} answered {response.status_code}, not 404"
         leaked = _leaks(response, forbidden)
         assert not leaked, f"{label} leaked {leaked}"
-        changed = _changes(before, _ledger(requester))
+        after = _ledger(requester)
+        changed = _changes(before, after)
         assert not changed, f"denied {label} changed {changed}"
+        before = after
 
 
 def _assert_get_returns_to_a_refusing_page(client, label, response, forbidden):

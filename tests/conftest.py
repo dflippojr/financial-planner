@@ -1,8 +1,11 @@
 """Keep every operator journal written by tests in disposable storage."""
+import hashlib
 import os
 import sys
 import threading
 from contextlib import contextmanager
+from itertools import islice
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +21,26 @@ def disposable_operator_journal(tmp_path_factory):
             os.environ.pop(key, None)
         else:
             os.environ[key] = value
+
+
+@pytest.fixture(scope="session")
+def ui_template(tmp_path_factory):
+    """The key under which the first real launch of an app on SQLite publishes its migrated, unseeded database (#887).
+
+    Later launches copy it instead of rendering the whole migration history
+    again. The key comes from the base temp that xdist workers share, so each
+    run migrates about once; a worker that starts before the copy exists just
+    migrates itself.
+    """
+    from scripts import ui_instance
+
+    root = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        root = root.parent
+    key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:32]
+    yield key
+    # A worker that finishes first may remove it early; a later launch then migrates again.
+    ui_instance.template_path(key).unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +70,58 @@ def _turn_autovacuum_off(django_db_blocker):
         return
     with django_db_blocker.unblock(), connection.cursor() as cursor:
         cursor.execute(AUTOVACUUM_OFF)
+
+
+# Any number that no other user of the test server locks.
+TEMPLATE_LOCK = 1141
+
+
+def _migrate_template_once(run):
+    """Name of a database that one worker of this run migrated, for the others to copy.
+
+    PostgreSQL holds the lock, so the first worker migrates while the others wait, and a worker
+    that fails lets the next one try. The comment on the finished database names its run: one that an
+    earlier run left behind, or only half migrated, is made anew. The database stays when the run ends.
+    """
+    from django.conf import settings
+    from django.db import connection
+
+    configured = settings.DATABASES[connection.alias]
+    before = configured["NAME"], connection.settings_dict["NAME"], connection.settings_dict["TEST"]["NAME"]
+    template = f"test_{configured['NAME']}_template"
+    with connection.creation._nodb_cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_lock(%s)", [TEMPLATE_LOCK])
+        try:
+            cursor.execute(
+                "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = %s", [template]
+            )
+            if cursor.fetchone() != (run,):
+                connection.settings_dict["TEST"]["NAME"] = template
+                try:
+                    connection.creation.create_test_db(verbosity=0, autoclobber=True, serialize=False)
+                finally:
+                    connection.close()
+                    configured["NAME"], connection.settings_dict["NAME"], connection.settings_dict["TEST"]["NAME"] = before
+                cursor.execute(f"COMMENT ON DATABASE {connection.ops.quote_name(template)} IS %s", [run])
+        finally:
+            cursor.execute("SELECT pg_advisory_unlock(%s)", [TEMPLATE_LOCK])
+    return template
+
+
+@pytest.fixture(scope="session")
+def django_db_modify_db_settings(
+    django_db_modify_db_settings, django_test_environment, django_db_use_migrations, django_db_keepdb,
+    django_db_blocker, request,
+):
+    # Every xdist worker has its own test database. Rendering the whole migration history takes a
+    # runner 10 to 14 seconds, and 25 to 30 when four workers do it at once (#1141).
+    from django.db import connection
+
+    workers = getattr(request.config, "workerinput", None)
+    if workers is None or connection.vendor != "postgresql" or not django_db_use_migrations or django_db_keepdb:
+        return
+    with django_db_blocker.unblock():
+        connection.settings_dict["TEST"]["TEMPLATE"] = _migrate_template_once(workers["testrunuid"])
 
 
 @pytest.fixture(scope="session")
@@ -357,10 +432,55 @@ class _CoverageShard:
         items[:] = keep
 
 
+LONG_TESTS = tuple(
+    line for line in (Path(__file__).parent / "long_tests.txt").read_text(encoding="utf-8").splitlines()
+    if line and not line.startswith("#")
+)
+
+
+def _long_rank(nodeid):
+    return next((rank for rank, start in enumerate(LONG_TESTS) if nodeid.startswith(start)), None)
+
+
+def long_tests_first(items, workers):
+    """The same items, with the long ones dealt to the front of each worker's share, the longest first.
+
+    xdist's worksteal gives each worker an equal run of the list, and an idle worker takes from the end of another
+    one's. Django's order puts the tests that migrate last, so a run ended with one worker on a long test and
+    the others idle (#1141).
+    """
+    ranks = {item: _long_rank(item.nodeid) for item in items}
+    long = sorted((item for item in items if ranks[item] is not None), key=ranks.get)
+    short = iter([item for item in items if ranks[item] is None])
+    # The sizes that WorkStealingScheduling.check_schedule gives out at the start.
+    shares, left = [], len(items)
+    for remaining in range(workers, 0, -1):
+        shares.append(left // remaining)
+        left -= shares[-1]
+    fronts = [[] for _ in shares]
+    for item in long:
+        min((front for front, share in zip(fronts, shares, strict=True) if len(front) < share), key=len).append(item)
+    return [item for front, share in zip(fronts, shares, strict=True)
+            for item in (*front, *islice(short, share - len(front)))]
+
+
+class _LongTestsFirst:
+    def __init__(self, workers):
+        self.workers = workers
+
+    # Registered after the shard, whose hook is trylast too, so this one runs last and sorts only what the shard kept.
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, items):
+        items[:] = long_tests_first(items, self.workers)
+
+
 def pytest_configure(config):
     shard = config.getoption("--coverage-shard")
     if shard:
         config.pluginmanager.register(_CoverageShard(*_parse_shard(shard)), "coverage-shard")
+    workers = getattr(config, "workerinput", {}).get("workercount", 1)
+    if workers > 1 and os.environ.get("FINANCIAL_PLANNER_TEST_DB") == "postgres":
+        config.pluginmanager.register(_LongTestsFirst(workers), "long-tests-first")
 
     directory = os.environ.get("PLAYWRIGHT_TRACE_DIR")
     if not directory:
